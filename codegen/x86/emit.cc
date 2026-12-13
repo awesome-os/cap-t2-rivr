@@ -1103,7 +1103,9 @@ u32 X86::vecAux() const {
     return X_MMX;
   if (ext & EXT_AVX512)
     return X_EVEX | 3u << X_LANE;
-  return ext & (EXT_AVX | EXT_AVX2) ? (u32)X_VEX : 0u;
+  // VEX.256 where a spill slot is that wide (spillSize), else VEX.128: AVX
+  // without AVX2 has 256 bits only for float vectors, and not on every CPU
+  return ext & (EXT_AVX | EXT_AVX2) ? (vec.maxBytes() > 16 ? (u32)X_VEX : X_VEX | X_V128) : 0u;
 }
 
 static bool vecCommutOp(u16 op) {
