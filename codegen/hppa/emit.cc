@@ -291,6 +291,8 @@ HPPA::HPPA(bool wide) : w64(wide) {
   dwarfSP = SP;
   dwarfRA = RP;
   cc = w64 ? CC_PA64 : CC_PA32;
+  // bl's 17-bit word displacement, less the pc's 8 and a stub's own way
+  callReach = w64 ? 0 : 262144 - 64;
   // hppa64: GCC callees extend narrow arguments themselves (extrd), callers
   // leave the upper bits; results come extended
   abiExt = w64 ? ABI_EXT_NONE : ABI_EXT_TYPE;
@@ -1522,6 +1524,25 @@ void HPPA::emitStart(Obj& o, u32 mainIdx, u8 mainTy, bool args) {
 // the text, which may end at a page boundary
 void HPPA::finishText(Obj& o) {
   putN(o.text, NOP, 4, true);
+}
+
+// ldil L'f, r1; ldo R'f(r1), r1; bv,n r0(r1): r1 as the linker's long branch
+// stubs, rp is the call's; position independent from the PC (bl .+8, the
+// privilege bits cleared, addil L', ldo R')
+void HPPA::emitCallStub(Obj& o, u32 f) {
+  if (pic) {
+    putN(o.text, bl(R1, 0, false), 4, true);
+    putN(o.text, depi(true, 0, R1, 31, 2), 4, true);
+    o.relocs.push(Reloc{o.text.n, REL_PCREL_LR, RS_FUNC, f, -4});
+    putN(o.text, addil(R1, 0), 4, true);
+    putN(o.text, ldo(R1, R1, 0), 4, true);
+    putN(o.text, bv(R0, R1, true), 4, true);
+    return;
+  }
+  o.relocs.push(Reloc{o.text.n, REL_ABS_LR, RS_FUNC, f, 0});
+  putN(o.text, ldil(R1, 0), 4, true);
+  putN(o.text, ldo(R1, R1, 0), 4, true);
+  putN(o.text, bv(R0, R1, true), 4, true);
 }
 
 void HPPA::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {

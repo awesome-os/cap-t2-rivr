@@ -1,0 +1,37 @@
+// flags: --call-reach 1024
+// modes: pic
+// direct calls that do not reach their callee go through stubs between the
+// functions (PA-RISC 1.1's bl reaches 256 KB; --call-reach makes it short):
+// forward, backward and tail calls, and the library's from everywhere
+[8]u64 tab;
+
+fn u64 step(u64 x, u32 d) {
+    if (d == 0)
+        return x;
+    twist(x * 6364136223846793005 + 1442695040888963407, d - 1)
+}
+
+fn u64 twist(u64 x, u32 d) {
+    if (d == 0)
+        return ~x;
+    tab[d & 7] += x >> 40;
+    fold(x ^ (x >> 29), d - 1)
+}
+
+fn u64 fold(u64 x, u32 d) {
+    if (d == 0)
+        return x + 1;
+    step(x <<< 13, d - 1)
+}
+
+fn u64 total() {
+    u64 s = 0;
+    for (usize i = 0; i < countof(tab); i += 1)
+        s = s * 31 + tab[i];
+    s
+}
+
+fn main() {
+    printf("%x %x %x\n", step(1, 9), twist(2, 20), fold(3, 31));
+    printf("%x\n", total());
+}

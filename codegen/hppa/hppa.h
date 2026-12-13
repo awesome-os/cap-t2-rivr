@@ -208,6 +208,8 @@ struct HPPA : Target {
   void emit(MFunc& f, Obj& o) override;
   void emitStart(Obj& o, u32 mainIdx, u8 mainTy, bool args) override;
   void finishText(Obj& o) override;
+  bool nearCall(const Reloc& r) const override { return r.kind == REL_PCREL17; }
+  void emitCallStub(Obj& o, u32 f) override;
   void applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) override;
   void elfRelocs(const Reloc& r, Vec<ElfReloc>& out) override;
   const char* opName(u16 op) override;

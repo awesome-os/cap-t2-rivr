@@ -675,6 +675,47 @@ RIVR_NOINLINE static void verifyIR(IRModule& M, const CompileOptions& opt, const
       irVerify(M, f, stage);
 }
 
+// Branch islands: a direct call that reaches only T.callReach bytes (PA-RISC
+// 1.1: 256 KB) goes through a stub between two functions where its callee
+// is, or may come, farther away, as a linker's long branch stubs between
+// sections. After each function the calls of functions not emitted yet or
+// out of reach wait (o.farWait); before the first of them is half the reach
+// behind, an island takes a stub per callee and the calls go there. A
+// function and an island have to fit in the other half.
+RIVR_NOINLINE static void islands(Target& T, Obj& o, bool last) {
+  if (!T.callReach || T.object)
+    return;
+  Vec<u32>& farWait = o.farWait;
+  for (; o.farSeen < o.relocs.n; o.farSeen++)
+    if (o.relocs[o.farSeen].skind == RS_FUNC && T.nearCall(o.relocs[o.farSeen]))
+      farWait.push(o.farSeen);
+  u32 w = 0;
+  for (u32 k : farWait) {
+    const Reloc& r = o.relocs[k];
+    const ObjFunc& g = o.funcs[r.sym];
+    u32 d = g.off > r.off ? g.off - r.off : r.off - g.off;
+    if (g.emitted ? d > T.callReach : !last)
+      farWait[w++] = k;
+  }
+  farWait.n = w;
+  if (!w || (!last && o.text.n - o.relocs[farWait[0]].off <= T.callReach / 2))
+    return;
+  msort(farWait, [&](u32 a, u32 b) { return o.relocs[a].sym < o.relocs[b].sym; });
+  u32 stub = 0;
+  for (u32 j = 0; j < farWait.n; j++) {
+    Reloc r = o.relocs[farWait[j]];
+    if (!j || r.sym != o.relocs[farWait[j - 1]].sym) {
+      stub = o.text.n;
+      T.emitCallStub(o, r.sym);
+    }
+    r.skind = RS_TEXT;
+    r.sym = stub;
+    o.relocs[farWait[j]] = r;
+  }
+  o.farSeen = o.relocs.n;
+  farWait.clear();
+}
+
 RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptions& opt, Obj& o, IRFunc* f) {
   splitCriticalEdges(M, f);
   MFunc mf;
@@ -737,6 +778,7 @@ RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptio
   }
   T.emit(mf, o);
   o.funcs[f->index].local = !f->exported;
+  islands(T, o, false);
 }
 
 RIVR_NOINLINE static void compileFused(IRModule& M, Target& T, const CompileOptions& opt, Obj& o, bool lib, const Vec<u8>& done,
@@ -1119,6 +1161,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
     compileFused(M, T, opt, o, lib, done, live);
   else
     compileBatch(M, T, opt, o, lib, done, live);
+  islands(T, o, true);
   T.finishText(o);
   emitDataSections(M, T, opt, o, lib);
 }

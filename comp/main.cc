@@ -92,6 +92,8 @@ static void usage() {
           "                of two, 0 none; from -O2 on, default 4)\n"
           "  --vec-regs N  the vectorizer's budget of vector registers per loop, where\n"
           "                vectors spill (to test their spills; default: the unit's)\n"
+          "  --call-reach N  the bytes a direct call reaches, where a target has call\n"
+          "                stubs (to test them; default: the instruction's, hppa 256 KB)\n"
           "  --sched-stats print the CPU model's cycle estimate of each function's blocks\n"
           "                before and after scheduling\n"
           "  -mNAME        a target's option: alpha ieee (IEEE results for infinities,\n"
@@ -149,6 +151,7 @@ int main(int argc, char** argv) {
   auto& manifest = cli.manifest;
   auto& icon = cli.icon;
   auto& opt = cli.opt;
+  u64 callReach = 0;
   Vec<const char*> inputs, mopts, cpuSpecs;
   int progArgs = argc;  // after --: the JIT program's arguments
   auto parseU64 = [](const char* s, int base, const char* flag) -> u64 {
@@ -267,6 +270,8 @@ int main(int argc, char** argv) {
       if (k > 16 || (k & (k - 1)))
         fatal("--unroll takes a power of two up to 16, or 0");
       opt.unroll = (i32)k;
+    } else if (a == "--call-reach") {
+      callReach = parseU64(need("--call-reach"), 10, "--call-reach");
     } else if (a == "--vec-regs") {
       u64 k = parseU64(need("--vec-regs"), 10, "--vec-regs");
       if (k > 0xffffffffu)
@@ -389,6 +394,8 @@ int main(int argc, char** argv) {
   // a DLL's addresses are moved by the loader (base relocations)
   T->pic = (shared && !T->pe) || pic;
   T->object = object;
+  if (callReach && T->callReach)
+    T->callReach = (u32)callReach;
   if (!haveBase)
     base = T->baseAddr;
   if (base % T->pageSize)
