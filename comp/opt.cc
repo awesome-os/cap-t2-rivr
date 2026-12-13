@@ -1203,13 +1203,16 @@ RIVR_NOINLINE bool Opt::foldAbsMinMax(Inst* i) {
   u64 wmask = W >= 64 ? ~0ull : (1ull << W) - 1;
   auto canDec = [&](i64 k) { return sg ? k > wmin : ((u64)k & wmask) > 0; };
   auto canInc = [&](i64 k) { return sg ? k < wmax : ((u64)k & wmask) < wmask; };
-  if ((c->op == Op::LtS || c->op == Op::LtU) && isC(b) && canDec(b->imm) && t == a && isK(e, canonW(b->imm - 1, W)))
+  // through u64: an unsigned bound at the signed limit steps over it
+  auto dec = [&](i64 k) { return canonW((i64)((u64)k - 1), W); };
+  auto inc = [&](i64 k) { return canonW((i64)((u64)k + 1), W); };
+  if ((c->op == Op::LtS || c->op == Op::LtU) && isC(b) && canDec(b->imm) && t == a && isK(e, dec(b->imm)))
     return toBin(sg ? Op::SMin : Op::UMin, a, e);
-  if ((c->op == Op::LeS || c->op == Op::LeU) && isC(a) && canDec(a->imm) && e == b && isK(t, canonW(a->imm - 1, W)))
+  if ((c->op == Op::LeS || c->op == Op::LeU) && isC(a) && canDec(a->imm) && e == b && isK(t, dec(a->imm)))
     return toBin(sg ? Op::SMin : Op::UMin, b, t);
-  if ((c->op == Op::LtS || c->op == Op::LtU) && isC(a) && canInc(a->imm) && t == b && isK(e, canonW(a->imm + 1, W)))
+  if ((c->op == Op::LtS || c->op == Op::LtU) && isC(a) && canInc(a->imm) && t == b && isK(e, inc(a->imm)))
     return toBin(sg ? Op::SMax : Op::UMax, b, e);
-  if ((c->op == Op::LeS || c->op == Op::LeU) && isC(b) && canInc(b->imm) && e == a && isK(t, canonW(b->imm + 1, W)))
+  if ((c->op == Op::LeS || c->op == Op::LeU) && isC(b) && canInc(b->imm) && e == a && isK(t, inc(b->imm)))
     return toBin(sg ? Op::SMax : Op::UMax, a, t);
   return false;
 }
