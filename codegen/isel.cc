@@ -2148,7 +2148,39 @@ void ISel::run() {
         weightIdx[wb->id] = k;
     }
   }
-  for (Block* b : f.blocks) {
+  // The blocks are selected in reverse postorder, each after those that
+  // dominate it: what a block reads has been selected, with the form (a
+  // register, a fold into its user) its own block gave it. Their code stays
+  // in the order of the list.
+  Vec<Block*> order;
+  if (f.blocks.n) {
+    Vec<u8> seen;
+    seen.resize(f.blocks.n);
+    seen.fill(0);
+    Vec<Pair<Block*, u32>> stack;
+    stack.push(Pair<Block*, u32>{f.blocks[0], 0u});
+    seen[f.blocks[0]->id] = 1;
+    while (stack.n) {
+      Block* b = stack.back().first;
+      u32 k = stack.back().second++;
+      if (k < b->succs.n) {
+        Block* s = b->succs[k];
+        if (!seen[s->id]) {
+          seen[s->id] = 1;
+          stack.push(Pair<Block*, u32>{s, 0u});
+        }
+      } else {
+        order.push(b);
+        stack.pop();
+      }
+    }
+    for (u32 l = 0, r = order.n; l + 1 < r; l++, r--)
+      std::swap(order[l], order[r - 1]);
+    for (Block* b : f.blocks)
+      if (!seen[b->id])
+        order.push(b);
+  }
+  for (Block* b : order) {
     cb = &mf.blocks[b->id];
     flagsCond = nullptr;
     Inst* tail = sibling(b);
