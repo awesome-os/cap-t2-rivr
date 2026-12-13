@@ -7989,6 +7989,10 @@ void tidyExpanded(IRModule& m, IRFunc* f, u32 level) {
   o.trimScratch();
 }
 
+void knownZeros(IRModule& m, IRFunc* f) {
+  getOpt(m, f).setZeroAbove();
+}
+
 void optimize(IRModule& m, IRFunc* f, u32 level) {
   if (!level)
     return;

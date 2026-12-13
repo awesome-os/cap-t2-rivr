@@ -1389,6 +1389,7 @@ void expand(IRModule& m, IRFunc* f) {
 void shrinkConstants(IRModule& m, IRFunc* f) {
   u32 W = m.wordBits;
   auto cost = [&](Op op, u64 v) { return m.cost ? m.cost->immCost(op, canonW((i64)v, W)) : 1; };
+  bool any = false;
   for (Block* bb : f->blocks)
     for (u32 j = 0; j < bb->insts.n; j++) {
       Inst* i = bb->insts[j];
@@ -1414,6 +1415,7 @@ void shrinkConstants(IRModule& m, IRFunc* f) {
       // all bits that matter kept, or none changed
       if ((andOp && (best | ~care) == ~0ull) || (!andOp && !(best & care))) {
         replaceAllUses(i, x);
+        any = true;
         continue;
       }
       if (best == v)
@@ -1435,8 +1437,13 @@ void shrinkConstants(IRModule& m, IRFunc* f) {
       i->args[1] = k;
       k->users.push(i);
       irEpoch++;
+      any = true;
     }
   irCleanup(f);
+  // the results' bits above those that matter changed, and so what follows
+  // from them: the known zero bits again
+  if (any)
+    knownZeros(m, f);
 }
 
 // Add with carry and subtract with borrow (FT_CARRY) from the carry of the
