@@ -233,6 +233,14 @@ ext_all() { case $1 in sparc) echo v8 ;; sparc64) echo vis3,fmaf ;; *) echo all 
 has_ext() {
 	case $1 in rv64|arm64|ppc|ppc64|ppc64be|x86-64|i386|arm|alpha|mips|mipsel|mips64|mips64el|sparc|sparc64|hppa) return 0 ;; *) return 1 ;; esac
 }
+# a host that runs the ext mode's programs itself has what "all" enables
+# (x86-64: AVX-512 F, BW and DQ, whose CPUs have the rest); a host that does
+# not tell is taken to
+host_ext() {
+	[ -r /proc/cpuinfo ] || return 0
+	case $1 in x86-64) for x in avx512f avx512bw avx512dq; do grep -qw $x /proc/cpuinfo || return 1; done ;; esac
+	return 0
+}
 
 # more runs of the vector tests in the ext mode: extensions/qemu CPU, for
 # other vector lengths and other vector units
@@ -659,7 +667,8 @@ part_cpu() {
 	done
 }
 
-# with all optional ISA extensions (qemu's default CPUs have them)
+# with all optional ISA extensions (qemu's default CPUs have them; a host
+# without them only compiles the programs it would run itself)
 part_ext() {
 	has_ext $TARGET || return
 	[ -n "$REMOTE_NOEXT" ] && [ "$RUN" = tests/remote.sh ] && return
@@ -667,7 +676,10 @@ part_ext() {
 	MODE=ext
 	cpu=$(qemu_cpu_ext $TARGET)
 	[ -n "$cpu" ] && export QEMU_CPU=$cpu
+	runall=$RUN exthow=
+	[ -z "$RUN" ] && [ -z "$EXTS" ] && ! host_ext $TARGET && RUN=- exthow=" (all: compile only)"
 	run_all
+	RUN=$runall
 	cpu=$(qemu_cpu $TARGET)
 	if [ -n "$cpu" ]; then export QEMU_CPU=$cpu; else unset QEMU_CPU; fi
 	k=0 exts0=$EXTS
@@ -690,7 +702,7 @@ part_ext() {
 		[ -n "$cpu" ] && unset QEMU_CPU
 		RUN=$run0 EXTS=$exts0
 	done
-	summary "$TARGET $OPT ext"
+	summary "$TARGET $OPT ext$exthow"
 }
 
 # relocatable objects: the programs through ld.lld, C calling a rivr
