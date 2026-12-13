@@ -782,6 +782,15 @@ void ISel::absorb(Inst* n, Inst* i, const Insert& r) {
     absorb(a, i, r);
 }
 
+// takes back what absorb marked
+void ISel::release(Inst* n) {
+  if (folded[n->id] != F_INS)
+    return;
+  folded[n->id] = 0;
+  for (Inst* a : n->args)
+    release(a);
+}
+
 void ISel::insertions(Block* b) {
   if (!M.level || !hasInsert())
     return;
@@ -794,6 +803,14 @@ void ISel::insertions(Block* b) {
     insAt[i->id] = ins.n;
     for (Inst* a : i->args)
       absorb(a, i, r);
+    // a source that an instruction outside the insertion took in (the
+    // shifted operand of a mask in another block) has no register
+    if (absorbed(r.x) || (r.y && absorbed(r.y))) {
+      for (Inst* a : i->args)
+        release(a);
+      insAt[i->id] = 0;
+      ins.pop();
+    }
   }
 }
 

@@ -192,6 +192,7 @@ struct ISel {
   Vec<Insert> ins;
   Vec<u32> insAt;  // by instruction: 1 + its insertion in ins
   void absorb(Inst* n, Inst* i, const Insert& r);
+  void release(Inst* n);
   void insertions(Block* b);
   const Insert* insertAt(Inst* i) { return insAt.n && insAt[i->id] ? &ins[insAt[i->id] - 1] : nullptr; }
 
