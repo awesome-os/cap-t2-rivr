@@ -1023,6 +1023,9 @@ void splitCriticalEdges(IRModule& m, IRFunc* f);
 // constants of masks and sums replaced by cheaper ones with the bits that
 // matter (-O1: the users' demanded bits, a mask's operand's known zeros)
 void shrinkConstants(IRModule& m, IRFunc* f);
+// byte swaps left without the swapped load or stores they stayed for (FT_BSWAP_MEM)
+// expanded, after the passes that follow the expansion
+void expandLoneSwaps(IRModule& m, IRFunc* f);
 // zeroAbove of f's instructions computed again
 void knownZeros(IRModule& m, IRFunc* f);
 // add with carry and subtract with borrow from the carries of wide sums (FT_CARRY)

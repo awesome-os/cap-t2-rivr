@@ -863,6 +863,7 @@ RIVR_NOINLINE static void compileFused(IRModule& M, Target& T, const CompileOpti
     tidyExpanded(M, f, opt.optLevel);
     if (opt.optLevel)
       shrinkConstants(M, f);
+    expandLoneSwaps(M, f);
     formCarries(M, f);
     if (opt.verifyIr)
       irVerify(M, f, "expand");
@@ -916,6 +917,7 @@ RIVR_NOINLINE static void compileBatch(IRModule& M, Target& T, const CompileOpti
       tidyExpanded(M, f, opt.optLevel);
       if (opt.optLevel)
         shrinkConstants(M, f);
+      expandLoneSwaps(M, f);
       formCarries(M, f);
     }
   verifyIR(M, opt, "expand", &done);

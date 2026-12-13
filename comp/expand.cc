@@ -1311,6 +1311,9 @@ struct Expander {
         cur->insts.push(i);
       }
     }
+    sweep();
+  }
+  void sweep() {
     for (Inst* i : dead) {
       for (Inst* a : i->args)
         removeUser(a, i);
@@ -1319,6 +1322,39 @@ struct Expander {
       irEpoch++;
     }
     irCleanup(f);
+  }
+  // A byte swap that stayed for its swapped load or stores (FT_BSWAP_MEM) and
+  // that the passes since took apart from them: expanded after all
+  void loneSwaps() {
+    dead.clear();
+    Vec<Inst*> orig;
+    auto lone = [](Inst* i) { return !i->dead && i->op == Op::Bswap && !swapLoad(i) && !swapStores(i); };
+    for (Block* b : f->blocks) {
+      bool any = false;
+      for (Inst* i : b->insts)
+        any |= lone(i);
+      if (!any)
+        continue;
+      cur = b;
+      out.clear();
+      orig.clear();
+      for (Inst* i : b->insts)
+        orig.push(i);
+      for (Inst* i : orig) {
+        if (!lone(i)) {
+          out.push(i);
+          continue;
+        }
+        loc = i->loc;
+        replaceAllUses(i, bswap(i->args[0], (u32)i->imm / 8));
+        dead.push(i);
+      }
+      b->insts.clear();
+      for (Inst* i : out)
+        b->insts.push(i);
+    }
+    if (dead.n)
+      sweep();
   }
 };
 
@@ -1379,6 +1415,13 @@ void expand(IRModule& m, IRFunc* f) {
   lowerSwitches(m, f);
   Expander e(m, f);
   e.run();
+}
+
+void expandLoneSwaps(IRModule& m, IRFunc* f) {
+  if ((m.features & FT_BSWAP) || !(m.features & FT_BSWAP_MEM))
+    return;
+  Expander e(m, f);
+  e.loneSwaps();
 }
 
 // The constant of x & c, x | c, x ^ c and x + c, of whose bits only those
