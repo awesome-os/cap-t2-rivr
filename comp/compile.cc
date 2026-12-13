@@ -219,18 +219,25 @@ void preludeDiv64(StrBuf& s, bool recip);
 void preludeFloat(StrBuf& s, bool sqrt, bool fma, bool round);
 
 // every virtual register an instruction reads is defined somewhere in the
-// function: a read without one would take a physical register's old value
+// function: a read without one would take a physical register's old value.
+// And not only behind the read in its block, where it has one definition:
+// the selection put an instruction before the code of its operand
 RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
   u32 nv = mf.nvregs - VREG0;
   if (!nv)
     return;
   static Vec<u8> state;
-  static Vec<u32> uses, defs, pending;
+  static Vec<u32> uses, defs, pending, readIn;
   state.assign(nv, 0);
+  readIn.assign(nv, 0);
   pending.clear();
   u8* st = state.p;
   bool clobber;
-  for (MBlock& b : mf.blocks)
+  // state: 1 defined, 2 read before any definition, 4 defined twice, 8 its
+  // first definition follows a read in the same block (readIn: block + 1)
+  u32 bi = 0;
+  for (MBlock& b : mf.blocks) {
+    bi++;
     for (MInst& m : b.insts) {
       if (m.flags & MF_DBG)
         continue;
@@ -238,8 +245,13 @@ RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
       defs.clear();
       instOperands(T, mf, m, uses, defs, clobber);
       for (u32 r : defs)
-        if (isVreg(r) && r - VREG0 < nv)
-          st[r - VREG0] |= 1;
+        if (isVreg(r) && r - VREG0 < nv) {
+          u32 x = r - VREG0;
+          bool own = false;
+          for (u32 q : uses)
+            own |= q == r;
+          st[x] |= (st[x] & 1 ? 4 : 0) | (!(st[x] & 1) && readIn[x] == bi && !own ? 8 : 0) | 1;
+        }
       for (u32 r : uses)
         if (isVreg(r) && r - VREG0 < nv) {
           u32 x = r - VREG0;
@@ -247,8 +259,13 @@ RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
             st[x] = 2;
             pending.push(x);
           }
+          readIn[x] = bi;
         }
     }
+  }
+  for (u32 x = 0; x < nv; x++)
+    if ((st[x] & 12) == 8)
+      fatal("internal: v%u is read before its definition in '%s'", x, S(f->name));
   for (u32 x : pending)
     if (!(st[x] & 1))
       for (MBlock& b : mf.blocks)
@@ -270,6 +287,8 @@ RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
     defs.reset();
   if (pending.cap > 4096)
     pending.reset();
+  if (readIn.cap > 16384)
+    readIn.reset();
 }
 
 // the 64-bit helpers a backend with FT_MULDIV64 selects inline: no call
