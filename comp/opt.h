@@ -534,6 +534,7 @@ struct Opt : OptEpochs {
     BM_VOL = 1 << 3,
     BM_RET = 1 << 4,
     BM_NONVOL_STORE = 1 << 5,
+    BM_SLOTEND = 1 << 6,  // a slot's scope ends: its accesses are no longer available
   };
   struct BlkMemSum {
     u8 flags;

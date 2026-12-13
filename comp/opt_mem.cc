@@ -1423,6 +1423,18 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
       Inst* i = im.i;
       if (i->dead)
         continue;
+      // a slot's bytes are dead from its scope's end: what was read or written
+      // before says nothing of a later access (the slot may share memory then)
+      if (i->op == Op::SlotEnd) {
+        u32 w = 0;
+        for (Inst* x : av) {
+          Inst* o = addrObj(x->args[0]);
+          if (!o || o->op != Op::Slot || o->imm != i->imm)
+            av[w++] = x;
+        }
+        av.n = w;
+        continue;
+      }
       bool fresh = !apply || memOpsEpoch != 0;
       // calls write globals by name, but no slot whose address stays here;
       // volatile accesses order those of memory other hands may reach
@@ -1725,6 +1737,16 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
     Inst* i = im.i;
     if (i->dead)
       continue;
+    if (i->op == Op::SlotEnd) {
+      for (i16 s = allHead; s >= 0;) {
+        i16 nxt = allNext[s];
+        Inst* o = all[slotOpIdx[s]].obj;
+        if (o && o->op == Op::Slot && o->imm == i->imm)
+          unlinkSlot((u32)s);
+        s = nxt;
+      }
+      continue;
+    }
     if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op) || i->vol) {
       if (!liveCount)
         continue;
@@ -1882,6 +1904,8 @@ void Opt::ensureBlkMem() {
         fl |= BM_CALL;
       } else if (op == Op::Ret) {
         fl |= BM_RET;
+      } else if (op == Op::SlotEnd) {
+        fl |= BM_SLOTEND;
       }
     }
     blkMem[k] = BlkMemSum{fl, sObj, lMask};
@@ -1963,7 +1987,7 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
   }
   for (Block* b : rpo) {
     u32 off = memOps.n;
-    if (haveSum && !(blkMem[b->id].flags & (BM_LOAD | BM_STORE | BM_CALL | BM_VOL))) {
+    if (haveSum && !(blkMem[b->id].flags & (BM_LOAD | BM_STORE | BM_CALL | BM_VOL | BM_SLOTEND))) {
       memOff[b->id] = off;
       continue;
     }
@@ -1982,7 +2006,7 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
       bool isStore = op == Op::Store || op == Op::VStore;
       bool isMem = isLoad || isStore;
       bool isCallOp = isCall(op) || op == Op::Syscall || op == Op::Asm || isMemOp(op);
-      if (!isMem && !isCallOp && !i->vol)
+      if (!isMem && !isCallOp && op != Op::SlotEnd && !i->vol)
         continue;
       MemOp mo{};
       mo.i = i;
@@ -2023,6 +2047,8 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
           }
         } else if (isCallOp) {
           fl |= BM_CALL;
+        } else if (op == Op::SlotEnd) {
+          fl |= BM_SLOTEND;
         }
       }
     }
