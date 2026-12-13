@@ -2674,7 +2674,8 @@ struct Sel : ISel {
       // a mask of the condition: csetm (csinv of xzr), or csinc/csneg/csinv
       Inst* y = i->args[2];
       u64 low = i->lowBits && i->lowBits < 64 ? (1ull << i->lowBits) - 1 : ~0ull;
-      auto all = [&](Inst* k) { return isC(k) && ((u64)k->imm & low) == low; };
+      // (all ones in the register: not where the value's upper bits are known zero)
+      auto all = [&](Inst* k) { return isC(k) && !i->zeroAbove && ((u64)k->imm & low) == low; };
       u16 op = CSEL;
       u32 rx = 0, ry = 0;
       bool inv = false;
