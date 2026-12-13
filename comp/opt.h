@@ -259,7 +259,7 @@ struct Opt : OptEpochs {
     u8 ty = 0;
     Vec<Inst*> end, phi;  // by block id: value at the end, phi at the entry
     Vec<u32> endGen, phiGen, defGen;
-    Vec<Inst*> us;
+    Vec<Inst*> us, own;
     Vec<u32> seen;
     Vec<Block*> chain;
     u32 gen = 0, seenGen = 0;
@@ -296,6 +296,11 @@ struct Opt : OptEpochs {
     Inst* atEntry(Block* b);
     // the uses of v outside the defining blocks and the blocks in skip
     void rewrite(Inst* v, const Vec<u8>* skip = nullptr);
+    // x of block b also comes as nx from its copy c: every use of x reads the
+    // definition that reaches it. Uses in b read x; those that c kept of x
+    // (it runs before b on a path through a loop's header) what c is entered
+    // with; a phi reads at the end of its predecessor.
+    void copied(Block* b, Inst* x, Block* c, Inst* nx);
   };
   void swapArg(Inst* u, Inst* v, Inst* r);
   bool edgeValue(Block* T, u32 k, Inst* x, i64& v, bool& exact, u32 depth);
@@ -388,7 +393,6 @@ struct Opt : OptEpochs {
     Vec<Inst*> setVals;  // values made known along the path (mark-rolled back)
     Vec<u32> canReachX;  // generation-stamped backward reachability to X
     Vec<Inst*> map;      // scratch clone map (kept null between calls)
-    Vec<Inst*> own;      // scratch: a value's users in its copy block
     Repair repair;       // reused across dfaClone calls
     u32 reachGen = 0;
     u32 insts = 0;

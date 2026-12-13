@@ -4122,6 +4122,30 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
   }
 }
 
+void Opt::Repair::copied(Block* b, Inst* x, Block* c, Inst* nx) {
+  // a phi reads its operand at the end of a predecessor, not in its block
+  bool outside = false;
+  for (Inst* u : x->users)
+    outside |= u->op == Op::Phi || (u->op != Op::DbgValue && u->bb != b);
+  if (!outside) {
+    for (u32 q = x->users.n; q-- > 0;)
+      if (x->users[q]->op == Op::DbgValue && x->users[q]->bb != b)
+        clearDbg(x->users[q]);
+    return;
+  }
+  reset(x->ty);
+  dead = x;  // uses in blocks left unreachable
+  define(b, x);
+  define(c, nx);
+  own.clear();
+  for (Inst* u : x->users)
+    if (u->bb == c)
+      own.push(u);
+  for (Inst* u : own)
+    o.swapArg(u, x, atEntry(c));
+  rewrite(x);
+}
+
 // every operand v of u becomes r
 void Opt::swapArg(Inst* u, Inst* v, Inst* r) {
   for (u32 k = 0; k < u->args.n; k++)
@@ -5074,24 +5098,9 @@ void Opt::threadEdge(Block* T, u32 k, Block* S) {
     cutUnreachable(f);
   // T's values now also come from Tp
   Repair r(*this);
-  for (Inst* i : T->insts) {
-    if (i->dead || i == T->term() || !has(i->id) || !map[i->id])
-      continue;
-    bool outside = false;
-    for (Inst* u : i->users)
-      outside |= u->op != Op::DbgValue && u->bb != T;
-    if (!outside) {
-      for (u32 q = i->users.n; q-- > 0;)
-        if (i->users[q]->op == Op::DbgValue && i->users[q]->bb != T)
-          clearDbg(i->users[q]);
-      continue;
-    }
-    r.reset(i->ty);
-    r.dead = i;  // uses in blocks left unreachable
-    r.define(T, i);
-    r.define(Tp, map[i->id]);
-    r.rewrite(i);
-  }
+  for (Inst* i : T->insts)
+    if (!i->dead && i != T->term() && has(i->id) && map[i->id])
+      r.copied(T, i, Tp, map[i->id]);
 }
 
 RIVR_NOINLINE bool Opt::dfaKnown(DfaPath& d, Inst* x, i64& v) {
@@ -5299,32 +5308,8 @@ void Opt::dfaClone(Block* P, DfaPath& d) {
         continue;
       Inst* mx = map[x->id];
       map[x->id] = nullptr;
-      if (x->dead || x == d.blocks[i]->term() || mx == x)
-        continue;
-      // a phi reads its operand at the end of a predecessor: also outside
-      bool outside = false;
-      for (Inst* u : x->users)
-        outside |= u->op == Op::Phi || (u->op != Op::DbgValue && u->bb != d.blocks[i]);
-      if (!outside) {
-        for (u32 q = x->users.n; q-- > 0;)
-          if (x->users[q]->op == Op::DbgValue && x->users[q]->bb != d.blocks[i])
-            clearDbg(x->users[q]);
-        continue;
-      }
-      r.reset(x->ty);
-      r.dead = x;
-      r.define(d.blocks[i], x);
-      r.define(cl[i], mx);
-      // the copy's own uses of x (through a phi of its block, a loop's
-      // header) read what the path comes in with: mx once it is run again
-      Vec<Inst*>& own = d.own;
-      own.clear();
-      for (Inst* u : x->users)
-        if (u->bb == cl[i])
-          own.push(u);
-      for (Inst* u : own)
-        swapArg(u, x, r.atEntry(cl[i]));
-      r.rewrite(x);
+      if (!x->dead && x != d.blocks[i]->term() && mx != x)
+        r.copied(d.blocks[i], x, cl[i], mx);
     }
 }
 
