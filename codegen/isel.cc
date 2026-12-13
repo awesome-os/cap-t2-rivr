@@ -737,6 +737,9 @@ bool ISel::bitInsert(Inst* i, Insert& r) {
     if (!x || !inReg(x) || !inReg(b) || (!konst && !src.n))
       continue;
     u64 xz = knownZeroBits(x, W);
+    // above the bits its users read, x's register holds anything (a 32-bit form)
+    if (x->lowBits)
+      xz &= lowOnes(x->lowBits);
     for (u32 bits = W; bits >= 32; bits = bits == 64 ? 32 : 0) {
       u64 low = lowOnes(bits), up = all & ~low;
       for (u32 c = konst ? 1 : src.n; c-- > 0;) {
