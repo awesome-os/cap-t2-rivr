@@ -1,0 +1,15 @@
+// modes: ext
+// a select of floats by a compare with a value from memory: the blend by
+// the compare's mask reads both operands in registers (x86 SSE4.1, AVX)
+f64 gf = 430.0;
+volatile f64 vf = -500.0;
+
+fn f64 pick(f64 x, f64 y) {
+    if (-349.0 > gf) x else y
+}
+
+fn main() {
+    printf("%d", pick(1.0, 2.0) as i64);
+    gf = vf;
+    printf(" %d\n", pick(1.0, 2.0) as i64);
+}

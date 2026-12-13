@@ -902,6 +902,11 @@ struct Sel : ISel {
         return (u->op == ::Op::FAdd || u->op == ::Op::FMul || u->op == ::Op::FSub || u->op == ::Op::FDiv || u->op == ::Op::FMA) &&
                u->ty == l->ty && n == 1;
       }
+      // a select of floats blends by the compare's mask (cmps), its operands in registers
+      if (isFCmp(u->op) && (sse41() || evex()))
+        for (Inst* c : u->users)
+          if (!c->dead && c->op == ::Op::Select && c->ty == l->ty)
+            return false;
       switch (u->op) {
       case ::Op::FAdd:
       case ::Op::FMul: return vexScalar() || dies(a == l ? b : a, u);
