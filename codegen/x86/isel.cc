@@ -836,6 +836,9 @@ struct Sel : ISel {
   bool hasMemOps() override { return true; }
   bool rmwFlags() override { return M.size; }
   bool memSource(Inst* u, Inst* l) override {
+    // (the operations inside a bit multiplexer are not emitted)
+    if (muxFold.n && muxFold[u->id])
+      return false;
     Inst *a = u->args[0], *b = u->args.n > 1 ? u->args[1] : nullptr;
     if (l->op == ::Op::VLoad) {
       bool half = halfVLoad(l) && halfFma(u);
