@@ -3753,7 +3753,8 @@ void X86::emitStart(Obj& o, u32 mainIdx, u8 mainTy, bool args) {
 
 void X86::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
   if (r.kind == REL_ABS32) {
-    if (S >> 32)
+    // 32-bit addresses wrap: a displacement may point below its symbol
+    if (!m32 && S >> 32)
       fatal("relocation out of range");
     setN(&o.text[r.off], S, 4, bigEndian);
     return;
