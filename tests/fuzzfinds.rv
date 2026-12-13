@@ -198,6 +198,12 @@ fn u64 leading(bool b) {
     clz(if (b) 163 as u8 else 32) as u64
 }
 
+// x - (a < b) is a compare and a subtraction with its borrow only while the
+// compare keeps its operands' order: not with a shifted first one (arm64)
+fn u64 borrow(u64 x, u64 a, u64 b) {
+    x - ((a >> 14) < b) as u64
+}
+
 fn isize main() {
     printf("%u\n", scopes());
     printf("%x\n", insertion(va, vb, vr));
@@ -215,5 +221,6 @@ fn isize main() {
     printf("%x\n", muxed(0xff00f0f0 ^ vc, vw, (gx & 1) as isize) as u64);
     printf("%u\n", shiftcmp(gx | 1) as u64);
     printf("%u %u\n", leading(vt), leading(!vt));
+    printf("%u %u\n", borrow(vx, vy >> 60, vx), borrow(vx, vx, vy >> 60));
     0
 }

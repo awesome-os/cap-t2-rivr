@@ -1386,8 +1386,18 @@ struct Sel : ISel {
   }
   void condSub(Inst* d, Inst* x, Inst* c) {
     u32 rx = reg(x);
-    cmp(c);
-    putR(SBC, v(d), rx, XZR);
+    // the borrow is the condition as long as cmp did not swap the operands
+    // (for a shifted one)
+    u8 cc = cmp(c);
+    if (cc == LO) {
+      putR(SBC, v(d), rx, XZR);
+      return;
+    }
+    u32 t = newV();
+    MInst m = mR(CSINC, t, XZR, XZR);
+    m.imm = cc ^ 1;
+    put(m);
+    putR(SUB, v(d), rx, t);
   }
   // SVE: an integer lane compare that only VAll and VFirst take (also
   // through a not): each compares into p1 again, no vector mask
