@@ -5301,9 +5301,10 @@ void Opt::dfaClone(Block* P, DfaPath& d) {
       map[x->id] = nullptr;
       if (x->dead || x == d.blocks[i]->term() || mx == x)
         continue;
+      // a phi reads its operand at the end of a predecessor: also outside
       bool outside = false;
       for (Inst* u : x->users)
-        outside |= u->op != Op::DbgValue && u->bb != d.blocks[i];
+        outside |= u->op == Op::Phi || (u->op != Op::DbgValue && u->bb != d.blocks[i]);
       if (!outside) {
         for (u32 q = x->users.n; q-- > 0;)
           if (x->users[q]->op == Op::DbgValue && x->users[q]->bb != d.blocks[i])
