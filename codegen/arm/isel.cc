@@ -2621,7 +2621,7 @@ struct Sel : ISel {
         putR(SUB, v(i), XZR, reg(a));
       break;
     case ::Op::Abs: {
-      u32 ra = reg(a);
+      u32 ra = regN(a);
       MInst& c = putP(CMPI);
       c.nu = 1;
       c.r[0] = ra;
@@ -2662,7 +2662,7 @@ struct Sel : ISel {
           } else if (folded[a->id]) {
             cc = cmp(a);
           } else {
-            auto _h0 = reg(a);
+            auto _h0 = regN(a);
             MInst& m = putP(CMPI);
             m.nu = 1;
             m.r[0] = _h0;
@@ -2715,7 +2715,7 @@ struct Sel : ISel {
         } else if (folded[a->id]) {
           cc = cmp(a);
         } else {
-          auto _h0 = reg(a);
+          auto _h0 = regN(a);
           MInst& m = putP(CMPI);
           m.nu = 1;
           m.r[0] = _h0;
