@@ -890,7 +890,8 @@ struct Sel : ISel {
         else
           break;
     }
-    return inReg(n) ? n : b;
+    // (what a mask takes as its shifted operand has no register)
+    return n == b || (inReg(n) && !absorbed(n)) ? n : b;
   }
   // (lo >> k) | (hi << (64 - k)) -> extr d, hi, lo, #k
   RIVR_NOINLINE bool funnelShift(Inst* s, Inst*& hi, Inst*& lo, u32& k) {
