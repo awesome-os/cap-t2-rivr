@@ -388,6 +388,7 @@ struct Opt : OptEpochs {
     Vec<Inst*> setVals;  // values made known along the path (mark-rolled back)
     Vec<u32> canReachX;  // generation-stamped backward reachability to X
     Vec<Inst*> map;      // scratch clone map (kept null between calls)
+    Vec<Inst*> own;      // scratch: a value's users in its copy block
     Repair repair;       // reused across dfaClone calls
     u32 reachGen = 0;
     u32 insts = 0;

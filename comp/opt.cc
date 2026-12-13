@@ -5314,6 +5314,15 @@ void Opt::dfaClone(Block* P, DfaPath& d) {
       r.dead = x;
       r.define(d.blocks[i], x);
       r.define(cl[i], mx);
+      // the copy's own uses of x (through a phi of its block, a loop's
+      // header) read what the path comes in with: mx once it is run again
+      Vec<Inst*>& own = d.own;
+      own.clear();
+      for (Inst* u : x->users)
+        if (u->bb == cl[i])
+          own.push(u);
+      for (Inst* u : own)
+        swapArg(u, x, r.atEntry(cl[i]));
       r.rewrite(x);
     }
 }
