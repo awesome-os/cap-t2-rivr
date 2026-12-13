@@ -160,6 +160,7 @@ struct Expr {
   u8 builtin = 0;        // a Builtin
   bool multiOk = false;  // Call: may give several results (taken apart)
   bool ro = false;       // read-only memory access (vtable lookup)
+  u8 lit = 0;            // Unary, Binary: Sema::isLit once asked, 1 no, 2 yes
   Loc loc;
   Sym sym = 0;
   Type* ty = nullptr;
