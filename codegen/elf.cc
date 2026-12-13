@@ -209,6 +209,8 @@ struct ElfFile {
     for (Sec& s : secs) {
       if (!s.fixed || !s.data)
         continue;
+      if (s.off < img.b.n)
+        fatal("internal: an ELF section over what precedes it");
       padTo(img.b, s.off);
       appendBytes(img.b, *s.data);
     }
@@ -284,14 +286,44 @@ void rela(Out& r, ObjTarget& T, u64 off, u32 sym, u32 type, i64 addend, Vec<u8>&
     r.word((u64)addend);
 }
 
+// The file offsets of an executable's text, read-only and writable data: one
+// after the other behind the headers. Each segment is at the address of its
+// page plus its offset in that page (the gABI: p_vaddr and p_offset are
+// congruent modulo p_align), so pages of 64 KB (PowerPC, AArch64, MIPS)
+// cost no file bytes.
+const u64 headRoom = 512;  // the ELF header and 8 program headers
+const u64 segAlign = 64;   // of a segment's first byte: the code's and the data's largest
+
+struct FileOffs {
+  u64 text, ro, data;
+};
+
+FileOffs fileOffs(const Obj& o) {
+  FileOffs f;
+  f.text = headRoom;
+  f.ro = alignUp(f.text + o.text.n, segAlign);
+  f.data = alignUp(f.ro + roBytes(o), segAlign);
+  return f;
+}
+
+Layout layoutFile(const Obj& o, u64 base, u64 page) {
+  FileOffs f = fileOffs(o);
+  Layout L;
+  L.textVA = base + page + f.text;
+  L.roVA = alignUp(L.textVA + o.text.n, page) + f.ro % page;
+  L.relroVA = L.roVA + alignUp(o.rodata.n, 16);
+  L.dataVA = alignUp(L.roVA + roBytes(o), page) + f.data % page;
+  L.bssVA = L.dataVA + alignUp(o.data.n, 16);
+  L.loadVA = L.roVA;
+  return L;
+}
+
 }  // namespace
 
-// page-aligned file offsets for text, read-only and writable data
 void buildElf(Vec<u8>& out, Obj& o, ObjTarget& T, const Layout& L, bool debug) {
   ElfFile e(T);
-  u64 textOff = T.pageSize;
-  u64 roOff = textOff + alignUp(o.text.n, T.pageSize);
-  u64 dataOff = roOff + alignUp(roBytes(o), T.pageSize);
+  FileOffs fo = fileOffs(o);
+  u64 textOff = fo.text, roOff = fo.ro, dataOff = fo.data;
   // Harvard: the data image follows the text in the file as in the code memory
   if (T.dataVA) {
     textOff = 256;
@@ -347,9 +379,8 @@ void buildElf(Vec<u8>& out, Obj& o, ObjTarget& T, const Layout& L, bool debug) {
   if (hasRo)
     segs.push(Seg{PT_LOAD, PF_R, roOff, L.roVA, roBytes(o)});
   // writable data and the zeroed rest in memory
-  // without file bytes (only .bss) at offset 0, within the file and page aligned like dataVA
   if (hasData)
-    segs.push(Seg{PT_LOAD, PF_R | PF_W, o.data.n ? dataOff : 0, L.dataVA, o.data.n, (L.bssVA - L.dataVA) + o.bss});
+    segs.push(Seg{PT_LOAD, PF_R | PF_W, dataOff, L.dataVA, o.data.n, (L.bssVA - L.dataVA) + o.bss});
   segs.push(Seg{PT_GNU_STACK, PF_R | PF_W, 0, 0, 0});
   e.finish(out, ET_EXEC, o.startSize ? L.textVA + o.startOff : 0, segs);
 }
@@ -748,7 +779,7 @@ void buildElfShared(Vec<u8>& out, Obj& o, ObjTarget& T, const char* soname, bool
 }
 
 bool writeElfExec(const char* path, Obj& o, ObjTarget& T, u64 base, bool debug) {
-  Layout L = T.dataVA ? harvardLayout(o, base, T.dataVA, T.maxAlign ? T.maxAlign : 16) : layoutAt(o, base + T.pageSize, T.pageSize);
+  Layout L = T.dataVA ? harvardLayout(o, base, T.dataVA, T.maxAlign ? T.maxAlign : 16) : layoutFile(o, base, T.pageSize);
   link(o, T, L);
   Vec<u8> img;
   buildElf(img, o, T, L, debug);
