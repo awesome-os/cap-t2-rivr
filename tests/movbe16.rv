@@ -1,0 +1,20 @@
+// modes: ext
+// a 16-bit byte-swapped load (x86 movbe) leaves no old bits above it in the
+// register: the count of its leading zeros takes them as zero (lzcnt)
+struct Words {
+    [4]u16 w;
+}
+
+Words gs;
+volatile u64 vx = 0xfedcba9876543210;
+
+fn u64 lead(*Words p, u64 x) {
+    u64 h = x * 3;
+    h ^ clz(bswap(p.w[0])) as u64
+}
+
+fn main() {
+    printf("%x", lead(&gs, vx));
+    gs.w[0] = 0x3412;
+    printf(" %x\n", lead(&gs, vx));
+}

@@ -191,6 +191,13 @@ fn bool shiftcmp(u64 x) {
     9263471106340200115 <= (x << 63)
 }
 
+// a bit-field insertion leaves the bits above those its users read as its
+// source has them: not where they count as zero, as for the count of an
+// 8-bit value's leading zeros (PowerPC)
+fn u64 leading(bool b) {
+    clz(if (b) 163 as u8 else 32) as u64
+}
+
 fn isize main() {
     printf("%u\n", scopes());
     printf("%x\n", insertion(va, vb, vr));
@@ -207,5 +214,6 @@ fn isize main() {
     printf("%x\n", lowbit());
     printf("%x\n", muxed(0xff00f0f0 ^ vc, vw, (gx & 1) as isize) as u64);
     printf("%u\n", shiftcmp(gx | 1) as u64);
+    printf("%u %u\n", leading(vt), leading(!vt));
     0
 }

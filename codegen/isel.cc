@@ -2098,6 +2098,13 @@ void ISel::run() {
   bool doUpd = M.level && (M.addr.post | M.addr.pre);
   bool doIns = M.level && hasInsert();
   bool doFu = hasFoldsUse();
+  // A value's known zero bits (zeroAbove) are its register's: the instructions
+  // of its users take them as zero, also where they read fewer bits. Only a
+  // value without them is computed for just the bits its users read (lowBits).
+  for (Block* b : f.blocks)
+    for (Inst* i : b->insts)
+      if (i->zeroAbove)
+        i->lowBits = 0;
   vr.resize(f.nextId);
   folded.resize(f.nextId);
   bool doAt = hasMemOps() || doUpd;
