@@ -254,3 +254,23 @@ void debugLocations(MFunc& f, Target& T);
 void placeBlocks(MFunc& f, Target& T);
 // tail duplication after it, where it saves jumps (codegen/emit.cc)
 void duplicateTails(MFunc& f, Target& T);
+
+// The index of the first jump of a block that other instructions follow, the
+// number of its instructions without one. A block may branch twice (a compare
+// of two words, a condition of two compares): where its first jump goes,
+// nothing of what follows that jump has run. Passes that take a block's values
+// or its state at the end for its successors ask this.
+inline u32 sideJump(Target& T, const Vec<MInst>& is) {
+  u32 at = is.n;
+  bool other = false;
+  for (u32 k = is.n; k-- > 0;) {
+    const MInst& m = is[k];
+    if (m.flags & MF_DBG)
+      continue;
+    bool jump = m.op != OP_TABLE && m.op != OP_ASM && T.symKind(m.op) == SYM_BLOCK;
+    if (jump && other)
+      at = k;
+    other |= !jump;
+  }
+  return at;
+}

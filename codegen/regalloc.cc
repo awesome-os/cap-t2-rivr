@@ -3314,6 +3314,10 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
   for (u32 bi : order) {
     MBlock& mb = f.blocks[bi];
     u32 pred = bi > 0 && preds.n && preds[bi].n == 1 && preds[bi][0] != bi ? preds[bi][0] : NONE;
+    // not from a predecessor that branches before its end: what follows that
+    // jump has not run where it goes
+    if (pred != NONE && sideJump(T, f.blocks[pred].insts) < f.blocks[pred].insts.n)
+      pred = NONE;
     if (pred != NONE && exitAt[pred].saved) {
       const ExitSpan& es = exitAt[pred];
       if (hasSpills) {
