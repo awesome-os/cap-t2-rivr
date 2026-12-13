@@ -842,7 +842,8 @@ struct Sel : ISel {
       Inst* m = s->args[0];
       return m->op == ::Op::Mul && m->ty == IT_W && m->bb == s->bb && realUsers(m) == 1 ? m : nullptr;
     }
-    if (s->op != ::Op::Add && s->op != ::Op::Sub)
+    // (a sum selected as a bit-field insertion reads the product's register)
+    if ((s->op != ::Op::Add && s->op != ::Op::Sub) || (s->id < insAt.n && insAt[s->id]))
       return nullptr;
     // a sum takes the product on either side, a difference as its subtrahend
     for (u32 k = s->op == ::Op::Sub ? 1 : 0; k < 2; k++) {
