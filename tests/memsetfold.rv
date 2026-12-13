@@ -1,0 +1,92 @@
+// flags: -Os -Wno-unused-variable
+// a load is not folded into an instruction behind a block set or copy that
+// writes its memory (rep stos at -Os): the array zeroed there shares the
+// slot of the structure read before it. A random program of tests/fuzz,
+// reduced
+volatile u64 vseed = 106334;
+u64 gsum, gd;
+bool verbose;
+
+fn note(i64 id, u64 v) {
+    gsum = ((gsum ^ v) * 1099511628211);
+    if (verbose)
+        printf("f%d %u\n", id, v);
+}
+
+struct P0 {
+    [2]i8 m4;
+}
+
+P0 gs_0;
+
+struct P2 {
+    [2]f64 m2;
+    u64 m3;
+}
+
+fn P2 mk_P2(u64 x) {
+    P2 r;
+    r.m3 = (((x >> 14) + 0) as u64);
+    r
+}
+
+P2 gs_2;
+[32]u16 ga_u16_1;
+i32 g_i32_2 = 8;
+u32 g_u32_0 = 0;
+i64 g_i64_1 = 51636314;
+u64 g_u64_0 = 81805465;
+u64 g_u64_1 = 0;
+const [32]u64 kt_u64 = [5208938066, 3819235, 2311241048, 0x200, 1, 139039643502974,
+    1416622176618132805, 241932544720, 15, 0xdeab08d95dd, 26174330745700, 28408826322034932,
+    3116789958685463507, 921752408935, 5, 18446744073709551614, 175244696, 8221832108987214507,
+    4096, 15, 1, 18446744073709551613, 9223372036854775808, 3, 0x800000000, 21478, 3, 9, 67108864,
+    9223372036854775809, 0x1f55, 191116200670111341];
+bool g_bool_0 = true;
+
+fn init3() {
+    u64 x = vseed ^ 3;
+    gs_2 = mk_P2(x + 2);
+}
+
+fn reinit() {
+    init3();
+}
+
+fn u64 gstate() {
+    u64 r = gsum;
+    r
+}
+
+pub fn u64 f42(i8 p0) {
+    u64 h = 68719476736;
+    u64 v1 = h;
+    P2 s14 = gs_2;
+    s14 = mk_P2((({
+        u64 t18 = ((s14.m3 | g_u64_0) >>> (kt_u64[5] << 15));
+        (t18 | (((0xf as u64) <= h) as u64))
+    }) - (if (((g_bool_0 != g_bool_0) == (!g_bool_0))) h else (if ((g_i64_1 != g_i64_1)) (v1 +
+        h) else h))));
+    [32]f64 a19;
+    if (s14.m3 > (g_u64_1 / 8))
+        return (h ^ (h >> 2));
+    h
+}
+
+fn i8 f46(u16 p0, i8 p1, i32 p2, u32 p3, u64 p4, f32 p5) {
+    u64 h = 28553925345431676;
+    ((h ^ (h >> 29)) as i8)
+}
+
+fn drv1() {
+    u64 x = vseed + 1;
+    reinit();
+    u64 r = f42(f46(ga_u16_1[9], gs_0.m4[1], g_i32_2, g_u32_0, x, ((g_i32_2 & 127) as f32)));
+    note(42, r * 31 + gstate());
+    printf("d1 %u\n", gsum);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv1();
+    0
+}

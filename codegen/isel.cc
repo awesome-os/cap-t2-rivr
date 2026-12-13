@@ -1440,6 +1440,10 @@ bool ISel::keeps(Inst* w, Inst* l) {
     return !mayAlias(M, w->args[0], w->op == Op::Store ? w->size : 0, l->args[0], l->op == Op::Load ? l->size : 0,
                      [&](Inst* x) { return privateObj(x); });
   }
+  // a block set or copied: bytes written at its first operand
+  case Op::MemSet:
+  case Op::MemCopy:
+    return !mayAlias(M, w->args[0], 0, l->args[0], l->op == Op::Load ? l->size : 0, [&](Inst* x) { return privateObj(x); });
   default: return true;
   }
 }
@@ -1488,6 +1492,11 @@ RIVR_NOINLINE bool ISel::unchanged(Inst* l, u32 e) {
       }
       if (mayAlias(M, w->args[0], w->op == Op::Store ? w->size : 0, l->args[0], l->op == Op::Load ? l->size : 0,
                    [&](Inst* x) { return privateObj(x); }))
+        return false;
+      break;
+    case Op::MemSet:
+    case Op::MemCopy:
+      if (mayAlias(M, w->args[0], 0, l->args[0], l->op == Op::Load ? l->size : 0, [&](Inst* x) { return privateObj(x); }))
         return false;
       break;
     default: break;
