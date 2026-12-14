@@ -229,8 +229,12 @@ ARM32::ARM32() {
   addRange(RC_FP, D0, D0 + 7, false, true, 1);
   addRange(RC_FP, D0 + 8, D0 + 13, false, true, -1);
   addRange(RC_FP, D14, D15, false, false, -1);
-  for (u32 k = 1; k < 32; k += 2)
+  // an odd single is the upper half of its d register
+  for (u32 k = 1; k < 32; k += 2) {
     ri.cls[S0 + k] = RC_FP;
+    ri.alias[S0 + k].push(D0 + k / 2);
+    ri.alias[D0 + k / 2].push(S0 + k);
+  }
   setScratch(RC_FP, D14, D15, 3);
 }
 
