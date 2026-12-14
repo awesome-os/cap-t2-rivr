@@ -17,7 +17,7 @@ RIVR_NOINLINE static void liSeq(Vec<MInst>& out, u32 rd, i64 v, bool zbs, bool z
     return;
   }
   if (v >= INT32_MIN && v <= INT32_MAX) {
-    i64 hi = (v + 0x800) >> 12, lo = v - (hi << 12);
+    i64 hi = (v + 0x800) >> 12, lo = v - hi * 4096;
     pushU(out, LUI, rd, hi & 0xfffff);
     if (lo)
       pushI(out, ADDIW, rd, rd, lo);

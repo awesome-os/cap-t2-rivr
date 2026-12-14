@@ -1280,7 +1280,7 @@ static u32 encJ(u32 rd, i64 imm) {
 }
 static void hiLo(i64 v, i64& hi, i64& lo) {
   hi = (v + 0x800) >> 12;
-  lo = v - (hi << 12);
+  lo = v - hi * 4096;
 }
 static bool fitsJ(i64 d) { return d >= -(1 << 20) && d < (1 << 20); }
 static bool fitsB(i64 d) { return d >= -4096 && d < 4096; }
@@ -1305,7 +1305,7 @@ static bool fitsCB(i64 d) { return d >= -256 && d < 256; }
 static bool fitsCJ(i64 d) { return d >= -2048 && d < 2048; }
 static u32 compress(u32 w) {
   u32 op = w & 0x7f, rd = (w >> 7) & 31, f3 = (w >> 12) & 7, rs1 = (w >> 15) & 31, rs2 = (w >> 20) & 31, f7 = w >> 25;
-  i64 immI = (i32)w >> 20, immS = (i64)((i32)w >> 25) << 5 | ((w >> 7) & 31);
+  i64 immI = (i32)w >> 20, immS = (i64)((i32)w >> 25) * 32 | ((w >> 7) & 31);
   // CA: rd' op= rs2'
   auto ca = [&](u32 hi6, u32 f2, u32 d, u32 s) { return hi6 << 10 | (d - 8) << 7 | f2 << 5 | (s - 8) << 2 | 1; };
   switch (op) {
