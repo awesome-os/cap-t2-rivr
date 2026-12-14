@@ -760,38 +760,82 @@ void Opt::slotEscapeAnalysis() {
       trimScratchVec(work);
     } else if (cands.n > 1) {
       // bit-parallel forward reachability over all escaping slots at once
+      static Vec<Block*> work;
+      static Vec<u8> inQ;
+      work.reserve(nb);
+      inQ.resize(nb);
+      if (nb)
+        memset(inQ.p, 0, nb);
       u32 K = cands.n, W = (K + 63) / 64;
       slotReachW = W;
       slotReachBits.resize(nb * W);
       u64* rp = slotReachBits.p;
       if (nb)
         memset(rp, 0, (size_t)nb * W * sizeof(u64));
+      Block** wp = work.p;
+      u8* iq = inQ.p;
+      u32 wn = 0;
       for (u32 j = 0; j < K; j++) {
         slotBit[cands[j]] = (i32)j;
         u64 bit = 1ull << (j & 63);
         u32 w = j >> 6;
-        for (Inst* u : esc[cands[j]])
-          rp[u->bb->id * W + w] |= bit;
+        for (Inst* u : esc[cands[j]]) {
+          u32 bid = u->bb->id;
+          rp[bid * W + w] |= bit;
+          if (!iq[bid]) {
+            iq[bid] = 1;
+            wp[wn++] = u->bb;
+          }
+        }
       }
-      const Vec<Block*>& po = irRPO(f);
-      for (bool again = true; again;) {
-        again = false;
-        for (Block* b : po) {
-          u64* rb = rp + b->id * W;
+      if (W == 1) {
+        while (wn) {
+          Block* b = wp[--wn];
+          iq[b->id] = 0;
+          u64 rb = rp[b->id];
           Block** sp = b->succs.p;
           u32 sn = b->succs.n;
           for (u32 k = 0; k < sn; k++) {
-            u64* rs = rp + sp[k]->id * W;
-            for (u32 w = 0; w < W; w++) {
-              u64 nv = rs[w] | rb[w];
-              if (nv != rs[w]) {
-                rs[w] = nv;
-                again = true;
+            Block* s = sp[k];
+            u32 sid = s->id;
+            u64 nv = rp[sid] | rb;
+            if (nv != rp[sid]) {
+              rp[sid] = nv;
+              if (!iq[sid]) {
+                iq[sid] = 1;
+                wp[wn++] = s;
               }
             }
           }
         }
+      } else {
+        while (wn) {
+          Block* b = wp[--wn];
+          iq[b->id] = 0;
+          u64* rb = rp + b->id * W;
+          Block** sp = b->succs.p;
+          u32 sn = b->succs.n;
+          for (u32 k = 0; k < sn; k++) {
+            Block* s = sp[k];
+            u32 sid = s->id;
+            u64* rs = rp + sid * W;
+            bool ch = false;
+            for (u32 w = 0; w < W; w++) {
+              u64 nv = rs[w] | rb[w];
+              if (nv != rs[w]) {
+                rs[w] = nv;
+                ch = true;
+              }
+            }
+            if (ch && !iq[sid]) {
+              iq[sid] = 1;
+              wp[wn++] = s;
+            }
+          }
+        }
       }
+      trimScratchVec(work);
+      trimScratchVec(inQ);
     }
     // A noncapturing call can still read and write its arguments in this block.
     for (LocalUse u : local) {
@@ -1998,6 +2042,17 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
   Vec<Inst*>& av = scrAv;
   auto meet = [&](Block* b, bool pessimistic) {
     av.clear();
+    if (b->preds.n > 1) {
+      for (Block* p : b->preds) {
+        if (!done[p->id]) {
+          if (pessimistic)
+            return;
+          continue;
+        }
+        if (!out[p->id].n)
+          return;
+      }
+    }
     bool first = true;
     for (Block* p : b->preds) {
       if (!done[p->id]) {

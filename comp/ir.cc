@@ -880,6 +880,41 @@ void cutUnreachable(IRFunc* f) {
         removeEdge(f, b, b->succs[0]);
 }
 
+static RIVR_NOINLINE bool irCompactRenumber(IRFunc* f, bool renumber, const u32* dirty, u32 dirtyGen) {
+  bool renumbered = false;
+  u32 nid = 0, nb = f->blocks.n;
+  for (u32 bi = 0; bi < nb; bi++) {
+    if (!renumber && dirty && dirty[bi] != dirtyGen)
+      continue;
+    Block* b = f->blocks[bi];
+    Inst** ip = b->insts.p;
+    u32 ni = b->insts.n, k = 0;
+    for (u32 idx = 0; idx < ni; idx++) {
+      Inst* i = ip[idx];
+      if (i->dead) {
+        i->args.reset();
+        if (!i->users.n)
+          i->users.reset();
+        continue;
+      }
+      if (renumber) {
+        if (i->id != nid) {
+          i->id = nid;
+          renumbered = true;
+        }
+        nid++;
+      }
+      ip[k++] = i;
+    }
+    b->insts.n = k;
+  }
+  if (renumber && f->nextId != nid) {
+    f->nextId = nid;
+    renumbered = true;
+  }
+  return renumbered;
+}
+
 void irCleanup(IRFunc* f, bool cyclicDce) {
   bool cfgSame = f->cleanCfgEpoch == f->cfgEpoch && f->cleanBlocks == f->blocks.n;
   if (cfgSame && f->cleanEpoch == irEpoch && f->cleanNext == f->nextId && (!cyclicDce || f->cleanCyclic))
@@ -940,11 +975,33 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     }
   }
 
+  struct CleanupScratch {
+    Vec<i32> rpoOrd;
+    Vec<Block*> phiBlocks;
+    Vec<Inst*> deadWl, wl, slotInsts, slotEnds, dirtyUsers;
+    Vec<u32> dirtyStamp;
+    Vec<u8> used, live;
+    u32 dirtyGen = 0;
+    u8 liveMark = 0;
+  };
+  static CleanupScratch cs;
   u32 nb = f->blocks.n;
+  if (!cfgSame)
+    for (u32 bi = 0; bi < nb; bi++)
+      f->blocks[bi]->id = bi;
   bool domFresh = f->domEpoch == f->cfgEpoch && f->domBlocks == nb && f->domOrder.n == nb;
   const i32* dOrd = domFresh ? f->domOrder.p : nullptr;
+  if (!dOrd && f->rpoEpoch == f->cfgEpoch && f->rpoBlocks == nb && f->rpo.n == nb) {
+    if (cs.rpoOrd.n < nb)
+      cs.rpoOrd.resize(nb);
+    Block** rp = f->rpo.p;
+    i32* op = cs.rpoOrd.p;
+    for (u32 k = 0; k < nb; k++)
+      op[rp[k]->id] = (i32)k;
+    dOrd = op;
+  }
   auto canCyclePhi = [&](Block* b) {
-    if (!domFresh)
+    if (!dOrd)
       return true;
     i32 bo = dOrd[b->id];
     for (Block* p : b->preds)
@@ -952,10 +1009,20 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
         return true;
     return false;
   };
+  auto finish = [&](bool renumbered, bool cleanCyclic) {
+    if (renumbered)
+      irEpoch++;
+    f->cleanEpoch = irEpoch;
+    f->cleanCfgEpoch = f->cfgEpoch;
+    f->cleanBlocks = f->blocks.n;
+    f->cleanNext = f->nextId;
+    f->cleanCyclic = cleanCyclic;
+    trimVec(cs.rpoOrd, 65536);
+  };
 
   // phis made trivial by removed predecessors
   if (!cfgSame && nb > 1) {
-    static Vec<Block*> phiBlocks;
+    Vec<Block*>& phiBlocks = cs.phiBlocks;
     phiBlocks.clear();
     bool phiChanged = false;
     auto simplifyBlockPhis = [&](Block* b) {
@@ -1038,13 +1105,10 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
       }
       return false;
     };
-    static Vec<Inst*> deadWl;
+    Vec<Inst*>& deadWl = cs.deadWl;
     deadWl.clear();
-    static Vec<u32> dirtyStamp;
-    static u32 dirtyGen = 0;
-    if (!cfgSame)
-      for (u32 bi = 0; bi < nb; bi++)
-        f->blocks[bi]->id = bi;
+    Vec<u32>& dirtyStamp = cs.dirtyStamp;
+    u32& dirtyGen = cs.dirtyGen;
     if (dirtyStamp.n < nb)
       dirtyStamp.resize(nb);
     if (++dirtyGen == 0) {
@@ -1080,9 +1144,9 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     };
     for (u32 bi = nb; bi-- > 0;) {
       Block* b = f->blocks[bi];
-      bool bCyclePhi = !sawPhi && canCyclePhi(b);
       Inst** ip = b->insts.p;
-      for (u32 idx = b->insts.n; idx-- > 0;) {
+      u32 ni = b->insts.n;
+      for (u32 idx = ni; idx-- > 0;) {
         Inst* i = ip[idx];
         if (i->dead) {
           if (i->op == Op::Slot)
@@ -1091,13 +1155,11 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
           deadAny = true;
           continue;
         }
-        Op op = i->op;
-        if (op == Op::Phi && bCyclePhi)
-          sawPhi = true;
         if (!hasDbg && i->users.n) {
           alive++;
           continue;
         }
+        Op op = i->op;
         if (op == Op::SlotEnd) {
           hasSlotEnd = true;
           alive++;
@@ -1107,6 +1169,16 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
           killDead(i);
         else
           alive++;
+      }
+      if (!sawPhi && canCyclePhi(b)) {
+        for (u32 idx = 0; idx < ni; idx++) {
+          Inst* i = ip[idx];
+          if (i->dead)
+            continue;
+          if (i->op == Op::Phi)
+            sawPhi = true;
+          break;
+        }
       }
     }
     while (deadWl.n) {
@@ -1119,7 +1191,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     }
     trimVec(deadWl, 65536);
     if (hasSlotEnd && slotDead && f->slots.n) {
-      static Vec<u8> used;
+      Vec<u8>& used = cs.used;
       if (used.n < f->slots.n)
         used.resize(f->slots.n);
       memset(used.p, 0, f->slots.n);
@@ -1140,59 +1212,21 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
       trimVec(used);
     }
     bool renumber = f->nextId > alive + (alive >> 2) + 64;
-    bool renumbered = false;
-    if (deadAny || renumber) {
-      u32 nid = 0;
-      for (u32 bi = 0; bi < nb; bi++) {
-        if (!renumber && dSp[bi] != dirtyGen)
-          continue;
-        Block* b = f->blocks[bi];
-        Inst** ip = b->insts.p;
-        u32 ni = b->insts.n, k = 0;
-        for (u32 idx = 0; idx < ni; idx++) {
-          Inst* i = ip[idx];
-          if (i->dead) {
-            i->args.reset();
-            if (!i->users.n)
-              i->users.reset();
-            continue;
-          }
-          if (renumber) {
-            if (i->id != nid) {
-              i->id = nid;
-              renumbered = true;
-            }
-            nid++;
-          }
-          ip[k++] = i;
-        }
-        b->insts.n = k;
-      }
-      if (renumber && f->nextId != nid) {
-        f->nextId = nid;
-        renumbered = true;
-      }
-    }
+    bool renumbered = (deadAny || renumber) && irCompactRenumber(f, renumber, dSp, dirtyGen);
     trimVec(dirtyStamp, 65536);
-    if (renumbered)
-      irEpoch++;
-    f->cleanEpoch = irEpoch;
-    f->cleanCfgEpoch = f->cfgEpoch;
-    f->cleanBlocks = f->blocks.n;
-    f->cleanNext = f->nextId;
-    f->cleanCyclic = cyclicDce || !sawPhi;
+    finish(renumbered, cyclicDce || !sawPhi);
     return;
   }
 
   // dead code elimination: live is what effects and terminators read,
   // transitively (mark and sweep), which also removes cycles of phis and
   // their steps (an induction variable a counted loop no longer tests)
-  static Vec<Inst*> wl;
+  Vec<Inst*>& wl = cs.wl;
   wl.reserve(f->nextId);
   Inst** wlP = wl.p;
   u32 wlN = 0;
-  static Vec<u8> live;
-  static u8 liveMark = 0;
+  Vec<u8>& live = cs.live;
+  u8& liveMark = cs.liveMark;
   liveMark += 2;
   if (liveMark == 0) {
     liveMark = 2;
@@ -1206,7 +1240,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
   }
   u8 mark = liveMark;
   u8* liveP = live.p;
-  static Vec<Inst*> slotInsts, slotEnds;
+  Vec<Inst*>&slotInsts = cs.slotInsts, &slotEnds = cs.slotEnds;
   slotInsts.clear();
   slotEnds.clear();
   bool hasSlots = f->slots.n != 0;
@@ -1257,7 +1291,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
   }
   // the end of a slot stays while its address is used
   if (slotEnds.n) {
-    static Vec<u8> used;
+    Vec<u8>& used = cs.used;
     if (used.n < f->slots.n)
       used.resize(f->slots.n);
     memset(used.p, 0, f->slots.n);
@@ -1272,36 +1306,29 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     trimVec(used);
   }
 
-  // fast path: nothing dead and ids within slack
-  if (!deadSeen && liveCount + dbgSeen == totalAlive && f->nextId <= totalAlive + (totalAlive >> 2) + 64) {
-    if (!cfgSame) {
-      u32 bid = 0;
-      for (Block* b : f->blocks)
-        b->id = bid++;
-    }
-    f->cleanEpoch = irEpoch;
-    f->cleanCfgEpoch = f->cfgEpoch;
-    f->cleanBlocks = f->blocks.n;
-    f->cleanNext = f->nextId;
-    f->cleanCyclic = true;
-    trimVec(wl, 65536);
-    if (live.cap > 65536) {
-      live.reset();
-      liveMark = 0;
-    }
-    trimVec(slotInsts, 65536);
-    trimVec(slotEnds, 65536);
-    return;
-  }
-
-  // fast path 2: no newly dead values (only already-dead insts to compact and renumber in one pass)
+  bool renumbered = false;
   if (liveCount + dbgSeen == totalAlive) {
     bool renumber = f->nextId > totalAlive + (totalAlive >> 2) + 64;
-    bool renumbered = false;
-    u32 bid = 0, id = 0;
+    if (deadSeen || renumber)
+      renumbered = irCompactRenumber(f, renumber, nullptr, 0);
+  } else {
+    // kill dead values (marking their debug markers unavailable), compact and renumber
+    Vec<Inst*>& dirtyUsers = cs.dirtyUsers;
+    dirtyUsers.clear();
+    auto detachUser = [&](Inst* a, Inst* u) {
+      if (a->users.n > 16) {
+        if (isMemOrAddrOp(u->op) || isMemOrAddrOp(a->op))
+          memEpoch++;
+        if (liveP[a->id] == mark) {
+          liveP[a->id] = mark | 1;
+          dirtyUsers.push(a);
+        }
+      } else
+        removeUser(a, u);
+    };
+    bool needRenumber = false;
+    u32 id = 0;
     for (Block* b : f->blocks) {
-      if (!cfgSame)
-        b->id = bid++;
       Inst** ip = b->insts.p;
       u32 ni = b->insts.n, k = 0;
       for (u32 idx = 0; idx < ni; idx++) {
@@ -1312,129 +1339,49 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
             i->users.reset();
           continue;
         }
-        if (renumber) {
-          if (i->id != id) {
-            i->id = id;
-            renumbered = true;
-          }
-          id++;
+        if ((liveP[i->id] & ~1u) != mark && i->op != Op::DbgValue) {
+          for (Inst* u : i->users)
+            if (u->op == Op::DbgValue) {
+              for (Inst* a : u->args)
+                if (a != i && !a->dead && (liveP[a->id] & ~1u) == mark)
+                  detachUser(a, u);
+              u->args.reset();
+            }
+          i->users.reset();
+          for (Inst* a : i->args)
+            if (!a->dead && (liveP[a->id] & ~1u) == mark)
+              detachUser(a, i);
+          i->args.reset();
+          i->dead = true;
+          continue;
         }
+        if (i->id != id)
+          needRenumber = true;
+        id++;
         ip[k++] = i;
       }
       b->insts.n = k;
     }
-    if (renumber && f->nextId != id) {
-      f->nextId = id;
-      renumbered = true;
-    }
-    if (renumbered)
-      irEpoch++;
-    f->cleanEpoch = irEpoch;
-    f->cleanCfgEpoch = f->cfgEpoch;
-    f->cleanBlocks = f->blocks.n;
-    f->cleanNext = f->nextId;
-    f->cleanCyclic = true;
-    trimVec(wl, 65536);
-    if (live.cap > 65536) {
-      live.reset();
-      liveMark = 0;
-    }
-    trimVec(slotInsts, 65536);
-    trimVec(slotEnds, 65536);
-    return;
-  }
-
-  // kill dead values (marking their debug markers unavailable), compact and renumber
-  static Vec<Inst*> dirtyUsers;
-  dirtyUsers.clear();
-  auto detachUser = [&](Inst* a, Inst* u) {
-    if (a->users.n > 16) {
-      if (isMemOrAddrOp(u->op) || isMemOrAddrOp(a->op))
-        memEpoch++;
-      if (liveP[a->id] == mark) {
-        liveP[a->id] = mark | 1;
-        dirtyUsers.push(a);
+    for (Inst* a : dirtyUsers) {
+      u32 w = 0;
+      for (u32 k = 0; k < a->users.n; k++) {
+        Inst* u = a->users[k];
+        if (!u->dead && !(u->op == Op::DbgValue && !u->args.n))
+          a->users[w++] = u;
       }
-    } else
-      removeUser(a, u);
-  };
-  bool needRenumber = false;
-  u32 bid = 0, id = 0;
-  for (Block* b : f->blocks) {
-    if (!cfgSame)
-      b->id = bid++;
-    Inst** ip = b->insts.p;
-    u32 ni = b->insts.n, k = 0;
-    for (u32 idx = 0; idx < ni; idx++) {
-      Inst* i = ip[idx];
-      if (i->dead) {
-        i->args.reset();
-        if (!i->users.n)
-          i->users.reset();
-        continue;
-      }
-      if ((liveP[i->id] & ~1u) != mark && i->op != Op::DbgValue) {
-        for (Inst* u : i->users)
-          if (u->op == Op::DbgValue) {
-            for (Inst* a : u->args)
-              if (a != i && !a->dead && (liveP[a->id] & ~1u) == mark)
-                detachUser(a, u);
-            u->args.reset();
-          }
-        i->users.reset();
-        for (Inst* a : i->args)
-          if (!a->dead && (liveP[a->id] & ~1u) == mark)
-            detachUser(a, i);
-        i->args.reset();
-        i->dead = true;
-        continue;
-      }
-      if (i->id != id)
-        needRenumber = true;
-      id++;
-      ip[k++] = i;
+      a->users.n = w;
     }
-    b->insts.n = k;
-  }
-  for (Inst* a : dirtyUsers) {
-    u32 w = 0;
-    for (u32 k = 0; k < a->users.n; k++) {
-      Inst* u = a->users[k];
-      if (!u->dead && !(u->op == Op::DbgValue && !u->args.n))
-        a->users[w++] = u;
-    }
-    a->users.n = w;
-  }
-  trimVec(dirtyUsers, 65536);
-  bool renumbered = false;
-  if (f->nextId > id + (id >> 2) + 64) {
-    if (needRenumber) {
-      u32 nid = 0;
-      for (Block* b : f->blocks) {
-        Inst** ip = b->insts.p;
-        u32 ni = b->insts.n;
-        for (u32 idx = 0; idx < ni; idx++) {
-          Inst* i = ip[idx];
-          if (i->id != nid) {
-            i->id = nid;
-            renumbered = true;
-          }
-          nid++;
-        }
+    trimVec(dirtyUsers, 65536);
+    if (f->nextId > id + (id >> 2) + 64) {
+      if (needRenumber)
+        renumbered = irCompactRenumber(f, true, nullptr, 0);
+      else if (f->nextId != id) {
+        f->nextId = id;
+        renumbered = true;
       }
     }
-    if (f->nextId != id) {
-      f->nextId = id;
-      renumbered = true;
-    }
   }
-  if (renumbered)
-    irEpoch++;
-  f->cleanEpoch = irEpoch;
-  f->cleanCfgEpoch = f->cfgEpoch;
-  f->cleanBlocks = f->blocks.n;
-  f->cleanNext = f->nextId;
-  f->cleanCyclic = true;
+  finish(renumbered, true);
   trimVec(wl, 65536);
   if (live.cap > 65536) {
     live.reset();

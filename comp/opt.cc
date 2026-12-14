@@ -1063,91 +1063,91 @@ RIVR_NOINLINE bool Opt::knownBits(Inst* i) {
   }
 }
 
+static RIVR_NOINLINE bool isUAddSatComp(Inst* d, Inst* v, u32 w, u32 W, i64 km) {
+  if (w == W && d->op == Op::Not && d->args[0] == v)
+    return true;
+  if (d->op == Op::Xor &&
+      ((d->args[0] == v && Opt::isK(d->args[1], km)) || (d->args[1] == v && Opt::isK(d->args[0], km))))
+    return true;
+  return d->op == Op::Sub && Opt::isK(d->args[0], km) && d->args[1] == v;
+}
+
+static RIVR_NOINLINE bool matchUAddSatArm(Opt& o, Inst* c, Inst* sat, Inst* sum, bool onTrue, u32& outW, Inst*& outX,
+                                          Inst*& outY) {
+  u32 W = o.M.wordBits;
+  u64 wmask = W >= 64 ? ~0ull : (1ull << W) - 1;
+  if (!Opt::isC(sat))
+    return false;
+  u64 u = (u64)sat->imm & wmask;
+  u32 w = u == 0xff ? 8 : u == 0xffff           ? 16
+                      : u == 0xffffffffu        ? 32
+                      : (W == 64 && u == ~0ull) ? 64
+                                                : 0;
+  if (!w || w > W)
+    return false;
+  u64 m = w >= 64 ? ~0ull : (1ull << w) - 1;
+  Inst* add = sum;
+  bool wrapped = false;
+  if (w < W && ((sum->op == Op::ZExt && sum->imm == w) ||
+                (sum->op == Op::And && Opt::isC(sum->args[1]) && ((u64)sum->args[1]->imm & wmask) == m))) {
+    add = sum->args[0];
+    wrapped = true;
+  }
+  if (add->op != Op::Add || add->ty != IT_W)
+    return false;
+  Inst *x = add->args[0], *y = add->args[1];
+  if (w < W && (o.width(x) > w || o.width(y) > w))
+    return false;
+  Inst *a = c->args[0], *b = c->args[1];
+  bool ok = false;
+  if (!wrapped && w < W && (!c->imm || (c->imm == 32 && w < 32))) {
+    bool gt = ((c->op == Op::LtU || c->op == Op::LtS) && b == sum && Opt::isK(a, (i64)m)) ||
+              ((c->op == Op::LeU || c->op == Op::LeS) && b == sum && Opt::isK(a, (i64)(m + 1)));
+    bool le = ((c->op == Op::LeU || c->op == Op::LeS) && a == sum && Opt::isK(b, (i64)m)) ||
+              ((c->op == Op::LtU || c->op == Op::LtS) && a == sum && Opt::isK(b, (i64)(m + 1)));
+    ok = onTrue ? gt : le;
+  }
+  if (!ok && (c->op == Op::LtU || c->op == Op::LeU) &&
+      ((w == W && !c->imm) || (wrapped && !c->imm) || (w == 32 && c->imm == 32))) {
+    bool ov = c->op == Op::LtU && a == sum && (b == x || b == y);
+    bool no = c->op == Op::LeU && b == sum && (a == x || a == y);
+    ok = onTrue ? ov : no;
+  }
+  if (!ok && !wrapped && (c->op == Op::LtU || c->op == Op::LeU) && !c->imm) {
+    i64 km = canonW((i64)m, W);
+    bool ov = c->op == Op::LtU && ((isUAddSatComp(a, x, w, W, km) && b == y) || (isUAddSatComp(a, y, w, W, km) && b == x));
+    bool no = c->op == Op::LeU && ((isUAddSatComp(b, x, w, W, km) && a == y) || (isUAddSatComp(b, y, w, W, km) && a == x));
+    ok = onTrue ? ov : no;
+  }
+  if (!ok)
+    return false;
+  outW = w;
+  outX = x;
+  outY = y;
+  return true;
+}
+
 // unsigned saturating add: select(a + b > M, M, a + b) for a, b fitting in
 // w bits (w < W), or select(a + b <u a, M, a + b) / select(M - a <u b, M, a + b)
 RIVR_NOINLINE bool Opt::foldUAddSat(Inst* i) {
   if (expanded)
     return false;
-  u32 W = M.wordBits;
   Inst *c = i->args[0], *t = i->args[1], *e = i->args[2];
   if (i->ty != IT_W || !isCmp(c->op))
     return false;
-  u64 wmask = W >= 64 ? ~0ull : (1ull << W) - 1;
-  auto isSatWidth = [&](i64 v, u32& w) {
-    u64 u = (u64)v & wmask;
-    for (u32 b : {8u, 16u, 32u, W}) {
-      if (b > W)
-        continue;
-      u64 m = b >= 64 ? ~0ull : (1ull << b) - 1;
-      if (u == m) {
-        w = b;
-        return true;
-      }
-    }
+  u32 w = 0;
+  Inst *x = nullptr, *y = nullptr;
+  if (!matchUAddSatArm(*this, c, t, e, true, w, x, y) && !matchUAddSatArm(*this, c, e, t, false, w, x, y))
     return false;
-  };
-  for (u32 k = 0; k < 2; k++) {
-    Inst *sat = k ? e : t, *sum = k ? t : e;
-    u32 w = 0;
-    if (!isC(sat) || !isSatWidth(sat->imm, w))
-      continue;
-    u64 m = w >= 64 ? ~0ull : (1ull << w) - 1;
-    bool onTrue = k == 0;
-    Inst* add = sum;
-    bool wrapped = false;
-    if (w < W && ((sum->op == Op::ZExt && sum->imm == w) ||
-                  (sum->op == Op::And && isC(sum->args[1]) && ((u64)sum->args[1]->imm & wmask) == m))) {
-      add = sum->args[0];
-      wrapped = true;
-    }
-    if (add->op != Op::Add || add->ty != IT_W)
-      continue;
-    Inst *x = add->args[0], *y = add->args[1];
-    bool ok = false;
-    if (!wrapped && w < W && (!c->imm || (c->imm == 32 && w < 32)) && width(x) <= w && width(y) <= w) {
-      Inst *a = c->args[0], *b = c->args[1];
-      bool gt = ((c->op == Op::LtU || c->op == Op::LtS) && b == sum && isK(a, (i64)m)) ||
-                ((c->op == Op::LeU || c->op == Op::LeS) && b == sum && isK(a, (i64)(m + 1)));
-      bool le = ((c->op == Op::LeU || c->op == Op::LeS) && a == sum && isK(b, (i64)m)) ||
-                ((c->op == Op::LtU || c->op == Op::LtS) && a == sum && isK(b, (i64)(m + 1)));
-      ok = onTrue ? gt : le;
-    }
-    if (!ok && (c->op == Op::LtU || c->op == Op::LeU) &&
-        ((w == W && !c->imm) || (wrapped && !c->imm) || (w == 32 && c->imm == 32)) &&
-        (w == W || (width(x) <= w && width(y) <= w))) {
-      Inst *a = c->args[0], *b = c->args[1];
-      bool ov = c->op == Op::LtU && a == sum && (b == x || b == y);
-      bool no = c->op == Op::LeU && b == sum && (a == x || a == y);
-      ok = onTrue ? ov : no;
-    }
-    if (!ok && !wrapped && (c->op == Op::LtU || c->op == Op::LeU) && !c->imm &&
-        (w == W || (width(x) <= w && width(y) <= w))) {
-      i64 km = canonW((i64)m, W);
-      auto isComp = [&](Inst* d, Inst* v) {
-        if (w == W && d->op == Op::Not && d->args[0] == v)
-          return true;
-        if (d->op == Op::Xor && ((d->args[0] == v && isK(d->args[1], km)) || (d->args[1] == v && isK(d->args[0], km))))
-          return true;
-        return d->op == Op::Sub && isK(d->args[0], km) && d->args[1] == v;
-      };
-      Inst *a = c->args[0], *b = c->args[1];
-      bool ov = c->op == Op::LtU && ((isComp(a, x) && b == y) || (isComp(a, y) && b == x));
-      bool no = c->op == Op::LeU && ((isComp(b, x) && a == y) || (isComp(b, y) && a == x));
-      ok = onTrue ? ov : no;
-    }
-    if (!ok)
-      continue;
-    for (Inst* a : i->args)
-      removeUser(a, i);
-    i->args.clear();
-    i->op = Op::UAddSat;
-    i->imm = w;
-    addArg(i, x);
-    addArg(i, y);
-    changed = true;
-    return true;
-  }
-  return false;
+  for (Inst* a : i->args)
+    removeUser(a, i);
+  i->args.clear();
+  i->op = Op::UAddSat;
+  i->imm = w;
+  addArg(i, x);
+  addArg(i, y);
+  changed = true;
+  return true;
 }
 
 // integer abs, smin, smax, umin, umax from select idioms
@@ -2020,21 +2020,15 @@ bool Opt::simplifyInst(Inst* i) {
   return false;
 }
 
-RIVR_NOINLINE static bool simplifiableOp(Op op) {
-  switch (op) {
-  case Op::Const:
-  case Op::Arg:
-  case Op::Slot:
-  case Op::Global:
-  case Op::Func:
-  case Op::Br:
-  case Op::Ret:
-  case Op::Store:
-  case Op::DbgValue:
-  case Op::SlotEnd:
-    return false;
-  default: return true;
-  }
+static inline bool simplifiableOp(Op op) {
+  static_assert((u32)Op::Ret < 64, "simplifiableOp mask assumes Op::Ret < 64");
+  constexpr u64 lo = (1ull << (u32)Op::Const) | (1ull << (u32)Op::Arg) | (1ull << (u32)Op::Slot) |
+                     (1ull << (u32)Op::Global) | (1ull << (u32)Op::Func) | (1ull << (u32)Op::Store) |
+                     (1ull << (u32)Op::Br) | (1ull << (u32)Op::Ret);
+  u32 o = (u32)op;
+  if (o < 64)
+    return !(lo & (1ull << o));
+  return op != Op::DbgValue && op != Op::SlotEnd;
 }
 
 void Opt::simpPush(Inst* x) {
@@ -2548,17 +2542,84 @@ RIVR_NOINLINE static bool ifcSafe(Inst* i) {
          i->op != Op::DivS && i->op != Op::DivU && i->op != Op::RemS && i->op != Op::RemU;
 }
 
+static RIVR_NOINLINE bool ifcScanSide(Block* s, Inst* t, u32& cost, Inst** st) {
+  for (Inst* i : s->insts) {
+    if (i->dead || i == t || i->op == Op::DbgValue || Opt::isC(i))
+      continue;
+    if (st && i->op == Op::Store && !i->vol && !*st && i->args[1]->ty == IT_W) {
+      *st = i;
+      if (++cost > Opt::IFC_MAX)
+        return false;
+      continue;
+    }
+    if (!ifcSafe(i) || ++cost > Opt::IFC_MAX)
+      return false;
+  }
+  return true;
+}
+
+static RIVR_NOINLINE bool ifcSideStore(Block* s, Block* B, Block* J, u32& cost, Inst*& st) {
+  Inst* t = s->term();
+  if (s->preds.n != 1 || s->preds[0] != B || !t || t->op != Op::Br || t->tgt[0] != J)
+    return false;
+  return ifcScanSide(s, t, cost, &st);
+}
+
+static RIVR_NOINLINE bool ifcRetSide(Block* s, Block* B, u32& cost, bool& hoistIt, Inst*& val) {
+  Inst* t = s->term();
+  if (!t)
+    return false;
+  Block* pred = B;
+  if (t->op == Op::Br && s->preds.n == 1 && s->preds[0] == B) {
+    for (Inst* i : s->insts)
+      if (!i->dead && i != t && i->op != Op::DbgValue)
+        return false;
+    pred = s;
+    s = t->tgt[0];
+    t = s->term();
+    if (!t)
+      return false;
+  }
+  if (t->op != Op::Ret || t->imm == RET_NEVER || t->args.n != 1 ||
+      (t->args[0]->ty != IT_W && t->args[0]->ty != IT_F32 && t->args[0]->ty != IT_F64))
+    return false;
+  if (pred == B && s->preds.n == 1 && s->preds[0] == B) {
+    if (!ifcScanSide(s, t, cost, nullptr))
+      return false;
+    hoistIt = true;
+    val = t->args[0];
+    return true;
+  }
+  u32 k = 0;
+  while (k < s->preds.n && s->preds[k] != pred)
+    k++;
+  if (k == s->preds.n)
+    return false;
+  for (Inst* i : s->insts)
+    if (!i->dead && i != t && i->op != Op::Phi && i->op != Op::DbgValue)
+      return false;
+  Inst* r = t->args[0];
+  val = r->op == Op::Phi && r->bb == s ? r->args[k] : r;
+  if (val->bb == s)
+    return false;
+  hoistIt = false;
+  return true;
+}
+
+static bool ifcFMinMax(const IRModule& M, Inst* c, u8 ty, Inst* a0, Inst* a1) {
+  return (ty == IT_F32 || ty == IT_F64) && (M.features & FT_FMINMAX) && c->op == Op::FLt &&
+         ((a0 == c->args[0] && a1 == c->args[1]) || (a0 == c->args[1] && a1 == c->args[0]));
+}
+
+static bool ifcFSel(const Opt& o, u8 ty) {
+  return (ty == IT_F32 || ty == IT_F64) && (o.M.features & FT_FSELECT) && (o.postVec || o.lean());
+}
+
 RIVR_NOINLINE bool Opt::side(Block* s, Block* B, Block* J, u32& cost) {
   Inst* t = s->term();
   if (s->preds.n != 1 || s->preds[0] != B || !t || t->op != Op::Br || t->tgt[0] != J)
     return false;
-  for (Inst* i : s->insts) {
-    if (i->dead || i == t || i->op == Op::DbgValue || isC(i))
-      continue;
-    if (!ifcSafe(i) || ++cost > IFC_MAX)
-      return false;
-  }
-  return true;
+  return ifcScanSide(s, t, cost, nullptr);
 }
 
 RIVR_NOINLINE void Opt::hoist(Block* s, Block* B) {
@@ -2595,68 +2656,6 @@ void Opt::ifConvert() {
   auto expensive = [](Block* side, Inst* v, u32 cost) {
     return cost && cost + selectDepth(side, v) > IFC_MAX;
   };
-  auto sideStore = [&](Block* s, Block* B, Block* J, u32& cost, Inst*& st) -> bool {
-    Inst* t = s->term();
-    if (s->preds.n != 1 || s->preds[0] != B || !t || t->op != Op::Br || t->tgt[0] != J)
-      return false;
-    for (Inst* i : s->insts) {
-      if (i->dead || i == t || i->op == Op::DbgValue || isC(i))
-        continue;
-      if (i->op == Op::Store && !i->vol && !st && i->args[1]->ty == IT_W) {
-        st = i;
-        if (++cost > IFC_MAX)
-          return false;
-        continue;
-      }
-      if (!ifcSafe(i) || ++cost > IFC_MAX)
-        return false;
-    }
-    return true;
-  };
-  auto retSide = [&](Block* s, Block* B, u32& cost, bool& hoistIt, Inst*& val) -> bool {
-    Inst* t = s->term();
-    if (!t)
-      return false;
-    Block* pred = B;
-    if (t->op == Op::Br && s->preds.n == 1 && s->preds[0] == B) {
-      for (Inst* i : s->insts)
-        if (!i->dead && i != t && i->op != Op::DbgValue)
-          return false;
-      pred = s;
-      s = t->tgt[0];
-      t = s->term();
-      if (!t)
-        return false;
-    }
-    if (t->op != Op::Ret || t->imm == RET_NEVER || t->args.n != 1 ||
-        (t->args[0]->ty != IT_W && t->args[0]->ty != IT_F32 && t->args[0]->ty != IT_F64))
-      return false;
-    if (pred == B && s->preds.n == 1 && s->preds[0] == B) {
-      for (Inst* i : s->insts) {
-        if (i->dead || i == t || i->op == Op::DbgValue || isC(i))
-          continue;
-        if (!ifcSafe(i) || ++cost > IFC_MAX)
-          return false;
-      }
-      hoistIt = true;
-      val = t->args[0];
-      return true;
-    }
-    u32 k = 0;
-    while (k < s->preds.n && s->preds[k] != pred)
-      k++;
-    if (k == s->preds.n)
-      return false;
-    for (Inst* i : s->insts)
-      if (!i->dead && i != t && i->op != Op::Phi && i->op != Op::DbgValue)
-        return false;
-    Inst* r = t->args[0];
-    val = r->op == Op::Phi && r->bb == s ? r->args[k] : r;
-    if (val->bb == s)
-      return false;
-    hoistIt = false;
-    return true;
-  };
   Vec<Inst*> phiVals;
   for (Block* B : f->blocks) {
     Inst* t = B->term();
@@ -2667,13 +2666,12 @@ void Opt::ifConvert() {
     bool h0 = false, h1 = false;
     Inst *j0 = s0->term(), *j1 = s1->term(), *st0 = nullptr, *st1 = nullptr;
     Inst *v0 = nullptr, *v1 = nullptr;
-    if (retSide(s0, B, cost, h0, v0) && retSide(s1, B, cost1, h1, v1) && v0->ty == v1->ty) {
+    if (ifcRetSide(s0, B, cost, h0, v0) && ifcRetSide(s1, B, cost1, h1, v1) && v0->ty == v1->ty) {
       Inst* c = t->args[0];
       if (v0 != v1 && ((h0 && expensive(s0, v0, cost)) || (h1 && expensive(s1, v1, cost1))))
         continue;
-      bool isFmm = (v0->ty == IT_F32 || v0->ty == IT_F64) && (M.features & FT_FMINMAX) && c->op == Op::FLt &&
-                   ((v0 == c->args[0] && v1 == c->args[1]) || (v0 == c->args[1] && v1 == c->args[0]));
-      bool isFSel = (v0->ty == IT_F32 || v0->ty == IT_F64) && (M.features & FT_FSELECT) && (postVec || lean());
+      bool isFmm = ifcFMinMax(M, c, v0->ty, v0, v1);
+      bool isFSel = ifcFSel(*this, v0->ty);
       if (v0->ty == IT_W ? (M.features & FT_SELECT) : (v0 == v1 || isFmm || isFSel)) {
         if (h0)
           hoist(s0, B);
@@ -2702,17 +2700,17 @@ void Opt::ifConvert() {
     if (j0 && j1 && j0->op == Op::Br && j1->op == Op::Br && j0->tgt[0] == j1->tgt[0]) {
       J = j0->tgt[0];
       h0 = h1 = true;
-      if (!sideStore(s0, B, J, cost, st0) || !sideStore(s1, B, J, cost1, st1))
+      if (!ifcSideStore(s0, B, J, cost, st0) || !ifcSideStore(s1, B, J, cost1, st1))
         continue;
     } else if (j0 && j0->op == Op::Br && j0->tgt[0] == s1) {
       J = s1;
       h0 = true;
-      if (!sideStore(s0, B, J, cost, st0))
+      if (!ifcSideStore(s0, B, J, cost, st0))
         continue;
     } else if (j1 && j1->op == Op::Br && j1->tgt[0] == s0) {
       J = s0;
       h1 = true;
-      if (!sideStore(s1, B, J, cost, st1))
+      if (!ifcSideStore(s1, B, J, cost, st1))
         continue;
     } else {
       continue;
@@ -2761,13 +2759,8 @@ void Opt::ifConvert() {
     bool ok = k0 != ~0u && k1 != ~0u && k0 != k1 && !(h0 && h1 && hasB);
     u32 nphis = (bothStores || stPrior) ? 1u : 0u;
     Inst* c = t->args[0];
-    auto fminmax = [&](Inst* p, Inst* a0, Inst* a1) {
-      return (p->ty == IT_F32 || p->ty == IT_F64) && (M.features & FT_FMINMAX) && c->op == Op::FLt &&
-             ((a0 == c->args[0] && a1 == c->args[1]) || (a0 == c->args[1] && a1 == c->args[0]));
-    };
-    auto fsel = [&](Inst* p) {
-      return (p->ty == IT_F32 || p->ty == IT_F64) && (M.features & FT_FSELECT) && (postVec || lean());
-    };
+    auto fminmax = [&](Inst* p, Inst* a0, Inst* a1) { return ifcFMinMax(M, c, p->ty, a0, a1); };
+    auto fsel = [&](Inst* p) { return ifcFSel(*this, p->ty); };
     for (Inst* p : J->insts)
       if (!p->dead && p->op == Op::Phi && p->args[k0] != p->args[k1]) {
         nphis++;
@@ -3075,10 +3068,17 @@ void Opt::mergeConditions() {
   if (f->blocks.n <= 1)
     return;
   u64 m = wmask();
-  Vec<Block*> chain, finals;
-  Vec<Vec<Range>> sets;
-  Vec<Range> q, cur, neg;
-  Vec<Test> ts, tn;
+  struct MergeScratch {
+    Vec<Block*> chain, finals;
+    Vec<Vec<Range>> sets;
+    Vec<Range> q, cur, neg;
+    Vec<Test> ts, tn;
+  };
+  static MergeScratch sc;
+  Vec<Block*>&chain = sc.chain, &finals = sc.finals;
+  Vec<Vec<Range>>& sets = sc.sets;
+  Vec<Range>&q = sc.q, &cur = sc.cur, &neg = sc.neg;
+  Vec<Test>&ts = sc.ts, &tn = sc.tn;
   for (u32 ai = 0; ai < f->blocks.n; ai++) {
     Block* A = f->blocks[ai];
     Inst* ta = A->term();
@@ -3254,6 +3254,14 @@ void Opt::mergeConditions() {
       break;
     }
   }
+  trimScratchVec(chain);
+  trimScratchVec(finals);
+  trimNestedVec(sets);
+  trimScratchVec(q);
+  trimScratchVec(cur);
+  trimScratchVec(neg);
+  trimScratchVec(ts);
+  trimScratchVec(tn);
 }
 
 // a block ending in a jump to its only successor, which has no other
@@ -4221,6 +4229,108 @@ bool Opt::edgeDecides(Block* T, u32 k, Inst* q, i64& out) {
   return decides(scrFacts, q->op, a0, a1, (u32)q->imm, out);
 }
 
+static bool matchMin(Inst* m, bool sgn, Inst*& a, Inst*& b) {
+  if (m->op == (sgn ? Op::SMin : Op::UMin) && m->args.n == 2) {
+    a = m->args[0];
+    b = m->args[1];
+    return true;
+  }
+  if (m->op == Op::Select && m->args.n == 3) {
+    Inst *c = m->args[0], *t = m->args[1], *e = m->args[2];
+    if (!c->imm && c->args.n == 2 && (c->op == (sgn ? Op::LtS : Op::LtU) || c->op == (sgn ? Op::LeS : Op::LeU)) &&
+        c->args[0] == t && c->args[1] == e) {
+      a = t;
+      b = e;
+      return true;
+    }
+  }
+  return false;
+}
+
+static Inst* splitAddConst(Inst* x, i64& off) {
+  off = 0;
+  if (x->op == Op::Add && !x->imm && x->args.n == 2) {
+    if (Opt::isC(x->args[1])) {
+      off = x->args[1]->imm;
+      return x->args[0];
+    }
+    if (Opt::isC(x->args[0])) {
+      off = x->args[0]->imm;
+      return x->args[1];
+    }
+  } else if (x->op == Op::Sub && !x->imm && x->args.n == 2 && Opt::isC(x->args[1]) && x->args[1]->imm != INT64_MIN) {
+    off = -x->args[1]->imm;
+    return x->args[0];
+  }
+  return x;
+}
+
+static RIVR_NOINLINE u32 provesMinRel(Opt& o, const Opt::Fact* fp, u32 nf, Inst* lhs, Inst* rhs, bool s, i64 smax) {
+  i64 lOff = 0;
+  Inst* lBase = splitAddConst(lhs, lOff);
+  Op ltOp = s ? Op::LtS : Op::LtU, leOp = s ? Op::LeS : Op::LeU;
+  for (u32 fi = 0; fi < nf; fi++) {
+    const Opt::Fact& F = fp[fi];
+    if (F.c->imm || F.c->args.n != 2)
+      continue;
+    Inst *fl, *fr;
+    bool fStrict;
+    if (F.c->op == ltOp && F.v)
+      fl = F.c->args[0], fr = F.c->args[1], fStrict = true;
+    else if (F.c->op == leOp && F.v)
+      fl = F.c->args[0], fr = F.c->args[1], fStrict = false;
+    else if (F.c->op == leOp && !F.v)
+      fl = F.c->args[1], fr = F.c->args[0], fStrict = true;
+    else if (F.c->op == ltOp && !F.v)
+      fl = F.c->args[1], fr = F.c->args[0], fStrict = false;
+    else
+      continue;
+    i64 rOff = 0;
+    Inst* rBase = splitAddConst(fr, rOff);
+    Inst *ma, *mb;
+    bool rMatch = rBase == rhs || (matchMin(rBase, s, ma, mb) && (ma == rhs || mb == rhs));
+    if (!rMatch)
+      continue;
+    if (fl == lhs && rOff == 0)
+      return fStrict ? 2u : 1u;
+    if (s && fl == lBase && lOff >= 0 && rOff < 0 && rOff > INT64_MIN && -rOff <= smax && lOff <= -rOff) {
+      Inst zero{};
+      zero.op = Op::Const;
+      zero.ty = IT_W;
+      i64 zv = 0;
+      if (o.decides(fp, nf, Op::LtS, rBase, &zero, 0, zv, true) && !zv)
+        return (fStrict || lOff < -rOff) ? 2u : 1u;
+    }
+  }
+  return 0u;
+}
+
+static RIVR_NOINLINE void bumpFactCnt(u32* factCntP, u32 maxId, Inst* c, i32 d) {
+  auto bump = [&](Inst* x) {
+    if (!Opt::isC(x) && x->id < maxId)
+      factCntP[x->id] += (u32)d;
+  };
+  if (c->id < maxId)
+    factCntP[c->id] += (u32)d;
+  if (c->args.n == 2) {
+    for (u32 k = 0; k < 2; k++) {
+      Inst* a = c->args[k];
+      if (Opt::isC(a))
+        continue;
+      bump(a);
+      i64 off;
+      Inst* base = splitAddConst(a, off);
+      if (base != a)
+        bump(base);
+      Inst *ma, *mb;
+      if (matchMin(base, true, ma, mb) || matchMin(base, false, ma, mb)) {
+        bump(ma);
+        bump(mb);
+      }
+    }
+  }
+}
+
 // the outcome of compare op a0, a1 (imm 32: of the low 32 bits) under fs
 RIVR_NOINLINE bool Opt::decides(const Fact* fp, u32 nf, Op op, Inst* a0, Inst* a1, u32 imm, i64& out, bool rev) {
   if (!nf)
@@ -4293,6 +4403,35 @@ RIVR_NOINLINE bool Opt::decides(const Fact* fp, u32 nf, Op op, Inst* a0, Inst* a
     if (!(dom & qm)) {
       out = 0;
       return true;
+    }
+    // propagate min(a, b) upper bounds (including x < min(a, b) - c => x + d < a, b when min >= 0)
+    if (!imm && !isC(a0) && !isC(a1)) {
+      bool sgn = op != Op::LtU && op != Op::LeU;
+      i64 smax = w >= 64 ? INT64_MAX : (1ll << (w - 1)) - 1;
+      u32 r01 = provesMinRel(*this, fp, nf, a0, a1, sgn, smax);
+      u32 r10 = r01 == 2 ? 0 : provesMinRel(*this, fp, nf, a1, a0, sgn, smax);
+      if (op == Op::LtS || op == Op::LtU) {
+        if (r01 == 2) {
+          out = 1;
+          return true;
+        }
+        if (r10 >= 1) {
+          out = 0;
+          return true;
+        }
+      } else if (op == Op::LeS || op == Op::LeU) {
+        if (r01 >= 1) {
+          out = 1;
+          return true;
+        }
+        if (r10 == 2) {
+          out = 0;
+          return true;
+        }
+      } else if (r01 == 2 || r10 == 2) {
+        out = op == Op::Ne;
+        return true;
+      }
     }
   }
   Inst* x;
@@ -4490,27 +4629,13 @@ void Opt::dominatingConditions() {
   };
   auto pushFact = [&](Inst* c, bool v) {
     fs.push(Fact{c, v});
-    if (c->id < maxId)
-      factCntP[c->id]++;
-    if (c->args.n == 2) {
-      if (!isC(c->args[0]) && c->args[0]->id < maxId)
-        factCntP[c->args[0]->id]++;
-      if (!isC(c->args[1]) && c->args[1]->id < maxId)
-        factCntP[c->args[1]->id]++;
-    }
+    bumpFactCnt(factCntP, maxId, c, 1);
   };
   auto popFacts = [&](u32 mark) {
     while (fs.n > mark) {
       Inst* c = fs.back().c;
       fs.pop();
-      if (c->id < maxId)
-        factCntP[c->id]--;
-      if (c->args.n == 2) {
-        if (!isC(c->args[0]) && c->args[0]->id < maxId)
-          factCntP[c->args[0]->id]--;
-        if (!isC(c->args[1]) && c->args[1]->id < maxId)
-          factCntP[c->args[1]->id]--;
-      }
+      bumpFactCnt(factCntP, maxId, c, -1);
     }
   };
   auto popEqs = [&](u32 mark) {
@@ -4578,7 +4703,10 @@ void Opt::dominatingConditions() {
       Inst* i = b->insts[j];
       if (i->dead || !i->args.n)
         continue;
-      if (eqs.n && i->op != Op::Phi && i->op != Op::DbgValue && i->op != Op::BuildError) {
+      Op op = i->op;
+      if (!nf && !eqs.n && op != Op::LtU && op != Op::LeU && op != Op::Clz && op != Op::Ctz)
+        continue;
+      if (eqs.n && op != Op::Phi && op != Op::DbgValue && op != Op::BuildError) {
         for (u32 ai = 0; ai < i->args.n; ai++) {
           Inst* a = i->args[ai];
           if (a->ty != IT_W || isC(a) || a->id >= maxId)
@@ -5433,22 +5561,26 @@ RIVR_NOINLINE void Opt::narrow(bool setZero) {
     memset(queued.p, 0, queued.n);
   u8* demP = dem.p;
   u8* queuedP = queued.p;
-  static Vec<Inst*> cands;
+  static Vec<Inst*> cands, narrowList;
   cands.clear();
-  bool hasSExt = false, hasExt = false, hasNarrow = false, hasLowBits = false;
+  narrowList.clear();
+  bool hasSExt = false, hasExt = false, hasNarrow = false;
   auto skipLeaf = [](Op op) { return op == Op::Const || op == Op::Slot || op == Op::Global || op == Op::Func; };
-  auto pushArg = [&](Inst* a, u32 n) {
+  auto pushArg = [W, demP, queuedP, &wl, &hasNarrow, &skipLeaf](Inst* a, u32 n) {
     if (n <= demP[a->id] || a->dead || a->ty != IT_W)
       return;
-    if (n < W)
+    if (n < W) {
       hasNarrow = true;
+      if (!demP[a->id])
+        narrowList.push(a);
+    }
     demP[a->id] = (u8)n;
     if (!skipLeaf(a->op) && !queuedP[a->id]) {
       queuedP[a->id] = 1;
       wl.p[wl.n++] = a;
     }
   };
-  auto pushUser = [&](Inst* u, u32 du) {
+  auto pushUser = [this, W, demP, &pushArg](Inst* u, u32 du) {
     Inst** ap = u->args.p;
     u32 na = u->args.n;
     Op op = u->op;
@@ -5474,7 +5606,7 @@ RIVR_NOINLINE void Opt::narrow(bool setZero) {
       return;
     }
     if (op == Op::CondBr || op == Op::Switch || op == Op::Ret || op == Op::Call || op == Op::CallInd ||
-        op == Op::Syscall || op == Op::Load || op == Op::VLoad) {
+        op == Op::Syscall || op == Op::Load || op == Op::VLoad || (isCmp(op) && !u->imm)) {
       for (u32 k = 0; k < na; k++) {
         Inst* a = ap[k];
         if (a->ty == IT_W && demP[a->id] < W)
@@ -5499,11 +5631,12 @@ RIVR_NOINLINE void Opt::narrow(bool setZero) {
       if (op == Op::DbgValue)
         continue;
       if (i->ty != IT_W) {
-        pushUser(i, W);
+        if (i->args.n)
+          pushUser(i, W);
         continue;
       }
       if (i->lowBits)
-        hasLowBits = true;
+        i->lowBits = 0;
       if (op == Op::SExt || op == Op::ZExt || (op == Op::And && (isC(i->args[0]) || isC(i->args[1])))) {
         if (op == Op::SExt)
           hasSExt = true;
@@ -5520,15 +5653,16 @@ RIVR_NOINLINE void Opt::narrow(bool setZero) {
                    i->imm && (u64)i->imm < W))) {
         hasNarrow = true;
       }
-      if (!isPure(op) || i->vol || op == Op::Load || op == Op::VLoad || op == Op::DivS || op == Op::DivU ||
-          op == Op::RemS || op == Op::RemU)
+      if (i->args.n && (!isPure(op) || i->vol || op == Op::Load || op == Op::VLoad || op == Op::DivS || op == Op::DivU ||
+                        op == Op::RemS || op == Op::RemU))
         pushUser(i, 0);
     }
   auto propagate = [&]() {
     while (wl.n) {
       Inst* u = wl.p[--wl.n];
       queuedP[u->id] = 0;
-      pushUser(u, demP[u->id]);
+      if (u->args.n)
+        pushUser(u, demP[u->id]);
     }
   };
   if (hasNarrow)
@@ -5601,14 +5735,10 @@ RIVR_NOINLINE void Opt::narrow(bool setZero) {
       wEpoch = irEpoch;
     propagate();
   }
-  if (hasNarrow || hasLowBits)
-    for (Block* bb : f->blocks)
-      for (Inst* i : bb->insts)
-        if (!i->dead && i->ty == IT_W) {
-          u8 lb = demP[i->id] < W ? demP[i->id] : 0;
-          if (i->lowBits != lb)
-            i->lowBits = lb;
-        }
+  for (Inst* i : narrowList)
+    if (!i->dead && demP[i->id] < W)
+      i->lowBits = demP[i->id];
+  trimScratchVec(narrowList);
   if (setZero)
     setZeroAbove();
   for (Inst* i : cands) {
