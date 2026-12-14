@@ -250,78 +250,53 @@ struct Lexer {
     return true;
   }
 
-  static Tok lookupKw(std::string_view w) {
-    switch (w.size()) {
-    case 2:
-      switch (w[0]) {
-      case 'a': return w == "as" ? T_AS : T_IDENT;
-      case 'f': return w == "fn" ? T_FN : T_IDENT;
-      case 'i': return w == "if" ? T_IF : T_IDENT;
-      default: return T_IDENT;
-      }
-    case 3:
-      switch (w[0]) {
-      case 'a': return w == "asm" ? T_ASM : T_IDENT;
-      case 'f': return w == "for" ? T_FOR : T_IDENT;
-      case 'p': return w == "pub" ? T_PUB : T_IDENT;
-      default: return T_IDENT;
-      }
-    case 4:
-      switch (w[0]) {
-      case 'a': return w == "auto" ? T_AUTO : T_IDENT;
-      case 'c': return w == "case" ? T_CASE : T_IDENT;
-      case 'e': return w == "else" ? T_ELSE : w == "enum" ? T_ENUM
-                                                          : T_IDENT;
-      case 'm': return w == "move" ? T_MOVE : T_IDENT;
-      case 'n': return w == "null" ? T_NULL : T_IDENT;
-      case 't': return w == "true" ? T_TRUE : T_IDENT;
-      default: return T_IDENT;
-      }
-    case 5:
-      switch (w[0]) {
-      case 'b': return w == "break" ? T_BREAK : T_IDENT;
-      case 'c': return w == "const" ? T_CONST : T_IDENT;
-      case 'd': return w == "defer" ? T_DEFER : T_IDENT;
-      case 'f': return w == "false" ? T_FALSE : T_IDENT;
-      case 't': return w == "throw" ? T_THROW : T_IDENT;
-      case 'u': return w == "union" ? T_UNION : T_IDENT;
-      case 'w': return w == "while" ? T_WHILE : T_IDENT;
-      default: return T_IDENT;
-      }
-    case 6:
-      switch (w[0]) {
-      case 'i': return w == "inline" ? T_INLINE : w == "import" ? T_IMPORT
-                                                                : T_IDENT;
-      case 'r': return w == "return" ? T_RETURN : T_IDENT;
-      case 's':
-        if (w == "struct")
-          return T_STRUCT;
-        if (w == "sizeof")
-          return T_SIZEOF;
-        if (w == "switch")
-          return T_SWITCH;
-        if (w == "static")
-          return T_STATIC;
-        return T_IDENT;
-      default: return T_IDENT;
-      }
-    case 7:
-      switch (w[0]) {
-      case 'a': return w == "alignof" ? T_ALIGNOF : T_IDENT;
-      case 'c': return w == "countof" ? T_COUNTOF : T_IDENT;
-      case 'd': return w == "default" ? T_DEFAULT : T_IDENT;
-      case 'p': return w == "private" ? T_PRIVATE : T_IDENT;
-      case 'v': return w == "virtual" ? T_VIRTUAL : T_IDENT;
-      default: return T_IDENT;
-      }
-    case 8:
-      switch (w[0]) {
-      case 'c': return w == "continue" ? T_CONTINUE : T_IDENT;
-      case 'v': return w == "volatile" ? T_VOLATILE : T_IDENT;
-      default: return T_IDENT;
-      }
-    default: return T_IDENT;
-    }
+  RIVR_NOINLINE static Tok lookupKw(std::string_view w) {
+    if (w.size() < 2 || w.size() > 8)
+      return T_IDENT;
+    struct Kw {
+      char s[9];
+      u8 len, tok;
+    };
+    static constexpr Kw kws[] = {
+        {"as", 2, T_AS},
+        {"fn", 2, T_FN},
+        {"if", 2, T_IF},
+        {"asm", 3, T_ASM},
+        {"for", 3, T_FOR},
+        {"pub", 3, T_PUB},
+        {"auto", 4, T_AUTO},
+        {"case", 4, T_CASE},
+        {"else", 4, T_ELSE},
+        {"enum", 4, T_ENUM},
+        {"move", 4, T_MOVE},
+        {"null", 4, T_NULL},
+        {"true", 4, T_TRUE},
+        {"break", 5, T_BREAK},
+        {"const", 5, T_CONST},
+        {"defer", 5, T_DEFER},
+        {"false", 5, T_FALSE},
+        {"throw", 5, T_THROW},
+        {"union", 5, T_UNION},
+        {"while", 5, T_WHILE},
+        {"import", 6, T_IMPORT},
+        {"inline", 6, T_INLINE},
+        {"return", 6, T_RETURN},
+        {"sizeof", 6, T_SIZEOF},
+        {"static", 6, T_STATIC},
+        {"struct", 6, T_STRUCT},
+        {"switch", 6, T_SWITCH},
+        {"alignof", 7, T_ALIGNOF},
+        {"countof", 7, T_COUNTOF},
+        {"default", 7, T_DEFAULT},
+        {"private", 7, T_PRIVATE},
+        {"virtual", 7, T_VIRTUAL},
+        {"continue", 8, T_CONTINUE},
+        {"volatile", 8, T_VOLATILE},
+    };
+    for (const Kw& k : kws)
+      if (k.len == w.size() && std::string_view(k.s, k.len) == w)
+        return (Tok)k.tok;
+    return T_IDENT;
   }
 
   void run(Vec<Token>& out) {

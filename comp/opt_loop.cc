@@ -5111,32 +5111,108 @@ RIVR_NOINLINE static bool crcMatchPoly(Inst* x, u32 iters, bool can16, u32 mw, u
   return true;
 }
 
+struct SimpleHeaderLoop {
+  Block *H = nullptr, *P = nullptr, *L = nullptr, *B = nullptr, *Exit = nullptr;
+  Inst* term = nullptr;
+  u32 lk = 0, pk = 0, bk = 0;
+  Vec<u8> in;
+  Vec<Block*> body;
+  Vec<Inst*> phis;
+};
+
+RIVR_NOINLINE static bool matchSimpleHeaderLoop(Opt& opt, Block* H, SimpleHeaderLoop& lp, u32 maxBody, u32 minPhis, u32 maxPhis,
+                                                bool skipRem, bool allowSelf) {
+  if (!H->reachable || (skipRem && H->rem) || H->preds.n != 2)
+    return false;
+  bool d0 = opt.dominates(H, H->preds[0]), d1 = opt.dominates(H, H->preds[1]);
+  if (d0 == d1)
+    return false;
+  lp.H = H;
+  lp.lk = d0 ? 0 : 1;
+  lp.pk = 1 - lp.lk;
+  lp.L = H->preds[lp.lk];
+  lp.P = H->preds[lp.pk];
+  lp.term = H->term();
+  if (!lp.term || lp.term->op != Op::CondBr || lp.term->tgt[0] == lp.term->tgt[1])
+    return false;
+  irLoopBody(opt.f, H, lp.L, lp.in, &lp.body);
+  if (lp.body.n > maxBody)
+    return false;
+  lp.bk = lp.in[lp.term->tgt[0]->id] ? 0 : 1;
+  lp.B = lp.term->tgt[lp.bk];
+  lp.Exit = lp.term->tgt[1 - lp.bk];
+  if (!lp.in[lp.B->id] || lp.in[lp.Exit->id] || (!allowSelf && lp.B == H))
+    return false;
+  for (Inst* i : H->insts)
+    if (!i->dead && i->op == Op::Phi)
+      lp.phis.push(i);
+  return lp.phis.n >= minPhis && lp.phis.n <= maxPhis;
+}
+
+RIVR_NOINLINE static bool loopHasEscape(const Vec<Block*>& body, const Vec<u8>& in, Block* H, Inst* allow) {
+  for (Block* b : body)
+    for (Inst* i : b->insts) {
+      if (i->dead || i == allow || i->op == Op::DbgValue || (H && b == H && i->op == Op::Const))
+        continue;
+      for (Inst* u : i->users)
+        if (!u->dead && u->op != Op::DbgValue && !in[u->bb->id])
+          return true;
+    }
+  return false;
+}
+
+RIVR_NOINLINE static Inst* emitLoopInst(Opt& opt, Block* blk, bool beforeTerm, Op o, Inst* a, Inst* b, i64 imm, const Loc& loc) {
+  Inst* x = opt.make(o, a, b, blk, loc);
+  x->imm = imm;
+  if (beforeTerm)
+    blk->insts.insert(blk->insts.n - 1, x);
+  else
+    blk->insts.push(x);
+  return x;
+}
+
+RIVR_NOINLINE static void emitLoopBr(Opt& opt, Block* blk, Inst* c, Block* t0, Block* t1, const Loc& loc) {
+  Inst* br = emitLoopInst(opt, blk, false, c ? Op::CondBr : Op::Br, c, nullptr, 0, loc);
+  br->ty = IT_VOID;
+  br->tgt[0] = t0;
+  br->tgt[1] = t1;
+  blk->succs.push(t0);
+  if (t1)
+    blk->succs.push(t1);
+}
+
+RIVR_NOINLINE static bool crcIsShr1(Inst* x, Inst* cPhi, u32 cMin) {
+  x = stripCrcExt(x, cMin);
+  return x->op == Op::ShrL && stripCrcExt(x->args[0], cMin) == cPhi && Opt::isK(x->args[1], 1);
+}
+
+RIVR_NOINLINE static bool crcMatchBranch(Inst* x, Inst* cPhi, Inst* dPhi, Inst*& tv, Inst*& fv) {
+  bool inv = false;
+  if (x->op == Op::Select) {
+    if (!crcIsBit0(x->args[0], cPhi, dPhi, inv))
+      return false;
+    tv = inv ? x->args[2] : x->args[1];
+    fv = inv ? x->args[1] : x->args[2];
+    return true;
+  }
+  return crcMatchDiamond(x, cPhi, dPhi, tv, fv);
+}
+
 [[gnu::noinline]] bool Opt::recognizeCrc32Bit(bool& hasCrc) {
   bool anyBit = false;
   for (bool progress = true; progress;) {
     progress = false;
     dominators();
     for (u32 bi = 1; bi < f->blocks.n; bi++) {
-      Block* H = f->blocks[bi];
-      if (!H->reachable || H->preds.n != 2)
+      SimpleHeaderLoop lp;
+      if (!matchSimpleHeaderLoop(*this, f->blocks[bi], lp, 6, 2, 3, false, false))
         continue;
-      bool d0 = dominates(H, H->preds[0]), d1 = dominates(H, H->preds[1]);
-      if (d0 == d1)
-        continue;
-      u32 lk = d0 ? 0 : 1, pk = 1 - lk;
-      Block* L = H->preds[lk];
-      Inst* t = H->term();
-      if (!t || t->op != Op::CondBr || t->tgt[0] == t->tgt[1])
-        continue;
-      Vec<u8> in;
-      Vec<Block*> body;
-      irLoopBody(f, H, L, in, &body);
-      if (body.n > 6)
-        continue;
-      u32 bk = in[t->tgt[0]->id] ? 0 : 1;
-      Block *B = t->tgt[bk], *Exit = t->tgt[1 - bk];
-      if (!in[B->id] || in[Exit->id] || B == H)
-        continue;
+      Block *H = lp.H, *B = lp.B, *Exit = lp.Exit;
+      Inst* t = lp.term;
+      u32 lk = lp.lk, pk = lp.pk, bk = lp.bk;
+      Vec<u8>& in = lp.in;
+      Vec<Block*>& body = lp.body;
+      Vec<Inst*>& phis = lp.phis;
 
       bool pure = true;
       for (Block* b : body) {
@@ -5162,13 +5238,6 @@ RIVR_NOINLINE static bool crcMatchPoly(Inst* x, u32 iters, bool can16, u32 mw, u
           break;
         }
       if (!pure)
-        continue;
-
-      Vec<Inst*> phis;
-      for (Inst* i : H->insts)
-        if (!i->dead && i->op == Op::Phi)
-          phis.push(i);
-      if (phis.n < 2 || phis.n > 3)
         continue;
 
       u32 iters = 0, ivIdx = ~0u;
@@ -5206,16 +5275,7 @@ RIVR_NOINLINE static bool crcMatchPoly(Inst* x, u32 iters, bool can16, u32 mw, u
         continue;
 
       // only cPhi (and constants in H, which is kept) may escape the loop
-      bool escapes = false;
-      for (Block* b : body)
-        for (Inst* i : b->insts) {
-          if (i->dead || i == cPhi || i->op == Op::DbgValue || (b == H && i->op == Op::Const))
-            continue;
-          for (Inst* u : i->users)
-            if (!u->dead && u->op != Op::DbgValue && !in[u->bb->id])
-              escapes = true;
-        }
-      if (escapes)
+      if (loopHasEscape(body, in, H, cPhi))
         continue;
 
       Inst* cIn = cPhi->args[pk];
@@ -5225,10 +5285,7 @@ RIVR_NOINLINE static bool crcMatchPoly(Inst* x, u32 iters, bool can16, u32 mw, u
       u32 cMin = can16 ? 16 : 32;
       Inst* cNext = stripCrcExt(cPhi->args[lk], cMin);
 
-      auto isShr1 = [&](Inst* x) {
-        x = stripCrcExt(x, cMin);
-        return x->op == Op::ShrL && stripCrcExt(x->args[0], cMin) == cPhi && isK(x->args[1], 1);
-      };
+      auto isShr1 = [&](Inst* x) { return crcIsShr1(x, cPhi, cMin); };
       auto isXorPoly = [&](Inst* x, u32& p, bool& p16) {
         x = stripCrcExt(x, cMin);
         return x->op == Op::Xor &&
@@ -5258,24 +5315,15 @@ RIVR_NOINLINE static bool crcMatchPoly(Inst* x, u32 iters, bool can16, u32 mw, u
             for (u32 k = 0; k < 2; k++)
               if (crcMatchPoly(m->args[k], iters, can16, 0, poly, p16) && crcIsBit0(m->args[1 - k], cPhi, dPhi, inv) && !inv)
                 matched = true;
-          } else if (m->op == Op::Select && crcIsBit0(m->args[0], cPhi, dPhi, inv)) {
-            Inst *tv = inv ? m->args[2] : m->args[1], *fv = inv ? m->args[1] : m->args[2];
-            matched = crcMatchPoly(tv, iters, can16, 0, poly, p16) && isK(fv, 0);
           } else {
             Inst *tv = nullptr, *fv = nullptr;
-            if (crcMatchDiamond(m, cPhi, dPhi, tv, fv))
+            if (crcMatchBranch(m, cPhi, dPhi, tv, fv))
               matched = crcMatchPoly(tv, iters, can16, 0, poly, p16) && isK(fv, 0);
           }
         }
-      } else if (cNext->op == Op::Select) {
-        bool inv = false;
-        if (crcIsBit0(cNext->args[0], cPhi, dPhi, inv)) {
-          Inst *tv = inv ? cNext->args[2] : cNext->args[1], *fv = inv ? cNext->args[1] : cNext->args[2];
-          matched = isXorPoly(tv, poly, p16) && isShr1(fv);
-        }
       } else {
         Inst *tv = nullptr, *fv = nullptr;
-        if (crcMatchDiamond(cNext, cPhi, dPhi, tv, fv))
+        if (crcMatchBranch(cNext, cPhi, dPhi, tv, fv))
           matched = isXorPoly(tv, poly, p16) && isShr1(fv);
       }
       if (!matched)
@@ -5288,12 +5336,7 @@ RIVR_NOINLINE static bool crcMatchPoly(Inst* x, u32 iters, bool can16, u32 mw, u
       if (!p16 && !hasHw && (castagnoli || lean() || M.level < 2))
         continue;
 
-      auto emitH = [&](Op o, Inst* a, Inst* b, i64 imm = 0) {
-        Inst* x = make(o, a, b, H, t->loc);
-        x->imm = imm;
-        H->insts.insert(H->insts.n - 1, x);
-        return x;
-      };
+      auto emitH = [&](Op o, Inst* a, Inst* b, i64 imm = 0) { return emitLoopInst(*this, H, true, o, a, b, imm, t->loc); };
       Inst* res = nullptr;
       if (hasHw) {
         Inst *crcArg = cIn, *byteArg = dPhi ? dPhi->args[pk] : nullptr;
@@ -5363,41 +5406,31 @@ RIVR_NOINLINE static bool crcMatchPoly(Inst* x, u32 iters, bool can16, u32 mw, u
   dominators();
   u32 nb0 = f->blocks.n;
   for (u32 bi = 1; bi < nb0; bi++) {
-    Block* H = f->blocks[bi];
-    if (!H->reachable || H->rem || H->preds.n != 2)
+    SimpleHeaderLoop lp;
+    if (!matchSimpleHeaderLoop(*this, f->blocks[bi], lp, 2, 2, 2, true, false))
       continue;
-    bool d0 = dominates(H, H->preds[0]), d1 = dominates(H, H->preds[1]);
-    if (d0 == d1)
-      continue;
-    u32 lk = d0 ? 0 : 1, pk = 1 - lk;
-    Block *P = H->preds[pk], *B = H->preds[lk];
+    Block *H = lp.H, *P = lp.P, *B = lp.B;
+    u32 lk = lp.lk, pk = lp.pk;
+    Inst* t = lp.term;
     Inst* pt = P->term();
     if (!pt || (pt->op != Op::Br && pt->op != Op::CondBr))
       continue;
     u32 phEdges = 0;
     for (Block* s : P->succs)
       phEdges += s == H;
-    if (phEdges != 1 || B == H || B->preds.n != 1 || B->preds[0] != H || B->succs.n != 1 || B->succs[0] != H)
-      continue;
-    Inst* t = H->term();
-    if (!t || t->op != Op::CondBr || t->tgt[0] != B || t->tgt[1] == B)
+    if (phEdges != 1 || lp.bk != 0 || B != lp.L || B->preds.n != 1 || B->preds[0] != H || B->succs.n != 1 || B->succs[0] != H)
       continue;
     Inst* cond = t->args[0];
     if ((cond->op != Op::LtU && cond->op != Op::LtS) || cond->imm != 0)
       continue;
 
-    Vec<Inst*> phis;
     bool hOk = true;
-    for (Inst* i : H->insts) {
-      if (i->dead || i == t || i == cond || i->op == Op::Const || i->op == Op::DbgValue)
-        continue;
-      if (i->op == Op::Phi)
-        phis.push(i);
-      else
+    for (Inst* i : H->insts)
+      if (!i->dead && i != t && i != cond && i->op != Op::Const && i->op != Op::DbgValue && i->op != Op::Phi)
         hOk = false;
-    }
-    if (!hOk || phis.n != 2)
+    if (!hOk)
       continue;
+    Vec<Inst*>& phis = lp.phis;
 
     Inst *iPhi = nullptr, *cPhi = nullptr;
     if (cond->args[0] == phis[0]) {
@@ -5464,21 +5497,8 @@ RIVR_NOINLINE static bool crcMatchPoly(Inst* x, u32 iters, bool can16, u32 mw, u
     E8->preds.push(P);
     H->preds[pk] = E8;
 
-    auto emit = [&](Block* blk, Op o, Inst* a, Inst* b, i64 imm = 0) {
-      Inst* x = make(o, a, b, blk, loc);
-      x->imm = imm;
-      blk->insts.push(x);
-      return x;
-    };
-    auto emitBr = [&](Block* blk, Inst* c, Block* t0, Block* t1) {
-      Inst* br = emit(blk, c ? Op::CondBr : Op::Br, c, nullptr);
-      br->ty = IT_VOID;
-      br->tgt[0] = t0;
-      br->tgt[1] = t1;
-      blk->succs.push(t0);
-      if (t1)
-        blk->succs.push(t1);
-    };
+    auto emit = [&](Block* blk, Op o, Inst* a, Inst* b, i64 imm = 0) { return emitLoopInst(*this, blk, false, o, a, b, imm, loc); };
+    auto emitBr = [&](Block* blk, Inst* c, Block* t0, Block* t1) { emitLoopBr(*this, blk, c, t0, t1, loc); };
 
     Inst* enter = emit(E8, cond->op, i0, n);
     emitBr(E8, enter, G8, H);
@@ -5552,35 +5572,58 @@ bool Opt::recognizeCrc32() {
   return widenCrc32Loops() || anyBit;
 }
 
+RIVR_NOINLINE static Inst* memMkInst(Opt& opt, Block* blk, u32 at, Op op, u8 ty, const Loc& loc, Inst* a = nullptr, Inst* b = nullptr,
+                                     Inst* c = nullptr) {
+  Inst* ins = opt.insertAt(blk, at, op, ty, loc);
+  if (a)
+    addArg(ins, a);
+  if (b)
+    addArg(ins, b);
+  if (c)
+    addArg(ins, c);
+  return ins;
+}
+
+RIVR_NOINLINE static Inst* memMkConst(Opt& opt, Block* blk, u32 at, i64 v, const Loc& loc) {
+  Inst* c = opt.insertAt(blk, at, Op::Const, IT_W, loc);
+  c->imm = canonW(v, opt.M.wordBits);
+  return c;
+}
+
+RIVR_NOINLINE static Inst* memMat(Opt& opt, Block* blk, u32& at, Inst* x, const Loc& loc) {
+  if (x->op != Op::Const)
+    return x;
+  Inst* c = opt.insertAt(blk, at++, Op::Const, x->ty, loc);
+  c->imm = x->imm;
+  return c;
+}
+
+RIVR_NOINLINE static Inst* memScale(Opt& opt, Block* blk, u32& at, Inst* x, u32 sz, const Loc& loc) {
+  if (sz == 1)
+    return x;
+  Inst* sh = memMkConst(opt, blk, at++, __builtin_ctz(sz), loc);
+  return memMkInst(opt, blk, at++, Op::Shl, IT_W, loc, x, sh);
+}
+
+RIVR_NOINLINE static void addExitPred(Block* from, Block* H, Block* X) {
+  u32 hx = 0;
+  while (hx < X->preds.n && X->preds[hx] != H)
+    hx++;
+  X->preds.push(from);
+  for (Inst* i : X->insts)
+    if (!i->dead && i->op == Op::Phi)
+      addArg(i, i->args[hx]);
+}
+
 bool Opt::recognizeMemLoops() {
   if (!(M.features & FT_REP_MEM))
     return false;
   bool any = false;
   auto mkInst = [&](Block* blk, u32 at, Op op, u8 ty, const Loc& loc, Inst* a = nullptr, Inst* b = nullptr, Inst* c = nullptr) {
-    Inst* ins = insertAt(blk, at, op, ty, loc);
-    if (a)
-      addArg(ins, a);
-    if (b)
-      addArg(ins, b);
-    if (c)
-      addArg(ins, c);
-    return ins;
+    return memMkInst(*this, blk, at, op, ty, loc, a, b, c);
   };
-  auto mkConst = [&](Block* blk, u32 at, i64 v, const Loc& loc) {
-    Inst* c = insertAt(blk, at, Op::Const, IT_W, loc);
-    c->imm = canonW(v, M.wordBits);
-    return c;
-  };
-  auto mat = [&](Block* blk, u32& at, Inst* x, const Loc& loc) {
-    if (x->op != Op::Const)
-      return x;
-    Inst* c = insertAt(blk, at++, Op::Const, x->ty, loc);
-    c->imm = x->imm;
-    return c;
-  };
-  auto isInv = [&](Inst* x, const Vec<u8>& in) {
-    return x->op == Op::Const || !in[x->bb->id];
-  };
+  auto mat = [&](Block* blk, u32& at, Inst* x, const Loc& loc) { return memMat(*this, blk, at, x, loc); };
+  auto isInv = [&](Inst* x, const Vec<u8>& in) { return x->op == Op::Const || !in[x->bb->id]; };
   // Matches addr == base + iv * sz (or base + iv when sz == 1), returning base
   auto matchIndexed = [&](Inst* addr, Inst* iv, u32 sz, const Vec<u8>& in) -> Inst* {
     if (addr->op != Op::Add || addr->ty != IT_W)
@@ -5588,8 +5631,8 @@ bool Opt::recognizeMemLoops() {
     auto isScaled = [&](Inst* x) {
       if (sz == 1)
         return x == iv;
-      if (x->op == Op::Shl && x->args[0] == iv && x->args[1]->op == Op::Const &&
-          x->args[1]->imm >= 1 && x->args[1]->imm <= 3 && (1ull << x->args[1]->imm) == sz)
+      if (x->op == Op::Shl && x->args[0] == iv && x->args[1]->op == Op::Const && x->args[1]->imm >= 1 && x->args[1]->imm <= 3 &&
+          (1ull << x->args[1]->imm) == sz)
         return true;
       if (x->op == Op::Mul && ((x->args[0] == iv && isK(x->args[1], sz)) || (x->args[1] == iv && isK(x->args[0], sz))))
         return true;
@@ -5606,34 +5649,15 @@ bool Opt::recognizeMemLoops() {
     progress = false;
     dominators();
     for (u32 bi = 1; bi < f->blocks.n; bi++) {
-      Block* H = f->blocks[bi];
-      if (!H->reachable || H->rem || H->preds.n != 2)
+      SimpleHeaderLoop lp;
+      if (!matchSimpleHeaderLoop(*this, f->blocks[bi], lp, 2, 1, 3, true, true))
         continue;
-      bool d0 = dominates(H, H->preds[0]), d1 = dominates(H, H->preds[1]);
-      if (d0 == d1)
-        continue;
-      u32 lk = d0 ? 0 : 1, pk = 1 - lk;
-      Block *L = H->preds[lk], *P = H->preds[pk];
-      Inst* t = H->term();
-      if (!t || t->op != Op::CondBr || t->tgt[0] == t->tgt[1])
-        continue;
-      Vec<u8> in;
-      Vec<Block*> body;
-      irLoopBody(f, H, L, in, &body);
-      if (body.n > 2)
-        continue;
-      u32 bk = in[t->tgt[0]->id] ? 0 : 1;
-      Block *B = t->tgt[bk], *X = t->tgt[1 - bk];
-      if (!in[B->id] || in[X->id])
-        continue;
+      Block *H = lp.H, *L = lp.L, *P = lp.P, *B = lp.B, *X = lp.Exit;
+      u32 lk = lp.lk, pk = lp.pk;
+      Vec<u8>& in = lp.in;
+      Vec<Block*>& body = lp.body;
+      Vec<Inst*>& phis = lp.phis;
       if (body.n == 2 && (B != L || B->preds.n != 1 || B->preds[0] != H || B->succs.n != 1 || B->succs[0] != H))
-        continue;
-
-      Vec<Inst*> phis;
-      for (Inst* i : H->insts)
-        if (!i->dead && i->op == Op::Phi)
-          phis.push(i);
-      if (!phis.n || phis.n > 3)
         continue;
 
       // Scan loop body for loads, stores, and side effects
@@ -5692,14 +5716,7 @@ bool Opt::recognizeMemLoops() {
       }
 
       // No loop-defined value may be used outside the loop
-      bool extUse = false;
-      for (Block* blk : body)
-        for (Inst* i : blk->insts)
-          if (!i->dead)
-            for (Inst* u : i->users)
-              if (!u->dead && u->op != Op::DbgValue && !in[u->bb->id])
-                extUse = true;
-      if (extUse)
+      if (loopHasEscape(body, in, nullptr, nullptr))
         continue;
 
       // Match header compare: iv < bound (with bk == 0)
@@ -5807,18 +5824,9 @@ bool Opt::recognizeMemLoops() {
         } else {
           Inst* ini = isK(cl.init, 0) ? nullptr : mat(B, at, cl.init, loc);
           Inst* cnt = ini ? mkInst(B, at++, Op::Sub, IT_W, loc, bnd, ini) : bnd;
-          if (sz == 1) {
-            len = cnt;
-          } else {
-            Inst* sh = mkConst(B, at++, __builtin_ctz(sz), loc);
-            len = mkInst(B, at++, Op::Shl, IT_W, loc, cnt, sh);
-          }
+          len = memScale(*this, B, at, cnt, sz, loc);
           if (ini) {
-            Inst* off = ini;
-            if (sz != 1) {
-              Inst* sh = mkConst(B, at++, __builtin_ctz(sz), loc);
-              off = mkInst(B, at++, Op::Shl, IT_W, loc, ini, sh);
-            }
+            Inst* off = memScale(*this, B, at, ini, sz, loc);
             dstStart = mkInst(B, at++, Op::Add, IT_W, loc, dstStart, off);
             if (isCopy)
               srcStart = mkInst(B, at++, Op::Add, IT_W, loc, srcStart, off);
@@ -5831,18 +5839,12 @@ bool Opt::recognizeMemLoops() {
           mkInst(B, at++, Op::MemSet, IT_VOID, loc, dstStart, val, len);
         }
         // Redirect B -> X (adding phi args in X matching H -> X)
-        u32 hx = 0;
-        while (hx < X->preds.n && X->preds[hx] != H)
-          hx++;
         bt->op = Op::Br;
         bt->tgt[0] = X;
         bt->tgt[1] = nullptr;
         B->succs.clear();
         B->succs.push(X);
-        X->preds.push(B);
-        for (Inst* i : X->insts)
-          if (!i->dead && i->op == Op::Phi)
-            addArg(i, i->args[hx]);
+        addExitPred(B, H, X);
         f->cfgEpoch++;
         irEpoch++;
         any = true;
@@ -5861,20 +5863,12 @@ bool Opt::recognizeMemLoops() {
         Inst* dstStart = mat(G, at, dst0, loc);
         Inst* srcStart = mat(G, at, src0, loc);
         if (!isK(cl.init, 0)) {
-          Inst* off = ini;
-          if (sz != 1) {
-            Inst* sh = mkConst(G, at++, __builtin_ctz(sz), loc);
-            off = mkInst(G, at++, Op::Shl, IT_W, loc, ini, sh);
-          }
+          Inst* off = memScale(*this, G, at, ini, sz, loc);
           dstStart = mkInst(G, at++, Op::Add, IT_W, loc, dstStart, off);
           srcStart = mkInst(G, at++, Op::Add, IT_W, loc, srcStart, off);
         }
         Inst* cnt = isK(cl.init, 0) ? bnd : mkInst(G, at++, Op::Sub, IT_W, loc, bnd, ini);
-        Inst* len = cnt;
-        if (sz != 1) {
-          Inst* sh = mkConst(G, at++, __builtin_ctz(sz), loc);
-          len = mkInst(G, at++, Op::Shl, IT_W, loc, cnt, sh);
-        }
+        Inst* len = memScale(*this, G, at, cnt, sz, loc);
         Inst* pos = mkInst(G, at++, cl.lt, IT_W, loc, ini, bnd);
         Inst* d1 = mkInst(G, at++, Op::Sub, IT_W, loc, dstStart, srcStart);
         Inst* d2 = mkInst(G, at++, Op::Sub, IT_W, loc, srcStart, dstStart);
@@ -5898,13 +5892,7 @@ bool Opt::recognizeMemLoops() {
         Inst* fbr = mkInst(Fast, fat++, Op::Br, IT_VOID, loc);
         fbr->tgt[0] = X;
         Fast->succs.push(X);
-        u32 hx = 0;
-        while (hx < X->preds.n && X->preds[hx] != H)
-          hx++;
-        X->preds.push(Fast);
-        for (Inst* i : X->insts)
-          if (!i->dead && i->op == Op::Phi)
-            addArg(i, i->args[hx]);
+        addExitPred(Fast, H, X);
         H->rem = true;
         B->rem = true;
         f->cfgEpoch++;

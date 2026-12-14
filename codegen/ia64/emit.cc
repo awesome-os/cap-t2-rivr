@@ -4632,6 +4632,120 @@ struct IaEmitter : Emitter {
     }
     return true;
   }
+  RIVR_NOINLINE MInst* findAlloc(u32& sol) {
+    sol = 0;
+    MInst* alloc = nullptr;
+    for (MInst& m : f.blocks[0].insts)
+      if (m.op == ALLOC) {
+        sol = (u32)(m.imm >> 8 & 255);
+        alloc = &m;
+      }
+    return alloc;
+  }
+  RIVR_NOINLINE void renameOpers(const MInst& m, u32 sol, Vec<u32>& us, Vec<u32>& ds, bool& clob) const {
+    us.clear();
+    ds.clear();
+    T.operands(m, us, ds, clob);
+    for (u32 k = m.nu; k < us.n; k++)
+      if (us[k] >= OUT0 && us[k] < F0)
+        us[k] = 32 + sol + (us[k] - OUT0);
+  }
+  RIVR_NOINLINE static void orRegSet(RegSet& dst, const RegSet& src) {
+    for (u32 w = 0; w < NPHYS / 64; w++)
+      dst.w[w] |= src.w[w];
+  }
+  RIVR_NOINLINE void orSuccLive(RegSet& dst, u32 b) const {
+    for (u32 s : f.blocks[b].succs)
+      orRegSet(dst, liveIn[s]);
+  }
+  RIVR_NOINLINE static void buildRenamePool(Vec<u32>& pool, u32 localLim, bool hiFp) {
+    for (u32 r = 8; r <= 29; r++)
+      if (r < 12 || r > 13)
+        pool.push(r);
+    for (u32 r = 32; r < localLim; r++)
+      pool.push(r);
+    for (u32 r = 8; r <= 15; r++)
+      pool.push(F0 + r);
+    if (hiFp)
+      for (u32 r = 32; r < 128; r++)
+        pool.push(F0 + r);
+  }
+  RIVR_NOINLINE static void renameInstUses(MInst& x, u32 d, u32 r) {
+    u32 from = (x.flags & MF_DBG) ? 0 : x.nd, to = (x.flags & MF_DBG) ? dbgPieces(x) : (u32)x.nd + x.nu;
+    for (u32 q = from; q < to; q++)
+      if (x.r[q] == d && (!(x.flags & MF_DBG) || dbgKind(x, q) == DK_REG))
+        x.r[q] = r;
+  }
+  bool isBranchToLive(const MInst& m) const {
+    return (m.op == BRC || m.op == P_J || m.op == CLOOP || m.op == CTOP) && m.sym < liveIn.n;
+  }
+  RIVR_NOINLINE bool scanSuperblock(u32 b, u32 e, u32 q, u32 k, u32 d, u32 r, u32 sol, Vec<u32>& us, Vec<u32>& ds, bool apply) {
+    RegSet ex;
+    bool clob;
+    for (u32 qq = q, kk = k + 1;;) {
+      if (kk == f.blocks[qq].insts.n) {
+        if (qq == e)
+          break;
+        qq++;
+        kk = 0;
+        continue;
+      }
+      MInst& x = f.blocks[qq].insts[kk++];
+      if (x.flags & MF_DBG) {
+        if (apply)
+          renameInstUses(x, d, r);
+        continue;
+      }
+      renameOpers(x, sol, us, ds, clob);
+      // calls clobber the scratch registers renaming takes; an
+      // updated base reads and writes one field
+      if (clob)
+        return false;
+      if (postInc(x))
+        for (u32 j = x.nd; j < (u32)x.nd + x.nu; j++)
+          if (x.r[j] == d)
+            return false;
+      if (apply)
+        renameInstUses(x, d, r);
+      bool def = false;
+      for (u32 j = x.nu; j < us.n; j++)
+        if (us[j] == d)
+          return false;
+      if (exitLiveM(x, qq, ex) && ex.has(d))
+        return false;
+      for (u32 u : ds)
+        def |= u == d;
+      // a predicated write keeps the old value where it does not happen
+      if (def)
+        return !x.pred;
+    }
+    u32 tail = e;
+    while (tail > b && !f.blocks[tail].insts.n && !f.blocks[tail].succs.n)
+      tail--;
+    RegSet out;
+    orSuccLive(out, tail);
+    return !out.has(d);
+  }
+  RIVR_NOINLINE void computeLiveAfter(const Vec<MInst>& in, const RegSet& out, u32 sol, Vec<u32>& us, Vec<u32>& ds, Vec<RegSet>& live) const {
+    RegSet l = out;
+    bool clob;
+    for (u32 k = in.n; k-- > 0;) {
+      const MInst& m = in[k];
+      live[k] = l;
+      if (m.flags & MF_DBG)
+        continue;
+      if (isBranchToLive(m))
+        orRegSet(l, liveIn[m.sym]);
+      renameOpers(m, sol, us, ds, clob);
+      if (!m.pred)
+        for (u32 d : ds)
+          if (d < NPHYS)
+            l.clr(d);
+      for (u32 u : us)
+        if (u < NPHYS)
+          l.set(u);
+    }
+  }
   // register renaming in a superblock (Hwu et al. 1993): a definition of a
   // register live at an earlier side exit takes a free one instead, its
   // readers up to the next definition too, so it may move above the exit;
@@ -4641,17 +4755,7 @@ struct IaEmitter : Emitter {
     Vec<u32> us, ds;
     bool clob, any = false;
     u32 sol = 0;
-    for (MInst& m : f.blocks[0].insts)
-      if (m.op == ALLOC)
-        sol = (u32)(m.imm >> 8 & 255);
-    auto opers = [&](const MInst& m) {
-      us.clear();
-      ds.clear();
-      T.operands(m, us, ds, clob);
-      for (u32 k = m.nu; k < us.n; k++)
-        if (us[k] >= OUT0 && us[k] < F0)
-          us[k] = 32 + sol + (us[k] - OUT0);
-    };
+    findAlloc(sol);
     // free: not referenced in the superblock, dead at its exits and end;
     // not the address and spill temporaries, the rotating float registers
     // of a function with a pipelined loop
@@ -4660,13 +4764,11 @@ struct IaEmitter : Emitter {
     for (u8 k : kernel)
       rot |= k;
     for (u32 q = b; q <= e; q++) {
-      for (u32 s : f.blocks[q].succs)
-        for (u32 w = 0; w < NPHYS / 64; w++)
-          used.w[w] |= liveIn[s].w[w];
+      orSuccLive(used, q);
       for (const MInst& m : f.blocks[q].insts) {
         if (m.flags & MF_DBG)
           continue;
-        opers(m);
+        renameOpers(m, sol, us, ds, clob);
         for (u32 r : us)
           used.set(r);
         for (u32 r : ds)
@@ -4674,14 +4776,7 @@ struct IaEmitter : Emitter {
       }
     }
     Vec<u32> pool;
-    for (u32 r = 8; r <= 29; r++)
-      if (r < 12 || r > 13)
-        pool.push(r);
-    for (u32 r = 8; r <= 15; r++)
-      pool.push(F0 + r);
-    if (!rot)
-      for (u32 r = 32; r < 128; r++)
-        pool.push(F0 + r);
+    buildRenamePool(pool, 0, !rot);
     Vec<u8> taken;
     taken.assign(pool.n, 0);
     for (u32 k = 0; k < pool.n; k++)
@@ -4701,12 +4796,11 @@ struct IaEmitter : Emitter {
           continue;
         }
         if (exitLiveM(m, q, ex)) {
-          for (u32 w = 0; w < NPHYS / 64; w++)
-            L.w[w] |= ex.w[w];
+          orRegSet(L, ex);
           late = RegSet();
           continue;
         }
-        opers(m);
+        renameOpers(m, sol, us, ds, clob);
         bool one = m.nd == 1 && ds.n == 1 && us.n == m.nu && !m.pred && !m.cfi && !m.creg && !(m.flags & MF_VOL) && m.op != ALLOC && !postInc(m);
         // whether it may move above the last exit: its operands ready there
         bool hoist = one;
@@ -4736,62 +4830,12 @@ struct IaEmitter : Emitter {
           continue;
         // the readers up to the next definition: dry, then rewritten
         u32 r = pool[(u32)pick];
-        auto scan = [&](bool apply) {
-          for (u32 qq = q, kk = k + 1;;) {
-            if (kk == f.blocks[qq].insts.n) {
-              if (qq == e)
-                break;
-              qq++;
-              kk = 0;
-              continue;
-            }
-            MInst& x = f.blocks[qq].insts[kk++];
-            if (x.flags & MF_DBG) {
-              for (u32 p = 0; p < dbgPieces(x) && apply; p++)
-                if (dbgKind(x, p) == DK_REG && x.r[p] == d)
-                  x.r[p] = r;
-              continue;
-            }
-            opers(x);
-            // calls clobber the scratch registers renaming takes; an
-            // updated base reads and writes one field
-            if (clob)
-              return false;
-            if (postInc(x))
-              for (u32 j = x.nd; j < (u32)x.nd + x.nu; j++)
-                if (x.r[j] == d)
-                  return false;
-            if (apply)
-              for (u32 j = x.nd; j < (u32)x.nd + x.nu; j++)
-                if (x.r[j] == d)
-                  x.r[j] = r;
-            bool def = false;
-            for (u32 j = x.nu; j < us.n; j++)
-              if (us[j] == d)
-                return false;
-            if (exitLiveM(x, qq, ex) && ex.has(d))
-              return false;
-            for (u32 u : ds)
-              def |= u == d;
-            // a predicated write keeps the old value where it does not happen
-            if (def)
-              return !x.pred;
-          }
-          u32 tail = e;
-          while (tail > b && !f.blocks[tail].insts.n && !f.blocks[tail].succs.n)
-            tail--;
-          RegSet out;
-          for (u32 s : f.blocks[tail].succs)
-            for (u32 w = 0; w < NPHYS / 64; w++)
-              out.w[w] |= liveIn[s].w[w];
-          return !out.has(d);
-        };
         // a copy keeps the old name where that is read later: worth it for
         // a definition that then moves above an exit
-        bool free = scan(false);
+        bool free = scanSuperblock(b, e, q, k, d, r, sol, us, ds, false);
         if (!free && (!hoist || !L.has(d) || m.op == P_MV || m.op == P_FMV))
           continue;
-        scan(true);
+        scanSuperblock(b, e, q, k, d, r, sol, us, ds, true);
         m.r[0] = r;
         taken[(u32)pick] = 1;
         any = true;
@@ -4820,30 +4864,11 @@ struct IaEmitter : Emitter {
     u32 n = in.n, sol = 0;
     Vec<u32> us, ds;
     bool clob, cloop = false, back = false;
-    MInst* alloc = nullptr;
-    for (MInst& m : f.blocks[0].insts)
-      if (m.op == ALLOC) {
-        sol = (u32)(m.imm >> 8 & 255);
-        alloc = &m;
-      }
-    auto opers = [&](const MInst& m) {
-      us.clear();
-      ds.clear();
-      T.operands(m, us, ds, clob);
-      for (u32 k = m.nu; k < us.n; k++)
-        if (us[k] >= OUT0 && us[k] < F0)
-          us[k] = 32 + sol + (us[k] - OUT0);
-    };
+    MInst* alloc = findAlloc(sol);
     for (MInst& m : in) {
       cloop |= m.op == CLOOP;
       back |= (m.op == BRC || m.op == P_J) && m.sym <= b;
     }
-    auto isBranch = [&](const MInst& m) { return (m.op == BRC || m.op == P_J || m.op == CLOOP || m.op == CTOP) && m.sym < liveIn.n; };
-    // the scratch registers; a loop to pipeline keeps to f8-f15
-    Vec<u32> pool;
-    for (u32 r = 8; r <= 29; r++)
-      if (r < 12 || r > 13)
-        pool.push(r);
     // registers past the frame only in a leaf: they are the output area
     // callees and system calls (out0-out7) see; already-allocated locals
     // (32 .. 32 + sol - 1) are free to reuse whenever dead
@@ -4851,49 +4876,22 @@ struct IaEmitter : Emitter {
     for (MBlock& bb : f.blocks)
       for (MInst& m : bb.insts)
         leaf &= m.op != SYSCALL;
-    if (alloc && !(kernel.n && kernel[b])) {
-      u32 lim = leaf ? 128 : 32 + sol;
-      for (u32 r = 32; r < lim; r++)
-        pool.push(r);
-    }
-    for (u32 r = 8; r < 128; r++)
-      if (r < 16 || (r >= 32 && !cloop))
-        pool.push(F0 + r);
+    Vec<u32> pool;
+    u32 localLim = alloc && !(kernel.n && kernel[b]) ? (leaf ? 128 : 32 + sol) : 0;
+    buildRenamePool(pool, localLim, !cloop);
     RegSet out = retLive;
-    for (u32 s : f.blocks[b].succs)
-      for (u32 w = 0; w < NPHYS / 64; w++)
-        out.w[w] |= liveIn[s].w[w];
+    orSuccLive(out, b);
     // live[k]: the registers live after instruction k
     Vec<RegSet> live;
     live.resize(n);
-    auto liveAfter = [&]() {
-      RegSet l = out;
-      for (u32 k = n; k-- > 0;) {
-        MInst& m = in[k];
-        live[k] = l;
-        if (m.flags & MF_DBG)
-          continue;
-        if (isBranch(m))
-          for (u32 w = 0; w < NPHYS / 64; w++)
-            l.w[w] |= liveIn[m.sym].w[w];
-        opers(m);
-        if (!m.pred)
-          for (u32 d : ds)
-            if (d < NPHYS)
-              l.clr(d);
-        for (u32 u : us)
-          if (u < NPHYS)
-            l.set(u);
-      }
-    };
-    liveAfter();
+    computeLiveAfter(in, out, sol, us, ds, live);
     Vec<i32> tick;
     tick.assign(NPHYS, -1);
     for (u32 k = 0; k < n; k++) {
       MInst& m = in[k];
       if (m.flags & MF_DBG)
         continue;
-      opers(m);
+      renameOpers(m, sol, us, ds, clob);
       // the first definition, not also an updated base (reads of it stay)
       u32 d = m.r[0], refs = 0;
       for (u32 j = 0; j < m.nd; j++)
@@ -4910,7 +4908,7 @@ struct IaEmitter : Emitter {
         MInst& x = in[j];
         if (x.flags & MF_DBG)
           continue;
-        opers(x);
+        renameOpers(x, sol, us, ds, clob);
         bool reads = false, writes = false;
         for (u32 q = 0; q < us.n; q++)
           if (us[q] == d) {
@@ -4929,7 +4927,7 @@ struct IaEmitter : Emitter {
             break;
           }
         }
-        ok &= !clob && !(isBranch(x) && liveIn[x.sym].has(d));
+        ok &= !clob && !(isBranchToLive(x) && liveIn[x.sym].has(d));
         if (reads)
           last = (i32)j;
         if (writes) {
@@ -4949,7 +4947,7 @@ struct IaEmitter : Emitter {
           for (u32 j = k + 1; free && j <= (u32)last; j++) {
             if (in[j].flags & MF_DBG)
               continue;
-            opers(in[j]);
+            renameOpers(in[j], sol, us, ds, clob);
             for (u32 u : ds)
               free &= u != r;
           }
@@ -4961,17 +4959,12 @@ struct IaEmitter : Emitter {
           m.r[0] = r;
           if (r >= 32 && r < F0 && r - 31 > (u32)(alloc->imm & 255))
             alloc->imm = (alloc->imm & ~255ll) | (r - 31);
-          for (u32 j = k + 1; j <= (u32)last; j++) {
-            MInst& x = in[j];
-            u32 from = (x.flags & MF_DBG) ? 0 : x.nd, to = (x.flags & MF_DBG) ? dbgPieces(x) : (u32)x.nd + x.nu;
-            for (u32 q = from; q < to; q++)
-              if (x.r[q] == d && (!(x.flags & MF_DBG) || dbgKind(x, q) == DK_REG))
-                x.r[q] = r;
-          }
-          liveAfter();
+          for (u32 j = k + 1; j <= (u32)last; j++)
+            renameInstUses(in[j], d, r);
+          computeLiveAfter(in, out, sol, us, ds, live);
         }
       }
-      opers(m);
+      renameOpers(m, sol, us, ds, clob);
       for (u32 u : us)
         if (u < NPHYS)
           tick[u] = (i32)k;
@@ -4979,6 +4972,38 @@ struct IaEmitter : Emitter {
         if (u < NPHYS)
           tick[u] = (i32)k;
     }
+  }
+  RIVR_NOINLINE u32 nonDbgSize(u32 b) const {
+    u32 c = 0;
+    for (const MInst& m : f.blocks[b].insts)
+      c += !(m.flags & MF_DBG);
+    return c;
+  }
+  static bool isCtrlBr(const MInst& m) { return !(m.flags & MF_DBG) && (m.op == BRC || m.op == P_J || m.op == CLOOP); }
+  RIVR_NOINLINE static bool hasBrTo(const Vec<MInst>& in, u32 target) {
+    for (const MInst& m : in)
+      if (isCtrlBr(m) && m.sym == target)
+        return true;
+    return false;
+  }
+  RIVR_NOINLINE bool findTraceEnd(u32 t, u32 nb, u32 budget, const Vec<u8>& table, u32& x) {
+    x = t;
+    u32 cost = nonDbgSize(t);
+    while (!endsJump(x) && x + 1 < nb && !table[x + 1] && !kernel[x + 1] && cost <= budget)
+      cost += nonDbgSize(++x);
+    return cost <= budget;
+  }
+  RIVR_NOINLINE void appendFallJump(Vec<MInst>& dst, u32 x) {
+    if (!falls(x))
+      return;
+    MInst j = mP(P_J);
+    j.sym = x + 1;
+    const Vec<MInst>& xi = f.blocks[x].insts;
+    if (xi.n) {
+      j.line = xi[xi.n - 1].line;
+      j.file = xi[xi.n - 1].file;
+    }
+    dst.push(j);
   }
   // tail duplication (Hwu et al. 1993): a block its layout predecessor
   // falls into that forward branches enter too gets, for those branches, a
@@ -4991,12 +5016,9 @@ struct IaEmitter : Emitter {
     // (a table, a label address, a loop branch) refers to it
     Vec<i32> lastRef;
     Vec<u8> fixed, table;
-    lastRef.resize(nb);
-    fixed.resize(nb);
-    table.resize(nb);
-    lastRef.fill(-1);
-    fixed.fill(0);
-    table.fill(0);
+    lastRef.assign(nb, -1);
+    fixed.assign(nb, 0);
+    table.assign(nb, 0);
     for (u32 b = 0; b < nb; b++)
       for (const MInst& m : f.blocks[b].insts) {
         if (m.flags & MF_DBG)
@@ -5011,21 +5033,18 @@ struct IaEmitter : Emitter {
             lastRef[m.sym] = (i32)b;
         }
       }
-    auto size = [&](u32 b) { u32 c = 0; for (const MInst& m : f.blocks[b].insts) c += !(m.flags & MF_DBG); return c; };
     for (u32 t = 1; t < nb; t++) {
       if (lastRef[t] < 0 || lastRef[t] >= (i32)t || fixed[t] || kernel[t] || kernel[t - 1] || table[t - 1] || table[t] || endsJump(t - 1))
         continue;
-      u32 x = t, cost = size(t);
-      while (!endsJump(x) && x + 1 < nb && !table[x + 1] && !kernel[x + 1] && cost <= budget)
-        cost += size(++x);
-      if (cost > budget)
+      u32 x = t;
+      if (!findTraceEnd(t, nb, budget, table, x))
         continue;
       // only in loops (no profile: the static hot traces), the tail
       // ending an iteration with a branch back to t or before
       bool loop = false;
       for (u32 q = t; q <= x; q++)
         for (const MInst& m : f.blocks[q].insts)
-          loop |= !(m.flags & MF_DBG) && (m.op == BRC || m.op == P_J || m.op == CLOOP) && m.sym <= t;
+          loop |= isCtrlBr(m) && m.sym <= t;
       if (!loop)
         continue;
       u32 base = f.blocks.n, len = x - t + 1;
@@ -5035,25 +5054,14 @@ struct IaEmitter : Emitter {
           c.insts.push(m);
         for (u32 s : f.blocks[q].succs) {
           // the fall-through into the next block of the tail: its copy
-          bool br = false;
-          for (const MInst& m : f.blocks[q].insts)
-            br |= !(m.flags & MF_DBG) && (m.op == BRC || m.op == P_J || m.op == CLOOP) && m.sym == s;
+          bool br = hasBrTo(f.blocks[q].insts, s);
           c.succs.push(s == q + 1 && q < x && !br ? base + (s - t) : s);
           if (s == q + 1 && q < x && br)
             c.succs.push(base + (s - t));
         }
         f.blocks.push(std::move(c));
       }
-      if (falls(x)) {
-        MInst j = mP(P_J);
-        j.sym = x + 1;
-        const Vec<MInst>& xi = f.blocks[x].insts;
-        if (xi.n) {
-          j.line = xi[xi.n - 1].line;
-          j.file = xi[xi.n - 1].file;
-        }
-        f.blocks[base + len - 1].insts.push(j);
-      }
+      appendFallJump(f.blocks[base + len - 1].insts, x);
       // the branches into t from before it take the copy
       for (u32 b = 0; b < t; b++) {
         bool any = false;
@@ -5084,7 +5092,7 @@ struct IaEmitter : Emitter {
     fixed.resize(nbAll);
     Vec<u32> fused;
     for (u32 b = 0; b < nbAll; b++) {
-      if (table[b] || kernel[b] || fixed[b] || size(b) <= 1)
+      if (table[b] || kernel[b] || fixed[b] || nonDbgSize(b) <= 1)
         continue;
       Vec<MInst>& bi = f.blocks[b].insts;
       i32 ji = -1;
@@ -5116,25 +5124,20 @@ struct IaEmitter : Emitter {
         if (back)
           continue;
       }
-      u32 x = t, cost = size(t);
-      while (!endsJump(x) && x + 1 < nb && !table[x + 1] && !kernel[x + 1] && cost <= budget)
-        cost += size(++x);
-      if (cost > budget || (b >= t && b <= x))
+      u32 x = t;
+      if (!findTraceEnd(t, nb, budget, table, x) || (b >= t && b <= x))
         continue;
       bool loop = false, self = false;
       for (u32 q = t; q <= x; q++)
         for (const MInst& m : f.blocks[q].insts)
-          if (!(m.flags & MF_DBG) && (m.op == BRC || m.op == P_J || m.op == CLOOP)) {
+          if (isCtrlBr(m)) {
             loop |= m.sym <= t || m.sym <= b;
             self |= m.sym == b || (m.sym >= t && m.sym <= x);
           }
       if (!loop || self)
         continue;
       bi.erase((u32)ji);
-      bool keepT = false;
-      for (const MInst& m : bi)
-        keepT |= !(m.flags & MF_DBG) && (m.op == BRC || m.op == P_J || m.op == CLOOP) && m.sym == t;
-      if (!keepT) {
+      if (!hasBrTo(bi, t)) {
         Vec<u32>& sc = f.blocks[b].succs;
         for (u32 k = sc.n; k-- > 0;)
           if (sc[k] == t)
@@ -5147,16 +5150,7 @@ struct IaEmitter : Emitter {
         for (u32 s : f.blocks[q].succs)
           if (q == x || s != q + 1)
             f.blocks[b].succs.push(s);
-      if (falls(x)) {
-        MInst j = mP(P_J);
-        j.sym = x + 1;
-        const Vec<MInst>& xi = f.blocks[x].insts;
-        if (xi.n) {
-          j.line = xi[xi.n - 1].line;
-          j.file = xi[xi.n - 1].file;
-        }
-        bi.push(j);
-      }
+      appendFallJump(bi, x);
       fused.push(b);
     }
     if (fused.n) {
