@@ -4008,7 +4008,7 @@ void Opt::Repair::reset(u8 t) {
   }
 }
 
-Inst* Opt::Repair::atEntry(Block* b) {
+Inst* Opt::Repair::atEntry(Block* b, bool make) {
   u32 base = chain.n;
   Inst* v = nullptr;
   Block* at = b;
@@ -4019,6 +4019,8 @@ Inst* Opt::Repair::atEntry(Block* b) {
       break;
     }
     if (p == b || chain.n - base >= o.f->blocks.n) {
+      if (!make)
+        break;
       if (dead)
         v = dead;
       else if (!none)
@@ -4029,6 +4031,10 @@ Inst* Opt::Repair::atEntry(Block* b) {
     }
     chain.push(p);
     at = p;
+  }
+  if (!v && !make && (at->preds.n < 2 || !getPhi(at->id))) {
+    chain.n = base;
+    return nullptr;
   }
   if (!v && !at->preds.n) {
     if (dead && at != o.f->blocks[0])
@@ -4051,10 +4057,10 @@ Inst* Opt::Repair::atEntry(Block* b) {
     }
     v = ph;
   }
-  for (u32 k = base; k < chain.n; k++)
+  for (u32 k = base; make && k < chain.n; k++)
     setEnd(chain[k]->id, v);
   chain.n = base;
-  if (at != b && !isDef(b->id) && b->preds.n == 1)
+  if (make && at != b && !isDef(b->id) && b->preds.n == 1)
     setEnd(b->id, v);
   return v;
 }
@@ -4101,7 +4107,7 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
     return;
   }
   for (Inst* u : us) {
-    if (u->dead || u->op == Op::Phi)
+    if (u->dead || u->op == Op::Phi || u->op == Op::DbgValue)
       continue;
     if (isDef(u->bb->id))
       continue;
@@ -4119,6 +4125,17 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
       if (r != v)
         o.setArg(u, k, r);
     }
+  }
+  // a debug marker takes the value where one reaches it; it asks for no phi
+  // (-g must not change the code)
+  for (Inst* u : us) {
+    if (u->dead || u->op != Op::DbgValue || isDef(u->bb->id))
+      continue;
+    Inst* r = atEntry(u->bb, false);
+    if (!r)
+      clearDbg(u);
+    else if (r != v)
+      o.swapArg(u, v, r);
   }
 }
 

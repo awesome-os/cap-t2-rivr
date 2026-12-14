@@ -1,0 +1,90 @@
+// -g changed sparc's code: the SSA repair after a loop rotation made phis for
+// debug markers, which the next loops' rotation then read
+// flags: -Wno-unused-variable -Wno-unused-parameter
+// exit: 0
+struct P0 {
+    u64 m0;
+    u64 m3;
+    u64 m4;
+}
+
+fn P0 mk_P0(u64 x) {
+    P0 r;
+    r
+}
+
+P0 gs_0;
+
+struct P1 {
+    u64 m0;
+    [2]i64 m1;
+    u64 m2;
+}
+
+fn P1 mk_P1(u64 x) {
+    P1 r;
+    r.m0 = (((x >> 7) + 0) as u64);
+    r
+}
+
+P1 gs_1;
+
+struct P2 {
+    i64 m1;
+    P1 m3;
+    i64 m4;
+}
+
+fn P2 mk_P2(u64 x) {
+    P2 r;
+    r
+}
+
+P2 gs_2;
+i8 g_i8_0 = 0;
+[64]i8 ga_i8_0;
+[64]i32 ga_i32_0;
+i64 g_i64_1 = (-1);
+const i64 K_i64 = 128;
+[64]i64 ga_i64_1;
+const [16]i64 kt_i64 = [15321074312599, 59, 7, 1, (-9223372036854775808), 9853583,
+    (-9223372036854775807), (-4), (-1), 28613311, 1, 8, 15, 257339598, 176705782, 1125521812552];
+const u64 K_u64 = 18446744073709551612;
+[64]u64 ga_u64_0;
+
+fn i32 f4(i64 p0, *u64 p1) {
+    u64 h = 5666776929255;
+    P0 s2 = mk_P0(gs_0.m3);
+    P1 s19 = gs_1;
+    P2 s20 = mk_P2(((({
+        u64 t21 = (p0 as u64);
+        (t21 ^ (p1[13] * h))
+    }) - ((s19.m0 & 774189170) * (s2.m4 & 1574718352815323972))) /
+        (max(((ga_u64_0[14] - K_u64) >>> (ga_i32_0[38] >>> s2.m3)), p1[(s2.m3 & 15)]) | 1)));
+    P2 s22;
+    isize i23 = 7;
+    while i23 > 0 {
+        i23 -= 1;
+        P1 s26 = mk_P1((clz(((gs_0.m0 >>> ((12359 as i16) | 10402)) * s20.m3.m2)) as u64));
+    }
+    bool v31 = ((s20.m3.m1[(K_i64 & 1)] == (((1048575 as i64) ^ 33414202508546) <<
+        ((s20.m1 % (((31506996402 as i64) & 137438953471) + 1)) & 63))) &&
+        (s19.m0 < ((gs_1.m0 >> 10) >> 46)));
+    for (isize i35 = 0; i35 < 1; i35 += 2) {
+        for (isize i36 = 0; i36 < 1; i36 += 1)
+            for (isize i37 = 0; i37 < 4; i37 += 1)
+                for (isize i39 = 0; i39 < 16; i39 += 1)
+                    ga_i64_1[i39] = (kt_i64[i39] * kt_i64[i39]);
+        s19.m2 = ((v31 && ((g_i8_0 > ga_i8_0[i23]) && (s22.m3.m0 == s20.m3.m0))) as u64);
+    }
+    (h as i32)
+}
+
+fn drv0() {
+    u64 r = (f4((g_i64_1 / ((gs_2.m4 & 137438953471) + 1)), &ga_u64_0[0]) as u64);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    0
+}
