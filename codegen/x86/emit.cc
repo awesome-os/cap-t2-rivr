@@ -1406,6 +1406,17 @@ bool X86::enableExt64(std::string_view name) {
       {"3dnow", EXT_3DNOW, 8, 8, false, false, false, false, true, 0},
       {"3dnowext", EXT_3DNOW | EXT_3DNOWEXT, 8, 8, false, false, false, false, true, 0},
   };
+  // FMA4 (with AVX): the fused multiply-adds of AMD's Family 15h, in place
+  // of FMA3 where the unit has none
+  if (name == "fma4") {
+    if (!(ext & (EXT_AVX | EXT_AVX2 | EXT_AVX512)) && !enableExt("avx"))
+      return false;
+    if (!(features & FT_FMA)) {
+      ext |= EXT_FMA4;
+      features |= FT_FMA;
+    }
+    return true;
+  }
   if (name == "f16c") {
     features |= FT_F16CVT;
     halfFromDouble = false;
@@ -2142,6 +2153,8 @@ struct X64Emitter : Emitter {
   // i386: no REX, absolute addresses (position independent: from the PC
   // base); ps: SSE without SSE2's packed doubles
   bool m32, ps, macos, krnl;
+  // FMA4 in place of FMA3 (AMD's Family 15h before the Piledriver)
+  bool fma4 = false;
   const MInst* cur = nullptr;
   X64Emitter(MFunc& fn, Obj& ob, bool v, bool i386 = false, bool p = false, bool m = false, bool k = false)
       : Emitter(fn, ob), vexAll(v), m32(i386), ps(p), macos(m), krnl(k) {}
@@ -3178,6 +3191,19 @@ struct X64Emitter : Emitter {
     // VEX.LIG.66.0F38 B9 (vfmsub231 BB, vfnmadd231 BD, vfnmsub231 BF; 213: A9..AF),
     // W1 for doubles; packed B8..BE / A8..AE in a vector unit's VEX.256 or EVEX.512
     case VFMADD: {
+      // FMA4 (AMD64 Architecture Programmer's Manual, volume 6: VEX.66.0F3A
+      // 68..6B vfmadd ps, pd, ss, sd, 6C.. vfmsub, 78.. vfnmadd, 7C.. vfnmsub,
+      // the fourth register in the immediate): d = r2 * (r3 or memory) + d
+      // with W0, d = r2 * d + (r3 or memory) with W1
+      if (fma4) {
+        static const u8 f4[] = {0x68, 0x78, 0x6C, 0x7C};
+        bool packed = m.aux & X_VEX, mem = m.aux & X_MEM, f213 = m.aux & X_FMA213;
+        u32 aux = (packed ? m.aux & ~(u32)X_W : X_VEX | X_V128) | (m.aux & X_MEM) | (f213 ? (u32)X_W : 0u);
+        tail = 1;
+        vxAm(aux, vxB(0x66, 3, (u8)(f4[m.aux >> X_FMA & 3] + (packed ? 0 : 2) + (m.aux & X_W ? 1 : 0))), r0, r2, m.r[3], mem, m.imm);
+        b8((zi(r0) & 15) << 4);
+        break;
+      }
       static const u8 form[] = {0, 4, 2, 6};
       bool packed = m.aux & (X_VEX | X_EVEX), mem = m.aux & X_MEM;
       u32 aux = packed ? m.aux : (X_VEX | X_V128 | (m.aux & (X_W | X_MEM)));
@@ -3516,6 +3542,7 @@ struct X64Emitter : Emitter {
 
 void X86::emit(MFunc& f, Obj& o) {
   X64Emitter e(f, o, ext & (EXT_AVX | EXT_AVX2 | EXT_AVX512), m32, m32 && !(ext & EXT_SSE2), macho, krnl);
+  e.fma4 = ext & EXT_FMA4;
   // the thunk of the PC base (the anchor of the code that precedes it in
   // the layout is the previous sizing round's, unchanged in the last one)
   bool base = false;

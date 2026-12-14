@@ -70,7 +70,7 @@ static void usage() {
           "                model chosen, -EXT removes one of the baseline's, the model's or\n"
           "                added before; all: every extension): rv64 c (baseline), zcb, zba, zbb, zbs, zicond, zicbop, zicclsm, zfa, zfh, zfhmin, v, zvbb, zvfhmin, zvfh; arm64 sve, fp16, fhm;\n"
           "                ppc altivec; ppc64* altivec, vsx, isel, fpcvt, ldbrx, fsqrt, fprnd, isa3, isa31;\n"
-          "                x86-64 avx512, avx2, avx, sse4.1, ssse3, f16c, mmx, 3dnow, 3dnowext, bmi, bmi2,\n"
+          "                x86-64 avx512, avx2, avx, sse4.1, ssse3, f16c, fma4, mmx, 3dnow, 3dnowext, bmi, bmi2,\n"
           "                lzcnt; arm idiv,\n"
           "                vfpv4, neon, fpv8; alpha fix, cix, mvi; mips* r2; mips64* pref; i386 mmx, 3dnow,\n"
           "                3dnowext, sse, sse2, sse3, ssse3, sse4.1, cmov, bmi, bmi2, lzcnt;\n"
