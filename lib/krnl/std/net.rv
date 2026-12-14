@@ -70,6 +70,8 @@ pub fn bool resolve_ipv4(Str host, *u32 out) {
         q[i] = host.p[i];
     q[n] = '\n';
     krnl_write(fd, &q[0], (n + 1) as i64);
+    // The answer replaces the query text: read it from the start.
+    krnl_lseek(fd, 0, 0);
     [64]u8 ans;
     i64 rn = krnl_read(fd, &ans[0], 63);
     krnl_close(fd);
@@ -157,6 +159,7 @@ pub fn isize resolve_ipv6(Str host, *u8 out_buf, isize cap) {
         krnl_close(fd);
         return -1;
     }
+    krnl_lseek(fd, 0, 0);
     i64 n = krnl_read(fd, out_buf, (cap - 1) as i64);
     krnl_close(fd);
     if (n <= 0)

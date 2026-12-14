@@ -77,7 +77,7 @@ fn isize tcp_pump(i64 sfd, i64 timeout_ms) {
         if (pr <= 0)
             return 0;
 
-        if in_idx >= 0 && (pfds[in_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+        if in_idx >= 0 && (pfds[in_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
             i64 r = read(stdin, &buf[0], sizeof(buf) as i64);
             if r <= 0 {
                 stdin_open = false;
@@ -86,7 +86,7 @@ fn isize tcp_pump(i64 sfd, i64 timeout_ms) {
                 return 1;
             }
         }
-        if sock_idx >= 0 && (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+        if sock_idx >= 0 && (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
             i64 r = read(sfd, &buf[0], sizeof(buf) as i64);
             if (r <= 0)
                 sock_open = false;
@@ -118,7 +118,7 @@ fn isize udp_pump(i64 sfd, bool has_peer, u32 peer_ip, u16 peer_port, i64 timeou
         if (pr <= 0)
             return 0;
 
-        if (pfds[0].revents & (POLLIN | POLLERR)) != 0 {
+        if (pfds[0].revents & (POLLIN | POLLERR | POLLNVAL)) != 0 {
             u32 rip = 0;
             u16 rport = 0;
             i64 r = udp_recvfrom(sfd, &buf[0], sizeof(buf) as isize, 0, &rip, &rport);
@@ -132,7 +132,7 @@ fn isize udp_pump(i64 sfd, bool has_peer, u32 peer_ip, u16 peer_port, i64 timeou
             if (r > 0 && !write_all(stdout, &buf[0], r as isize))
                 return 1;
         }
-        if nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+        if nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
             i64 r = read(stdin, &buf[0], sizeof(buf) as i64);
             if r <= 0 {
                 stdin_open = false;
