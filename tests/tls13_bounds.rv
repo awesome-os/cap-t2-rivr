@@ -135,5 +135,18 @@ fn isize main() {
     if (guard[0] != 0x5a)
         return 9;
 
+    // 7. tls13_build_client_hello host length bounds
+    [512]u8 ch_buf;
+    [260]u8 long_host;
+    for (isize i = 0; i < 260; i += 1)
+        long_host[i] = 'a';
+    if (tls13_build_client_hello(&long_host[0], -1, &key[0], &ctx32[0], &ch_buf[0]) != -1)
+        return 10;
+    if (tls13_build_client_hello(&long_host[0], 256, &key[0], &ctx32[0], &ch_buf[0]) != -1)
+        return 11;
+    isize ch_ok = tls13_build_client_hello(&long_host[0], 255, &key[0], &ctx32[0], &ch_buf[0]);
+    if (ch_ok <= 0 || ch_ok > 512)
+        return 12;
+
     0
 }
