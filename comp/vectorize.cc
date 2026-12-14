@@ -5564,6 +5564,7 @@ struct SLP {
   IRFunc* f;
   Block* B = nullptr;
   Vec<u32> pos, seg;
+  Vec<i32> liveDelta;  // liveVecs: definitions and last users by position
   Vec<Inst*> segStart;
   u32 curSeg = 0;
   bool domReady = false, loopsReady = false;
@@ -6305,6 +6306,30 @@ struct SLP {
     return at;
   }
 
+  // the most vector values of B live at once up to position hi (after
+  // reindex): from a definition to its last user in B, or to B's end for a
+  // user elsewhere
+  RIVR_NOINLINE u32 liveVecs(u32 hi) {
+    Vec<i32>& d = liveDelta;
+    d.assign(B->insts.n + 1, 0);
+    for (u32 k = 0; k < B->insts.n; k++) {
+      Inst* x = B->insts[k];
+      if (x->dead || !isVecTy(x->ty))
+        continue;
+      u32 end = k;
+      for (Inst* u : x->users)
+        if (!u->dead && u->op != Op::DbgValue)
+          end = u->bb != B ? B->insts.n : pos[u->id] > end ? pos[u->id] : end;
+      d[k]++;
+      d[end]--;
+    }
+    i32 live = 0, most = 0;
+    for (u32 k = 0; k <= hi && k < B->insts.n; k++) {
+      live += d[k];
+      most = live > most ? live : most;
+    }
+    return (u32)most;
+  }
   RIVR_NOINLINE bool runConfig(Block* b, u8 scalarTy, u8 vecTy, u8 elemBytes, u8 w) {
     Vec<Inst*> stores;
     for (Inst* a : b->insts)
@@ -6345,6 +6370,15 @@ struct SLP {
         for (u32 k = 1; k < w; k++)
           full &= grp[k] != nullptr;
         if (!full || !canGroupStores(grp, w))
+          continue;
+        // within the unit's registers (as the loop vectorizer's budget): the
+        // values that wait for their stores before this one's (emit puts a value
+        // behind its operands, as early as the block's start), it and two operands
+        u32 to = 0;
+        for (u32 k = 0; k < w; k++) {
+          to = pos[grp[k]->id] > to ? pos[grp[k]->id] : to;
+        }
+        if (M.vec.regs && liveVecs(to) + 3 > M.vec.regs)
           continue;
         curSeg = seg[grp[0]->id];
         Inst* vals[4];
