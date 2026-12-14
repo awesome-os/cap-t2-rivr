@@ -141,6 +141,58 @@ RIVR_NOINLINE bool Opt::rodata(u32 g, i64 off, u32 n, u64& v) {
   return true;
 }
 
+// resolve a function pointer at constant offset off in read-only / relro data,
+// following Select and Phi when every incoming vtable/table agrees on the target
+RIVR_NOINLINE bool Opt::rodataFunc(Inst* b, i64 off, u32& fnIdx, u32 depth, Inst** seen, u32 nseen) {
+  if (depth > 4)
+    return false;
+  if (b->op == Op::Global) {
+    const Global& gl = M.globals[(u32)b->imm];
+    if (gl.sect == Global::RELRO || gl.sect == Global::RODATA)
+      for (const GlobalRef& r : gl.refs)
+        if (r.func && !r.addend && (i64)r.off == off) {
+          fnIdx = r.index;
+          return true;
+        }
+    return false;
+  }
+  if (b->op == Op::Select) {
+    u32 f1 = 0, f2 = 0;
+    if (!rodataFunc(b->args[1], off, f1, depth + 1, seen, nseen) ||
+        !rodataFunc(b->args[2], off, f2, depth + 1, seen, nseen) || f1 != f2)
+      return false;
+    fnIdx = f1;
+    return true;
+  }
+  if (b->op == Op::Phi && b->args.n && seen && nseen < 8) {
+    seen[nseen] = b;
+    bool have = false;
+    u32 res = 0;
+    for (Inst* a : b->args) {
+      bool cyc = false;
+      for (u32 k = 0; k <= nseen; k++)
+        if (seen[k] == a) {
+          cyc = true;
+          break;
+        }
+      if (cyc)
+        continue;
+      u32 fi = 0;
+      if (!rodataFunc(a, off, fi, depth + 1, seen, nseen + 1))
+        return false;
+      if (have && fi != res)
+        return false;
+      res = fi;
+      have = true;
+    }
+    if (!have)
+      return false;
+    fnIdx = res;
+    return true;
+  }
+  return false;
+}
+
 // a load of read-only data at a constant address is its value; of a
 // function's address in relocated read-only data (a vtable) the function
 RIVR_NOINLINE bool Opt::foldLoad(Inst* i) {
@@ -149,20 +201,19 @@ RIVR_NOINLINE bool Opt::foldLoad(Inst* i) {
   i64 off;
   Inst* b = addrBase(i->args[0], off);
   u64 v;
-  if (b->op == Op::Global && i->ty == IT_W && i->size * 8u == M.wordBits) {
-    const Global& gl = M.globals[(u32)b->imm];
-    if (gl.sect == Global::RELRO || gl.sect == Global::RODATA)
-      for (const GlobalRef& r : gl.refs)
-        if (r.func && !r.addend && (i64)r.off == off) {
-          i->op = Op::Func;
-          i->imm = r.index;
-          for (Inst* a : i->args)
-            removeUser(a, i);
-          i->args.clear();
-          i->size = 0;
-          changed = true;
-          return true;
-        }
+  if (i->ty == IT_W && i->size * 8u == M.wordBits) {
+    u32 fnIdx = 0;
+    Inst* seen[8];
+    if (rodataFunc(b, off, fnIdx, 0, seen, 0)) {
+      i->op = Op::Func;
+      i->imm = fnIdx;
+      for (Inst* a : i->args)
+        removeUser(a, i);
+      i->args.clear();
+      i->size = 0;
+      changed = true;
+      return true;
+    }
   }
   if (b->op != Op::Global || !rodata((u32)b->imm, off, i->size, v))
     return false;
@@ -176,9 +227,61 @@ RIVR_NOINLINE bool Opt::foldLoad(Inst* i) {
   return true;
 }
 
+// Closed-world single-target vtable devirtualization (Rapid Type Analysis):
+// in a whole program (M.hasMain), a virtual call (CallInd of a TC_RO vtable
+// slot load) whose slot offset and signature match only one function across
+// all instantiated vtables in M becomes a direct Call.
+RIVR_NOINLINE bool Opt::devirtCall(Inst* i) {
+  if (!M.hasMain || i->args.n < 2 || (u32)i->imm >= M.sigs.n)
+    return false;
+  Inst* ld = i->args[0];
+  if (ld->op != Op::Load || ld->vol || ld->tc != TC_RO || ld->ty != IT_W || ld->size * 8u != M.wordBits)
+    return false;
+  i64 off = 0;
+  addrBase(ld->args[0], off);
+  if (off < 0 || (u64)off % (M.wordBits / 8) != 0)
+    return false;
+  const CallSig& sig = M.sigs[(u32)i->imm];
+  u32 cand = ~0u;
+  for (u32 gi = 0; gi < M.globals.n; gi++) {
+    if (gi < M.escapes.n && !M.escapes[gi])
+      continue;
+    const Global& gl = M.globals[gi];
+    if (gl.sect != Global::RELRO && gl.sect != Global::RODATA)
+      continue;
+    std::string_view nm = S(gl.name);
+    if (nm.size() <= 7 || nm.substr(nm.size() - 7) != ".vtable")
+      continue;
+    for (const GlobalRef& r : gl.refs) {
+      if (!r.func || r.addend || (i64)r.off != off)
+        continue;
+      if (r.index >= M.funcs.n || !sameCallSig(M.funcs[r.index]->abi, sig))
+        continue;
+      if (cand == ~0u)
+        cand = r.index;
+      else if (cand != r.index)
+        return false;
+    }
+  }
+  if (cand == ~0u)
+    return false;
+  i->op = Op::Call;
+  i->imm = cand;
+  removeUser(ld, i);
+  i->args.erase(0);
+  changed = true;
+  return true;
+}
+
 namespace {
-template <typename ArgFn>
-static inline Opt::ValBounds boundsOfCore(u32 W, Inst* x, ArgFn arg) {
+RIVR_NOINLINE static Opt::ValBounds boundsOfCore(u32 W, Inst* x, const Opt::ValBounds* tab, u32 ntab,
+                                                 Opt::ValBounds (*argFn)(Inst*, void*), void* ctx) {
+  auto arg = [&](u32 k) -> Opt::ValBounds {
+    Inst* a = x->args[k];
+    if (tab)
+      return a->ty == IT_W && a->id < ntab ? tab[a->id] : Opt::ValBounds{(u8)W, (u8)W};
+    return argFn ? argFn(a, ctx) : Opt::ValBounds{(u8)W, (u8)W};
+  };
   auto bitsOf = [](u64 v) { return v ? 64u - (u32)__builtin_clzll(v) : 0u; };
   auto max2 = [](u32 a, u32 b) { return a > b ? a : b; };
   auto min2 = [](u32 a, u32 b) { return a < b ? a : b; };
@@ -378,23 +481,10 @@ static inline Opt::ValBounds boundsOfCore(u32 W, Inst* x, ArgFn arg) {
     s = W;
   return Opt::ValBounds{(u8)u, (u8)s};
 }
-
-RIVR_NOINLINE static Opt::ValBounds boundsOfImpl(u32 W, Inst* x, Opt::ValBounds (*argFn)(Inst*, void*), void* ctx) {
-  return boundsOfCore(W, x, [&](u32 k) {
-    return argFn ? argFn(x->args[k], ctx) : Opt::ValBounds{(u8)W, (u8)W};
-  });
-}
-
-static Opt::ValBounds boundsOfTab(u32 W, Inst* x, const Opt::ValBounds* p, u32 n) {
-  return boundsOfCore(W, x, [&](u32 k) {
-    Inst* a = x->args[k];
-    return a->ty == IT_W && a->id < n ? p[a->id] : Opt::ValBounds{(u8)W, (u8)W};
-  });
-}
 }  // namespace
 
 Opt::ValBounds Opt::boundsOf(Inst* x, ValBounds (*argFn)(Inst*, void*), void* ctx) {
-  return boundsOfImpl(M.wordBits, x, argFn, ctx);
+  return boundsOfCore(M.wordBits, x, nullptr, 0, argFn, ctx);
 }
 
 void Opt::computeBounds() {
@@ -410,6 +500,9 @@ void Opt::computeBounds() {
   u8* byteP = scrByte.p;
   Vec<Inst*>& wl = scrWl;
   wl.clear();
+  wl.reserve(n);
+  Inst** wlP = wl.p;
+  u32 wlN = 0;
   u32 W = M.wordBits;
   ValBounds full{(u8)W, (u8)W};
   static Vec<u8> indW;
@@ -450,7 +543,7 @@ void Opt::computeBounds() {
         btabP[x->id] = full;
         continue;
       }
-      ValBounds v = boundsOfTab(W, x, btabP, n);
+      ValBounds v = boundsOfCore(W, x, btabP, n, nullptr, nullptr);
       if (op == Op::Phi) {
         bool back = false;
         for (Inst* a : x->args)
@@ -477,7 +570,7 @@ void Opt::computeBounds() {
           }
           byteP[x->id] = 2;
           btabP[x->id] = v;
-          wl.push(x);
+          wlP[wlN++] = x;
           continue;
         }
       }
@@ -489,10 +582,10 @@ void Opt::computeBounds() {
                     : v <= 32   ? 32
                                 : (u8)W;
   };
-  while (wl.n) {
-    Inst* x = wl.p[--wl.n];
+  while (wlN) {
+    Inst* x = wlP[--wlN];
     byteP[x->id] = 1;
-    ValBounds v = boundsOfTab(W, x, btabP, n);
+    ValBounds v = boundsOfCore(W, x, btabP, n, nullptr, nullptr);
     ValBounds prev = btabP[x->id];
     if (x->op == Op::Phi) {
       if (hasInd && indW.p[x->id]) {
@@ -515,7 +608,7 @@ void Opt::computeBounds() {
       for (Inst* u : x->users)
         if (!u->dead && u->ty == IT_W && u->id < n && byteP[u->id] == 1) {
           byteP[u->id] = 2;
-          wl.push(u);
+          wlP[wlN++] = u;
         }
     }
   }
@@ -575,8 +668,8 @@ Opt::ValBounds Opt::boundsTo(Inst* x, u32 depth) {
     Opt* o;
     u32 d;
   } ctx{this, depth - 1};
-  return boundsOfImpl(
-      W, x, [](Inst* a, void* c) { return ((Ctx*)c)->o->boundsTo(a, ((Ctx*)c)->d); }, &ctx);
+  return boundsOfCore(
+      W, x, nullptr, 0, [](Inst* a, void* c) { return ((Ctx*)c)->o->boundsTo(a, ((Ctx*)c)->d); }, &ctx);
 }
 
 // masked compare (x & m) == c (or !=) as a range compare when the matching
@@ -1345,14 +1438,18 @@ bool Opt::simplifyInst(Inst* i) {
   if (i->op == Op::Load)
     return foldLoad(i);
   // a call of a known function is direct (the types match, so the convention)
-  if (i->op == Op::CallInd && i->args[0]->op == Op::Func) {
-    Inst* t = i->args[0];
-    i->op = Op::Call;
-    i->imm = t->imm;
-    removeUser(t, i);
-    i->args.erase(0);
-    changed = true;
-    return true;
+  if (i->op == Op::CallInd) {
+    if (i->args[0]->op == Op::Func) {
+      Inst* t = i->args[0];
+      i->op = Op::Call;
+      i->imm = t->imm;
+      removeUser(t, i);
+      i->args.erase(0);
+      changed = true;
+      return true;
+    }
+    if (devirtCall(i))
+      return true;
   }
   // lane masks are no scalar truth values
   if (isVecTy(i->ty) && (isCmp(i->op) || isFCmp(i->op)))
@@ -3047,6 +3144,11 @@ void Opt::mergeConditions() {
       continue;
     for (u32 bi = 0; bi < 2; bi++) {
       Block* O = ta->tgt[1 - bi];
+      Block* b0 = ta->tgt[bi];
+      Inst* tb0 = b0->term();
+      if (b0 == A || b0->preds.n != 1 || b0->preds[0] != A || !tb0 || tb0->op != Op::CondBr ||
+          tb0->tgt[0] == tb0->tgt[1] || (tb0->tgt[0] != O && tb0->tgt[1] != O))
+        continue;
       Inst* x;
       Ival p;
       if (!condSet(ta->args[0], x, p) || isC(x) || p.len == m)
@@ -3534,10 +3636,12 @@ void Opt::cseBlock(Block* b) {
   u32 mask = heads.n - 1;
   u32 callGen = 0;
   for (Inst* i : b->insts) {
-    if (!i->dead && (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm))
+    if (i->dead)
+      continue;
+    if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm)
       callGen++;
     // phis of one block with equal operands are one value
-    if (i->op == Op::Phi && !i->dead) {
+    if (i->op == Op::Phi) {
       u64 h = ((u64)(uintptr_t)b >> 3) * 0x9E3779B97F4A7C15ull;
       for (Inst* a : i->args)
         h = h * 31 + (isC(a) ? (u64)a->imm ^ a->ty : ((u64)(uintptr_t)a >> 3));
@@ -3553,7 +3657,7 @@ void Opt::cseBlock(Block* b) {
       heads[h & mask] = (i32)ents.n - 1;
       continue;
     }
-    bool vecConst = !i->dead && M.vec.bytes && (i->op == Op::VSplat || i->op == Op::VPack);
+    bool vecConst = M.vec.bytes && (i->op == Op::VSplat || i->op == Op::VPack);
     if (!numberable(i) && !vecConst)
       continue;
     u64 h = valueHash(i);
@@ -3594,9 +3698,10 @@ void Opt::cse() {
   u32 n = 64;
   while (n < f->nextId)
     n *= 2;
-  heads.clear();
-  heads.resize(n);
-  heads.fill(-1);
+  if (heads.n < n) {
+    heads.resize(n);
+    heads.fill(-1);
+  }
   ents.clear();
   ents.reserve(f->nextId);
   cseBlock(f->blocks[0]);
@@ -7171,12 +7276,12 @@ RIVR_NOINLINE void Opt::fixpoint(bool late) {
     cse();
     hoistCommon();
     sinkCommon();
-    loads();
     if (!late) {
       sroa();
       promote();
       deadSlots();
     }
+    loads();
     thread();
     clean();
     u64 c4 = f->cfgEpoch;

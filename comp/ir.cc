@@ -616,16 +616,46 @@ static bool isPtrRoot(Inst* p) {
   return p->op == Op::Slot || p->op == Op::Global || p->op == Op::Arg;
 }
 
+static bool boundedIndexMax(Inst* idx, u64& maxBytes) {
+  u32 sh = 0;
+  if (idx->op == Op::Shl && idx->args[1]->op == Op::Const && idx->args[1]->imm >= 0 && idx->args[1]->imm <= 8) {
+    sh = (u32)idx->args[1]->imm;
+    idx = idx->args[0];
+  }
+  u64 limit = ~0ull;
+  if (idx->op == Op::ZExt && idx->imm > 0 && idx->imm < 64) {
+    limit = (1ull << (u32)idx->imm) - 1;
+    idx = idx->args[0];
+  }
+  if (idx->op == Op::And && idx->args[1]->op == Op::Const && idx->args[1]->imm > 0) {
+    u64 c = (u64)idx->args[1]->imm & limit;
+    if (c > 0 && c < (1ull << (31 - sh))) {
+      maxBytes = c << sh;
+      return true;
+    }
+  }
+  if (idx->op == Op::Load && !idx->sign && idx->size && idx->size <= 2) {
+    u64 lmax = (1ull << (idx->size * 8u)) - 1;
+    if (lmax < limit)
+      limit = lmax;
+  }
+  if (limit <= 0xffffu) {
+    maxBytes = limit << sh;
+    return true;
+  }
+  return false;
+}
+
 bool addrRange(Inst* a, u32 sz, Inst*& base, i64& lo, i64& hi) {
   if (!sz)
     return false;
-  i64 off = 0;
+  i64 off = 0, span = (i64)sz;
   for (u32 depth = 0; depth < 8; depth++) {
     i64 d = 0;
     a = addrBase(a, d);
     off += d;
     if (a->op == Op::Add && a->ptr && a->aux && a->args.n == 2) {
-      if (off < 0 || off + (i64)sz > (i64)a->aux)
+      if (off < 0 || off + span > (i64)a->aux)
         return false;
       Inst *x = a->args[0], *y = a->args[1];
       i64 dx = 0, dy = 0;
@@ -655,9 +685,44 @@ bool addrRange(Inst* a, u32 sz, Inst*& base, i64& lo, i64& hi) {
       }
       return false;
     }
+    if (a->op == Op::Add && a->args.n == 2 && span <= (1ll << 30)) {
+      Inst *x = a->args[0], *y = a->args[1];
+      u64 maxB = 0;
+      auto tryMask = [&](Inst* ptr, Inst* idx) -> bool {
+        if (addrObject(idx) || !boundedIndexMax(idx, maxB))
+          return false;
+        i64 dp = 0;
+        Inst* bp = addrBase(ptr, dp);
+        i64 nlo, total = span + (i64)maxB, nhi;
+        if (total >= (1ll << 31) || __builtin_add_overflow(dp, off, &nlo) || __builtin_add_overflow(nlo, total, &nhi))
+          return false;
+        if (isPtrRoot(bp) || bp->op == Op::Load) {
+          base = bp;
+          lo = nlo;
+          hi = nhi;
+          return true;
+        }
+        if (bp->op == Op::Add) {
+          off = nlo;
+          span = total;
+          a = bp;
+          return false;
+        }
+        return false;
+      };
+      Inst* prev = a;
+      if (tryMask(x, y))
+        return true;
+      if (a != prev)
+        continue;
+      if (tryMask(y, x))
+        return true;
+      if (a != prev)
+        continue;
+    }
     base = a;
     lo = off;
-    hi = off + (i64)sz;
+    hi = off + span;
     return true;
   }
   return false;
@@ -1055,7 +1120,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
           }
       trimVec(used);
     }
-    bool renumber = f->nextId > alive + 64;
+    bool renumber = f->nextId > alive + (alive >> 2) + 64;
     bool renumbered = false;
     if (deadAny || renumber) {
       u32 nid = 0;
@@ -1189,7 +1254,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
   }
 
   // fast path: nothing dead and ids within slack
-  if (!deadSeen && liveCount + dbgSeen == totalAlive && f->nextId <= totalAlive + 64) {
+  if (!deadSeen && liveCount + dbgSeen == totalAlive && f->nextId <= totalAlive + (totalAlive >> 2) + 64) {
     if (!cfgSame) {
       u32 bid = 0;
       for (Block* b : f->blocks)
@@ -1212,7 +1277,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
 
   // fast path 2: no newly dead values (only already-dead insts to compact and renumber in one pass)
   if (liveCount + dbgSeen == totalAlive) {
-    bool renumber = f->nextId > totalAlive + 64;
+    bool renumber = f->nextId > totalAlive + (totalAlive >> 2) + 64;
     bool renumbered = false;
     u32 bid = 0, id = 0;
     for (Block* b : f->blocks) {
@@ -1323,7 +1388,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
   }
   trimVec(dirtyUsers, 65536);
   bool renumbered = false;
-  if (f->nextId > id + 64) {
+  if (f->nextId > id + (id >> 2) + 64) {
     if (needRenumber) {
       u32 nid = 0;
       for (Block* b : f->blocks) {
@@ -2296,4 +2361,23 @@ void irVerify(const IRModule& m, IRFunc* f, const char* stage) {
       }
     }
   (void)m;
+}
+
+bool sameCallSig(const CallSig& a, const CallSig& b) {
+  if (a.argStack != b.argStack || a.pop != b.pop || a.locs.n != b.locs.n || a.rets.n != b.rets.n ||
+      a.retTy.n != b.retTy.n || a.locFirst.n != b.locFirst.n)
+    return false;
+  for (u32 k = 0; k < a.locs.n; k++)
+    if (a.locs[k] != b.locs[k])
+      return false;
+  for (u32 k = 0; k < a.rets.n; k++)
+    if (a.rets[k] != b.rets[k])
+      return false;
+  for (u32 k = 0; k < a.retTy.n; k++)
+    if (a.retTy[k] != b.retTy[k])
+      return false;
+  for (u32 k = 0; k < a.locFirst.n; k++)
+    if (a.locFirst[k] != b.locFirst[k])
+      return false;
+  return true;
 }
