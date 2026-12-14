@@ -35,22 +35,32 @@ struct Buf<T> {
 
 // a pattern's syntax: Perl-like by default, POSIX basic or extended
 // (IEEE 1003.1, 9.3 and 9.4, without GNU's extensions), Literal: every byte
-// itself; Icase: ASCII letters match both cases
-pub flags enum u8 ReMode { Basic = 1, Extended = 2, Literal = 4, Icase = 8 }
+// itself; Icase: ASCII letters match both cases; Multiline: ^ and $ also
+// after and before a newline; Dotall: . also matches a newline. The Perl
+// syntax sets the last three in the pattern too: (?ims-ims), to the end of
+// the group it is in, and (?ims-ims:...)
+pub flags enum u8 ReMode {
+    Basic = 1, Extended = 2, Literal = 4, Icase = 8, Multiline = 16, Dotall = 32
+}
 
 // POSIX's RE_DUP_MAX as glibc's, and the most instructions of a program
 const isize DUP_MAX = 32767;
 const isize MAX_PROG = 1 << 16;
 
+// an Assert's place: the text's start, with AT_END its end, with AT_LINE
+// also after or before a newline
+const isize AT_END = 1;
+const isize AT_LINE = 2;
+
 // the instructions, the leaves of the syntax tree among them, and its inner nodes
 enum u8 Op {
-    Byte, Any, Class, Bol, Eol, Match, Split, Jmp, Save,
+    Byte, Any, Class, Assert, Match, Split, Jmp, Save,
     Cat, Alt, Star, Plus, Quest, Rep, Group
 }
 
-// a syntax tree node: a byte, a set or a child in a, the lazy flag or group
-// number in b, Rep's bounds lo and hi (-1: no limit); the children of Cat
-// and Alt linked through next
+// a syntax tree node: a byte, a set, a place or a child in a, the lazy flag
+// or group number (0: not captured) in b, Rep's bounds lo and hi (-1: no
+// limit); the children of Cat and Alt linked through next
 struct Node {
     Op op;
     isize a, b, next, lo, hi;
@@ -67,7 +77,8 @@ struct Compiler {
     Str re;
     isize i, err, groups;
     *u8 msg;
-    bool basic, posix, literal, icase;
+    bool basic, posix, literal;
+    ReMode on;  // Icase, Multiline and Dotall where the parser is
     Buf<Node> nodes;
     *Buf<Inst> prog;
     *Buf<ByteSet> sets;
@@ -79,8 +90,10 @@ struct Compiler {
         basic = (m & ReMode.Basic) != 0;
         posix = (m & (ReMode.Basic | ReMode.Extended)) != 0;
         literal = (m & ReMode.Literal) != 0;
-        icase = (m & ReMode.Icase) != 0;
+        on = m;
     }
+
+    fn bool has(ReMode f) return (on & f) != 0;
 
     fn isize fail(isize at, *u8 m) {
         if err < 0 {
@@ -97,7 +110,7 @@ struct Compiler {
 
     // byte b, both cases of a letter with Icase
     fn isize byte(isize b) {
-        if (!icase || (b | 32) < 'a' || (b | 32) > 'z')
+        if (!has(ReMode.Icase) || (b | 32) < 'a' || (b | 32) > 'z')
             return node(Op.Byte, b, 0);
         ByteSet s;
         s.add(b as u8);
@@ -204,12 +217,43 @@ struct Compiler {
             s.add_range(lo, hi);
         }
         i += 1;
-        if (icase)
+        if (has(ReMode.Icase))
             s.fold();
         if (neg)
             s.invert();
         node(Op.Class, sets.push(s), 0)
     }
+
+    // the flag letters i, m and s from j on, off after a -, set in on;
+    // their end
+    fn isize flags(isize j) {
+        bool off = false;
+        for (; j < re.n; j += 1) {
+            ReMode f;
+            switch re.p[j] {
+            case '-':
+                off = true;
+                continue;
+            case 'i':
+                f = ReMode.Icase;
+            case 'm':
+                f = ReMode.Multiline;
+            case 's':
+                f = ReMode.Dotall;
+            default:
+                return j;
+            }
+            on = if (off) on & ~f else on | f;
+        }
+        j
+    }
+
+    // ^ (end 0) or $ (AT_END)
+    fn isize anchor(isize end) {
+        node(Op.Assert, end | (if (has(ReMode.Multiline)) AT_LINE else 0), 0)
+    }
+
+    fn bool is_bol(isize k) return nodes.p[k].op == Op.Assert && (nodes.p[k].a & AT_END) == 0;
 
     // an atom; lead: first of its sequence, where the basic syntax takes *
     // as a byte and ^ as an anchor
@@ -222,8 +266,25 @@ struct Compiler {
         if (!basic && c == '(') || (basic && c == '\\' && peek('(')) {
             if (basic)
                 i += 1;
-            groups += 1;
-            isize g = groups, e = alt();
+            // the flags set in a group end with it
+            ReMode outer = on;
+            isize g = 0;
+            if !posix && peek('?') {
+                isize j = flags(i + 1);
+                if j > i + 1 && j < re.n && re.p[j] == ')' {
+                    // flags alone: an empty sequence, for the rest of the group around
+                    i = j + 1;
+                    return node(Op.Cat, -1, 0);
+                }
+                if (j >= re.n || re.p[j] != ':')
+                    return fail(i, "Invalid preceding regular expression");
+                i = j + 1;
+            } else {
+                groups += 1;
+                g = groups;
+            }
+            isize e = alt();
+            on = outer;
             if (err >= 0)
                 return -1;
             if (!op(')'))
@@ -235,14 +296,18 @@ struct Compiler {
         case '[':
             return class();
         case '.':
-            return node(Op.Any, 0, 0);
+            if (!has(ReMode.Dotall))
+                return node(Op.Any, 0, 0);
+            ByteSet all;
+            all.invert();
+            return node(Op.Class, sets.push(all), 0);
         case '^':
-            return if (basic && !lead) byte(c as isize) else node(Op.Bol, 0, 0);
+            return if (basic && !lead) byte(c as isize) else anchor(0);
         case '$':
             // basic: an anchor only at the end of the pattern or of a group
             if (basic && i < re.n && !op(')'))
                 return byte(c as isize);
-            return node(Op.Eol, 0, 0);
+            return anchor(AT_END);
         case '*', '+', '?':
             if (basic && (c != '*' || lead))
                 return byte(c as isize);
@@ -250,6 +315,11 @@ struct Compiler {
         case '\\':
             if (basic && peek('{'))
                 return fail(at, "Invalid preceding regular expression");
+            // the text's start and end whatever the flags
+            if !posix && (peek('A') || peek('z')) {
+                i += 1;
+                return node(Op.Assert, if (re.p[i - 1] == 'z') AT_END else 0, 0);
+            }
             ByteSet s;
             isize b = escape(&s);
             if (b >= 0)
@@ -317,10 +387,10 @@ struct Compiler {
     }
 
     // an atom and its quantifiers: one, lazy with a ? after it, in the Perl
-    // syntax, any number in the POSIX ones (none after the basic ^)
+    // syntax, any number in the POSIX ones (none after the basic ^ or flags)
     fn isize repeat(bool lead) {
         isize a = atom(lead);
-        if (err >= 0 || literal || (basic && nodes.p[a].op == Op.Bol))
+        if (err >= 0 || literal || (basic && is_bol(a)) || nodes.p[a].op == Op.Cat)
             return a;
         while i < re.n {
             isize at = i, lo = 0, hi = -1;
@@ -365,7 +435,7 @@ struct Compiler {
             isize r = repeat(lead);
             if (err >= 0)
                 return -1;
-            lead = basic && nodes.p[r].op == Op.Bol;
+            lead = basic && is_bol(r);
             if (tail < 0)
                 nodes.p[head].a = r;
             else
@@ -478,9 +548,11 @@ struct Compiler {
             emit(d.a);
             split_end(s, d.b != 0);
         case Op.Group:
-            inst(Op.Save, 2 * d.b, 0);
+            if (d.b > 0)
+                inst(Op.Save, 2 * d.b, 0);
             emit(d.a);
-            inst(Op.Save, 2 * d.b + 1, 0);
+            if (d.b > 0)
+                inst(Op.Save, 2 * d.b + 1, 0);
         default:
             inst(d.op, d.a, 0);
         }
@@ -490,9 +562,11 @@ struct Compiler {
     // patterns, Save 1, Match; an error's position is in its pattern
     fn compile(*Str pats, isize n) {
         isize root = node(Op.Alt, -1, 0), tail = -1;
+        ReMode mode = on;
         for (isize k = 0; k < n && err < 0; k += 1) {
             re = pats[k];
             i = 0;
+            on = mode;
             isize e = alt();
             if (err < 0 && i < re.n)
                 fail(i, "Unmatched ) or \\)");
@@ -657,7 +731,7 @@ pub struct Regex {
         bool has_nl_or_anchor = false;
         for (isize i = 0; i < prog.n; i += 1) {
             Inst in = prog.p[i];
-            if (in.op == Op.Bol || in.op == Op.Eol || (in.op == Op.Byte && in.x == '\n') ||
+            if (in.op == Op.Assert || (in.op == Op.Byte && in.x == '\n') ||
                     (in.op == Op.Class && sets.p[in.x].has('\n')))
                 has_nl_or_anchor = true;
         }
@@ -709,7 +783,7 @@ pub struct Regex {
                 stack[sp] = in.y;
                 stack[sp + 1] = in.x;
                 sp += 2;
-            case Op.Save, Op.Bol, Op.Eol:
+            case Op.Save, Op.Assert:
                 stack[sp] = pc + 1;
                 sp += 1;
             case Op.Byte:
@@ -767,6 +841,14 @@ pub struct Regex {
     fn isize start(isize g) return slot(2 * g);
     fn isize end(isize g) return slot(2 * g + 1);
 
+    // whether the Assert of place k holds at pos
+    private fn bool at(isize k, isize pos) {
+        bool line = (k & AT_LINE) != 0;
+        if ((k & AT_END) != 0)
+            return pos == text.n || (line && text.p[pos] == '\n');
+        pos == 0 || (line && text.p[pos - 1] == '\n')
+    }
+
     // thread pc at position pos into l with the slots caps, through the
     // instructions that consume no byte in priority order; each
     // instruction once per position
@@ -804,8 +886,8 @@ pub struct Regex {
                 stack[sp + FRAME] = pc + 1;
                 stack[sp + FRAME + 1] = -1;
                 sp += 2 * FRAME;
-            case Op.Bol, Op.Eol:
-                if ((in.op == Op.Bol && pos != 0) || (in.op == Op.Eol && pos != text.n))
+            case Op.Assert:
+                if (!at(in.x, pos))
                     continue;
                 stack[sp] = pc + 1;
                 stack[sp + 1] = -1;

@@ -1,8 +1,9 @@
 // flags: lib/std/string.rv lib/std/vector.rv lib/std/regex.rv lib/testing.rv
 // std.regex: each syntax element, anchors, empty matches, alternation and
 // greediness by priority, groups and their captures, syntax errors, linear
-// time on a pattern exponential for a backtracker, and random patterns
-// checked against a backtracking matcher
+// time on a pattern exponential for a backtracker, groups without a number,
+// flags and line anchors, and random patterns checked against a backtracking
+// matcher
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -60,7 +61,9 @@ fn all(*u8 pat, *u8 text) {
     Str p(pat);
     Str t(text);
     Regex re(p);
-    printf("%s in %s:", pat, text);
+    printf("%s in ", pat);
+    esc(t.p, t.n);
+    putc(':');
     isize from = 0;
     while from <= t.n && re.search(t, from) {
         printf(" %d,%d", re.start(0), re.end(0));
@@ -242,6 +245,45 @@ fn posix() {
     printf("list: error at %d: %s\n", bad.error(), bad.message());
 }
 
+// groups that capture nothing, the flags i, m and s in the pattern and
+// their scope, line anchors and the text's \A and \z
+fn modes() {
+    ReMode i = ReMode.Icase, m = ReMode.Multiline, s = ReMode.Dotall;
+    show("(?:ab)+c", "xababc");
+    show("(?:a|b)(c)", "abc");
+    show("(a)(?:b)(c)", "abc");
+    show("(?:)", "a");
+    show("(?:a", "");
+    show("(?=a)", "");
+    show("(?x)", "");
+    show("(?i", "");
+    show("(?i)*", "");
+    show("(?i)abc", "xABc");
+    show("a(?i)b", "Ab aB");
+    show("(?i:a)b", "aB Ab");
+    show("(a(?i)b)c", "aBC aBc");
+    show("(?i)a(?-i)b", "AB Ab");
+    show("(?i)a|b", "B");
+    show_in(i, "I ", "(?-i)a", "Aa");
+    show("^b$", "a\nb\nc");
+    show("(?m)^b$", "a\nb\nc");
+    show("(?m)^$", "a\n\nb");
+    show("(?m)a$\\n^b", "a\nb");
+    show("(?m)\\Ab", "a\nb");
+    show("(?m)a\\z", "a\na");
+    show("\\Aa\\z", "a");
+    show("[\\A]", "");
+    show_in(m, "M ", "^b$", "a\nb\nc");
+    show_in(m, "M ", "(?-m)^b", "a\nb");
+    show_in(ReMode.Basic | m, "BM ", "^b$", "a\nb\nc");
+    show("a.b", "a\nb");
+    show("(?s)a.b", "a\nb");
+    show_in(s, "S ", "a.(?-s:.)", "a\n\nb a\nb");
+    all("(?m)^", "a\nb\n");
+    all("(?m)$", "a\nb\n");
+    all("(?m)^.", "ab\ncd");
+}
+
 // a?^n a^n against a^n: 2^n ways for a backtracker, n^2 steps here
 fn pathological() {
     isize n = 200;
@@ -269,13 +311,14 @@ fn pathological() {
 
 // random patterns: a tree of these kinds, rendered as a pattern, matched by
 // backtracking (an iteration of * or + that matches nothing ends the loop,
-// as in Perl)
+// as in Perl); groups with or without a number, ^ and $ of the text or of
+// its lines
 enum Kind { Chr, Any, Cls, Bol, Eol, Cat, Alt, Star, Plus, Quest, Grp }
 
 struct Node {
     Kind kind;
     u8 c, set;  // a byte; the set of a, b and \n (bits 1, 2, 4), 8 written \S
-    bool lazy;
+    bool lazy, ncap;
     isize l, r, group;
 }
 
@@ -299,7 +342,7 @@ isize tn;
 // two per group and the match: a group node has a child, so at most MAXN
 [MAXN]isize caps, found;
 isize ngroups, found_end;
-bool full;
+bool full, multi;
 
 fn isize leaf(*Rand rnd) {
     isize k = ntree;
@@ -332,12 +375,19 @@ fn isize mk(Kind kind, isize l, isize r) {
     k
 }
 
+// a group around l, half of them without a number
+fn isize grp(*Rand rnd, isize l) {
+    isize k = mk(Kind.Grp, l, -1);
+    tree[k].ncap = rnd.top(1) == 0;
+    k
+}
+
 // a group around k unless it is a quantifiable atom
-fn isize atom(isize k) {
+fn isize atom(*Rand rnd, isize k) {
     Kind c = tree[k].kind;
     if (c == Kind.Chr || c == Kind.Any || c == Kind.Cls || c == Kind.Grp)
         return k;
-    mk(Kind.Grp, k, -1)
+    grp(rnd, k)
 }
 
 fn isize gen(*Rand rnd, isize depth) {
@@ -351,9 +401,9 @@ fn isize gen(*Rand rnd, isize depth) {
         isize r = gen(rnd, depth - 1);
         // an alternation inside a concatenation needs a group
         if (tree[l].kind == Kind.Alt)
-            l = mk(Kind.Grp, l, -1);
+            l = grp(rnd, l);
         if (tree[r].kind == Kind.Alt)
-            r = mk(Kind.Grp, r, -1);
+            r = grp(rnd, r);
         return mk(Kind.Cat, l, r);
     }
     if x < 10 {
@@ -361,8 +411,8 @@ fn isize gen(*Rand rnd, isize depth) {
         return mk(Kind.Alt, l, gen(rnd, depth - 1));
     }
     if (x < 11)
-        return mk(Kind.Grp, gen(rnd, depth - 1), -1);
-    isize a = atom(gen(rnd, depth - 1));
+        return grp(rnd, gen(rnd, depth - 1));
+    isize a = atom(rnd, gen(rnd, depth - 1));
     Kind q = if (x < 13) Kind.Star else if (x < 15) Kind.Plus else Kind.Quest;
     isize k = mk(q, a, -1);
     tree[k].lazy = rnd.top(2) == 0;
@@ -393,9 +443,13 @@ fn render(*String s, isize k) {
         s.push('|');
         render(s, d.r);
     case Kind.Grp:
-        ngroups += 1;
-        tree[k].group = ngroups;
-        s.push('(');
+        if d.ncap {
+            s.append_c("(?:");
+        } else {
+            ngroups += 1;
+            tree[k].group = ngroups;
+            s.push('(');
+        }
         render(s, d.l);
         s.push(')');
     default:
@@ -451,9 +505,9 @@ fn bool m(isize k, isize pos, *K up) {
     case Kind.Cls:
         return pos < tn && bit(tp[pos]) & d.set != 0 && go(up, pos + 1);
     case Kind.Bol:
-        return pos == 0 && go(up, pos);
+        return (pos == 0 || (multi && tp[pos - 1] == '\n')) && go(up, pos);
     case Kind.Eol:
-        return pos == tn && go(up, pos);
+        return (pos == tn || (multi && tp[pos] == '\n')) && go(up, pos);
     case Kind.Cat:
         K next = { .then = Then.Next, .node = d.r, .up = up };
         return m(d.l, pos, &next);
@@ -469,6 +523,8 @@ fn bool m(isize k, isize pos, *K up) {
             return go(up, pos) || m(d.l, pos, up);
         return m(d.l, pos, up) || go(up, pos);
     default:
+        if (d.ncap)
+            return m(d.l, pos, up);
         isize old = caps[2 * d.group];
         caps[2 * d.group] = pos;
         K close = { .then = Then.Close, .node = k, .up = up };
@@ -524,7 +580,11 @@ fn random() {
         String pat;
         render(&pat, root);
         Str pv = pat.view();
-        Regex re(pv);
+        ReMode mode;
+        multi = rnd.top(2) == 0;
+        if (multi)
+            mode = ReMode.Multiline;
+        Regex re(pv, mode);
         if re.error() >= 0 || re.groups() != ngroups {
             printf("bad pattern %s\n", pat.c());
             wrong += 1;
@@ -561,6 +621,8 @@ fn random() {
             if !same {
                 wrong += 1;
                 if wrong <= 5 {
+                    if (multi)
+                        put("(?m)");
                     put(pat.c());
                     put(" ~ ");
                     esc(tp, tn);
@@ -622,6 +684,7 @@ fn main() {
     errors();
     pathological();
     posix();
+    modes();
     random();
     plain();
 }
