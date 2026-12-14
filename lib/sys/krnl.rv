@@ -106,14 +106,17 @@ u32 g_krnl_shm_id;
 *u8 g_krnl_shm_buf;
 const i64 KRNL_FDS = 32;
 pub const i64 KRNL_INLINE_BYTES = 104;
-const i64 KRNL_SHM_BYTES = 4096;
-const i64 KRNL_HALF_PAGE = KRNL_SHM_BYTES / 2;
+// Sized regular files read up to the whole window; others, and servers that reject it, 4 KiB.
+const i64 KRNL_SHM_BYTES = 65536;
+const i64 KRNL_SHM_SMALL = 4096;
+const i64 KRNL_HALF_PAGE = KRNL_SHM_SMALL / 2;
 
 [KRNL_FDS]u64 g_krnl_fd_off;
 [KRNL_FDS]bool g_krnl_pipe_reader;
 [KRNL_FDS]bool g_krnl_udp;
 [KRNL_FDS]u64 g_krnl_fd_size;
 [KRNL_FDS]bool g_krnl_fd_sized;
+[KRNL_FDS]i64 g_krnl_fd_chunk;
 
 pub fn bool krnl_is_udp(i64 fd) return fd >= 0 && fd < KRNL_FDS && g_krnl_udp[fd];
 
@@ -163,8 +166,9 @@ fn bool krnl_ensure_shm() {
     i64 sid = krnl_ring_call(KRNL_OP_SHM_CREATE, 0, 0, KRNL_SHM_BYTES as u32, 0);
     if (sid <= 0)
         return false;
-    // Use the shell's SHM slot below the heap, also within the 2 MiB ARM/RISC-V window.
-    u64 va = if (sizeof(usize) == 8) 0x1000080000 else 0x10080000;
+    // User base + 512 KiB .. + 576 KiB: Rivr images end below +0x80000 and kMap starts at
+    // +0x140000 (4 MiB VA windows) or +4 MiB, so the window must stay within that gap.
+    u64 va = KRNL_USER_BASE + 0x80000;
     if (krnl_ring_call(KRNL_OP_SHM_MAP, sid as u32, va, KRNL_SHM_BYTES as u32, 0) != 0)
         return false;
     g_krnl_shm_id = sid as u32;
@@ -216,6 +220,7 @@ pub fn i64 krnl_open(*u8 path, i64 flags, i64 mode = 0o644) {
         g_krnl_fd_off[fd] = 0;
         g_krnl_fd_size[fd] = 0;
         g_krnl_fd_sized[fd] = false;
+        g_krnl_fd_chunk[fd] = KRNL_SHM_SMALL;
         KrnlStatInfo st;
         i64 sr = KRNL_ERR_AGAIN;
         while (sr == KRNL_ERR_AGAIN)
@@ -224,6 +229,7 @@ pub fn i64 krnl_open(*u8 path, i64 flags, i64 mode = 0o644) {
         if sr == 0 && st.kind == 1 {
             g_krnl_fd_size[fd] = st.size as u64;
             g_krnl_fd_sized[fd] = true;
+            g_krnl_fd_chunk[fd] = KRNL_SHM_BYTES;
         }
     }
     fd
@@ -260,6 +266,7 @@ pub fn i64 krnl_close(i64 fd) {
         g_krnl_fd_off[fd] = 0;
         g_krnl_fd_size[fd] = 0;
         g_krnl_fd_sized[fd] = false;
+        g_krnl_fd_chunk[fd] = 0;
     }
     krnl_ring_call(KRNL_OP_CLOSE, fd as u32, 0, 0, 0)
 }
@@ -354,6 +361,19 @@ fn i64 cons_take(*u8 buf, i64 n) {
     take as i64
 }
 
+// Word copy when both ends are 8-byte aligned (strict-alignment targets), bytes otherwise.
+fn krnl_copy(*u8 dst, *u8 src, i64 n) {
+    i64 i = 0;
+    if ((dst as usize | src as usize) & 7) == 0 {
+        *u64 d = dst as *u64;
+        *u64 s = src as *u64;
+        for (; i + 8 <= n; i += 8)
+            d[i >> 3] = s[i >> 3];
+    }
+    for (; i < n; i += 1)
+        dst[i] = src[i];
+}
+
 pub fn i64 krnl_read(i64 fd, *u8 buf, i64 n) {
     if (n <= 0)
         return 0;
@@ -382,10 +402,11 @@ pub fn i64 krnl_read(i64 fd, *u8 buf, i64 n) {
     if (!krnl_ensure_shm())
         return -5;
     i64 done = 0;
+    i64 max_chunk = if (g_krnl_fd_chunk[fd] > 0) g_krnl_fd_chunk[fd] else KRNL_SHM_SMALL;
     while done < n {
         i64 chunk = n - done;
-        if (chunk > KRNL_SHM_BYTES)
-            chunk = KRNL_SHM_BYTES;
+        if (chunk > max_chunk)
+            chunk = max_chunk;
         if g_krnl_fd_sized[fd] {
             if (foff >= g_krnl_fd_size[fd])
                 break;
@@ -397,6 +418,11 @@ pub fn i64 krnl_read(i64 fd, *u8 buf, i64 n) {
         while (r == KRNL_ERR_AGAIN)
             r = krnl_ring_call_flags(KRNL_OP_READ, KRNL_SQE_SHM | KRNL_SQE_WAIT_REPLY, fd as u32, 0,
                 chunk as u32, 0, 0, g_krnl_shm_id as u64, foff);
+        if r == KRNL_ERR_INVAL && chunk > KRNL_SHM_SMALL {
+            g_krnl_fd_chunk[fd] = KRNL_SHM_SMALL;
+            max_chunk = KRNL_SHM_SMALL;
+            continue;
+        }
         if r == 0 && fd == g_krnl_cons_fd {
             krnl_ring_call(KRNL_OP_YIELD, 0, 0, 0, 0);
             continue;
@@ -405,8 +431,7 @@ pub fn i64 krnl_read(i64 fd, *u8 buf, i64 n) {
             return if (done > 0) done else r;
         if (r > chunk)
             return -5;
-        for (i64 i = 0; i < r; i += 1)
-            buf[done + i] = g_krnl_shm_buf[i];
+        krnl_copy(&buf[done], g_krnl_shm_buf, r);
         done += r;
         foff += r as u64;
         if (fd != g_krnl_cons_fd)
@@ -454,8 +479,7 @@ pub fn i64 krnl_write(i64 fd, *u8 buf, i64 n) {
             i64 chunk = n - off;
             if (chunk > KRNL_HALF_PAGE)
                 chunk = KRNL_HALF_PAGE;
-            for (i64 i = 0; i < chunk; i += 1)
-                g_krnl_shm_buf[KRNL_HALF_PAGE + i] = buf[off + i];
+            krnl_copy(&g_krnl_shm_buf[KRNL_HALF_PAGE], &buf[off], chunk);
             u64 foff = g_krnl_fd_off[fd];
             i64 r = KRNL_ERR_AGAIN;
             while (r == KRNL_ERR_AGAIN)
@@ -551,8 +575,7 @@ pub fn i64 krnl_readfile(*u8 path, *u8 buf, i64 count) {
             if (res[1] < 0)
                 return res[1];
             i64 n = if (res[1] < count) res[1] else count;
-            for (i64 i = 0; i < n; i += 1)
-                buf[i] = g_krnl_shm_buf[i];
+            krnl_copy(buf, g_krnl_shm_buf, n);
             return n;
         }
     }
@@ -581,8 +604,7 @@ pub fn i64 krnl_writefile(*u8 path, *u8 buf, i64 count) {
     u32 plen = krnl_cstrlen(path);
     u32 wflags = KRNL_OPEN_WRITE | KRNL_OPEN_CREATE | KRNL_OPEN_TRUNC;
     if count <= KRNL_HALF_PAGE && krnl_ensure_shm() {
-        for (i64 i = 0; i < count; i += 1)
-            g_krnl_shm_buf[KRNL_HALF_PAGE + i] = buf[i];
+        krnl_copy(&g_krnl_shm_buf[KRNL_HALF_PAGE], buf, count);
         krnl_push_sqe(KRNL_OP_OPEN, KRNL_SQE_LINK, 0, path as usize as u64, plen, wflags);
         krnl_push_sqe(KRNL_OP_WRITE, KRNL_SQE_SHM | KRNL_SQE_WAIT_REPLY | KRNL_SQE_LINK |
             KRNL_SQE_LAST_FD, 0, 0, count as u32, 0, KRNL_HALF_PAGE as u64, g_krnl_shm_id as u64,
