@@ -596,6 +596,20 @@ struct Sel : ISel {
   }
   bool foldsBranch(Inst* c) override { return isCmp(c->op) || isFCmp(c->op) || c->op == ::Op::VAll; }
   bool foldsSelect(Inst* c) override { return isCmp(c->op) || isFCmp(c->op); }
+  bool hasFoldsUse() override { return true; }
+  bool foldsUse(Inst* c, Inst* u) override {
+    if ((!isCmp(c->op) && !isFCmp(c->op)) || c->ty != IT_W || u->ty != IT_W || carryUser(u) || fusedProduct(u))
+      return false;
+    return (u->op == ::Op::Add && u->args[0] != u->args[1]) ||
+           (u->op == ::Op::Sub && u->args[1] == c && u->args[0] != c);
+  }
+  RIVR_NOINLINE void condAcc(Inst* i, Inst* acc, Inst* c, bool sub) {
+    u32 d = v(i), ra = reg(acc);
+    putI(P_MV, d, ra, 0);
+    Cond cc = cmp(c);
+    MInst& m = putI(sub ? SUBI : ADDI, d, d, 1);
+    m.pred = (u8)(cc + 1);
+  }
 
   // a 32-bit count, unless the shift amount is known to be below 32
   RIVR_NOINLINE u32 count(Inst* b) {
@@ -1197,6 +1211,11 @@ struct Sel : ISel {
       }
       if (mulAdd(i))
         break;
+      if (folded[a->id] == F_COND || folded[b->id] == F_COND) {
+        bool ca = folded[a->id] == F_COND;
+        condAcc(i, ca ? b : a, ca ? a : b, false);
+        break;
+      }
       if (isC(a))
         std::swap(a, b);
       if (isC(b) && armImm((u32)b->imm) < 0 && armImm((u32)-b->imm) >= 0)
@@ -1211,6 +1230,10 @@ struct Sel : ISel {
       }
       if (mulAdd(i))
         break;
+      if (folded[b->id] == F_COND) {
+        condAcc(i, a, b, true);
+        break;
+      }
       if (isC(b) && armImm((u32)b->imm) < 0 && armImm((u32)-b->imm) >= 0)
         putI(ADDI, v(i), reg(a), (u32)-b->imm);
       else if ((isC(a) && armImm((u32)a->imm) >= 0) || (!isC(b) && !shifted(b, i) && shifted(a, i)))

@@ -712,7 +712,13 @@ void spillEverywhere(MFunc& f, Target& T, Split& sp, const Vec<u8>& out, const V
           if (in(m.r[j]))
             lastG[m.r[j] - VREG0] = 0;
         foldUse(
-            f, T, m, [&](u32 r) { return in(r) && !remat[r - VREG0] ? sp.home[r - VREG0] : -1; },
+            f, T, m,
+            [&](u32 r) {
+              if (!in(r) || remat[r - VREG0])
+                return -1;
+              u32 x = r - VREG0;
+              return !sp.temp[x] && lastG[x] == gen && pos - lastP[x] <= 8 ? -1 : sp.home[x];
+            },
             [&](u32 r) -> i64 {
               return in(r) && remat[r - VREG0] && (rematDefs[(u32)rdefIdx[r - VREG0]].flags & MF_INARG) ? rematDefs[(u32)rdefIdx[r - VREG0]].imm : -1;
             });

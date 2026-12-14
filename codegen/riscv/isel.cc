@@ -792,10 +792,18 @@ struct Sel : ISel {
     return 0;
   }
 
-  // base + imm12 only, no indexed mode
-  bool dispOk(i64 d) override { return fits12(d); }
+  // base + imm12, or 32-bit displacement split into hi20 + lo12
+  bool dispOk(i64 d) override { return d >= INT32_MIN && d <= 0x7ffff7ffLL; }
+  bool dataNear(i64 d, u32) override { return fits12(d); }
   // auipc and the access with %pcrel_lo: any offset
   bool dataFold(Inst*, i64, u32) override { return !curInLoop(); }
+
+  struct HiBase {
+    u32 base, reg;
+    i64 hi;
+  };
+  MBlock* hiBlk = nullptr;
+  Vec<HiBase> hiCache;
 
   RIVR_NOINLINE void addrMode(Inst* a, MInst& m, u32 baseIdx, u32 size) {
     Addr r = address(a, size);
@@ -803,14 +811,46 @@ struct Sel : ISel {
       m.r[baseIdx] = SP;
       m.flags = MF_FRAME;
       m.sym = (u32)r.slot;
-    } else if (r.base->op == ::Op::Global && dataFolded(r.base, r.disp, size)) {
+      m.imm = r.disp;
+      return;
+    }
+    if (r.base->op == ::Op::Global && dataFolded(r.base, r.disp, size)) {
       m.r[baseIdx] = ZERO;
       m.flags = MF_DATA;
       m.sym = (u32)r.base->imm;
-    } else {
-      m.r[baseIdx] = reg(r.base);
+      m.imm = r.disp;
+      return;
     }
-    m.imm = r.disp;
+    u32 base = reg(r.base);
+    if (fits12(r.disp)) {
+      m.r[baseIdx] = base;
+      m.imm = r.disp;
+      return;
+    }
+    i64 hi = (r.disp + 0x800) & ~0xfffLL, lo = r.disp - hi;
+    if (cb != hiBlk) {
+      hiBlk = cb;
+      hiCache.clear();
+    }
+    u32 hb = 0;
+    for (const HiBase& e : hiCache)
+      if (e.base == base && e.hi == hi) {
+        hb = e.reg;
+        break;
+      }
+    if (!hb) {
+      u32 t = newV();
+      putU(LUI, t, (hi >> 12) & 0xfffff);
+      if (base == ZERO) {
+        hb = t;
+      } else {
+        hb = newV();
+        putR(ADD, hb, base, t);
+      }
+      hiCache.push(HiBase{base, hb, hi});
+    }
+    m.r[baseIdx] = hb;
+    m.imm = lo;
   }
 
   RIVR_NOINLINE void load(Inst* i) {
@@ -942,6 +982,7 @@ struct Sel : ISel {
   RIVR_NOINLINE void resetSlp() {
     slpSew = -1;
     slpVl = 0;
+    hiCache.clear();
   }
   void selectAsm(Inst* i) override {
     resetSlp();
@@ -2199,7 +2240,7 @@ struct Sel : ISel {
       Addr r = address(a, 1);
       MInst m = mP(PREFETCH);
       m.nu = 1;
-      bool fold = r.slot < 0 && !r.index && !(r.disp & 31);
+      bool fold = r.slot < 0 && !r.index && fits12(r.disp) && !(r.disp & 31);
       m.r[0] = fold ? reg(r.base) : reg(a);
       m.imm = (fold ? r.disp : 0) | (i->imm ? 3 : 1);
       put(m);

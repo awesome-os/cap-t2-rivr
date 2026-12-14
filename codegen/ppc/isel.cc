@@ -794,9 +794,9 @@ struct Sel : ISel {
     if (w32 && op == LWA)
       op = LWZ;
     // microcoded lwa and lha (Cell): the zero-extending load, then extsw or extsh
-    u16 ext = !isFloatTy(i->ty) && i->sign ? (k == 0 ? EXTSB : sx && op == LWA ? EXTSW
-                                                           : sx && op == LHA   ? EXTSH
-                                                                               : 0)
+    u16 ext = !isFloatTy(i->ty) && i->sign ? (k == 0 ? (rawByteLoad(i) ? 0 : EXTSB) : sx && op == LWA ? EXTSW
+                                                                                  : sx && op == LHA   ? EXTSH
+                                                                                                      : 0)
                                            : 0;
     if (ext == EXTSW || ext == EXTSH)
       op = op == LWA ? LWZ : LHZ;
@@ -1102,6 +1102,71 @@ struct Sel : ISel {
     if (lt)
       putI(XORI, d, g, 1);
   }
+  // signed compare of an 8-bit sign-extended value with a constant K in [-128, 127]:
+  // biasing by ^ 0x80 (or + 128) maps it to unsigned [0, 255] vs K + 128
+  RIVR_NOINLINE bool biasedS8(Inst* c, Inst*& src, bool& raw, i64& k, bool& ca, bool& lt) {
+    if ((c->op != ::Op::LtS && c->op != ::Op::LeS) || (!w32 && c->imm == 32))
+      return false;
+    Inst *a = c->args[0], *b = c->args[1];
+    if (isC(a) == isC(b))
+      return false;
+    ca = isC(a);
+    lt = c->op == ::Op::LtS;
+    i64 K = (ca ? a : b)->imm;
+    if (K < -128 || K > 127)
+      return false;
+    k = K + 128;
+    if ((ca != lt) && k == 0)
+      return false;
+    Inst* s = ca ? b : a;
+    if (s->op == ::Op::SExt && s->imm == 8 && s->args[0]->zeroAbove && s->args[0]->zeroAbove <= 8) {
+      src = s->args[0];
+      raw = true;
+      return true;
+    }
+    if (s->op == ::Op::Load && s->size == 1 && s->sign && !isFloatTy(s->ty)) {
+      src = s;
+      raw = rawByteLoad(s);
+      return true;
+    }
+    return false;
+  }
+  // a signed byte load whose only user is a biased compare folded into Add: skip extsb
+  bool rawByteLoad(Inst* ld) {
+    if ((M.features & FT_SELECT) || realUsers(ld) != 1)
+      return false;
+    Inst* c = realUser(ld);
+    if (!c || c->bb != ld->bb || folded[c->id] != F_COND || realUsers(c) != 1)
+      return false;
+    Inst* u = realUser(c);
+    if (!u || u->op != ::Op::Add || u->ty != IT_W || carryUser(u) || u->args[0] == u->args[1])
+      return false;
+    if ((c->op != ::Op::LtS && c->op != ::Op::LeS) || (!w32 && c->imm == 32))
+      return false;
+    Inst *a = c->args[0], *b = c->args[1];
+    if (isC(a) == isC(b))
+      return false;
+    bool ca = isC(a), lt = c->op == ::Op::LtS;
+    i64 K = (ca ? a : b)->imm;
+    return K >= -128 && K <= 127 && ((ca == lt) || K + 128 > 0);
+  }
+  // unsigned compare with 16-bit constant where addic/subfic sets CA directly to the result
+  static bool immCarry(i64 k, bool ca, bool lt, u16& op, i64& imm) {
+    if (ca) {
+      i64 m = lt ? k + 1 : k;
+      if (m < 1 || m > 32768)
+        return false;
+      op = ADDIC;
+      imm = -m;
+      return true;
+    }
+    i64 m = lt ? k - 1 : k;
+    if (m < 0 || m > 32767)
+      return false;
+    op = SUBFIC;
+    imm = m;
+    return true;
+  }
   // x + c, x - c and -c of an unsigned compare take the carry of its subfc
   // (PowerPC Compiler Writer's Guide D.5): addze adds CA, subfe gives CA - 1
   bool carryForm(Inst* c) { return (c->op == ::Op::LtU || c->op == ::Op::LeU) && (w32 || c->imm != 32); }
@@ -1140,8 +1205,16 @@ struct Sel : ISel {
       bool lt = c->op == ::Op::LtS || c->op == ::Op::LtU;
       return neg || (lt && ((u->op == ::Op::Add && u->args[0] != u->args[1]) || (u->op == ::Op::Sub && u->args[1] == c && u->args[0] != c)));
     }
-    if (!carryForm(c))
+    if (!carryForm(c)) {
+      if (!(M.features & FT_SELECT) && u->op == ::Op::Add && u->args[0] != u->args[1]) {
+        Inst* src;
+        bool raw, ca, lt;
+        i64 k;
+        if (biasedS8(c, src, raw, k, ca, lt))
+          return true;
+      }
       return false;
+    }
     if (M.features & FT_SELECT)
       return neg;
     return (u->op == ::Op::Add && u->args[0] != u->args[1]) || neg ||
@@ -1163,6 +1236,33 @@ struct Sel : ISel {
       else if (!lt)
         putR(NOR, v(d), m, m);
       return;
+    }
+    if (x && !sub) {
+      Inst* src = nullptr;
+      bool raw = false, ca = false, lt = false;
+      i64 k = 0;
+      u16 op = 0;
+      i64 imm = 0;
+      if (biasedS8(c, src, raw, k, ca, lt) && immCarry(k, ca, lt, op, imm)) {
+        u32 rx = reg(x), rs = reg(src), b = newV(), t = newV();
+        putI(raw ? XORI : ADDI, b, rs, 0x80);
+        MInst& s = putI(op, t, b, imm);
+        s.flags |= MF_VOL;
+        putI(ADDZE, v(d), rx, 0);
+        return;
+      }
+      if (carryForm(c) && isC(c->args[0]) != isC(c->args[1])) {
+        ca = isC(c->args[0]);
+        lt = c->op == ::Op::LtU;
+        k = (ca ? c->args[0] : c->args[1])->imm;
+        if (immCarry(k, ca, lt, op, imm)) {
+          u32 rx = reg(x), rs = reg(ca ? c->args[1] : c->args[0]), t = newV();
+          MInst& s = putI(op, t, rs, imm);
+          s.flags |= MF_VOL;
+          putI(ADDZE, v(d), rx, 0);
+          return;
+        }
+      }
     }
     u32 rx = x ? reg(x) : 0, ra = reg(c->args[0]), rb = reg(c->args[1]), t = newV();
     bool lt = c->op == ::Op::LtU;
