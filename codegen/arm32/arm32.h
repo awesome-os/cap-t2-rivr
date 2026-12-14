@@ -33,7 +33,8 @@ inline u32 qLow(u32 r) { return D0 + 2 * (r - Q0); }
 enum Ext : u32 { EXT_IDIV = 1u << 0,
                  EXT_VFPV4 = 1u << 1,
                  EXT_NEON = 1u << 2,
-                 EXT_V6 = 1u << 3 };
+                 EXT_V6 = 1u << 3,
+                 EXT_FPV8 = 1u << 4 };  // the VFP of ARMv8-A's AArch32: vrint*
 
 enum Cond : u8 { EQ,
                  NE,
@@ -126,6 +127,7 @@ enum Op : u16 {
   VNEG,
   VABS,
   VSQRT,  // d, a
+  VRINT,  // d, a; imm = double | FRoundMode << 1 (FP-ARMv8)
   VCMP,   // a, b, then vmrs into the flags
   VCVTDS,
   VCVTSD,  // d, a: single to double, double to single

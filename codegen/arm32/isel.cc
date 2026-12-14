@@ -867,6 +867,7 @@ struct Sel : ISel {
     case ::Op::FNeg: putI(VNEG, v(i), reg(a), dbl); break;
     case ::Op::FAbs: putI(VABS, v(i), reg(a), dbl); break;
     case ::Op::FSqrt: putI(VSQRT, v(i), reg(a), dbl); break;
+    case ::Op::FRound: putI(VRINT, v(i), reg(a), dbl | (u32)i->imm << 1); break;
     // vfma accumulates into its destination
     case ::Op::FMA: {
       u32 ra = reg(a), rb = reg(b), rc = reg(i->args[2]);
@@ -1182,6 +1183,7 @@ struct Sel : ISel {
     case ::Op::FDiv:
     case ::Op::FNeg:
     case ::Op::FSqrt:
+    case ::Op::FRound:
     case ::Op::FAbs:
     case ::Op::FMA:
     case ::Op::FMin:

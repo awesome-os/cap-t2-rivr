@@ -15,7 +15,7 @@ runner() {
 	case "$2" in *--cpu*)
 		case $1 in
 		ppc) echo "qemu-ppc -cpu 7400"; return ;; ppc64|ppc64be) echo "qemu-$m -cpu power10"; return ;;
-		arm) echo "qemu-arm -cpu cortex-a15"; return ;; i386) echo "qemu-i386 -cpu Haswell-noTSX"; return ;;
+		arm) echo "qemu-arm -cpu max"; return ;; i386) echo "qemu-i386 -cpu Haswell-noTSX"; return ;;
 		arm64|rv64) echo "qemu-$m -cpu max"; return ;;
 		alpha) echo "qemu-alpha -cpu ev67"; return ;; mips64|mips64el) echo "qemu-$1 -cpu MIPS64R2-generic"; return ;;
 		sparc64) echo "qemu-sparc64 -cpu Sun-UltraSparc-T2,+vis3,+fmaf"; return ;;

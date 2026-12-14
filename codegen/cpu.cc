@@ -1129,7 +1129,7 @@ static const CpuModel models[] = {
     {"r10000", "mips64 mips64el mips64-krnl", "pref", true, 4, 0, false, r10k, 0, 0, 0, false, false, 0, 16, 64},
     {"armv6", "arm", "v6", false, 1, 0, false, a11, 0, 0, 0, false, false, 0},
     {"cortex-a7", "arm", "idiv,vfpv4,neon", false, 2, 0, false, a7, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 5},
-    {"cortex-a53", "arm", "idiv,vfpv4,neon", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},
+    {"cortex-a53", "arm", "idiv,vfpv4,neon,fpv8", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},
     {"armv7", "arm", "", true, 2, 0, false, a9, 0, 0, 0, false, false, 11, 0, 0, 0, 0, false, 0, 3},
     // 32-bit sparc runs these as V8+ (their VIS implies it); the UltraSPARC
     // I takes the III's costs (no table of its own)
@@ -1141,7 +1141,7 @@ static const CpuModel models[] = {
     {"generic", "rv64 rv64-krnl", "", false, 2, 1, false, rvio, 8, 6, 0, false, false, 0},
     {"rva22", "rv64 rv64-krnl", "c,zba,zbb,zbs,zicbop,zicclsm,zfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
     {"rva23", "rv64 rv64-krnl", "c,zcb,zba,zbb,zbs,zicond,zicbop,zicclsm,zfa,zfhmin,v,zvbb,zvfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
-    {"cortex-a53", "arm64 arm64-krnl", "", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},
+    {"cortex-a53", "arm64 arm64-krnl", "crc", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},
     {"cortex-a55", "arm64 arm64-krnl", "fp16,crc", false, 2, 0, false, a55, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, false, false, 8, 16},
     {"armv8.2", "arm64 arm64-macos arm64-krnl", "fp16,crc", true, 4, 0, false, a64, 0, 0, 0, false, false, 0, 16, 32, 0, 0, false, 2},
     {"armv9", "arm64 arm64-macos arm64-krnl", "fp16,crc,sve2", true, 4, 0, false, a64, 0, 0, 0, false, false, 0, 16, 32, 0, 0, false, 2},

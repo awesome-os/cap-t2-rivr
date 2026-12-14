@@ -131,8 +131,8 @@ high_base() {
 
 # qemu CPU models of the baselines and of the ext mode: the G3 for 32-bit
 # PowerPC (classic FPU without fcfid or VSX), the G4 for AltiVec; the
-# Cortex-A8 for ARM (ARMv7-A, VFPv3 without idiv and VFPv4), the Cortex-A15
-# for idiv, VFPv4 and NEON; the EV56 for Alpha (BWX without FIX, CIX and MVI), the
+# Cortex-A8 for ARM (ARMv7-A, VFPv3 without idiv and VFPv4), qemu's max CPU
+# (ARMv8-A) for idiv, VFPv4, NEON and FP-ARMv8; the EV56 for Alpha (BWX without FIX, CIX and MVI), the
 # EV67 for them; for n64 the 5Kf (MIPS64r1: qemu's MIPS IV CPU, the
 # VR5432, refuses the COP1X madd.fmt and ldxc1 in user mode, as its XX bit
 # stays clear), MIPS64r2 for its extension.
@@ -154,7 +154,7 @@ qemu_cpu() {
 	case $1 in ppc) echo g3 ;; ppc64be) echo e5500 ;; ppc64) echo power7 ;; arm) echo cortex-a8 ;; alpha) echo ev56 ;; mips|mipsel) echo 24Kf ;; mips64|mips64el) echo 5Kf ;; m68k) echo m68020 ;; hppa) echo pa-7300lc ;; sh4) echo sh7750r ;; i386) echo 486 ;; sparc) echo Fujitsu-MB86904,-mul,-div,-fsmuld ;; sparc64) echo TI-UltraSparc-II,-vis2 ;; esac
 }
 qemu_cpu_ext() {
-	case $1 in ppc) echo 7400 ;; ppc64|ppc64be) echo power10 ;; arm) echo cortex-a15 ;; alpha) echo ev67 ;; mips64|mips64el) echo MIPS64R2-generic ;; i386) echo Haswell-noTSX ;; sparc) echo Fujitsu-MB86904 ;; sparc64) echo Sun-UltraSparc-T2,+vis3,+fmaf ;; hppa) echo pa-8700 ;; *) qemu_cpu $1 ;; esac
+	case $1 in ppc) echo 7400 ;; ppc64|ppc64be) echo power10 ;; arm) echo max ;; alpha) echo ev67 ;; mips64|mips64el) echo MIPS64R2-generic ;; i386) echo Haswell-noTSX ;; sparc) echo Fujitsu-MB86904 ;; sparc64) echo Sun-UltraSparc-T2,+vis3,+fmaf ;; hppa) echo pa-8700 ;; *) qemu_cpu $1 ;; esac
 }
 # rivr built for the target (make cross) may need more: the host's 32-bit
 # libraries (glibc, libstdc++) need more than the 486

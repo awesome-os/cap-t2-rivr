@@ -74,6 +74,7 @@ static constexpr char names[] =
     "vneg\0"
     "vabs\0"
     "vsqrt\0"
+    "vrint\0"
     "vcmp\0"
     "vcvt.f64.f32\0"
     "vcvt.f32.f64\0"
@@ -254,6 +255,7 @@ bool ARM32::enableExt(std::string_view name) {
       {"idiv", EXT_IDIV, FT_DIV},
       {"vfpv4", EXT_VFPV4, FT_FMA | FT_F16CVT},
       {"neon", EXT_NEON, FT_VEC},
+      {"fpv8", EXT_FPV8, FT_FROUND},
   };
   if (!enableExtTable(name, exts, countof(exts)))
     return false;
@@ -411,6 +413,7 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
       {VNMLS, scOp(OC_FMA)},
       {VDIV, scOp(OC_FDIV)},
       {VSQRT, scOp(OC_FDIV)},
+      {VRINT, scOp(OC_FADD)},
       {NADD, scOp(OC_VALU)},
       {NSUB, scOp(OC_VALU)},
       {NADDL, scOp(OC_VALU)},
@@ -1526,6 +1529,17 @@ struct A32Emitter : Emitter {
         {P_JR, 0x012FFF10, EF_BX},
         {P_CALLR, 0x012FFF30, EF_BX},
     };
+    // vrintz, of ARMv8 as vrintm, vrintp, vrinta and vrintn, which have no
+    // condition (ARM DDI 0487, F6.1: VRINTZ, VRINTA and the others)
+    if (m.op == VRINT) {
+      static const u32 dir[] = {0, 0x0EBB0A40, 0x0EBA0A40, 0x0EB80A40, 0x0EB90A40};
+      u32 mode = (u32)m.imm >> 1;
+      if (mode == FR_TRUNC)
+        vdp(0x0EB60AC0, m.imm & 1, d, D0, a, cc);
+      else
+        vdp(dir[mode], m.imm & 1, d, D0, a, 15);
+      return;
+    }
     if (m.op < OP_COUNT && encTab.fmt[m.op]) {
       u32 base = encTab.base[m.op];
       switch (encTab.fmt[m.op]) {
