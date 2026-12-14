@@ -6,6 +6,15 @@
 Opt::Opt(IRModule& m, IRFunc* fn) : M(m), f(fn) {}
 Opt::~Opt() = default;
 
+// the users of a that are code: a debug marker must not change what the
+// simplifier looks at again (-g must not change the code)
+static u32 codeUsers(Inst* a) {
+  u32 n = 0;
+  for (Inst* u : a->users)
+    n += u->op != Op::DbgValue;
+  return n;
+}
+
 RIVR_NOINLINE void Opt::kill(Inst* i) {
   if (simpActive) {
     SmallVec<Inst*, 2> oldArgs;
@@ -13,7 +22,7 @@ RIVR_NOINLINE void Opt::kill(Inst* i) {
       oldArgs.push(a);
     killInst(i);
     for (Inst* a : oldArgs)
-      if (!a->dead && a->users.n <= 2)
+      if (!a->dead && codeUsers(a) <= 2)
         for (Inst* u : a->users)
           simpPush(u);
   } else {
@@ -47,7 +56,7 @@ RIVR_NOINLINE void Opt::toConst(Inst* i, i64 v, u8 ty) {
       removeUser(a, i);
     i->args.clear();
     for (Inst* a : oldArgs)
-      if (!a->dead && a->users.n <= 2)
+      if (!a->dead && codeUsers(a) <= 2)
         for (Inst* u : a->users)
           simpPush(u);
   } else {
