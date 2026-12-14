@@ -840,6 +840,14 @@ void killInst(Inst* i) {
   for (Inst* a : i->args)
     removeUser(a, i);
   i->args.clear();
+  // its debug markers lose their value (as irCleanup's of a value it finds dead)
+  for (Inst* u : i->users)
+    if (u->op == Op::DbgValue && !u->dead) {
+      for (Inst* a : u->args)
+        if (a != i)
+          removeUser(a, u);
+      u->args.clear();
+    }
   i->dead = true;
 }
 
