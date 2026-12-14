@@ -520,57 +520,16 @@ struct Sel : ISel {
     for (Block* b : f.blocks)
       for (u32 k = b->insts.n; k-- > 0;) {
         Inst* i = b->insts[k];
-        if (i->dead || !isVecTy(i->ty) || vshrnSkip[i->id] || (i->op != ::Op::Xor && i->op != ::Op::Or))
+        BitMux bm;
+        if (i->dead || !isVecTy(i->ty) || vshrnSkip[i->id] || !matchBitMux(i, bm))
           continue;
-        Inst *a = i->args[0], *c = i->args[1];
-        if (i->op == ::Op::Xor) {
-          bool hit = false;
-          for (u32 side = 0; side < 2 && !hit; side++) {
-            Inst *an = side ? c : a, *ev = side ? a : c;
-            if (an->op != ::Op::And || an->bb != b || realUsers(an) != 1 || vshrnSkip[an->id])
-              continue;
-            for (u32 j = 0; j < 2; j++) {
-              Inst *xr = an->args[j], *mk = an->args[1 - j];
-              if (xr->op != ::Op::Xor || xr->bb != b || realUsers(xr) != 1 || vshrnSkip[xr->id])
-                continue;
-              if (xr->args[0] == ev || xr->args[1] == ev) {
-                Inst* tv = xr->args[0] == ev ? xr->args[1] : xr->args[0];
-                vbsl[i->id] = Bsl{tv, ev, mk};
-                vshrnSkip[an->id] = 1;
-                vshrnSkip[xr->id] = 1;
-                hit = true;
-                break;
-              }
-            }
-          }
-          if (hit)
-            continue;
-        }
-        if (a->op == ::Op::And && c->op == ::Op::And && a->bb == b && c->bb == b &&
-            realUsers(a) == 1 && realUsers(c) == 1 && !vshrnSkip[a->id] && !vshrnSkip[c->id]) {
-          for (u32 side = 0; side < 2; side++) {
-            Inst *na = side ? c : a, *pa = side ? a : c;
-            bool hit = false;
-            for (u32 j = 0; j < 2; j++) {
-              Inst* n = na->args[j];
-              if (n->op != ::Op::Not || n->bb != b || realUsers(n) != 1 || vshrnSkip[n->id])
-                continue;
-              Inst* mk = n->args[0];
-              if (pa->args[0] == mk || pa->args[1] == mk) {
-                Inst* tv = pa->args[0] == mk ? pa->args[1] : pa->args[0];
-                Inst* ev = na->args[1 - j];
-                vbsl[i->id] = Bsl{tv, ev, mk};
-                vshrnSkip[a->id] = 1;
-                vshrnSkip[c->id] = 1;
-                vshrnSkip[n->id] = 1;
-                hit = true;
-                break;
-              }
-            }
-            if (hit)
-              break;
-          }
-        }
+        if (vshrnSkip[bm.s0->id] || vshrnSkip[bm.s1->id] || (bm.s2 && vshrnSkip[bm.s2->id]))
+          continue;
+        vbsl[i->id] = Bsl{bm.tv, bm.ev, bm.m};
+        vshrnSkip[bm.s0->id] = 1;
+        vshrnSkip[bm.s1->id] = 1;
+        if (bm.s2)
+          vshrnSkip[bm.s2->id] = 1;
       }
   }
   RIVR_NOINLINE void analyzeNeon() {
@@ -1430,12 +1389,7 @@ struct Sel : ISel {
   }
   // SVE: an integer lane compare that only VAll and VFirst take (also
   // through a not): each compares into p1 again, no vector mask
-  RIVR_NOINLINE static bool tests(Inst* x) {
-    for (Inst* u : x->users)
-      if (u->op != ::Op::DbgValue && u->op != ::Op::VAll && u->op != ::Op::VFirst)
-        return false;
-    return true;
-  }
+  static bool tests(Inst* x) { return vecTestsOnly(x); }
   RIVR_NOINLINE static bool invPhi(Inst* p) {
     if (p->op != ::Op::Phi || !p->args.n || !tests(p))
       return false;
@@ -1474,14 +1428,7 @@ struct Sel : ISel {
         return false;
     return true;
   }
-  RIVR_NOINLINE bool fusedEq(Inst* e) {
-    if (!sve || (e->op != ::Op::Eq && e->op != ::Op::LtS && e->op != ::Op::LtU) || !isVecTy(e->ty) || isVecFloat(e->ty))
-      return false;
-    for (Inst* u : e->users)
-      if (u->op != ::Op::DbgValue && u->op != ::Op::VAll && u->op != ::Op::VFirst && !(u->op == ::Op::Not && tests(u)))
-        return false;
-    return true;
-  }
+  bool fusedEq(Inst* e) { return sve && vecFusedEq(e); }
   // for mask x (a fused compare or its not): the compare of the lanes that
   // stop x (eq: ne/eq; lts: ge/gt; ltu: hs/hi with swapped operands)
   RIVR_NOINLINE MInst stopCompare(u16 op, Inst* x) {

@@ -1734,6 +1734,96 @@ Inst* ISel::realUser(Inst* x) {
   return nullptr;
 }
 
+static bool oneLiveUse(Inst* x, Inst* only) {
+  bool found = false;
+  for (Inst* u : x->users) {
+    if (u->dead || u->op == Op::DbgValue)
+      continue;
+    if (u != only || found)
+      return false;
+    found = true;
+  }
+  return found;
+}
+
+RIVR_NOINLINE bool ISel::matchBitMux(Inst* i, BitMux& r, u32 forms) {
+  if (i->op != Op::Xor && i->op != Op::Or)
+    return false;
+  Inst *a = i->args[0], *b = i->args[1];
+  r = {};
+  if ((forms & 1) && i->op == Op::Xor) {
+    for (u32 side = 0; side < 2; side++) {
+      Inst *an = side ? b : a, *ev = side ? a : b;
+      if (an->op != Op::And || an->bb != i->bb || !oneLiveUse(an, i))
+        continue;
+      for (u32 j = 0; j < 2; j++) {
+        Inst *xr = an->args[j], *mk = an->args[1 - j];
+        if (xr->op != Op::Xor || xr->bb != i->bb || !oneLiveUse(xr, an))
+          continue;
+        if (xr->args[0] == ev || xr->args[1] == ev) {
+          r = {xr->args[0] == ev ? xr->args[1] : xr->args[0], ev, mk, an, xr, nullptr};
+          return true;
+        }
+      }
+    }
+  }
+  if ((forms & 2) && a->op == Op::And && b->op == Op::And && a->bb == i->bb && b->bb == i->bb &&
+      oneLiveUse(a, i) && oneLiveUse(b, i)) {
+    for (u32 side = 0; side < 2; side++) {
+      Inst *na = side ? b : a, *pa = side ? a : b;
+      for (u32 j = 0; j < 2; j++) {
+        Inst* n = na->args[j];
+        if (n->op != Op::Not || n->bb != i->bb || !oneLiveUse(n, na))
+          continue;
+        Inst* mk = n->args[0];
+        if (pa->args[0] == mk || pa->args[1] == mk) {
+          r = {pa->args[0] == mk ? pa->args[1] : pa->args[0], na->args[1 - j], mk, a, b, n};
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+RIVR_NOINLINE bool ISel::vecTestsOnly(Inst* x) {
+  for (Inst* u : x->users)
+    if (u->op != Op::DbgValue && u->op != Op::VAll && u->op != Op::VFirst)
+      return false;
+  return true;
+}
+
+RIVR_NOINLINE bool ISel::vecFusedEq(Inst* e) {
+  if ((e->op != Op::Eq && e->op != Op::LtS && e->op != Op::LtU) || !isVecTy(e->ty) || isVecFloat(e->ty))
+    return false;
+  for (Inst* u : e->users)
+    if (u->op != Op::DbgValue && u->op != Op::VAll && u->op != Op::VFirst && !(u->op == Op::Not && vecTestsOnly(u)))
+      return false;
+  return true;
+}
+
+static bool isVecMaskCmp(Inst* e, Inst* u) {
+  if (!e || (e->op != Op::Eq && e->op != Op::LtS && e->op != Op::LtU) || !isVecTy(e->ty) || isVecFloat(e->ty) ||
+      u->bb != e->bb || u->ty != e->ty)
+    return false;
+  return oneLiveUse(e, u);
+}
+
+RIVR_NOINLINE bool ISel::vecFusedMaskAcc(Inst* e) {
+  Inst* u = nullptr;
+  for (Inst* x : e->users)
+    if (!x->dead && x->op != Op::DbgValue) {
+      if (u)
+        return false;
+      u = x;
+    }
+  if (!u || !isVecMaskCmp(e, u))
+    return false;
+  return (u->op == Op::Sub && u->args[1] == e && u->args[0] != e) ||
+         (u->op == Op::Add && u->args[0] != u->args[1] &&
+          (u->args[0] == e || (u->args[1] == e && !isVecMaskCmp(u->args[0], u))));
+}
+
 u32 ISel::table(Block* b) {
   u32 t = tables[b->id];
   MBlock& tb = mf.blocks[t];

@@ -1650,9 +1650,17 @@ RIVR_NOINLINE bool Opt::loopAt(Block* H, Loop& L) {
 // a spilled invariant costs a reload, less than recomputing it.
 RIVR_NOINLINE bool Opt::invariantOp(const Loop& L, Inst* x) {
   Op o = x->op;
-  bool vecOp = M.vec.bytes && (o == Op::VSplat || o == Op::VPack);
-  if ((!numberable(x) && !vecOp) || !x->args.n || (isVecTy(x->ty) && !M.vec.bytes))
+  bool vecOp = o == Op::VSplat || o == Op::VPack;
+  if ((!numberable(x) && !vecOp) || !x->args.n)
     return false;
+  if (isVecTy(x->ty) && !M.vec.bytes) {
+    if (!vecOp)
+      return false;
+    for (Block* b : L.blocks)
+      for (Inst* y : b->insts)
+        if (!y->dead && (y->op == Op::VLen || isCall(y->op) || y->op == Op::Syscall || y->op == Op::Asm))
+          return false;
+  }
   if (o >= Op::DivS && o <= Op::RemU) {
     Inst* b = x->args[1];
     u32 w = x->imm ? (u32)x->imm : M.wordBits;
@@ -1695,8 +1703,7 @@ RIVR_NOINLINE Inst* Opt::hoistExpr(const Loop& L, Inst* x, Block* P) {
     memEpoch++;
   changed = true;
   for (Inst* y : P->insts)
-    if (y != x && !y->dead && (numberable(y) || (M.vec.bytes && (y->op == Op::VSplat || y->op == Op::VPack))) &&
-        valueEqual(x, y)) {
+    if (y != x && !y->dead && (numberable(y) || y->op == Op::VSplat || y->op == Op::VPack) && valueEqual(x, y)) {
       replace(x, y);
       return y;
     }
@@ -2431,6 +2438,410 @@ RIVR_NOINLINE bool Opt::testMoves(const Loop& L, Block* T, Inst* x, i64 c, u32 m
   return false;
 }
 
+static bool posRegStep(Inst* s) {
+  if (s->op == Op::VLen)
+    return true;
+  if (s->op == Op::Shl && s->args[0]->op == Op::VLen && Opt::isC(s->args[1]) && s->args[1]->imm > 0 && s->args[1]->imm < 16)
+    return true;
+  return s->op == Op::Mul && s->args[0]->op == Op::VLen && Opt::isC(s->args[1]) && s->args[1]->imm > 0 && s->args[1]->imm <= 64;
+}
+
+RIVR_NOINLINE static bool collectIVGroups(Opt& O, const Opt::Loop& L, Inst* iv, Inst* x, Vec<Opt::Group>& gs, Vec<Opt::Sym>& sym) {
+  gs.clear();
+  for (Block* b : L.blocks) {
+    for (Inst* a : b->insts) {
+      if (a->dead || a->op != Op::Add || a->ty != IT_W || !O.addressOnly(a, false, true))
+        continue;
+      for (u32 k = 0; k < 2; k++) {
+        Inst* base = a->args[1 - k];
+        Affine af;
+        if (Opt::isC(base) || (L.in[base->bb->id] && !O.symbolic(base)) || !decomposeIVTerm(a->args[k], iv, x, L.in, af, sym))
+          continue;
+        i64 m = af.scale, d = af.offset;
+        bool plain = !af.extra;
+        Opt::Group* g = nullptr;
+        i64 dd;
+        for (Opt::Group& e : gs)
+          if (e.b == base && e.m == m && !__builtin_sub_overflow(d, e.ks[0], &dd) && O.M.addr.dispFits(dd) && Opt::sameSym(e.sym, sym))
+            g = &e;
+        if (!g) {
+          g = &gs.add();
+          g->b = base;
+          g->m = m;
+          g->s = Opt::log2of(m);
+          g->sym.clear();
+          for (Opt::Sym& t : sym)
+            g->sym.push(t);
+        }
+        g->uses.push(a);
+        g->ks.push(d);
+        O.accessesAt(a, d, plain, g->acc);
+        break;
+      }
+    }
+  }
+  if (gs.n > 12 && !O.M.addr.dispLo && !O.M.addr.dispHi) {
+    u32 n = 0;
+    for (u32 k = 0; k < gs.n; k++) {
+      Opt::Group* dst = nullptr;
+      for (u32 e = 0; e < n; e++)
+        if (gs[e].b == gs[k].b && gs[e].m == gs[k].m && Opt::sameSym(gs[e].sym, gs[k].sym)) {
+          dst = &gs[e];
+          break;
+        }
+      if (dst) {
+        for (Inst* a : gs[k].uses)
+          dst->uses.push(a);
+        for (i64 d : gs[k].ks)
+          dst->ks.push(d);
+        for (const Opt::Acc& a : gs[k].acc)
+          dst->acc.push(a);
+      } else {
+        if (n != k)
+          gs[n] = std::move(gs[k]);
+        n++;
+      }
+    }
+    gs.resize(n);
+  }
+  return gs.n && gs.n <= 12;
+}
+
+RIVR_NOINLINE static bool pickIVPlan(Opt& O, const Opt::Loop& L, Inst* iv, Inst* x, Inst* sr, i64 c, Inst* cmp, Inst* n,
+                                     bool down, Block* T, Vec<Opt::Group>& gs, Vec<u8>& rwMode, Vec<u8>& gone, Vec<i64>& ms,
+                                     Vec<Inst*>& syms, u32& bestMask, bool& bestScaled, bool& bestRw) {
+  for (Opt::Group& g : gs)
+    O.costs(g, L, c, sr, x->bb, gs, T);
+  // exit values (LLVM IndVarSimplify's rewriteLoopExitValues): the
+  // uses of iv and x after the loop, phis of exit edges leaving the
+  // loop or others, become (q - b) >> s of a pointer q = b + iv << s
+  // of the loop, so iv may die
+  bool exitRw = !sr || posRegStep(sr);
+  Inst* i0 = iv->args[L.pk];
+  bool counted = cmp && !sr && !down && cmp->op != Op::Ne && O.countable(L);
+  bool exitBound = cmp && cmp->op != Op::Ne && O.wordTest(cmp, i0, n) &&
+                   O.guarded(L.P, cmp, down ? n : i0, down ? i0 : n, nullptr, true);
+  bool exitOk = cmp && (counted || exitBound || (cmp->op == Op::Ne && !sr && O.wordTest(cmp, i0, n)));
+  // 0: cannot rewrite exit values, 1: exact or ShrL, 2: ShrA
+  auto fitsBits = [&](Inst* v, u32 b, bool sign) {
+    if (!b)
+      return Opt::isC(v) && !v->imm;
+    if (b >= O.M.wordBits)
+      return true;
+    if (O.extendedFrom(v, b, sign, 4))
+      return true;
+    return v->zeroAbove && v->zeroAbove <= (sign ? b - 1 : b);
+  };
+  rwMode.assign(gs.n, 0);
+  if (exitRw) {
+    O.setZeroAbove();
+    for (u32 k = 0; k < gs.n; k++) {
+      Opt::Group& g = gs[k];
+      if (g.back || g.s >= O.M.wordBits)
+        continue;
+      if (!g.s) {
+        rwMode[k] = 1;
+        continue;
+      }
+      if (sr)
+        continue;
+      u32 bits = O.M.wordBits - g.s;
+      if (exitBound && (c == 1 || c == -1)) {
+        if (fitsBits(i0, bits, false) && fitsBits(n, bits, false))
+          rwMode[k] = 1;
+        else if (cmp->op == Op::LtS && fitsBits(i0, bits, true) && fitsBits(n, bits, true))
+          rwMode[k] = 2;
+      }
+      if (!rwMode[k] && O.M.wordBits == 64 && bits > 2 && c > 0 && (u64)c < (1ull << (bits - 2)) &&
+          fitsBits(i0, bits - 1, false)) {
+        bool every = false;
+        for (const Opt::Acc& a : g.acc) {
+          bool dom = true;
+          for (Block* l : L.latches)
+            dom &= O.dominates(a.m->bb, l);
+          every |= dom;
+        }
+        if (every)
+          rwMode[k] = 1;
+      }
+    }
+  }
+  gone.resize(O.f->nextId);
+  // every choice: groups as pointers (mask), the scaled index of the
+  // other ones as induction variables of their own (sc); per
+  // iteration the instructions, and the registers beside the ones
+  // they free (a margin of one where there are 24 or more)
+  bestMask = 0;
+  bestScaled = false;
+  bestRw = false;
+  i64 bestCost = -1;
+  i32 bestRegs = 0;
+  // beyond the old margin what the loop's register pressure leaves
+  i32 slack = O.M.addr.intRegs >= 24 ? 1 : 0, room = (i32)O.M.addr.intRegs - loopValues(O.f, L.in);
+  slack = room > slack ? room : slack;
+  for (u32 mask = 0; mask < 1u << gs.n; mask++)
+    for (u32 sc = 0; sc < 2; sc++) {
+      i64 cost = 0;
+      i32 regs = 0;
+      bool scaledOk = true;
+      ms.clear();
+      gone.fill(0);
+      for (u32 k = 0; k < gs.n; k++) {
+        Opt::Group& g = gs[k];
+        bool p = mask >> k & 1;
+        if (p) {
+          cost += g.ptr;
+          // and a scaled register step, one per factor
+          bool seen = false;
+          for (u32 e = 0; e < k; e++)
+            seen |= (mask >> e & 1) && gs[e].m == g.m;
+          regs += 1 + (sr && g.m != 1 && !seen);
+        } else {
+          cost += g.idx;
+          bool seen = false;
+          for (i64 e : ms)
+            seen |= e == g.m;
+          if (g.shift && !seen)
+            ms.push(g.m);
+          scaledOk &= g.shift;
+        }
+        if (p || sc)
+          for (Inst* a : g.uses)
+            gone[a->id] = 1;
+      }
+      // a base whose groups all become pointers dies: one takes its register
+      for (u32 k = 0; k < gs.n; k++) {
+        bool first = true, all = !gs[k].reg;
+        for (u32 e = 0; e < gs.n; e++)
+          if (gs[e].b == gs[k].b) {
+            first &= e >= k;
+            all &= mask >> e & 1;
+          }
+        regs -= first && all;
+      }
+      // an invariant term whose uses in the loop all leave frees its register
+      syms.clear();
+      for (u32 k = 0; k < gs.n; k++)
+        if (mask >> k & 1)
+          for (Opt::Sym& t : gs[k].sym) {
+            bool seen = false;
+            for (Inst* v : syms)
+              seen |= v == t.v;
+            if (!seen) {
+              syms.push(t.v);
+              regs -= !Opt::isC(t.v) && t.v != sr && O.dies(t.v, iv, nullptr, gone, 0, &L);
+            }
+          }
+      if (sc && (sr || !scaledOk || !ms.n))
+        continue;
+      cost += ms.n;
+      regs += sc ? (i32)ms.n : 0;
+      bool rwOk = false;
+      for (u32 k = 0; k < gs.n; k++)
+        rwOk |= exitRw && (mask >> k & 1) && rwMode[k];
+      bool plain = O.dies(iv, iv, cmp, gone), rw = !plain && rwOk && O.dies(iv, iv, cmp, gone, 0, nullptr, &L, x);
+      bool dead = (cmp ? exitOk : true) && (mask || sc) && (plain || rw) && (!cmp || counted || O.testMoves(L, T, x, c, mask, sc, gs));
+      if (cmp && dead && !counted && !mask && !sc)
+        dead = false;
+      rw &= dead;
+      // the rewritten exit values keep the pointer's base
+      if (dead)
+        regs -= !rw;
+      else
+        cost++;
+      // then fewer multiplications in the loop (LLVM's NumIVMuls), where
+      // a pointer is no spill candidate (more than 8 registers)
+      u32 muls = 0;
+      for (i64 e : ms)
+        muls += !sc && Opt::log2of(e) == 64 && O.M.addr.intRegs > 8;
+      cost = cost * 16 + muls;
+      if (regs > slack || (bestCost >= 0 && (cost > bestCost || (cost == bestCost && regs >= bestRegs))))
+        continue;
+      bestCost = cost;
+      bestRegs = regs;
+      bestMask = mask;
+      bestScaled = sc;
+      bestRw = rw;
+    }
+  return bestCost >= 0;
+}
+
+RIVR_NOINLINE static bool applyIVPlan(Opt& O, const Opt::Loop& L, Block* H, Inst* iv, Inst* x, Inst*& sr, i64 c,
+                                      Vec<Opt::Group>& gs, const Vec<u8>& rwMode, u32 bestMask, bool bestScaled, bool bestRw,
+                                      Vec<i64>& ms, Vec<Inst*>& scaled, Inst*& rwQ, Inst*& rwBase, u32& rwS, bool& rwSign) {
+  Loc loc = x->loc;
+  Block* P = L.P;
+  Inst* i0 = iv->args[L.pk];
+  bool did = false;
+  // pointers and scaled induction variables: i0 * m on entry, stepped
+  // after x by c * m, or at the end of its accesses' block B
+  // (a register step rs: at the end of B, or before at)
+  auto newIV = [&](Inst* start, i64 step, Block* B, Inst* rs = nullptr, Inst* before = nullptr) {
+    Inst* q = O.insertAt(H, 0, Op::Phi, IT_W, loc);
+    u32 at = before ? Opt::indexOf(B, before) : B == x->bb && !rs ? Opt::indexOf(B, x) + 1
+                                                                  : B->insts.n - 1;
+    Inst* next = rs ? O.op2(Op::Add, q, rs, B, at, loc) : O.addK(q, step, B, at, loc);
+    for (u32 e = 0; e < H->preds.n; e++)
+      addArg(q, e == L.pk ? start : next);
+    return q;
+  };
+  ms.clear();
+  scaled.clear();
+  rwQ = rwBase = nullptr;
+  rwS = 0;
+  rwSign = false;
+  if (sr) {
+    u32 j = P->insts.n - 1;
+    sr = O.invCopy(L, sr, P, j);
+  }
+  for (u32 k = 0; k < gs.n; k++) {
+    Opt::Group& g = gs[k];
+    i64 cm = (i64)((u64)c * (u64)g.m);
+    if (bestMask >> k & 1) {
+      u32 j = P->insts.n - 1;
+      Inst* b = g.b;
+      if (L.in[b->bb->id]) {
+        b = O.clone(b, P);
+        P->insts.pop();
+        Opt::putAt(P, j++, b);
+      }
+      bool inb = g.uses.n > 0;
+      for (Inst* a : g.uses)
+        inb &= a->ptr;
+      Inst* st = b;
+      for (Opt::Sym& t : g.sym) {
+        Inst* prev = st;
+        st = t.f < 0 && t.f != INT64_MIN ? O.op2(Op::Sub, st, O.scaleK(t.v, -t.f, P, j, loc), P, j, loc)
+                                         : O.op2(Op::Add, st, O.scaleK(t.v, t.f, P, j, loc), P, j, loc);
+        if (inb && st != prev && st->op == Op::Add)
+          st->ptr = true;
+      }
+      bool rwg = bestRw && !rwQ && rwMode[k];
+      Inst* base = rwg ? O.addK(st, g.d0, P, j, loc) : nullptr;
+      Inst* prev = st;
+      st = O.op2(Op::Add, st, O.scaleK(i0, g.m, P, j, loc), P, j, loc);
+      if (inb && st != prev && st->op == Op::Add)
+        st->ptr = true;
+      st = O.addK(st, g.d0, P, j, loc);
+      Inst* rs = sr ? O.scaleK(sr, g.m, P, j, loc) : nullptr;
+      // a pre form of a register step: the step before the first address, which the addresses take
+      Inst* first = nullptr;
+      if (g.back) {
+        st = O.op2(Op::Sub, st, rs, P, j, loc);
+        for (Inst* a : g.uses)
+          if (!first || Opt::indexOf(g.at, a) < Opt::indexOf(g.at, first))
+            first = a;
+      }
+      Inst* q = newIV(st, cm, g.at, rs, first);
+      if (rwg) {
+        rwQ = q;
+        rwBase = base;
+        rwS = g.s;
+        rwSign = rwMode[k] == 2;
+      }
+      Inst* next = q->args[L.pk == 0 ? 1 : 0];
+      // stepped after x: addresses after the step take it, q dies there
+      bool after = !g.back && !rs && g.at == x->bb;
+      for (Inst* a : g.uses)
+        after &= a->bb == g.at ? Opt::indexOf(g.at, a) > Opt::indexOf(g.at, next) : O.dominates(g.at, a->bb);
+      Inst* from = g.back || after ? next : q;
+      for (u32 u = 0; u < g.uses.n; u++) {
+        Inst* a = g.uses[u];
+        u32 ja = Opt::indexOf(a->bb, a);
+        O.replace(a, O.addK(from, (i64)((u64)g.ks[u] - (u64)g.d0 - (after ? (u64)cm : 0)), a->bb, ja, a->loc));
+      }
+      did = true;
+      continue;
+    }
+    if (g.sym.n)
+      continue;
+    bool sc = bestScaled && g.shift;
+    // the index form: one sum b + index for several addresses, the
+    // accesses at displacements
+    if (!sc && (!g.idx || g.uses.n < 2))
+      continue;
+    Block* B = g.uses[0]->bb;
+    bool one = true;
+    for (Inst* a : g.uses)
+      one &= a->bb == B;
+    if (!sc && !one)
+      continue;
+    Inst* j0 = nullptr;
+    for (u32 e = 0; e < ms.n; e++)
+      if (ms[e] == g.m)
+        j0 = scaled[e];
+    if (sc && !j0) {
+      u32 j = P->insts.n - 1;
+      j0 = newIV(O.scaleK(i0, g.m, P, j, loc), cm, x->bb);
+      ms.push(g.m);
+      scaled.push(j0);
+    }
+    bool inb = g.uses.n > 0;
+    for (Inst* a : g.uses)
+      inb &= a->ptr;
+    Inst* t = nullptr;
+    if (one) {
+      u32 j = Opt::indexOf(B, g.uses[0]);
+      for (Inst* a : g.uses)
+        if (Opt::indexOf(B, a) < j)
+          j = Opt::indexOf(B, a);
+      t = O.op2(Op::Add, g.b, sc ? j0 : O.scaleK(iv, g.m, B, j, loc), B, j, loc);
+      if (inb && t != g.b && t->op == Op::Add)
+        t->ptr = true;
+    }
+    for (u32 u = 0; u < g.uses.n; u++) {
+      Inst* a = g.uses[u];
+      u32 ja = Opt::indexOf(a->bb, a);
+      Inst* ta = t ? t : O.op2(Op::Add, g.b, j0, a->bb, ja, a->loc);
+      if (!t && a->ptr && ta != g.b && ta->op == Op::Add)
+        ta->ptr = true;
+      O.replace(a, O.addK(ta, g.ks[u], a->bb, ja, a->loc));
+    }
+    did = true;
+  }
+  return did;
+}
+
+RIVR_NOINLINE static void rewriteIVExits(Opt& O, const Opt::Loop& L, Inst* iv, Inst* x, Inst* sr, i64 c, Inst* rwQ,
+                                         Inst* rwBase, u32 rwS, bool rwSign) {
+  Loc loc = x->loc;
+  Inst* qn = rwQ->args[L.pk == 0 ? 1 : 0];
+  for (u32 e = 0; e < 2; e++) {
+    Inst* v = e ? x : iv;
+    Vec<Inst*> outs;
+    for (Inst* u : v->users) {
+      bool seen = false;
+      for (Inst* o : outs)
+        seen |= o == u;
+      if (!u->dead && !L.in[u->bb->id] && !seen)
+        outs.push(u);
+    }
+    for (Inst* u : outs)
+      for (u32 k = 0; k < u->args.n; k++) {
+        if (u->args[k] != v)
+          continue;
+        Block* E = u->op == Op::Phi ? u->bb->preds[k] : u->bb;
+        if (u->op == Op::Phi && E->id < L.in.n && L.in[E->id])
+          E = O.splitEdge(u->bb, k);
+        u32 j = u->op == Op::Phi ? E->insts.n - 1 : Opt::indexOf(E, u);
+        bool nx = O.dominates(qn->bb, E->id < L.in.n ? E : E->preds[0]);
+        Inst* d = O.op2(Op::Sub, nx ? qn : rwQ, rwBase, E, j, loc);
+        if (rwS) {
+          Inst* sh = O.f->emitConstAt(E, j++, rwS, IT_W, loc);
+          d = O.op2(rwSign ? Op::ShrA : Op::ShrL, d, sh, E, j, loc);
+        }
+        Inst* val = d;
+        if (sr) {
+          if (e != nx)
+            val = O.op2(e ? Op::Add : Op::Sub, d, sr, E, j, loc);
+        } else {
+          val = O.addK(d, (i64)((e ? (u64)c : 0) - (nx ? (u64)c : 0)), E, j, loc);
+        }
+        O.setArg(u, k, val);
+      }
+  }
+}
+
 bool Opt::reduceIVs() {
   if (!hasLoops())
     return false;
@@ -2442,7 +2853,7 @@ bool Opt::reduceIVs() {
   Loop L;
   Vec<Inst*> phis;
   Vec<Group> gs;
-  Vec<u8> gone;
+  Vec<u8> gone, rwMode;
   Vec<i64> ms;
   Vec<Inst*> scaled, syms;
   Vec<Sym> sym;
@@ -2462,399 +2873,24 @@ bool Opt::reduceIVs() {
       // a register step: pointers stepped by its multiples
       Inst* sr = isC(x->args[1]) ? nullptr : x->args[1];
       i64 c = sr ? 0 : x->args[1]->imm;
-      // the address groups
-      gs.clear();
-      for (Block* b : L.blocks) {
-        for (Inst* a : b->insts) {
-          if (a->dead || a->op != Op::Add || a->ty != IT_W || !addressOnly(a, false, true))
-            continue;
-          for (u32 k = 0; k < 2; k++) {
-            Inst* base = a->args[1 - k];
-            Affine af;
-            if (isC(base) || (L.in[base->bb->id] && !symbolic(base)) || !decomposeIVTerm(a->args[k], iv, x, L.in, af, sym))
-              continue;
-            i64 m = af.scale, d = af.offset;
-            bool plain = !af.extra;
-            Group* g = nullptr;
-            i64 dd;
-            for (Group& e : gs)
-              if (e.b == base && e.m == m && !__builtin_sub_overflow(d, e.ks[0], &dd) && M.addr.dispFits(dd) && sameSym(e.sym, sym))
-                g = &e;
-            if (!g) {
-              g = &gs.add();
-              g->b = base;
-              g->m = m;
-              g->s = log2of(m);
-              g->sym.clear();
-              for (Sym& t : sym)
-                g->sym.push(t);
-            }
-            g->uses.push(a);
-            g->ks.push(d);
-            accessesAt(a, d, plain, g->acc);
-            break;
-          }
-        }
-      }
-      if (gs.n > 12 && !M.addr.dispLo && !M.addr.dispHi) {
-        u32 n = 0;
-        for (u32 k = 0; k < gs.n; k++) {
-          Group* dst = nullptr;
-          for (u32 e = 0; e < n; e++)
-            if (gs[e].b == gs[k].b && gs[e].m == gs[k].m && sameSym(gs[e].sym, gs[k].sym)) {
-              dst = &gs[e];
-              break;
-            }
-          if (dst) {
-            for (Inst* a : gs[k].uses)
-              dst->uses.push(a);
-            for (i64 d : gs[k].ks)
-              dst->ks.push(d);
-            for (const Acc& a : gs[k].acc)
-              dst->acc.push(a);
-          } else {
-            if (n != k)
-              gs[n] = std::move(gs[k]);
-            n++;
-          }
-        }
-        gs.resize(n);
-      }
-      if (!gs.n || gs.n > 12)
+      if (!collectIVGroups(*this, L, iv, x, gs, sym))
         continue;
       // the exit: a counted loop's register (FT_CLOOP), or a test of
       // another induction variable (linear function test replacement)
-      auto posRegStep = [](Inst* s) {
-        if (s->op == Op::VLen)
-          return true;
-        if (s->op == Op::Shl && s->args[0]->op == Op::VLen && isC(s->args[1]) && s->args[1]->imm > 0 && s->args[1]->imm < 16)
-          return true;
-        return s->op == Op::Mul && s->args[0]->op == Op::VLen && isC(s->args[1]) && s->args[1]->imm > 0 && s->args[1]->imm <= 64;
-      };
       Inst* n = nullptr;
       bool down = false;
       Block* T = nullptr;
       Inst* cmp = (!sr || posRegStep(sr)) ? exitTest(L, x, n, down, T, true) : nullptr;
-      for (Group& g : gs)
-        costs(g, L, c, sr, x->bb, gs, T);
-      // exit values (LLVM IndVarSimplify's rewriteLoopExitValues): the
-      // uses of iv and x after the loop, phis of exit edges leaving the
-      // loop or others, become (q - b) >> s of a pointer q = b + iv << s
-      // of the loop, so iv may die
-      bool exitRw = !sr || posRegStep(sr);
-      Inst* i0 = iv->args[L.pk];
-      bool counted = cmp && !sr && !down && cmp->op != Op::Ne && countable(L);
-      bool exitBound = cmp && cmp->op != Op::Ne && wordTest(cmp, i0, n) && guarded(L.P, cmp, down ? n : i0, down ? i0 : n, nullptr, true);
-      bool exitOk = cmp && (counted || exitBound || (cmp->op == Op::Ne && !sr && wordTest(cmp, i0, n)));
-      // 0: cannot rewrite exit values, 1: exact or ShrL, 2: ShrA
-      auto fitsBits = [&](Inst* v, u32 b, bool sign) {
-        if (!b)
-          return isC(v) && !v->imm;
-        if (b >= M.wordBits)
-          return true;
-        if (extendedFrom(v, b, sign, 4))
-          return true;
-        return v->zeroAbove && v->zeroAbove <= (sign ? b - 1 : b);
-      };
-      Vec<u8> rwMode;
-      rwMode.assign(gs.n, 0);
-      if (exitRw) {
-        setZeroAbove();
-        for (u32 k = 0; k < gs.n; k++) {
-          Group& g = gs[k];
-          if (g.back || g.s >= M.wordBits)
-            continue;
-          if (!g.s) {
-            rwMode[k] = 1;
-            continue;
-          }
-          if (sr)
-            continue;
-          u32 bits = M.wordBits - g.s;
-          if (exitBound && (c == 1 || c == -1)) {
-            if (fitsBits(i0, bits, false) && fitsBits(n, bits, false))
-              rwMode[k] = 1;
-            else if (cmp->op == Op::LtS && fitsBits(i0, bits, true) && fitsBits(n, bits, true))
-              rwMode[k] = 2;
-          }
-          if (!rwMode[k] && M.wordBits == 64 && bits > 2 && c > 0 && (u64)c < (1ull << (bits - 2)) && fitsBits(i0, bits - 1, false)) {
-            bool every = false;
-            for (const Acc& a : g.acc) {
-              bool dom = true;
-              for (Block* l : L.latches)
-                dom &= dominates(a.m->bb, l);
-              every |= dom;
-            }
-            if (every)
-              rwMode[k] = 1;
-          }
-        }
-      }
-      gone.resize(f->nextId);
-      // every choice: groups as pointers (mask), the scaled index of the
-      // other ones as induction variables of their own (sc); per
-      // iteration the instructions, and the registers beside the ones
-      // they free (a margin of one where there are 24 or more)
       u32 bestMask = 0;
       bool bestScaled = false, bestRw = false;
-      i64 bestCost = -1;
-      i32 bestRegs = 0;
-      // beyond the old margin what the loop's register pressure leaves
-      i32 slack = M.addr.intRegs >= 24 ? 1 : 0, room = (i32)M.addr.intRegs - loopValues(f, L.in);
-      slack = room > slack ? room : slack;
-      for (u32 mask = 0; mask < 1u << gs.n; mask++)
-        for (u32 sc = 0; sc < 2; sc++) {
-          i64 cost = 0;
-          i32 regs = 0;
-          bool scaledOk = true;
-          ms.clear();
-          gone.fill(0);
-          for (u32 k = 0; k < gs.n; k++) {
-            Group& g = gs[k];
-            bool p = mask >> k & 1;
-            if (p) {
-              cost += g.ptr;
-              // and a scaled register step, one per factor
-              bool seen = false;
-              for (u32 e = 0; e < k; e++)
-                seen |= (mask >> e & 1) && gs[e].m == g.m;
-              regs += 1 + (sr && g.m != 1 && !seen);
-            } else {
-              cost += g.idx;
-              bool seen = false;
-              for (i64 e : ms)
-                seen |= e == g.m;
-              if (g.shift && !seen)
-                ms.push(g.m);
-              scaledOk &= g.shift;
-            }
-            if (p || sc)
-              for (Inst* a : g.uses)
-                gone[a->id] = 1;
-          }
-          // a base whose groups all become pointers dies: one takes its register
-          for (u32 k = 0; k < gs.n; k++) {
-            bool first = true, all = !gs[k].reg;
-            for (u32 e = 0; e < gs.n; e++)
-              if (gs[e].b == gs[k].b) {
-                first &= e >= k;
-                all &= mask >> e & 1;
-              }
-            regs -= first && all;
-          }
-          // an invariant term whose uses in the loop all leave frees its register
-          syms.clear();
-          for (u32 k = 0; k < gs.n; k++)
-            if (mask >> k & 1)
-              for (Sym& t : gs[k].sym) {
-                bool seen = false;
-                for (Inst* v : syms)
-                  seen |= v == t.v;
-                if (!seen) {
-                  syms.push(t.v);
-                  regs -= !isC(t.v) && t.v != sr && dies(t.v, iv, nullptr, gone, 0, &L);
-                }
-              }
-          if (sc && (sr || !scaledOk || !ms.n))
-            continue;
-          cost += ms.n;
-          regs += sc ? (i32)ms.n : 0;
-          bool rwOk = false;
-          for (u32 k = 0; k < gs.n; k++)
-            rwOk |= exitRw && (mask >> k & 1) && rwMode[k];
-          bool plain = dies(iv, iv, cmp, gone), rw = !plain && rwOk && dies(iv, iv, cmp, gone, 0, nullptr, &L, x);
-          bool dead = (cmp ? exitOk : true) && (mask || sc) && (plain || rw) && (!cmp || counted || testMoves(L, T, x, c, mask, sc, gs));
-          if (cmp && dead && !counted && !mask && !sc)
-            dead = false;
-          rw &= dead;
-          // the rewritten exit values keep the pointer's base
-          if (dead)
-            regs -= !rw;
-          else
-            cost++;
-          // then fewer multiplications in the loop (LLVM's NumIVMuls), where
-          // a pointer is no spill candidate (more than 8 registers)
-          u32 muls = 0;
-          for (i64 e : ms)
-            muls += !sc && log2of(e) == 64 && M.addr.intRegs > 8;
-          cost = cost * 16 + muls;
-          if (regs > slack || (bestCost >= 0 && (cost > bestCost || (cost == bestCost && regs >= bestRegs))))
-            continue;
-          bestCost = cost;
-          bestRegs = regs;
-          bestMask = mask;
-          bestScaled = sc;
-          bestRw = rw;
-        }
-      if (bestCost < 0)
+      if (!pickIVPlan(*this, L, iv, x, sr, c, cmp, n, down, T, gs, rwMode, gone, ms, syms, bestMask, bestScaled, bestRw))
         continue;
-      Loc loc = x->loc;
-      Block* P = L.P;
-      bool did = false;
-      // pointers and scaled induction variables: i0 * m on entry, stepped
-      // after x by c * m, or at the end of its accesses' block B
-      // (a register step rs: at the end of B, or before at)
-      auto newIV = [&](Inst* start, i64 step, Block* B, Inst* rs = nullptr, Inst* before = nullptr) {
-        Inst* q = insertAt(H, 0, Op::Phi, IT_W, loc);
-        u32 at = before ? indexOf(B, before) : B == x->bb && !rs ? indexOf(B, x) + 1
-                                                                 : B->insts.n - 1;
-        Inst* next = rs ? op2(Op::Add, q, rs, B, at, loc) : addK(q, step, B, at, loc);
-        for (u32 e = 0; e < H->preds.n; e++)
-          addArg(q, e == L.pk ? start : next);
-        return q;
-      };
-      ms.clear();
-      scaled.clear();
       Inst *rwQ = nullptr, *rwBase = nullptr;
       u32 rwS = 0;
       bool rwSign = false;
-      if (sr) {
-        u32 j = P->insts.n - 1;
-        sr = invCopy(L, sr, P, j);
-      }
-      for (u32 k = 0; k < gs.n; k++) {
-        Group& g = gs[k];
-        i64 cm = (i64)((u64)c * (u64)g.m);
-        if (bestMask >> k & 1) {
-          u32 j = P->insts.n - 1;
-          Inst* b = g.b;
-          if (L.in[b->bb->id]) {
-            b = clone(b, P);
-            P->insts.pop();
-            putAt(P, j++, b);
-          }
-          bool inb = g.uses.n > 0;
-          for (Inst* a : g.uses)
-            inb &= a->ptr;
-          Inst* st = b;
-          for (Sym& t : g.sym) {
-            Inst* prev = st;
-            st = t.f < 0 && t.f != INT64_MIN ? op2(Op::Sub, st, scaleK(t.v, -t.f, P, j, loc), P, j, loc)
-                                             : op2(Op::Add, st, scaleK(t.v, t.f, P, j, loc), P, j, loc);
-            if (inb && st != prev && st->op == Op::Add)
-              st->ptr = true;
-          }
-          bool rwg = bestRw && !rwQ && rwMode[k];
-          Inst* base = rwg ? addK(st, g.d0, P, j, loc) : nullptr;
-          Inst* prev = st;
-          st = op2(Op::Add, st, scaleK(i0, g.m, P, j, loc), P, j, loc);
-          if (inb && st != prev && st->op == Op::Add)
-            st->ptr = true;
-          st = addK(st, g.d0, P, j, loc);
-          Inst* rs = sr ? scaleK(sr, g.m, P, j, loc) : nullptr;
-          // a pre form of a register step: the step before the first address, which the addresses take
-          Inst* first = nullptr;
-          if (g.back) {
-            st = op2(Op::Sub, st, rs, P, j, loc);
-            for (Inst* a : g.uses)
-              if (!first || indexOf(g.at, a) < indexOf(g.at, first))
-                first = a;
-          }
-          Inst* q = newIV(st, cm, g.at, rs, first);
-          if (rwg) {
-            rwQ = q;
-            rwBase = base;
-            rwS = g.s;
-            rwSign = rwMode[k] == 2;
-          }
-          Inst* next = q->args[L.pk == 0 ? 1 : 0];
-          // stepped after x: addresses after the step take it, q dies there
-          bool after = !g.back && !rs && g.at == x->bb;
-          for (Inst* a : g.uses)
-            after &= a->bb == g.at ? indexOf(g.at, a) > indexOf(g.at, next) : dominates(g.at, a->bb);
-          Inst* from = g.back || after ? next : q;
-          for (u32 u = 0; u < g.uses.n; u++) {
-            Inst* a = g.uses[u];
-            u32 ja = indexOf(a->bb, a);
-            replace(a, addK(from, (i64)((u64)g.ks[u] - (u64)g.d0 - (after ? (u64)cm : 0)), a->bb, ja, a->loc));
-          }
-          did = true;
-          continue;
-        }
-        if (g.sym.n)
-          continue;
-        bool sc = bestScaled && g.shift;
-        // the index form: one sum b + index for several addresses, the
-        // accesses at displacements
-        if (!sc && (!g.idx || g.uses.n < 2))
-          continue;
-        Block* B = g.uses[0]->bb;
-        bool one = true;
-        for (Inst* a : g.uses)
-          one &= a->bb == B;
-        if (!sc && !one)
-          continue;
-        Inst* j0 = nullptr;
-        for (u32 e = 0; e < ms.n; e++)
-          if (ms[e] == g.m)
-            j0 = scaled[e];
-        if (sc && !j0) {
-          u32 j = P->insts.n - 1;
-          j0 = newIV(scaleK(i0, g.m, P, j, loc), cm, x->bb);
-          ms.push(g.m);
-          scaled.push(j0);
-        }
-        bool inb = g.uses.n > 0;
-        for (Inst* a : g.uses)
-          inb &= a->ptr;
-        Inst* t = nullptr;
-        if (one) {
-          u32 j = indexOf(B, g.uses[0]);
-          for (Inst* a : g.uses)
-            if (indexOf(B, a) < j)
-              j = indexOf(B, a);
-          t = op2(Op::Add, g.b, sc ? j0 : scaleK(iv, g.m, B, j, loc), B, j, loc);
-          if (inb && t != g.b && t->op == Op::Add)
-            t->ptr = true;
-        }
-        for (u32 u = 0; u < g.uses.n; u++) {
-          Inst* a = g.uses[u];
-          u32 ja = indexOf(a->bb, a);
-          Inst* ta = t ? t : op2(Op::Add, g.b, j0, a->bb, ja, a->loc);
-          if (!t && a->ptr && ta != g.b && ta->op == Op::Add)
-            ta->ptr = true;
-          replace(a, addK(ta, g.ks[u], a->bb, ja, a->loc));
-        }
-        did = true;
-      }
-      // the exit values from q, or from its step where that is defined
-      if (rwQ) {
-        Inst* qn = rwQ->args[L.pk == 0 ? 1 : 0];
-        for (u32 e = 0; e < 2; e++) {
-          Inst* v = e ? x : iv;
-          Vec<Inst*> outs;
-          for (Inst* u : v->users) {
-            bool seen = false;
-            for (Inst* o : outs)
-              seen |= o == u;
-            if (!u->dead && !L.in[u->bb->id] && !seen)
-              outs.push(u);
-          }
-          for (Inst* u : outs)
-            for (u32 k = 0; k < u->args.n; k++) {
-              if (u->args[k] != v)
-                continue;
-              Block* E = u->op == Op::Phi ? u->bb->preds[k] : u->bb;
-              if (u->op == Op::Phi && E->id < L.in.n && L.in[E->id])
-                E = splitEdge(u->bb, k);
-              u32 j = u->op == Op::Phi ? E->insts.n - 1 : indexOf(E, u);
-              bool nx = dominates(qn->bb, E->id < L.in.n ? E : E->preds[0]);
-              Inst* d = op2(Op::Sub, nx ? qn : rwQ, rwBase, E, j, loc);
-              if (rwS) {
-                Inst* sh = f->emitConstAt(E, j++, rwS, IT_W, loc);
-                d = op2(rwSign ? Op::ShrA : Op::ShrL, d, sh, E, j, loc);
-              }
-              Inst* val = d;
-              if (sr) {
-                if (e != nx)
-                  val = op2(e ? Op::Add : Op::Sub, d, sr, E, j, loc);
-              } else {
-                val = addK(d, (i64)((e ? (u64)c : 0) - (nx ? (u64)c : 0)), E, j, loc);
-              }
-              setArg(u, k, val);
-            }
-        }
-      }
+      bool did = applyIVPlan(*this, L, H, iv, x, sr, c, gs, rwMode, bestMask, bestScaled, bestRw, ms, scaled, rwQ, rwBase, rwS, rwSign);
+      if (rwQ)
+        rewriteIVExits(*this, L, iv, x, sr, c, rwQ, rwBase, rwS, rwSign);
       if (!did)
         continue;
       any = true;
@@ -2893,13 +2929,6 @@ bool Opt::lftr() {
         break;
       Inst* x = ivStepReg(L, iv);
       Inst* sr = x && !isC(x->args[1]) ? x->args[1] : nullptr;
-      auto posRegStep = [](Inst* s) {
-        if (s->op == Op::VLen)
-          return true;
-        if (s->op == Op::Shl && s->args[0]->op == Op::VLen && isC(s->args[1]) && s->args[1]->imm > 0 && s->args[1]->imm < 16)
-          return true;
-        return s->op == Op::Mul && s->args[0]->op == Op::VLen && isC(s->args[1]) && s->args[1]->imm > 0 && s->args[1]->imm <= 64;
-      };
       if (sr && !posRegStep(sr))
         continue;
       Inst* n = nullptr;

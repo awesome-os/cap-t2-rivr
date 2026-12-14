@@ -1441,35 +1441,18 @@ struct Sel : ISel {
   }
 
   // e ^ ((t ^ e) & m), the vectorizer's blend, is vsel
-  struct Blend {
-    Inst *e, *t, *m, *a, *x;
-  };
-  RIVR_NOINLINE bool blendOf(Inst* o, Blend& r) {
-    if (o->op != ::Op::Xor || flipOnly(o))
-      return false;
-    for (u32 k = 0; k < 2; k++) {
-      Inst *a = o->args[k], *e = o->args[1 - k];
-      if (a->op != ::Op::And || a->bb != o->bb || realUsers(a) != 1)
-        continue;
-      for (u32 j = 0; j < 2; j++) {
-        Inst* x = a->args[j];
-        if (x->op != ::Op::Xor || x->bb != o->bb || realUsers(x) != 1 || (x->args[0] != e && x->args[1] != e))
-          continue;
-        r = Blend{e, x->args[x->args[0] == e], a->args[1 - j], a, x};
-        return true;
-      }
-    }
-    return false;
+  RIVR_NOINLINE bool blendOf(Inst* o, BitMux& r) {
+    return o->op == ::Op::Xor && !flipOnly(o) && matchBitMux(o, r, 1);
   }
   RIVR_NOINLINE bool inBlend(Inst* x) {
     Inst* u = realUser(x);
-    Blend r;
+    BitMux r;
     if (!u || realUsers(x) != 1)
       return false;
     if (x->op == ::Op::And)
-      return blendOf(u, r) && r.a == x;
+      return blendOf(u, r) && r.s0 == x;
     Inst* o = u->op == ::Op::And ? realUser(u) : nullptr;
-    return x->op == ::Op::Xor && o && blendOf(o, r) && r.x == x;
+    return x->op == ::Op::Xor && o && blendOf(o, r) && r.s1 == x;
   }
 
   // a 16-bit lane product only add x takes: vmladduhm a, b, the other addend
@@ -1838,9 +1821,9 @@ struct Sel : ISel {
       putR3(VMLADDUHM, v(i), reg(p1->args[0]), reg(p1->args[1]), t);
       return;
     }
-    Blend bl;
+    BitMux bl;
     if (blendOf(i, bl)) {
-      u32 re = reg(bl.e), rt = reg(bl.t);
+      u32 re = reg(bl.ev), rt = reg(bl.tv);
       putR3(VSEL, v(i), re, rt, reg(bl.m));
       return;
     }
