@@ -20,11 +20,18 @@ pub fn orn_bytes(*u8 dst, *u8 a, *u8 b, isize n) {
         dst[i] = (~a[i]) | b[i];
 }
 
+// the not is part of a pandn: no root of a tree
+pub fn nand_and_bytes(*u8 dst, *u8 a, *u8 b, *u8 c, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        dst[i] = ~(a[i] & b[i]) & c[i];
+}
+
 fn isize main() {
-    [128]u8 a, b, out;
+    [128]u8 a, b, c, out;
     for (isize i = 0; i < 128; i += 1) {
         a[i] = (i * 13 + 7) as u8;
         b[i] = (i * 29 + 3) as u8;
+        c[i] = (i * 53 + 11) as u8;
     }
     mask_xor(&out[0], &a[0], 128);
     for (isize i = 0; i < 128; i += 1)
@@ -38,5 +45,9 @@ fn isize main() {
     for (isize i = 0; i < 128; i += 1)
         if (out[i] != ((~a[i]) | b[i]))
             return 3;
+    nand_and_bytes(&out[0], &a[0], &b[0], &c[0], 128);
+    for (isize i = 0; i < 128; i += 1)
+        if (out[i] != (~(a[i] & b[i]) & c[i]))
+            return 4;
     return 0;
 }

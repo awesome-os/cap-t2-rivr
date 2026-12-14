@@ -1463,7 +1463,7 @@ struct Sel : ISel {
       if (!ternlogChild.n)
         ternlogChild.assign(f.nextId, nullptr);
       for (Inst* i : b->insts) {
-        if (i->dead || !isVecBitOp(i) || tests(i) || (i->op == ::Op::Not && fusedEq(i->args[0])))
+        if (i->dead || !isVecBitOp(i) || tests(i) || (i->op == ::Op::Not && (fusedEq(i->args[0]) || andNot(i))))
           continue;
         if (i->op == ::Op::And && (andNot(i->args[0]) || andNot(i->args[1])))
           continue;
