@@ -5492,12 +5492,39 @@ void Opt::dfaClone(Block* P, DfaPath& d) {
     from->succs.push(to);
     to->preds.push(from);
   };
+  // A phi of the path may take the value an instruction of the path had
+  // before this pass through it (r = pos, then pos steps). The copy defines
+  // that instruction anew, and its repair would rewrite the plain use to
+  // the new value: the old one gets a phi of its own at the copy's entry
+  Vec<Pair<Inst*, Inst*>> olds;
+  auto old = [&](Inst* v) -> Inst* {
+    bool path = false;
+    for (Block* x : d.blocks)
+      path |= x == v->bb;
+    if (!path || isC(v))
+      return v;
+    for (Pair<Inst*, Inst*>& o : olds)
+      if (o.first == v)
+        return o.second;
+    Inst* ph = f->emitAt(cl[0], 0, Op::Phi, v->ty, v->loc);
+    olds.push(makePair(v, ph));
+    return ph;
+  };
+  Vec<Inst*> vals;
   for (u32 i = 0; i < n; i++) {
     Block *b = d.blocks[i], *c = cl[i];
     u32 pk = predIdx(b, i ? d.blocks[i - 1] : P);
+    // the phis take their values together
+    vals.clear();
+    for (Inst* x : b->insts)
+      if (!x->dead && x->op == Op::Phi) {
+        Inst* v = mapped(x->args[pk]);
+        vals.push(v == x ? v : old(v));
+      }
+    u32 nv = 0;
     for (Inst* x : b->insts)
       if (!x->dead && x->op == Op::Phi)
-        map[x->id] = mapped(x->args[pk]);
+        map[x->id] = vals[nv++];
     Inst* t = b->term();
     for (Inst* x : b->insts) {
       if (x->dead || x->op == Op::Phi || x == t)
@@ -5554,6 +5581,11 @@ void Opt::dfaClone(Block* P, DfaPath& d) {
     dfaMade[pos + i] = 1;
   }
   moveEdge(f, P, d.blocks[0], cl[0]);
+  // an old value at the copy's entry: the instruction from P, after a lap
+  // of the copy's own loop what the lap made of it
+  for (Pair<Inst*, Inst*>& o : olds)
+    for (Block* p : cl[0]->preds)
+      addArg(o.second, p == P ? o.first : mapped(o.first));
   // the path's values now also come from the copies
   Repair& r = d.repair;
   r.numbered = false;
