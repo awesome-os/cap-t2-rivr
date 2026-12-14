@@ -7889,7 +7889,7 @@ void Opt::trimScratch() {
   }
   if (!fedAt.n && !seenAt.n)
     stamp = 0;
-  if (!treeAt.n)
+  if (!treeAt.n && !fedMemo.n)
     tree = 0;
   if (!aoSeen.n)
     aoGen = 0;
@@ -7914,6 +7914,7 @@ static Opt& getOpt(IRModule& m, IRFunc* f) {
   }
   if (o.tree > 0x7fffffffu) {
     o.treeAt.fill(0);
+    o.fedMemo.fill(0);
     o.tree = 0;
   }
   o.extPath.clear();
