@@ -6,6 +6,7 @@
 
 import std.sys;
 import std.string;
+import std.vector;
 
 // a growable array from alloc, doubling
 struct Buf<T> {
@@ -36,11 +37,13 @@ struct Buf<T> {
 // a pattern's syntax: Perl-like by default, POSIX basic or extended
 // (IEEE 1003.1, 9.3 and 9.4, without GNU's extensions), Literal: every byte
 // itself; Icase: ASCII letters match both cases; Multiline: ^ and $ also
-// after and before a newline; Dotall: . also matches a newline. The Perl
-// syntax sets the last three in the pattern too: (?ims-ims), to the end of
-// the group it is in, and (?ims-ims:...)
+// after and before a newline; Dotall: . also matches a newline; Utf8: the
+// pattern is UTF-8 and ., a set's members and what a quantifier repeats are
+// code points, matched as their well-formed sequences (the classes and
+// Icase stay ASCII's). The Perl syntax sets the last four in the pattern
+// too: (?imsu-imsu), to the end of the group it is in, and (?imsu-imsu:...)
 pub flags enum u8 ReMode {
-    Basic = 1, Extended = 2, Literal = 4, Icase = 8, Multiline = 16, Dotall = 32
+    Basic = 1, Extended = 2, Literal = 4, Icase = 8, Multiline = 16, Dotall = 32, Utf8 = 64
 }
 
 // POSIX's RE_DUP_MAX as glibc's, and the most instructions of a program
@@ -52,21 +55,34 @@ const isize MAX_PROG = 1 << 16;
 const isize AT_END = 1;
 const isize AT_LINE = 2;
 
+// the last code point and the surrogates, which UTF-8 does not encode
+const isize MAX_RUNE = 0x10ffff;
+const isize SURR_LO = 0xd800;
+const isize SURR_HI = 0xdfff;
+
+// code points lo..hi
+struct Span {
+    isize lo, hi;
+}
+
+fn bool span_less(*Span a, *Span b) return a.lo < b.lo;
+
 // the instructions, the leaves of the syntax tree among them, and its inner nodes
 enum u8 Op {
-    Byte, Any, Class, Assert, Match, Split, Jmp, Save,
+    Byte, Range, Any, Class, Assert, Match, Split, Jmp, Save,
     Cat, Alt, Star, Plus, Quest, Rep, Group
 }
 
 // a syntax tree node: a byte, a set, a place or a child in a, the lazy flag
-// or group number (0: not captured) in b, Rep's bounds lo and hi (-1: no
-// limit); the children of Cat and Alt linked through next
+// or group number (0: not captured) in b, Range's bytes a to b, Rep's bounds
+// lo and hi (-1: no limit); the children of Cat and Alt linked through next
 struct Node {
     Op op;
     isize a, b, next, lo, hi;
 }
 
-// an instruction: Split's targets x (preferred) and y, Jmp's x, Save's slot x
+// an instruction: Split's targets x (preferred) and y, Jmp's x, Save's slot
+// x, Range's bytes x to y
 struct Inst {
     Op op;
     isize x, y;
@@ -174,6 +190,7 @@ struct Compiler {
     fn isize class() {
         isize start = i - 1;
         ByteSet s;
+        Buf<Span> wide;
         bool neg = peek('^');
         if (neg)
             i += 1;
@@ -199,9 +216,11 @@ struct Compiler {
                 lo = escape(&s);
                 if (lo < 0)
                     continue;
+            } else if c >= 0x80 && has(ReMode.Utf8) {
+                lo = rune(c);
             }
             if !peek('-') || i + 1 >= re.n || re.p[i + 1] == ']' {
-                s.add(lo as u8);
+                add_span(&s, &wide, lo, lo);
                 continue;
             }
             i += 1;
@@ -210,21 +229,151 @@ struct Compiler {
             isize hi = d as isize;
             if (d == '\\' && !posix)
                 hi = escape(&s);
+            else if (d >= 0x80 && has(ReMode.Utf8))
+                hi = rune(d);
             if (err >= 0)
                 return -1;
             if (hi < lo)
                 return fail(i - 1, "Invalid range end");
-            s.add_range(lo, hi);
+            add_span(&s, &wide, lo, hi);
         }
         i += 1;
         if (has(ReMode.Icase))
             s.fold();
-        if (neg)
-            s.invert();
-        node(Op.Class, sets.push(s), 0)
+        set(&s, &wide, neg)
     }
 
-    // the flag letters i, m and s from j on, off after a -, set in on;
+    // the code point whose first byte c, from 0x80 on, was read: well-formed
+    // UTF-8 (RFC 3629: the shortest form, no surrogates, to U+10FFFF)
+    fn isize rune(u8 c) {
+        isize at = i - 1, n = if (c < 0xe0) 2 else if (c < 0xf0) 3 else 4;
+        isize cp = c as isize & (0x7f >> n);
+        bool ok = c >= 0xc2 && c <= 0xf4 && at + n <= re.n;
+        for (isize k = 1; ok && k < n; k += 1) {
+            ok = (re.p[i] & 0xc0) == 0x80;
+            cp = cp << 6 | (re.p[i] & 0x3f) as isize;
+            i += 1;
+        }
+        isize least = if (n == 2) 0x80 else if (n == 3) 0x800 else 0x10000;
+        if (!ok || cp < least || cp > MAX_RUNE || (cp >= SURR_LO && cp <= SURR_HI))
+            return fail(at, "Invalid UTF-8");
+        cp
+    }
+
+    // lo..hi into a set: bytes in s, with Utf8 the code points from 0x80 on in wide
+    fn add_span(*ByteSet s, *Buf<Span> wide, isize lo, isize hi) {
+        if !has(ReMode.Utf8) {
+            s.add_range(lo, hi);
+            return;
+        }
+        s.add_range(lo, min(hi, 0x7f));
+        if hi >= 0x80 {
+            Span w = { max(lo, 0x80), hi };
+            wide.push(w);
+        }
+    }
+
+    fn append(isize head, *isize tail, isize c) {
+        if (*tail < 0)
+            nodes.p[head].a = c;
+        else
+            nodes.p[*tail].next = c;
+        *tail = c;
+    }
+
+    // the sequences of the code points lo..hi, all of n bytes, as
+    // alternatives of head, each a byte range per byte: where the bytes
+    // before the last k differ, the last k take every value, so the ends are
+    // split off until they do
+    fn seqs(isize head, *isize tail, isize lo, isize hi, isize n) {
+        for (isize k = 1; k < n; k += 1) {
+            isize m = (1 << (6 * k)) - 1;
+            if ((lo & ~m) == (hi & ~m))
+                break;
+            if (lo & m) != 0 {
+                seqs(head, tail, lo, lo | m, n);
+                seqs(head, tail, (lo | m) + 1, hi, n);
+                return;
+            }
+            if (hi & m) != m {
+                seqs(head, tail, lo, (hi & ~m) - 1, n);
+                seqs(head, tail, hi & ~m, hi, n);
+                return;
+            }
+        }
+        isize c = node(Op.Cat, -1, 0), last = -1;
+        for (isize j = 0; j < n; j += 1) {
+            isize sh = 6 * (n - 1 - j), pre = if (j > 0) 0x80 else (0xf00 >> n) & 0xff;
+            isize a = pre | ((lo >> sh) & 0x3f), b = pre | ((hi >> sh) & 0x3f);
+            append(c, &last, if (a == b) node(Op.Byte, a, 0) else node(Op.Range, a, b));
+        }
+        append(head, tail, c);
+    }
+
+    // the code points lo..hi from 0x80 on, without the surrogates, by the
+    // length of their sequences
+    fn spans(isize head, *isize tail, isize lo, isize hi) {
+        if lo <= SURR_HI && hi >= SURR_LO {
+            if (lo < SURR_LO)
+                spans(head, tail, lo, SURR_LO - 1);
+            if (hi > SURR_HI)
+                spans(head, tail, SURR_HI + 1, hi);
+            return;
+        }
+        for (isize n = 2; n <= 4 && lo <= hi; n += 1) {
+            // the last code point of n bytes
+            isize top = (1 << (5 * n + 1)) - 1;
+            if (lo > top)
+                continue;
+            seqs(head, tail, lo, min(hi, top), n);
+            lo = top + 1;
+        }
+    }
+
+    // the node of a set, of its complement with neg: the bytes of s, or
+    // with Utf8 the code points below 0x80 of s and those of wide as
+    // alternatives of their sequences; a negated escape's bytes from 0x80 on
+    // in s are all code points there
+    fn isize set(*ByteSet s, *Buf<Span> wide, bool neg) {
+        if !has(ReMode.Utf8) {
+            if (neg)
+                s.invert();
+            return node(Op.Class, sets.push(*s), 0);
+        }
+        if s.has(0x80) {
+            Span rest = { 0x80, MAX_RUNE };
+            wide.push(rest);
+        }
+        ByteSet low;
+        for (isize c = 0; c < 0x80; c += 1)
+            if (s.has(c as u8) != neg)
+                low.add(c as u8);
+        isize head = node(Op.Alt, -1, 0), tail = -1;
+        if (!low.empty())
+            append(head, &tail, node(Op.Class, sets.push(low), 0));
+
+        // the spans in order and joined, or the gaps between them
+        sort<Span>(wide.p, wide.n, span_less);
+        isize next = 0x80;
+        for (isize k = 0; k < wide.n; k += 1) {
+            isize lo = wide.p[k].lo, hi = wide.p[k].hi;
+            for (; k + 1 < wide.n && wide.p[k + 1].lo <= hi + 1; k += 1)
+                hi = max(hi, wide.p[k + 1].hi);
+            if (!neg)
+                spans(head, &tail, lo, hi);
+            else if (lo > next)
+                spans(head, &tail, next, lo - 1);
+            next = hi + 1;
+        }
+        if (neg && next <= MAX_RUNE)
+            spans(head, &tail, next, MAX_RUNE);
+        // nothing: a set no byte is in
+        if (tail < 0)
+            append(head, &tail, node(Op.Class, sets.push(low), 0));
+        node(Op.Group, head, 0)
+    }
+
+    // the flag letters i, m, s and u from j on, off after a -, set in on;
     // their end
     fn isize flags(isize j) {
         bool off = false;
@@ -240,6 +389,8 @@ struct Compiler {
                 f = ReMode.Multiline;
             case 's':
                 f = ReMode.Dotall;
+            case 'u':
+                f = ReMode.Utf8;
             default:
                 return j;
             }
@@ -296,11 +447,14 @@ struct Compiler {
         case '[':
             return class();
         case '.':
-            if (!has(ReMode.Dotall))
+            if (!has(ReMode.Dotall) && !has(ReMode.Utf8))
                 return node(Op.Any, 0, 0);
-            ByteSet all;
-            all.invert();
-            return node(Op.Class, sets.push(all), 0);
+            // all but a newline, all with Dotall
+            ByteSet not;
+            if (!has(ReMode.Dotall))
+                not.add('\n');
+            Buf<Span> none;
+            return set(&not, &none, true);
         case '^':
             return if (basic && !lead) byte(c as isize) else anchor(0);
         case '$':
@@ -326,9 +480,19 @@ struct Compiler {
                 return byte(b);
             if (err >= 0)
                 return -1;
-            return node(Op.Class, sets.push(s), 0);
+            Buf<Span> none;
+            return set(&s, &none, false);
         default:
-            return byte(c as isize);
+            if (c < 0x80 || !has(ReMode.Utf8))
+                return byte(c as isize);
+            // a code point: its bytes as one atom
+            isize cp = rune(c);
+            if (cp < 0)
+                return -1;
+            ByteSet low;
+            Buf<Span> one;
+            add_span(&low, &one, cp, cp);
+            return set(&low, &one, false);
         }
     }
 
@@ -554,7 +718,7 @@ struct Compiler {
             if (d.b > 0)
                 inst(Op.Save, 2 * d.b + 1, 0);
         default:
-            inst(d.op, d.a, 0);
+            inst(d.op, d.a, d.b);
         }
     }
 
@@ -600,6 +764,9 @@ fn bool plain_bytes(Str p, ReMode m, *Buf<u8> out) {
         return false;
     for (isize i = 0; i < p.n; i += 1) {
         u8 c = p.p[i];
+        // the compiler checks the pattern's UTF-8
+        if (c >= 0x80 && (m & ReMode.Utf8) != 0)
+            return false;
         if (m & ReMode.Literal) != 0 {
             out.push(c);
             continue;
@@ -788,6 +955,8 @@ pub struct Regex {
                 sp += 1;
             case Op.Byte:
                 first.add(in.x as u8);
+            case Op.Range:
+                first.add_range(in.x, in.y);
             case Op.Class:
                 first.join(&sets.p[in.x]);
             case Op.Any:
@@ -958,6 +1127,8 @@ pub struct Regex {
                     ok = c == in.x as u8;
                 case Op.Any:
                     ok = c != '\n';
+                case Op.Range:
+                    ok = c >= in.x as u8 && c <= in.y as u8;
                 case Op.Class:
                     ok = sets.p[in.x].has(c);
                 case Op.Match:

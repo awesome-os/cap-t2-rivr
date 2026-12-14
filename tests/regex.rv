@@ -2,18 +2,20 @@
 // std.regex: each syntax element, anchors, empty matches, alternation and
 // greediness by priority, groups and their captures, syntax errors, linear
 // time on a pattern exponential for a backtracker, groups without a number,
-// flags and line anchors, and random patterns checked against a backtracking
-// matcher
+// flags and line anchors, UTF-8 with random sets of code points, and random
+// patterns checked against a backtracking matcher
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-// bytes with the newline and tab escaped
+// bytes with the newline, the tab and those from 0x80 on escaped
 fn esc(*u8 p, isize n) {
     for (isize i = 0; i < n; i += 1) {
         if (p[i] == '\n')
             put("\\n");
         else if (p[i] == '\t')
             put("\\t");
+        else if (p[i] >= 0x80)
+            printf("\\x%02x", p[i]);
         else
             putc(p[i]);
     }
@@ -282,6 +284,124 @@ fn modes() {
     all("(?m)^", "a\nb\n");
     all("(?m)$", "a\nb\n");
     all("(?m)^.", "ab\ncd");
+}
+
+// the UTF-8 sequence of code point c at p, its length
+fn isize enc(*u8 p, isize c) {
+    if c < 0x80 {
+        p[0] = c as u8;
+        return 1;
+    }
+    isize n = if (c < 0x800) 2 else if (c < 0x10000) 3 else 4, pre = 0xf00 >> n;
+    p[0] = (pre | (c >> (6 * (n - 1)))) as u8;
+    for (isize j = 1; j < n; j += 1)
+        p[j] = (0x80 | ((c >> (6 * (n - 1 - j))) & 0x3f)) as u8;
+    n
+}
+
+// a code point of a random magnitude that a set takes as it is: a letter
+// below 0x80, no surrogate
+fn isize rune(*Rand rnd) {
+    isize c = ((rnd.top(21) >> (rnd.top(4) % 15)) % 0x110000) as isize;
+    if (c < 0x80)
+        return 'a' + c % 26;
+    if (c >= 0xd800 && c < 0xe000) c - 0x800 else c
+}
+
+isize u_checks, u_wrong;
+
+// whether code point c matches re as it is in lo..hi, or with neg is not
+fn member(*Regex re, isize c, isize lo, isize hi, bool neg) {
+    if (c < 0 || c > 0x10ffff || (c >= 0xd800 && c < 0xe000))
+        return;
+    [4]u8 b;
+    Str t(&b[0], enc(&b[0], c));
+    if (re.matches(t) != ((c >= lo && c <= hi) != neg))
+        u_wrong += 1;
+    u_checks += 1;
+}
+
+// random sets [lo-hi] and [^lo-hi] of code points against the code points
+// at the ends of the range, of each sequence length and of the surrogates,
+// and random ones
+fn sets() {
+    [14]isize edges = [0, 0x7f, 0x80, 0x7ff, 0x800, 0xfff, 0x1000, 0xd7ff, 0xe000, 0xffff, 0x10000,
+        0xfffff, 0x100000, 0x10ffff];
+    Rand rnd(7);
+    for (isize n = 0; n < 400; n += 1) {
+        isize lo = rune(&rnd), hi = rune(&rnd);
+        if hi < lo {
+            isize t = lo;
+            lo = hi;
+            hi = t;
+        }
+        bool neg = rnd.top(1) == 0;
+        [4]u8 b;
+        String pat;
+        pat.push('[');
+        if (neg)
+            pat.push('^');
+        isize len = enc(&b[0], lo);
+        for (isize i = 0; i < len; i += 1)
+            pat.push(b[i]);
+        pat.push('-');
+        len = enc(&b[0], hi);
+        for (isize i = 0; i < len; i += 1)
+            pat.push(b[i]);
+        pat.push(']');
+        Regex re(pat.view(), ReMode.Utf8);
+        if re.error() >= 0 {
+            u_wrong += 1;
+            continue;
+        }
+        for (isize i = 0; i < countof(edges); i += 1)
+            member(&re, edges[i], lo, hi, neg);
+        for (isize d = -1; d <= 1; d += 1) {
+            member(&re, lo + d, lo, hi, neg);
+            member(&re, hi + d, lo, hi, neg);
+        }
+        for (isize i = 0; i < 40; i += 1)
+            member(&re, rune(&rnd), lo, hi, neg);
+    }
+    printf("sets: %d checks, %d wrong\n", u_checks, u_wrong);
+}
+
+// Utf8: a code point is what a quantifier repeats, . and a set match; the
+// pattern's UTF-8 is checked; bytes that are no code point match neither
+fn utf8() {
+    ReMode u = ReMode.Utf8;
+    show("\xc3\xa9+", "x\xc3\xa9\xc3\xa9");
+    show_in(u, "U ", "\xc3\xa9+", "x\xc3\xa9\xc3\xa9");
+    show(".", "\xc3\xa9");
+    show_in(u, "U ", ".", "\xc3\xa9");
+    show_in(u, "U ", "a.b", "a\xe2\x82\xacb");
+    show_in(u, "U ", "a.b", "a\nb");
+    show_in(u, "U ", "(?s)a.b", "a\nb");
+    show_in(u, "U ", "[\xc3\xa0-\xc3\xbf]+", "x\xc3\xa9\xc3\xa8z");
+    show_in(u, "U ", "[^a]", "a\xc3\xa9");
+    show_in(u, "U ", "[a\xe2\x82\xac]+", "\xe2\x82\xaca\xc3\xa9");
+    show_in(u, "U ", "\\W+", "a\xc3\xa9\xe2\x82\xacb");
+    show_in(u, "U ", "\\w+", "\xc3\xa9ab");
+    show_in(u, "U ", "[^\\D\xc3\xa9]+", "\xc3\xa912a");
+    show_in(u, "U ", "(?i)\xc3\xa9B", "\xc3\x89b\xc3\xa9b");
+    show_in(u, "U ", "(\xc3\xa9|\xe2\x82\xac)*", "\xe2\x82\xac\xc3\xa9");
+    show_in(u, "U ", "\xc3\xa9{2}", "\xc3\xa9\xc3\xa9\xc3\xa9");
+    show_in(u, "U ", "\xc3\xa9", "x\xc3\xa9");
+    show_in(u, "U ", "\xf0\x9f\x98\x80?$", "a\xf0\x9f\x98\x80");
+    show("(?u).", "\xc3\xa9");
+    show_in(u, "U ", "(?-u).", "\xc3\xa9");
+    show_in(u, "U ", "[^\\s\\S]", "a");
+    show_in(u, "U ", "\xc3", "");
+    show_in(u, "U ", "a\xed\xa0\x80", "");
+    show_in(u, "U ", "[\xff]", "");
+    show_in(u, "U ", "\xc0\x80", "");
+    show_in(u, "U ", "\xf4\x90\x80\x80", "");
+    show_in(u, "U ", ".", "\xff");
+    show_in(u, "U ", ".", "\xc0\x80");
+    show_in(u, "U ", "[^a]", "\xed\xa0\x80");
+    show_in(u, "U ", ".", "\xe2\x82");
+    show_in(u, "U ", ".", "\x80\xc3\xa9");
+    sets();
 }
 
 // a?^n a^n against a^n: 2^n ways for a backtracker, n^2 steps here
@@ -685,6 +805,7 @@ fn main() {
     pathological();
     posix();
     modes();
+    utf8();
     random();
     plain();
 }
