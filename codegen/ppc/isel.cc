@@ -297,6 +297,7 @@ struct Sel : ISel {
   bool fmove() const { return !w32 && (M.features & FT_FMOVE); }
   bool vsx() const { return !w32 && (ext & EXT_VSX); }
   bool isa3() const { return !w32 && (ext & EXT_ISA3); }
+  bool isa31() const { return !w32 && (ext & EXT_ISA31); }
   bool fpcvt() const { return !w32 && (ext & EXT_FPCVT); }
 
   bool fp(u32 r) { return isVreg(r) ? mf.vregClass(r) == RC_FP : r >= F0; }
@@ -1001,6 +1002,15 @@ struct Sel : ISel {
     u32 bit, d = v(i);
     bool tr, uns, w = w32 || i->imm == 32, full = w32 || i->imm != 32;
     cond(i->op, bit, tr, uns);
+    // ISA 3.1: the bit itself or its complement
+    if (isa31()) {
+      cmp(i, uns, &bit);
+      MInst& m = putP(SETBC);
+      m.nd = 1;
+      m.r[0] = d;
+      m.imm = bit | (tr ? 0 : 16);
+      return;
+    }
     if (M.features & FT_SELECT) {
       u32 one = kreg(1);
       cmp(i, uns, &bit);
@@ -2489,7 +2499,7 @@ struct Sel : ISel {
         break;
       putI(w32 ? CLRLWI : CLRLDI, v(i), reg(a), (w32 ? 32 : 64) - i->imm);
       break;
-    // byte swaps exist only within loads and stores (see expand.cc)
+    // byte swaps exist only within loads and stores (see expand.cc), before ISA 3.1
     case ::Op::Load: {
       Inst* u = nullptr;
       for (Inst* x : i->users)
@@ -2513,8 +2523,16 @@ struct Sel : ISel {
         putR(OR, v(i), h, be ? x : y);
       } else if (swapLoad(i)) {
         putVMemLd((u16)(LHBRX + k), v(i), a->args[0]);
-      } else if (!swapStores(i))
-        fatal("internal: byte swap outside of a load or store");
+      } else if (!swapStores(i)) {
+        if (!isa31())
+          fatal("internal: byte swap outside of a load or store");
+        // brh and brw reverse every halfword and word: the others are cleared
+        bool low = k == 2 || (i->lowBits && i->lowBits <= 16u << k);
+        u32 t = low ? v(i) : newV();
+        putI((u16)(BRH + k), t, reg(a), 0);
+        if (!low)
+          putI(CLRLDI, v(i), t, 64 - (16 << k));
+      }
       break;
     }
     case ::Op::Store:
