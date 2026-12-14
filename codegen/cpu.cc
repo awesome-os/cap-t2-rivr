@@ -1069,7 +1069,7 @@ static const OpCost i860c[OC_COUNT] = {
 // 21.9), LZCNT without BMI1 and BMI2 (AMD's Family 15h guide, 47414 rev.
 // 3.08, 2.1: BMI from models 10h, the Piledriver; 9.7: LZCNT), and software
 // prefetching at -O3 (47414 6.5); the 7400
-// AltiVec; RVA23U64 makes C, B (Zba, Zbb, Zbs), Zicbop, Zicclsm, Zfa, V and
+// AltiVec; RVA23U64 makes C, Zcb, B (Zba, Zbb, Zbs), Zicbop, Zicclsm, Zfa, V and
 // Zvbb mandatory (RVA23 Profiles 1.0).
 // x86-64-v2, v3 and v4 are the System V x86-64 psABI's microarchitecture
 // levels as far as rivr has their extensions: v2 SSE4.1 and SSSE3, v3 AVX2
@@ -1140,7 +1140,7 @@ static const CpuModel models[] = {
     {"ev6", "alpha", "fix,mvi,prefetch", true, 4, 0, false, ev6, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"generic", "rv64 rv64-krnl", "", false, 2, 1, false, rvio, 8, 6, 0, false, false, 0},
     {"rva22", "rv64 rv64-krnl", "c,zba,zbb,zbs,zicbop,zicclsm,zfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
-    {"rva23", "rv64 rv64-krnl", "c,zba,zbb,zbs,zicond,zicbop,zicclsm,zfa,zfhmin,v,zvbb,zvfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
+    {"rva23", "rv64 rv64-krnl", "c,zcb,zba,zbb,zbs,zicond,zicbop,zicclsm,zfa,zfhmin,v,zvbb,zvfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
     {"cortex-a53", "arm64 arm64-krnl", "", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},
     {"cortex-a55", "arm64 arm64-krnl", "fp16,crc", false, 2, 0, false, a55, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, false, false, 8, 16},
     {"armv8.2", "arm64 arm64-macos arm64-krnl", "fp16,crc", true, 4, 0, false, a64, 0, 0, 0, false, false, 0, 16, 32, 0, 0, false, 2},
