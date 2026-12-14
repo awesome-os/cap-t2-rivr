@@ -940,8 +940,21 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     }
   }
 
+  u32 nb = f->blocks.n;
+  bool domFresh = f->domEpoch == f->cfgEpoch && f->domBlocks == nb && f->domOrder.n == nb;
+  const i32* dOrd = domFresh ? f->domOrder.p : nullptr;
+  auto canCyclePhi = [&](Block* b) {
+    if (!domFresh)
+      return true;
+    i32 bo = dOrd[b->id];
+    for (Block* p : b->preds)
+      if (dOrd[p->id] >= bo)
+        return true;
+    return false;
+  };
+
   // phis made trivial by removed predecessors
-  if (!cfgSame && f->blocks.n > 1) {
+  if (!cfgSame && nb > 1) {
     static Vec<Block*> phiBlocks;
     phiBlocks.clear();
     bool phiChanged = false;
@@ -989,10 +1002,16 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
       }
       phiBlocks.n = k;
     }
-    hasPhi = phiBlocks.n != 0;
+    for (Block* b : phiBlocks)
+      if (canCyclePhi(b)) {
+        hasPhi = true;
+        break;
+      }
     trimVec(phiBlocks);
   } else if (cyclicDce) {
     for (Block* b : f->blocks) {
+      if (!canCyclePhi(b))
+        continue;
       Inst** ip = b->insts.p;
       u32 ni = b->insts.n;
       for (u32 idx = 0; idx < ni; idx++) {
@@ -1023,7 +1042,6 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     deadWl.clear();
     static Vec<u32> dirtyStamp;
     static u32 dirtyGen = 0;
-    u32 nb = f->blocks.n;
     if (!cfgSame)
       for (u32 bi = 0; bi < nb; bi++)
         f->blocks[bi]->id = bi;
@@ -1062,6 +1080,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     };
     for (u32 bi = nb; bi-- > 0;) {
       Block* b = f->blocks[bi];
+      bool bCyclePhi = !sawPhi && canCyclePhi(b);
       Inst** ip = b->insts.p;
       for (u32 idx = b->insts.n; idx-- > 0;) {
         Inst* i = ip[idx];
@@ -1073,7 +1092,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
           continue;
         }
         Op op = i->op;
-        if (op == Op::Phi)
+        if (op == Op::Phi && bCyclePhi)
           sawPhi = true;
         if (!hasDbg && i->users.n) {
           alive++;
@@ -2259,6 +2278,7 @@ void irVerify(const IRModule& m, IRFunc* f, const char* stage) {
   };
   if (!f->blocks.n)
     fail("function has no blocks");
+  u64 savedDomEpoch = f->domEpoch, savedRpoEpoch = f->rpoEpoch;
   ensureDominators(f);
   const Vec<Block*>& rpo = f->rpo;
   const Vec<i32>&order = f->domOrder, &idom = f->domIdom;
@@ -2360,6 +2380,8 @@ void irVerify(const IRModule& m, IRFunc* f, const char* stage) {
         }
       }
     }
+  f->domEpoch = savedDomEpoch;
+  f->rpoEpoch = savedRpoEpoch;
   (void)m;
 }
 
