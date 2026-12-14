@@ -529,6 +529,28 @@ RIVR_NOINLINE MInst firstRealRef(const MFunc& f, const MBlock& mb) {
   return ref;
 }
 
+static RIVR_NOINLINE u32 cloneVreg(MFunc& f, u32 x) {
+  u32 t = f.newVreg(f.vclass[x]);
+  if (x < f.vsub.n && f.vsub[x])
+    f.restrict(t, f.vsub[x]);
+  return t;
+}
+
+static RIVR_NOINLINE u32 allocSpillSlot(MFunc& f, Target& T, u8 c) {
+  f.slots.push(MSlot{T.spillSize(c), T.spillAlign(c), 0});
+  return f.slots.n - 1;
+}
+
+static RIVR_NOINLINE void insertAtExit(MFunc& f, Target& T, const LoopExit& ex, bool load, u32 v, u32 s, u8 c) {
+  MBlock& eb = f.blocks[ex.b];
+  if (ex.atStart)
+    eb.insts.insert(0, access(f, T, load, v, s, firstRealRef(f, eb), c));
+  else {
+    u32 jt = (u32)Loops::jumpAt(f, T, ex.b, ex.target);
+    eb.insts.insert(jt, access(f, T, load, v, s, eb.insts[jt], c));
+  }
+}
+
 // each use of a vreg in out reads a new temporary loaded (or rematerialized)
 // before it, each def writes one stored to the vreg's home slot after it
 // at: by vreg the loops whose accesses take a loop temporary
@@ -569,9 +591,7 @@ void spillEverywhere(MFunc& f, Target& T, Split& sp, const Vec<u8>& out, const V
   loopTemp.resize(nv);
   for (u32 x = 0; x < nv; x++)
     for (const LoopTempSpec& s : at[x]) {
-      u32 t = f.newVreg(f.vclass[x]);
-      if (x < f.vsub.n && f.vsub[x])
-        f.restrict(t, f.vsub[x]);
+      u32 t = cloneVreg(f, x);
       loopTemp[x].push(LoopTemp{s.l, t, s.rw, s.loadInPre, &s.exits});
     }
   // the temporary holding vreg r in block b, 0 if none
@@ -638,7 +658,7 @@ void spillEverywhere(MFunc& f, Target& T, Split& sp, const Vec<u8>& out, const V
       else if (T.isCopy(m, cd, cs) && in(cd) != in(cs) && ri.classOf(f, cd) == ri.classOf(f, cs)) {
         if (in(cd)) {
           lastG[cd - VREG0] = 0;
-          o.push(access(f, T, false, cs, (u32)sp.home[cd - VREG0], m, f.vregClass(cd)));
+          emitAccess(o, f, T, false, cs, (u32)sp.home[cd - VREG0], m, f.vregClass(cd));
         } else if (sp.rounds == 1 && !remat[cs - VREG0] && !sp.temp[cs - VREG0] && lastG[cs - VREG0] == gen &&
                    pos - lastP[cs - VREG0] <= 16) {
           u32 t = lastT[cs - VREG0];
@@ -680,9 +700,7 @@ void spillEverywhere(MFunc& f, Target& T, Split& sp, const Vec<u8>& out, const V
               return lastT[x];
             }
           }
-          u32 t = f.newVreg(f.vclass[x]);
-          if (x < f.vsub.n && f.vsub[x])
-            f.restrict(t, f.vsub[x]);
+          u32 t = cloneVreg(f, x);
           while (sp.temp.n <= t - VREG0)
             sp.temp.push((u8)0);
           sp.temp[t - VREG0] = 1;
@@ -715,7 +733,7 @@ void spillEverywhere(MFunc& f, Target& T, Split& sp, const Vec<u8>& out, const V
         for (u32 j = 0; j < m.nd; j++)
           if (in(m.r[j])) {
             u32 r = m.r[j], t = tempOf(r, fresh, true);
-            post.push(access(f, T, false, t, (u32)sp.home[r - VREG0], m, f.vregClass(t)));
+            emitAccess(post, f, T, false, t, (u32)sp.home[r - VREG0], m, f.vregClass(t));
             if (!sp.temp[r - VREG0]) {
               lastT[r - VREG0] = t;
               lastP[r - VREG0] = pos;
@@ -745,8 +763,7 @@ void spillEverywhere(MFunc& f, Target& T, Split& sp, const Vec<u8>& out, const V
   ltSlot.reserve(ltSplits.n);
   for (const LiveThruSpec& ls : ltSplits) {
     u8 c = f.vclass[ls.y];
-    f.slots.push(MSlot{T.spillSize(c), T.spillAlign(c), 0});
-    u32 s = f.slots.n - 1;
+    u32 s = allocSpillSlot(f, T, c);
     while (sp.isHome.n < f.slots.n)
       sp.isHome.push((u8)0);
     sp.isHome[s] = 1;
@@ -773,33 +790,21 @@ void spillEverywhere(MFunc& f, Target& T, Split& sp, const Vec<u8>& out, const V
     const LiveThruSpec& ls = ltSplits[k];
     u8 c = f.vclass[ls.y];
     for (const LoopExit& ex : ls.exits)
-      if (ex.atStart) {
-        MBlock& eb = f.blocks[ex.b];
-        eb.insts.insert(0, access(f, T, true, VREG0 + ls.y, ltSlot[k], firstRealRef(f, eb), c));
-      }
+      if (ex.atStart)
+        insertAtExit(f, T, ex, true, VREG0 + ls.y, ltSlot[k], c);
   }
   // 4. LoopTemp exit stores (at block starts or before exit jumps)
   for (u32 x = 0; x < nv; x++)
     for (const LoopTemp& p : loopTemp[x])
-      for (const LoopExit& ex : *p.exits) {
-        MBlock& eb = f.blocks[ex.b];
-        if (ex.atStart)
-          eb.insts.insert(0, access(f, T, false, p.t, (u32)sp.home[x], firstRealRef(f, eb), f.vclass[x]));
-        else {
-          u32 jt = (u32)Loops::jumpAt(f, T, ex.b, ex.target);
-          eb.insts.insert(jt, access(f, T, false, p.t, (u32)sp.home[x], eb.insts[jt], f.vclass[x]));
-        }
-      }
+      for (const LoopExit& ex : *p.exits)
+        insertAtExit(f, T, ex, false, p.t, (u32)sp.home[x], f.vclass[x]);
   // 5. Live-through exit reloads before exit jumps (inserted after loopTemp exit stores)
   for (u32 k = 0; k < ltSplits.n; k++) {
     const LiveThruSpec& ls = ltSplits[k];
     u8 c = f.vclass[ls.y];
     for (const LoopExit& ex : ls.exits)
-      if (!ex.atStart) {
-        MBlock& eb = f.blocks[ex.b];
-        u32 jt = (u32)Loops::jumpAt(f, T, ex.b, ex.target);
-        eb.insts.insert(jt, access(f, T, true, VREG0 + ls.y, ltSlot[k], eb.insts[jt], c));
-      }
+      if (!ex.atStart)
+        insertAtExit(f, T, ex, true, VREG0 + ls.y, ltSlot[k], c);
   }
 }
 
@@ -973,8 +978,7 @@ struct Allocator {
     // scalable vectors have no fixed size spill slot yet
     if (f.vclass[x] == RC_VEC && !T.vecSpills())
       fatal("internal: vector register spill not supported yet in '%s'", S(f.name));
-    f.slots.push(MSlot{T.spillSize(f.vclass[x]), T.spillAlign(f.vclass[x]), 0});
-    sc.spill[x] = (i32)f.slots.n - 1;
+    sc.spill[x] = (i32)allocSpillSlot(f, T, f.vclass[x]);
   }
   [[gnu::noinline]] static void emitAt(Vec<MInst>& out, const MInst& x, const MInst& at) {
     out.push(x);
@@ -2201,10 +2205,8 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
   for (u32 x = 0; x < nv; x++)
     if (split[x] && !remat[x] && sp.home[x] >= 0)
       slot[x] = sp.home[x];
-    else if (split[x] && !remat[x]) {
-      f.slots.push(MSlot{T.spillSize(f.vclass[x]), T.spillAlign(f.vclass[x]), 0});
-      slot[x] = (i32)f.slots.n - 1;
-    }
+    else if (split[x] && !remat[x])
+      slot[x] = (i32)allocSpillSlot(f, T, f.vclass[x]);
   spillEverywhere(f, T, sp, split, remat, rdefIdx, rematDefs, slot, L, at, ltSplits);
 }
 
@@ -2389,10 +2391,8 @@ void Allocator::rewriteOperands() {
             if (remat[x])
               continue;
             u8 c = f.vclass[x], g = group[c];
-            if (used[g] == pool[g].n) {
-              pool[g].push(f.slots.n);
-              f.slots.push(MSlot{T.spillSize(c), T.spillAlign(c), 0});
-            }
+            if (used[g] == pool[g].n)
+              pool[g].push(allocSpillSlot(f, T, c));
             callSlot[x] = pool[g][used[g]++];
           }
       }
@@ -2995,31 +2995,40 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
 // store of a register holding the slot's value goes, a spill store the block
 // overwrites before any reload too, and a reload whose register the block
 // writes before reading it; redundant register-to-register copies go too
-static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
-  bool hasSpills = f.slots.n > first;
-  if (!hasSpills && !f.level)
-    return;
-  Holds h(f, T);
-  Vec<MInst>& out = rsc.out;
-  Vec<u8>& over = rsc.over;
-  if (hasSpills)
-    over.resize(f.slots.n);
+struct ExitCopy {
+  i64 imm;
+  u16 reg, op;
+  i16 src;
+  u8 aux, full;
+};
+
+struct CopyTracker {
+  Target& T;
   i16 copy[NPHYS];
   u16 copyOp[NPHYS], active[NPHYS];
   u8 copyAux[NPHYS], copyFull[NPHYS];
   i64 copyImm[NPHYS];
-  for (u32 i = 0; i < NPHYS; i++)
-    copy[i] = -1;
   u32 activeN = 0;
-  auto isFullCopy = [&](u32 cd, const MInst& m) {
+
+  explicit CopyTracker(Target& t) : T(t) {
+    for (u32 i = 0; i < NPHYS; i++)
+      copy[i] = -1;
+  }
+
+  bool isFullCopy(u32 cd, const MInst& m) const {
     return (T.ri.cls[cd] == RC_INT && !m.aux && !m.imm) || T.fullCopy(m);
-  };
-  auto resetCopy = [&]() {
+  }
+  bool aliases(u32 a, u32 b) const { return T.ri.overlaps(a, b); }
+  bool isSameCopy(u32 cd, u32 cs, const MInst& m) const {
+    return (copy[cd] == (i16)cs && copyOp[cd] == m.op && copyAux[cd] == m.aux && copyImm[cd] == m.imm) ||
+           (copy[cs] == (i16)cd && copyOp[cs] == m.op && copyAux[cs] == m.aux && copyImm[cs] == m.imm);
+  }
+  void reset() {
     for (u32 i = 0; i < activeN; i++)
       copy[active[i]] = -1;
     activeN = 0;
-  };
-  auto clobberCallCopy = [&]() {
+  }
+  RIVR_NOINLINE void clobberCallCopy() {
     u32 k = 0;
     for (u32 i = 0; i < activeN; i++) {
       u16 a = active[i];
@@ -3031,8 +3040,8 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         active[k++] = a;
     }
     activeN = k;
-  };
-  auto setCopy = [&](u32 cd, u32 cs, const MInst& m) {
+  }
+  RIVR_NOINLINE void setCopy(u32 cd, u32 cs, const MInst& m) {
     if (copy[cd] < 0)
       active[activeN++] = (u16)cd;
     copy[cd] = (i16)cs;
@@ -3040,8 +3049,8 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
     copyAux[cd] = m.aux;
     copyImm[cd] = m.imm;
     copyFull[cd] = isFullCopy(cd, m);
-  };
-  auto killOne = [&](u32 r) {
+  }
+  RIVR_NOINLINE void killOne(u32 r) {
     if (!activeN)
       return;
     u32 k = 0;
@@ -3053,8 +3062,8 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         active[k++] = a;
     }
     activeN = k;
-  };
-  auto killCopy = [&](u32 r) {
+  }
+  RIVR_NOINLINE void killCopy(u32 r) {
     if (!activeN)
       return;
     killOne(r);
@@ -3062,9 +3071,8 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       return;
     for (u32 a : T.ri.alias[r])
       killOne(a);
-  };
-  auto aliases = [&](u32 a, u32 b) { return T.ri.overlaps(a, b); };
-  auto chainCopy = [&](MInst& m, u32 cd, u32& cs) {
+  }
+  RIVR_NOINLINE void chainCopy(MInst& m, u32 cd, u32& cs) const {
     if (copy[cs] < 0 || copyOp[cs] != m.op || copyAux[cs] != m.aux || copyImm[cs] != m.imm)
       return;
     u32 r1 = (u32)copy[cs];
@@ -3078,8 +3086,8 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
     for (u32 k = m.nd; k < (u32)m.nd + m.nu; k++)
       m.r[k] = r1;
     cs = r1;
-  };
-  auto propUses = [&](MInst& m, const Vec<u32>& defs, bool clobber) {
+  }
+  RIVR_NOINLINE void propUses(MInst& m, const Vec<u32>& defs, bool clobber) const {
     if (!activeN || clobber || m.op == OP_ASM || m.op == OP_TABLE || (m.flags & MF_DBG))
       return;
     bool early = T.earlyDef(m) || (m.flags & MF_SIDE);
@@ -3106,14 +3114,82 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       if (ok)
         m.r[k] = src;
     }
-  };
+  }
+};
+
+static bool isBranchInst(Target& T, const MInst& m) {
+  return m.op != OP_ASM && m.op != OP_TABLE && !(m.flags & MF_DBG) && T.symKind(m.op) == SYM_BLOCK &&
+         (!m.nd || T.branchDef(m));
+}
+
+static RIVR_NOINLINE void sweepDead(MFunc& f, Target& T, u32 first, const CopyTracker& ct,
+                                    Vec<u8>& over, Vec<u32>& uses, Vec<u32>& defs, Vec<MInst>& v, bool spills) {
+  if (spills)
+    over.fill(0);
+  RegSet dead;
+  u32 keep = v.n;
+  for (u32 k = v.n; k-- > 0;) {
+    const MInst& m = v[k];
+    if (isBranchInst(T, m)) {
+      if (spills)
+        over.fill(0);
+      dead = RegSet{};
+    }
+    bool drop = false;
+    if (spills) {
+      i32 s = slotOf(f, m, first);
+      if (s >= 0 && spillStoreReg(T, m) >= 0) {
+        drop = over[(u32)s];
+        over[(u32)s] = 1;
+      } else if (s >= 0)
+        over[(u32)s] = 0;
+      if (s >= 0 && isSpillLoad(T, m) && dead.has(m.r[0]))
+        drop = true;
+    }
+    u32 cd, cs;
+    if (!drop && !(m.flags & (MF_DBG | MF_VOL | MF_SIDE)) && !m.pred && !m.cfi && T.isCopy(m, cd, cs) && cd < NPHYS && cs < NPHYS &&
+        T.ri.allocatable.has(cd) && ct.isFullCopy(cd, m) && dead.has(cd))
+      drop = true;
+    if (!drop && !(m.flags & MF_DBG)) {
+      bool clobber = false;
+      uses.clear();
+      defs.clear();
+      instOperands(T, f, m, uses, defs, clobber);
+      // a predicated instruction may leave its defs as they were;
+      // defining a sub-register does not kill an aliased super-register
+      for (u32 d : defs)
+        if (!m.pred && d < NPHYS)
+          dead.set(d);
+      for (u32 u : uses) {
+        if (u >= NPHYS)
+          continue;
+        dead.clr(u);
+        for (u32 a : T.ri.alias[u])
+          dead.clr(a);
+      }
+    }
+    if (!drop)
+      v[--keep] = m;
+  }
+  if (keep) {
+    u32 n = v.n - keep;
+    for (u32 k = 0; k < n; k++)
+      v[k] = v[keep + k];
+    v.n = n;
+  }
+}
+
+static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
+  bool hasSpills = f.slots.n > first;
+  if (!hasSpills && !f.level)
+    return;
+  Holds h(f, T);
+  Vec<MInst>& out = rsc.out;
+  Vec<u8>& over = rsc.over;
+  if (hasSpills)
+    over.resize(f.slots.n);
+  CopyTracker ct(T);
   Vec<u32>&uses = h.uses, &defs = h.defs;
-  struct ExitCopy {
-    i64 imm;
-    u16 reg, op;
-    i16 src;
-    u8 aux, full;
-  };
   struct ExitSlot {
     u16 reg;
     i32 slot;
@@ -3175,10 +3251,10 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
     ExitSpan& es = exitAt[b];
     es.saved = true;
     es.copyOff = exitCopies.n;
-    es.copyLen = activeN;
-    for (u32 i = 0; i < activeN; i++) {
-      u16 a = active[i];
-      exitCopies.push(ExitCopy{copyImm[a], a, copyOp[a], copy[a], copyAux[a], copyFull[a]});
+    es.copyLen = ct.activeN;
+    for (u32 i = 0; i < ct.activeN; i++) {
+      u16 a = ct.active[i];
+      exitCopies.push(ExitCopy{ct.copyImm[a], a, ct.copyOp[a], ct.copy[a], ct.copyAux[a], ct.copyFull[a]});
     }
     if (hasSpills) {
       es.slotOff = exitSlots.n;
@@ -3186,65 +3262,6 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         if (h.slot[r] >= 0)
           exitSlots.push(ExitSlot{(u16)r, h.slot[r]});
       es.slotLen = exitSlots.n - es.slotOff;
-    }
-  };
-  auto isBranch = [&](const MInst& m) {
-    return m.op != OP_ASM && m.op != OP_TABLE && !(m.flags & MF_DBG) && T.symKind(m.op) == SYM_BLOCK &&
-           (!m.nd || T.branchDef(m));
-  };
-  auto sweepDead = [&](Vec<MInst>& v, bool spills) {
-    if (spills)
-      over.fill(0);
-    RegSet dead;
-    u32 keep = v.n;
-    for (u32 k = v.n; k-- > 0;) {
-      const MInst& m = v[k];
-      if (isBranch(m)) {
-        if (spills)
-          over.fill(0);
-        dead = RegSet{};
-      }
-      bool drop = false;
-      if (spills) {
-        i32 s = slotOf(f, m, first);
-        if (s >= 0 && spillStoreReg(T, m) >= 0) {
-          drop = over[(u32)s];
-          over[(u32)s] = 1;
-        } else if (s >= 0)
-          over[(u32)s] = 0;
-        if (s >= 0 && isSpillLoad(T, m) && dead.has(m.r[0]))
-          drop = true;
-      }
-      u32 cd, cs;
-      if (!drop && !(m.flags & (MF_DBG | MF_VOL | MF_SIDE)) && !m.pred && !m.cfi && T.isCopy(m, cd, cs) && cd < NPHYS && cs < NPHYS &&
-          T.ri.allocatable.has(cd) && isFullCopy(cd, m) && dead.has(cd))
-        drop = true;
-      if (!drop && !(m.flags & MF_DBG)) {
-        bool clobber = false;
-        uses.clear();
-        defs.clear();
-        instOperands(T, f, m, uses, defs, clobber);
-        // a predicated instruction may leave its defs as they were;
-        // defining a sub-register does not kill an aliased super-register
-        for (u32 d : defs)
-          if (!m.pred && d < NPHYS)
-            dead.set(d);
-        for (u32 u : uses) {
-          if (u >= NPHYS)
-            continue;
-          dead.clr(u);
-          for (u32 a : T.ri.alias[u])
-            dead.clr(a);
-        }
-      }
-      if (!drop)
-        v[--keep] = m;
-    }
-    if (keep) {
-      u32 n = v.n - keep;
-      for (u32 k = 0; k < n; k++)
-        v[k] = v[keep + k];
-      v.n = n;
     }
   };
   for (u32 bi : order) {
@@ -3259,20 +3276,20 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
           h.slot[s.reg] = s.slot;
         }
       }
-      resetCopy();
-      activeN = es.copyLen;
-      for (u32 i = 0; i < activeN; i++) {
+      ct.reset();
+      ct.activeN = es.copyLen;
+      for (u32 i = 0; i < ct.activeN; i++) {
         const ExitCopy& c = exitCopies[es.copyOff + i];
         u16 a = c.reg;
-        active[i] = a;
-        copy[a] = c.src;
-        copyOp[a] = c.op;
-        copyAux[a] = c.aux;
-        copyFull[a] = c.full;
-        copyImm[a] = c.imm;
+        ct.active[i] = a;
+        ct.copy[a] = c.src;
+        ct.copyOp[a] = c.op;
+        ct.copyAux[a] = c.aux;
+        ct.copyFull[a] = c.full;
+        ct.copyImm[a] = c.imm;
       }
     } else {
-      resetCopy();
+      ct.reset();
       if (hasSpills)
         h.reset();
     }
@@ -3281,42 +3298,40 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       u32 w = 0, ni = mb.insts.n;
       for (u32 idx = 0; idx < ni; idx++) {
         MInst m = mb.insts[idx];
-        if (isBranch(m))
+        if (isBranchInst(T, m))
           seenBr = true;
         else if (seenBr && !(m.flags & MF_DBG))
           midBr = true;
         if (m.op == OP_ASM) {
-          resetCopy();
+          ct.reset();
           mb.insts[w++] = m;
           continue;
         }
         u32 cd, cs;
         if (!(m.flags & MF_DBG) && !m.pred && T.isCopy(m, cd, cs) && cd < NPHYS && cs < NPHYS &&
             T.ri.cls[cd] == T.ri.cls[cs]) {
-          bool same = (copy[cd] == (i16)cs && copyOp[cd] == m.op && copyAux[cd] == m.aux && copyImm[cd] == m.imm) ||
-                      (copy[cs] == (i16)cd && copyOp[cs] == m.op && copyAux[cs] == m.aux && copyImm[cs] == m.imm);
-          if (same) {
+          if (ct.isSameCopy(cd, cs, m)) {
             dropped = true;
             continue;
           }
-          chainCopy(m, cd, cs);
-          killCopy(cd);
-          if (!aliases(cd, cs))
-            setCopy(cd, cs, m);
+          ct.chainCopy(m, cd, cs);
+          ct.killCopy(cd);
+          if (!ct.aliases(cd, cs))
+            ct.setCopy(cd, cs, m);
           mb.insts[w++] = m;
           continue;
         }
-        if (!(m.flags & MF_DBG) && activeN) {
+        if (!(m.flags & MF_DBG) && ct.activeN) {
           bool clobber = false;
           uses.clear();
           defs.clear();
           instOperands(T, f, m, uses, defs, clobber);
-          propUses(m, defs, clobber);
+          ct.propUses(m, defs, clobber);
           if (clobber)
-            clobberCallCopy();
+            ct.clobberCallCopy();
           for (u32 d : defs)
             if (d < NPHYS)
-              killCopy(d);
+              ct.killCopy(d);
         }
         mb.insts[w++] = m;
       }
@@ -3324,20 +3339,20 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         mb.insts.n = w;
       if (!midBr)
         saveExit(bi);
-      sweepDead(mb.insts, false);
+      sweepDead(f, T, first, ct, over, uses, defs, mb.insts, false);
       continue;
     }
     out.clear();
     out.reserve(mb.insts.n);
     bool seenBr = false, midBr = false;
     for (MInst m : mb.insts) {
-      if (isBranch(m))
+      if (isBranchInst(T, m))
         seenBr = true;
       else if (seenBr && !(m.flags & MF_DBG))
         midBr = true;
       if (m.op == OP_ASM) {
         h.reset();
-        resetCopy();
+        ct.reset();
         out.push(m);
         continue;
       }
@@ -3353,11 +3368,11 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
             break;
         h.forget(m.r[0]);
         h.slot[m.r[0]] = s;
-        killCopy(m.r[0]);
+        ct.killCopy(m.r[0]);
         u32 cd, cs;
         if (!c.pred && T.isCopy(c, cd, cs) && cd < NPHYS && cs < NPHYS &&
-            T.ri.cls[cd] == T.ri.cls[cs] && !aliases(cd, cs))
-          setCopy(cd, cs, c);
+            T.ri.cls[cd] == T.ri.cls[cs] && !ct.aliases(cd, cs))
+          ct.setCopy(cd, cs, c);
         out.push(c);
         continue;
       }
@@ -3372,21 +3387,19 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       u32 cd, cs;
       if (!(m.flags & MF_DBG) && !m.pred && T.isCopy(m, cd, cs) && cd < NPHYS && cs < NPHYS &&
           T.ri.cls[cd] == T.ri.cls[cs]) {
-        bool same = (copy[cd] == (i16)cs && copyOp[cd] == m.op && copyAux[cd] == m.aux && copyImm[cd] == m.imm) ||
-                    (copy[cs] == (i16)cd && copyOp[cs] == m.op && copyAux[cs] == m.aux && copyImm[cs] == m.imm);
-        if (same)
+        if (ct.isSameCopy(cd, cs, m))
           continue;
-        chainCopy(m, cd, cs);
+        ct.chainCopy(m, cd, cs);
         i32 srcSlot = h.slot[cs];
         h.after(m, s);
         if (srcSlot >= 0 &&
             (T.ri.cls[cd] == RC_INT ? !m.aux && !m.imm
                                     : (T.fullCopy(m) || (T.ri.cls[cd] == RC_FP && !m.aux && !m.imm && f.slots[(u32)srcSlot].size <= 8))) &&
-            !aliases(cd, cs))
+            !ct.aliases(cd, cs))
           h.slot[cd] = srcSlot;
-        killCopy(cd);
-        if (!aliases(cd, cs))
-          setCopy(cd, cs, m);
+        ct.killCopy(cd);
+        if (!ct.aliases(cd, cs))
+          ct.setCopy(cd, cs, m);
         out.push(m);
         continue;
       }
@@ -3401,24 +3414,24 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         uses.clear();
         defs.clear();
         instOperands(T, f, m, uses, defs, clobber);
-        propUses(m, defs, clobber);
+        ct.propUses(m, defs, clobber);
         if (clobber) {
           h.clobberCall();
-          if (activeN)
-            clobberCallCopy();
+          if (ct.activeN)
+            ct.clobberCallCopy();
         }
         for (u32 d : defs)
           if (d < NPHYS) {
             h.forget(d);
-            if (activeN)
-              killCopy(d);
+            if (ct.activeN)
+              ct.killCopy(d);
           }
       }
       out.push(m);
     }
     if (!midBr)
       saveExit(bi);
-    sweepDead(out, true);
+    sweepDead(f, T, first, ct, over, uses, defs, out, true);
     mb.insts.clear();
     for (u32 k = 0; k < out.n; k++)
       mb.insts.push(out[k]);
@@ -3617,9 +3630,7 @@ static RIVR_NOINLINE void shrinkWrapSplit(MFunc& f, Target& T) {
     u32 cd, cs;
     if (!T.reloadCopy(p0, p0, cp) || !T.isCopy(cp, cd, cs) || cd != p0 || cs != p0)
       continue;
-    u32 v2 = f.newVreg(c);
-    if (v - VREG0 < f.vsub.n && f.vsub[v - VREG0])
-      f.restrict(v2, f.vsub[v - VREG0]);
+    u32 v2 = cloneVreg(f, v - VREG0);
     cp.r[0] = v2;
     for (u32 k = cp.nd; k < (u32)cp.nd + cp.nu; k++)
       if (cp.r[k] == p0)
