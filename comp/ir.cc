@@ -2063,7 +2063,10 @@ i32 loopValues(IRFunc* f, const Vec<u8>& in, bool indexed, bool liveThrough) {
     if (!in[b->id])
       continue;
     vals.clear();
-    i32 n = (i32)b->insts.n;
+    // positions count instructions, not debug markers: -g must not change them
+    i32 n = 0;
+    for (Inst* i : b->insts)
+      n += i->op != Op::DbgValue;
     auto touch = [&](Inst* v, i32 s, i32 e) {
       if (seen[v->id] != 2) {
         seen[v->id] = 2;
@@ -2082,9 +2085,12 @@ i32 loopValues(IRFunc* f, const Vec<u8>& in, bool indexed, bool liveThrough) {
       else
         touch(a, a->bb == b ? k : 0, k);
     };
-    for (i32 k = 0; k < n; k++) {
-      Inst* i = b->insts[(u32)k];
-      if (i->dead || i->op == Op::DbgValue || foldedAddr(i, b))
+    i32 k = -1;
+    for (Inst* i : b->insts) {
+      if (i->op == Op::DbgValue)
+        continue;
+      k++;
+      if (i->dead || foldedAddr(i, b))
         continue;
       if (i->op != Op::Phi)
         for (Inst* a : i->args) {
