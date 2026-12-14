@@ -178,6 +178,7 @@ const char* featureName(u64 bit) {
   case FT_REP_MEM: return "rep-mem";
   case FT_ERMS: return "erms";
   case FT_FSRM: return "fsrm";
+  case FT_CCMP: return "ccmp";
   default: return "?";
   }
 }

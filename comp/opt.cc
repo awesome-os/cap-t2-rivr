@@ -3276,6 +3276,209 @@ void Opt::mergeConditions() {
   trimScratchVec(tn);
 }
 
+// a compare the target computes under a condition (FT_CCMP): of words or
+// scalar floats, in b for its one user; zero: also the tests of zero and
+// of the sign, which a branch does by itself (cbz, tbz)
+bool Opt::joinLeaf(Inst* c, Block* b, bool zero) {
+  if (c->bb != b || irRealUsers(c) != 1)
+    return false;
+  if (isFCmp(c->op))
+    return !isVecTy(c->args[0]->ty);
+  if (!isCmp(c->op) || c->args[0]->ty != IT_W)
+    return false;
+  bool own = ((c->op == Op::Eq || c->op == Op::Ne) && (isK(c->args[0], 0) || isK(c->args[1], 0))) ||
+             (c->op == Op::LtS && isK(c->args[1], 0)) || (c->op == Op::LeS && isK(c->args[0], 0));
+  return zero || !own;
+}
+
+// the leaves of a condition joinConditions made in b (an And or Or of one
+// before and a leaf), 0: another value
+u32 Opt::joinChain(Inst* c, Block* b, bool zero) {
+  if (joinLeaf(c, b, zero))
+    return 1;
+  if ((c->op != Op::And && c->op != Op::Or) || c->ty != IT_W || c->bb != b || irRealUsers(c) != 1 || !joinLeaf(c->args[1], b, zero))
+    return 0;
+  u32 n = joinChain(c->args[0], b, zero);
+  return n ? n + 1 : 0;
+}
+
+// Where the target computes a compare under the condition of the one
+// before (FT_CCMP: Arm's conditional compares), two conditions become one,
+// an And or Or of the compares (LLVM's FoldBranchToCommonDest and its
+// AArch64 conjunctions): select(c1, select(c2, p, y), y) is
+// select(c1 & c2, p, y), select(c1, x, select(c2, x, q)) is
+// select(c1 | c2, x, q); two branches to a common block O, the second one
+// alone in its block B with its compare, are one to T where both hold or
+// to O where either does (the second compare then runs without need). A
+// compare is inverted where the arms or targets come the other way round.
+// Chains grow leaf by leaf up to joinMax.
+bool Opt::joinConditions() {
+  const u32 joinMax = 4;
+  if (!(M.features & FT_CCMP))
+    return false;
+  bool any = false;
+  // the debug markers of a value that goes or is inverted
+  auto noDbg = [](Inst* x) {
+    for (u32 q = x->users.n; q-- > 0;)
+      if (x->users[q]->op == Op::DbgValue)
+        clearDbg(x->users[q]);
+  };
+  for (Block* b : f->blocks)
+    for (u32 j = 0; j < b->insts.n; j++) {
+      Inst* s = b->insts[j];
+      while (!s->dead && s->op == Op::Select) {
+        Inst* c1 = s->args[0];
+        u32 n1 = c1 == s->args[1] || c1 == s->args[2] ? 0 : joinChain(c1, b, true), k = 1;
+        Inst* in = nullptr;
+        for (; n1 && n1 < joinMax && k <= 2 && !in; k++) {
+          Inst *t = s->args[k], *o = s->args[3 - k];
+          if (t->op == Op::Select && !t->dead && t->bb == b && t->ty == s->ty && irRealUsers(t) == 1 && t->args[1] != t->args[2] &&
+              (t->args[1] == o || t->args[2] == o) && t->args[0] != t->args[1] && t->args[0] != t->args[2] &&
+              joinLeaf(t->args[0], b, true))
+            in = t;
+        }
+        if (!in)
+          break;
+        // the inner select in the true arm (k == 2 now): both hold for its
+        // other value; in the false arm: either holds for the shared one
+        bool isAnd = k == 2;
+        Inst *c2 = in->args[0], *o = s->args[isAnd ? 2 : 1];
+        if (in->args[isAnd ? 2 : 1] != o) {
+          if (!invert(c2))
+            break;
+          noDbg(c2);
+        }
+        Inst* p = in->args[1] == o ? in->args[2] : in->args[1];
+        Inst* c = insertAt(b, j++, isAnd ? Op::And : Op::Or, IT_W, s->loc, c1, c2);
+        setArg(s, 0, c);
+        setArg(s, isAnd ? 1 : 2, p);
+        noDbg(in);
+        kill(in);
+        any = true;
+      }
+    }
+  if (f->blocks.n <= 2)
+    return any;
+  Vec<Inst*> vo, vt;
+  for (u32 ai = 0; ai < f->blocks.n; ai++) {
+    Block* A = f->blocks[ai];
+    Inst* ta = A->term();
+    if ((A != f->blocks[0] && !A->preds.n) || !ta || ta->op != Op::CondBr || ta->tgt[0] == ta->tgt[1])
+      continue;
+    Inst* c1 = ta->args[0];
+    u32 n1 = joinChain(c1, A, false);
+    if (!n1 || n1 >= joinMax)
+      continue;
+    for (u32 bi = 0; bi < 2; bi++) {
+      Block *B = ta->tgt[bi], *O = ta->tgt[1 - bi];
+      Inst* tb = B->term();
+      if (B == A || O == A || B == f->blocks[0] || B->preds.n != 1 || !tb || tb->op != Op::CondBr || tb->tgt[0] == tb->tgt[1])
+        continue;
+      // B's way to O, or through an empty block of its own to where O leads
+      auto leads = [](Block* x) -> Block* {
+        Inst* t = x->term();
+        bool empty = x->preds.n == 1 && t && t->op == Op::Br;
+        for (Inst* i : x->insts)
+          empty &= i->dead || i == t || i->op == Op::DbgValue;
+        return empty ? t->tgt[0] : nullptr;
+      };
+      Block* J = leads(O);
+      u32 oi = 2;
+      for (u32 k = 0; k < 2 && oi == 2; k++)
+        if (tb->tgt[k] == O || (J && J != B && tb->tgt[k] != A && leads(tb->tgt[k]) == J))
+          oi = k;
+      if (oi == 2)
+        continue;
+      Block* T = tb->tgt[1 - oi];
+      Block* Ob = tb->tgt[oi];
+      J = Ob == O ? O : J;
+      Inst* c2 = tb->args[0];
+      bool only = T != A && T != B && joinLeaf(c2, B, false);
+      for (Inst* i : B->insts)
+        only &= i->dead || i == tb || i == c2 || isC(i) || i->op == Op::DbgValue;
+      if (!only)
+        continue;
+      // the phis there take the same value either way
+      u32 ka = 0, kb = 0, kt = 0;
+      while (J->preds[ka] != (Ob == O ? A : O))
+        ka++;
+      while (J->preds[kb] != (Ob == O ? B : Ob))
+        kb++;
+      while (T->preds[kt] != B)
+        kt++;
+      bool same = true;
+      for (Inst* i : J->insts)
+        if (!i->dead && i->op == Op::Phi)
+          same &= i->args[ka] == i->args[kb];
+      if (!same)
+        continue;
+      // on to T where c1 is h1 and c2 is h2: both alike after an inversion
+      bool h1 = bi == 0, h2 = oi == 1;
+      if (h1 != h2) {
+        if (invert(c2)) {
+          h2 = !h2;
+          noDbg(c2);
+        } else if (n1 == 1 && invert(c1)) {
+          h1 = !h1;
+          noDbg(c1);
+        } else {
+          continue;
+        }
+      }
+      vo.clear();
+      vt.clear();
+      for (Inst* i : O->insts)
+        if (!i->dead && i->op == Op::Phi)
+          vo.push(i->args[ka]);
+      for (Inst* i : T->insts)
+        if (!i->dead && i->op == Op::Phi)
+          vt.push(i->args[kt]);
+      // per mille of tgt[0] plus one, 0 unknown
+      u32 pa = ta->aux, pb = tb->aux, pT = 0;
+      if (pa && pb)
+        pT = (bi == 0 ? pa - 1 : 1001 - pa) * (oi == 1 ? pb - 1 : 1001 - pb) / 1000;
+      // B's constants and compare move to A; B is left without a way in
+      u32 at = A->insts.n - 1;
+      for (u32 j = 0; j < B->insts.n;) {
+        Inst* i = B->insts[j];
+        if (!i->dead && i->op == Op::DbgValue)
+          kill(i);
+        if (i->dead || i == tb) {
+          j++;
+          continue;
+        }
+        B->insts.erase(j);
+        A->insts.insert(at++, i);
+        i->bb = A;
+      }
+      removeEdge(f, B, Ob);
+      removeEdge(f, B, T);
+      removeEdge(f, A, B);
+      removeEdge(f, A, O);
+      removeUser(c1, ta);
+      ta->args.clear();
+      addArg(ta, opBeforeTerm(A, h1 ? Op::And : Op::Or, c1, c2));
+      ta->tgt[0] = h1 ? T : O;
+      ta->tgt[1] = h1 ? O : T;
+      ta->aux = pa && pb ? (h1 ? pT : 1000 - pT) + 1 : 0;
+      for (u32 k = 0; k < 2; k++) {
+        Block* to = ta->tgt[k];
+        Vec<Inst*>& vals = to == T ? vt : vo;
+        A->succs.push(to);
+        to->preds.push(A);
+        u32 j = 0;
+        for (Inst* i : to->insts)
+          if (!i->dead && i->op == Op::Phi)
+            addArg(i, vals[j++]);
+      }
+      changed = any = true;
+      ai--;
+      break;
+    }
+  }
+  return any;
+}
+
 // a block ending in a jump to its only successor, which has no other
 // predecessor, takes over that successor's instructions
 void Opt::mergeBlocks() {
@@ -7993,6 +8196,8 @@ void tidyExpanded(IRModule& m, IRFunc* f, u32 level) {
     irCleanup(f, false);
   }
   if (o.collapsePhiBlocks())
+    irCleanup(f, false);
+  if (level >= 2 && o.joinConditions())
     irCleanup(f, false);
   if (!f->cleanCyclic)
     irCleanup(f, true);

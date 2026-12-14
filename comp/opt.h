@@ -190,6 +190,9 @@ struct Opt : OptEpochs {
   void testsOf(const Vec<Range>& r, Vec<Test>& t);
   Inst* emitTest(Block* A, Inst* x, const Test& te);
   void mergeConditions();
+  static bool joinLeaf(Inst* c, Block* b, bool zero);
+  static u32 joinChain(Inst* c, Block* b, bool zero);
+  bool joinConditions();
   void mergeBlocks();
   void forward(const Vec<u8>* only = nullptr);
   bool collapsePhiBlocks();
