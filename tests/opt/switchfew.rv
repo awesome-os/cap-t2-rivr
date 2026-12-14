@@ -1,0 +1,19 @@
+// exit: 3
+// a switch of a few sparse cases tests them in turn, a value outside
+// misses each: no compare splits the values by their order
+// ir-count: 0 lts
+// ir-count: 0 les
+fn isize kind(u8 c) {
+    switch c {
+    case 'b':
+        return 1;
+    case 'f':
+        return 2;
+    default:
+        return 0;
+    }
+}
+
+fn isize main(isize argc, **u8 argv) {
+    kind(('a' + argc) as u8) + kind(('e' + argc) as u8)
+}

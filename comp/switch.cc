@@ -17,6 +17,7 @@ namespace {
 const u32 MIN_TABLE = 4;     // cases for a jump table
 const u32 DENSITY = 10;      // percent of a table's entries that are cases
 const u32 MAX_VALTAB = 256;  // max entries in a .rodata value table
+const u32 CHAIN = 3;         // clusters tested in turn, not split
 
 struct Cluster {
   i64 lo, hi;
@@ -28,7 +29,7 @@ struct Lower {
   IRModule& M;
   IRFunc* f;
   Inst* v = nullptr;
-  Block* def = nullptr;
+  Block *def = nullptr, *miss = nullptr;  // the default; where a cluster's test goes when it fails
   Loc loc;
   Vec<Cluster> ranges, cls;
   Vec<Block*> made;
@@ -332,7 +333,8 @@ struct Lower {
     return true;
   }
 
-  // b branches to cluster c's targets, v known within [lo, hi]
+  // b branches to cluster c's targets, v known within [lo, hi]; to miss
+  // when v is not in the cluster
   RIVR_NOINLINE void leaf(Block* b, const Cluster& c, i64 lo, i64 hi) {
     bool below = lo<c.lo, above = hi> c.hi;
     Block* to = c.to;
@@ -350,7 +352,7 @@ struct Lower {
         x = make(b, Op::LeS, IT_W, k(b, c.lo), v);
       else
         x = make(b, Op::LeU, IT_W, d = offset(b, c.lo), k(b, (i64)((u64)c.hi - (u64)c.lo)));
-      condbr(b, x, to, def);
+      condbr(b, x, to, miss);
     } else if (c.to) {
       br(b, to);
     }
@@ -388,11 +390,25 @@ struct Lower {
         break;
     }
   }
-  // clusters i..j, v within [lo, hi]: split at the middle one
+  // clusters i..j, v within [lo, hi]: up to CHAIN are tested in turn, as
+  // GCC and LLVM do below four cases: a value outside a few sparse cases
+  // misses every test, which a branch predictor learns, where a split by
+  // order follows the data. More are split at the middle one
   RIVR_NOINLINE void tree(Block* b, u32 i, u32 j, i64 lo, i64 hi) {
-    if (i == j) {
-      leaf(b, cls[i], lo, hi);
-      return;
+    if (j - i < CHAIN) {
+      for (u32 c = i;; c++) {
+        bool last = c == j || (lo >= cls[c].lo && hi <= cls[c].hi);
+        Block* next = last ? def : block();
+        miss = next;
+        leaf(b, cls[c], lo, hi);
+        miss = def;
+        if (last)
+          return;
+        // past a cluster that starts the range, v is above it
+        if (lo == cls[c].lo)
+          lo = cls[c].hi + 1;
+        b = next;
+      }
     }
     u32 mid = (i + j + 1) / 2;
     i64 pivot = cls[mid].lo;
@@ -404,7 +420,7 @@ struct Lower {
 
   RIVR_NOINLINE void run(Block* b, Inst* t) {
     v = t->args[0];
-    def = b->succs[0];
+    def = miss = b->succs[0];
     loc = t->loc;
     ranges.clear();
     cls.clear();
