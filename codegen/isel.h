@@ -126,7 +126,11 @@ struct ISel {
   // constant terms of an add chain go to d while they fit; below the top
   // (the value an address or lea computes) only of sums nothing else needs
   Inst* peel(Inst* a, i64& d, bool top = false);
-  static bool stepped(Inst* a);
+  enum : u8 { A_SEEN = 1,
+              A_STEP = 2,
+              A_CROSS = 4 };
+  Vec<u8> addrUse;
+  u8 addrUses(Inst* a);
   // the address a as the target can encode it, for an access of size bytes
   // an instruction a user absorbs (AArch64 madd), without a register of
   // its own, so no address takes it as the index

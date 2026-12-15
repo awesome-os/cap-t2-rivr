@@ -1,0 +1,32 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 42
+// ir-target: x86-64
+// ir-not: = phi
+// The incoming level already determines the second test on the bypass edges.
+
+struct State {
+    i32 level, enabled;
+}
+
+pub fn i32 work(*State s, fn i32(*State) f) {
+    if (s.level == 0)
+        if (s.enabled != 0)
+            s.level = f(s);
+    if (s.level == 0)
+        return f(s) * 2;
+    20
+}
+
+fn i32 yes(*State s) {
+    1
+}
+
+fn isize main() {
+    State s = { 0, 0 };
+    auto f = work;
+    i32 n = f(&s, yes);
+    s.enabled = 1;
+    n += f(&s, yes);
+    (n + f(&s, yes)) as isize
+}

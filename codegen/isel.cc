@@ -453,11 +453,23 @@ Inst* ISel::peel(Inst* a, i64& d, bool top) {
   return a;
 }
 
-bool ISel::stepped(Inst* a) {
-  for (Inst* u : a->users)
-    if (u->op == Op::Phi)
-      return true;
-  return false;
+// Cache the use properties once even for a base shared by many accesses.
+u8 ISel::addrUses(Inst* a) {
+  if (a->users.n <= 1)
+    return a->users.n && a->users[0]->op == Op::Phi ? A_STEP : 0;
+  if (!addrUse.n)
+    addrUse.assign(f.nextId, 0);
+  u8& flags = addrUse[a->id];
+  if (!flags) {
+    flags = A_SEEN;
+    for (Inst* u : a->users) {
+      if (u->op == Op::Phi)
+        flags |= A_STEP;
+      if (!u->dead && u->op != Op::DbgValue && u->bb != a->bb)
+        flags |= A_CROSS;
+    }
+  }
+  return flags;
 }
 
 ISel::Addr ISel::address(Inst* a, u32 size, bool self) {
@@ -466,7 +478,7 @@ ISel::Addr ISel::address(Inst* a, u32 size, bool self) {
   // an induction step is computed anyway: an access (not self, the sum
   // itself) takes it, so its operand need not live on (and an update
   // form may compute it)
-  a = peel(a, r.disp, self || !stepped(a));
+  a = peel(a, r.disp, self || !(addrUses(a) & A_STEP));
   if (a->op == Op::Slot) {
     r.slot = (i32)a->imm;
     return r;
@@ -522,6 +534,11 @@ ISel::Addr ISel::address(Inst* a, u32 size, bool self) {
       d = nd;
       x = x->args[0];
     }
+    // Carry one shared address across blocks when neither input is needed
+    // again and the scale already needs a register.
+    if (!s && (x->op == Op::Shl || b->op == Op::Shl) && !fixedAddr(x) && !fixedAddr(b) &&
+        irSoleUser(x) == a && irSoleUser(b) == a && !irSoleUser(a) && (addrUses(a) & A_CROSS))
+      return r;
     if (x->op == Op::Slot || absorbed(x))
       continue;
     if (indexDisp())

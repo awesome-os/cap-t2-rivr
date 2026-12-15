@@ -1,0 +1,29 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 42
+// ir-target: x86-64
+// asm-count: 2 << 3
+// asm-not: sari
+// Signed division must round negative odd indices toward zero before scaling.
+
+struct Pair {
+    isize lo, hi;
+}
+
+pub fn isize load_half(*Pair base, isize index) {
+    base[index / 2].hi
+}
+
+pub fn isize load_unsigned(*Pair base, usize index) {
+    base[index >> 1].lo
+}
+
+fn isize main() {
+    [3]Pair a;
+    a[0].hi = 10;
+    a[1].hi = 30;
+    a[2].lo = 2;
+    auto f = load_half;
+    auto g = load_unsigned;
+    f(&a[1], -3) + f(&a[1], -1) + g(&a[0], 5 as usize)
+}

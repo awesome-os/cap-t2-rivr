@@ -1871,12 +1871,20 @@ bool Opt::simplifyInst(Inst* i) {
       // (x << c1) << c2 -> x << (c1 + c2)
       if (a->op == Op::Shl && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm + (u64)b->imm < W)
         return mutate2K(i, Op::Shl, a->args[0], a->args[1]->imm + b->imm);
-      // Cancel an exact right shift against a left shift, leaving the address scale.
-      if (a->op == Op::ShrL && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm <= (u64)b->imm &&
+      // The left shift discards any sign fill. Mask the lost low bits only
+      // when the smaller scale now folds into an add.
+      if ((a->op == Op::ShrL || a->op == Op::ShrA) && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm <= (u64)b->imm &&
           irRealUsers(a, 2) == 1) {
-        u32 n = (u32)a->args[1]->imm;
-        if (n && (knownZeroBits(a->args[0], W) & lowMask(n)) == lowMask(n))
-          return mutate2K(i, Op::Shl, a->args[0], b->imm - n);
+        u32 n = (u32)a->args[1]->imm, m = (u32)b->imm;
+        Inst* x = a->args[0];
+        if (n && (knownZeroBits(x, W) & lowMask(n)) == lowMask(n))
+          return mutate2K(i, Op::Shl, x, m - n);
+        Inst* u = irSoleUser(i);
+        if (n && n < 32 && u && u->op == Op::Add && (M.shAdd >> (m - n) & 1) && !(M.shAdd >> m & 1)) {
+          Inst* k = constBefore(i, (i64)~lowMask(n), IT_W);
+          Inst* masked = insertAt(i->bb, indexOf(i->bb, i), Op::And, IT_W, i->loc, x, k);
+          return mutate2K(i, Op::Shl, masked, m - n);
+        }
       }
       break;
     case Op::ShrL:
@@ -5346,9 +5354,43 @@ void Opt::thread() {
     domDirty = true;
 }
 
+// Give the only calling block its own short return so the frame can
+// be shrink-wrapped around it (Mueller and Whalley, PLDI 1992).
+void Opt::splitCallExit() {
+  if (f->blocks.n < 3)
+    return;
+  Block* p = nullptr;
+  for (Block* b : f->blocks)
+    for (Inst* i : b->insts)
+      if (!i->dead && isCall(i->op)) {
+        if (p && p != b)
+          return;
+        p = b;
+      }
+  Block* t = p ? jumpsTo(p) : nullptr;
+  if (!t || p == f->blocks[0] || p->preds.n != 1 || t->preds.n < 2 || !returns(t))
+    return;
+  u32 ops = 0;
+  for (Inst* i : t->insts) {
+    if (i->dead || i->op == Op::Phi || i->op == Op::DbgValue || i->op == Op::Const || i->op == Op::Ret)
+      continue;
+    if (++ops > 4 || (!numberable(i) && i->op != Op::Load && i->op != Op::Store))
+      return;
+  }
+  for (u32 k = 0; k < t->preds.n; k++)
+    if (t->preds[k] == p) {
+      threadEdge(t, k, nullptr);
+      irCleanup(f, false);
+      return;
+    }
+}
+
+// With no successor, copy the return directly into its jumping predecessor.
 void Opt::threadEdge(Block* T, u32 k, Block* S) {
   Block* p = T->preds[k];
-  Block* Tp = f->newBlock(true, false);
+  Block* Tp = S ? f->newBlock(true, false) : p;
+  if (!S)
+    kill(p->term());
   if (!++stamp) {
     seenAt.fill(0);
     fedAt.fill(0);
@@ -5368,7 +5410,7 @@ void Opt::threadEdge(Block* T, u32 k, Block* S) {
     }
   auto mapped = [&](Inst* a) { return has(a->id) && a->bb == T ? map[a->id] : a; };
   for (Inst* i : T->insts) {
-    if (i->dead || i->op == Op::Phi || i == T->term())
+    if (i->dead || i->op == Op::Phi || (S && i == T->term()))
       continue;
     Inst* c = f->newInst(i->op, i->ty, Tp, i->loc);
     irCopyMeta(c, i);
@@ -5378,6 +5420,10 @@ void Opt::threadEdge(Block* T, u32 k, Block* S) {
     Tp->insts.push(c);
     seenAt[i->id] = mark;
     map[i->id] = c;
+  }
+  if (!S) {
+    removeEdge(f, p, T);
+    return;
   }
   Inst* j = f->newInst(Op::Br, IT_VOID, Tp, T->term()->loc);
   j->tgt[0] = S;
@@ -8113,6 +8159,13 @@ void Opt::run() {
       irCleanup(f, false);
     if (M.size < 2 && (changed || stable) && loadPRE(!changed)) {
       irCleanup(f, false);
+      // A load phi can make a repeated branch decidable on one edge.
+      if (!lean()) {
+        changed = false;
+        thread();
+        if (changed)
+          irCleanup(f, false);
+      }
       tidy();
     }
     if (!lean() && sinkLoopStores()) {
@@ -8321,6 +8374,8 @@ void tidyExpanded(IRModule& m, IRFunc* f, u32 level) {
   if (!f->cleanCyclic)
     irCleanup(f, true);
   o.layout();
+  if (!o.lean())
+    o.splitCallExit();
   o.sinkCompares();
   o.setZeroAbove();
   o.trimScratch();
