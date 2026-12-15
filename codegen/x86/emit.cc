@@ -1433,6 +1433,9 @@ bool X86::enableExt64(std::string_view name) {
     }
   if (!p)
     return false;
+  // an extension the wider unit in use has changes nothing
+  if (!p->isMmx && vec.bytes > (p->bytes ? p->bytes : 16u))
+    return true;
   if (p->f16) {
     features |= FT_F16CVT;
     halfFromDouble = false;

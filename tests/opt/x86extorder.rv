@@ -1,0 +1,21 @@
+// exit: 0
+// --cpu with an extension that the wider unit named before it has (AVX2,
+// then SSSE3): the unit stays, a sum's vector is 256 bits (its halves are
+// added at the end)
+// ir-target: x86-64
+// ir-flags: --cpu +avx2+ssse3
+// asm: vextracti128
+fn i32 total(*i32 a, isize n) {
+    i32 s = 0;
+    for (isize i = 0; i < n; i += 1)
+        s += a[i];
+    s
+}
+
+fn isize main() {
+    *i32 m = map(8192, 3) as *i32;
+    for (isize i = 0; i < 100; i += 1)
+        m[i] = (i + 1) as i32;
+    fn i32(*i32, isize) f = total;
+    if (f(m, 100) == 5050) 0 else 1
+}
