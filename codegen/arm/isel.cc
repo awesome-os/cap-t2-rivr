@@ -45,6 +45,7 @@ static bool addImm(i64 v) {
 // lane sizes from vecPut; SVE multiplies and divides under p0 (movprfx)
 static const VecForm neonForms[] = {
     {::Op::Add, VL_INT, VS_BIN, VADD},
+    {::Op::UAvg, VL_8 | VL_16, VS_BIN, VURHADD},
     {::Op::UAddSat, VL_INT, VS_BIN, VUQADD},
     {::Op::Abs, VL_INT, VS_UN, VABS},
     {::Op::SMin, VL_8 | VL_16 | VL_32, VS_BIN, VSMIN},

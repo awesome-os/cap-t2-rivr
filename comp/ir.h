@@ -213,6 +213,7 @@ enum class Op : u8 {
   // inline assembly (M.asms[imm]): raw machine bytes with explicit register
   // inputs (args), outputs (result + CallRes), and clobbers
   Asm,
+  UAvg,  // unsigned rounded average of byte or halfword lanes, (a + b + 1) >> 1
   COUNT,
 };
 
@@ -742,6 +743,7 @@ struct VecUnit {
   u8 cvtBits = 0;            // VC_CVT: IToF rounds correctly only integers of these signed bits (0 all)
   u8 perm = 0;               // byte permutes within blocks of perm bytes (VPerm, VLoad and VStore aux 4)
   bool reverse = false;      // VReverse of full fixed-width vectors
+  bool avg = false;          // UAvg on 8- and 16-bit lanes
   bool permPart = false;     // VStore aux 4 of fewer bytes than a block
   bool slp = false;          // 2-wide f64 SLP (VPack, VSwap, 2-lane VLoad/VStore)
   bool permMem = false;      // VPerm reads a constant control from memory (no register)

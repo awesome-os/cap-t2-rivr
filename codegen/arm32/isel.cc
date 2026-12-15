@@ -27,6 +27,7 @@ static i32 vfpImm(u64 bits, bool dbl) {
 const u8 VL_W = VL_8 | VL_16 | VL_32;
 static const VecForm neonForms[] = {
     {::Op::Add, VL_W, VS_BIN, NADD},
+    {::Op::UAvg, VL_8 | VL_16, VS_BIN, NRHADDU},
     {::Op::Sub, VL_W, VS_BIN, NSUB},
     {::Op::Mul, VL_W, VS_BIN, NMUL},
     {::Op::And, VL_W, VS_BIN, NAND},

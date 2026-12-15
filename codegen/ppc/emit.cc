@@ -166,6 +166,8 @@ static constexpr char names[] =
     "vaddubs\0"
     "vadduhs\0"
     "vadduws\0"
+    "vavgub\0"
+    "vavguh\0"
     "vminsb\0"
     "vminsh\0"
     "vminsw\0"
@@ -832,6 +834,7 @@ bool PPC::enableExt(std::string_view name) {
   features |= FT_VEC;
   vec = VecUnit();
   vec.bytes = 16;
+  vec.avg = true;
   // AltiVec and VSX: 28 of v2..v31 (v20..v31 saved by the callees)
   vec.regs = 28;
   if (ext & EXT_VSX) {
@@ -1249,6 +1252,8 @@ struct PpcEmitter : Emitter {
         {VADDUBS, 512, EF_VX},
         {VADDUHS, 576, EF_VX},
         {VADDUWS, 640, EF_VX},
+        {VAVGUB, 1026, EF_VX},
+        {VAVGUH, 1090, EF_VX},
         {VMINSB, 770, EF_VX},
         {VMINSH, 834, EF_VX},
         {VMINSW, 898, EF_VX},

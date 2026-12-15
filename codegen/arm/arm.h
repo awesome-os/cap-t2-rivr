@@ -150,6 +150,7 @@ enum Op : u16 {
   VFCMGT,
   VFCMGE,  // d, n, m: float lane compares
   VUQADD,
+  VURHADD,
   VABS,
   VSMIN,
   VSMAX,

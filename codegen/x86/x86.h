@@ -187,6 +187,8 @@ enum Op : u16 {
   PADDQ,
   PADDUSB,
   PADDUSW,
+  PAVGB,
+  PAVGW,
   PMINUB,
   PMAXUB,
   PMINSW,

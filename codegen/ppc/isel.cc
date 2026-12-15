@@ -61,6 +61,7 @@ static constexpr VecForm vecForms[] = {
     // integer rows with imm 1 are indexed by lg(laneBytes) in vecPut
     {::Op::Add, VL_INT, VS_BIN, VADDUBM, 1},
     {::Op::UAddSat, VL_8 | VL_16 | VL_32, VS_BIN, VADDUBS, 1},
+    {::Op::UAvg, VL_8 | VL_16, VS_BIN, VAVGUB, 1},
     {::Op::SMin, VL_INT, VS_BIN, VMINSB, 1},
     {::Op::SMax, VL_INT, VS_BIN, VMAXSB, 1},
     {::Op::UMin, VL_INT, VS_BIN, VMINUB, 1},

@@ -102,6 +102,8 @@ static constexpr char names[] =
     "paddq\0"
     "paddusb\0"
     "paddusw\0"
+    "pavgb\0"
+    "pavgw\0"
     "pminub\0"
     "pmaxub\0"
     "pminsw\0"
@@ -408,6 +410,7 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows) {
   // than or arithmetic right shift; 32-bit products and 64-bit equality as sequences
   vec.bytes = 16;
   vec.reverse = true;
+  vec.avg = true;
   // the register file: its spill scratch pair is allocated where nothing spills
   vec.regs = 16;
   vec.splatLocal = true;
@@ -803,6 +806,8 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
       {PADDQ, scOp(OC_VALU)},
       {PADDUSB, scOp(OC_VALU)},
       {PADDUSW, scOp(OC_VALU)},
+      {PAVGB, scOp(OC_VALU)},
+      {PAVGW, scOp(OC_VALU)},
       {PMINUB, scOp(OC_VALU)},
       {PMAXUB, scOp(OC_VALU)},
       {PMINSW, scOp(OC_VALU)},
@@ -1123,6 +1128,8 @@ static bool vecCommutOp(u16 op) {
   case PADDQ:
   case PADDUSB:
   case PADDUSW:
+  case PAVGB:
+  case PAVGW:
   case PMINUB:
   case PMAXUB:
   case PMINSW:
@@ -1448,6 +1455,7 @@ bool X86::enableExt64(std::string_view name) {
     halfFromDouble = false;
     vec.caps[4] |= VC_HALF;
   }
+  vec.avg = !p->isMmx;
   if (p->isMmx) {
     ext = (ext & (EXT_SCALAR | EXT_PCLMUL)) | p->extAdd;
     features &= ~(FT_FROUND | FT_CRC32C | FT_FSELECT);
@@ -2857,6 +2865,8 @@ struct X64Emitter : Emitter {
         {PADDQ, vxB(0x66, 1, 0xD4), (9 << 4) | 2},
         {PADDUSB, vxB(0x66, 1, 0xDC), (9 << 4) | 2},
         {PADDUSW, vxB(0x66, 1, 0xDD), (9 << 4) | 2},
+        {PAVGB, vxB(0x66, 1, 0xE0), (9 << 4) | 2},
+        {PAVGW, vxB(0x66, 1, 0xE3), (9 << 4) | 2},
         {PMINUB, vxB(0x66, 1, 0xDA), (9 << 4) | 2},
         {PMAXUB, vxB(0x66, 1, 0xDE), (9 << 4) | 2},
         {PMINSW, vxB(0x66, 1, 0xEA), (9 << 4) | 2},

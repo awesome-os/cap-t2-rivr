@@ -34,6 +34,9 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
 The vectorizer handles unswitched counted loops, private vector accumulators
 across loop branches, adjacent array-row disjointness, descending unit-stride
 accesses (x86-64, AArch64 NEON), and clamped float-to-integer lane conversions.
+For unsigned byte and halfword inputs, the widened expression
+`(a + b + 1) >> 1` can use a single rounded average on SSE2, NEON or
+AltiVec.
 When deferring all stores in an unrolled vector loop would exceed the register
 budget, it can defer smaller batches so adjacent narrowing stores still pair.
 For independent fixed-width integer loops with one output, the cleanup loop

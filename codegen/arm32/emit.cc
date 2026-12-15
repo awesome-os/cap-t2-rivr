@@ -88,6 +88,7 @@ static constexpr char names[] =
     "vmov.drr\0"
     "vmov.imm\0"
     "vadd.i\0"
+    "vrhadd.u\0"
     "vsub.i\0"
     "vmul.i\0"
     "vand\0"
@@ -265,6 +266,7 @@ bool ARM32::enableExt(std::string_view name) {
     halfFromDouble = false;
   if ((ext & EXT_NEON) && !hadNeon) {
     vec.bytes = 16;
+    vec.avg = true;
     vec.regs = 8;
     vec.splatLocal = true;
     for (u32 k = 0; k < 3; k++)
@@ -418,6 +420,7 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
       {VSQRT, scOp(OC_FDIV)},
       {VRINT, scOp(OC_FADD)},
       {NADD, scOp(OC_VALU)},
+      {NRHADDU, scOp(OC_VALU)},
       {NSUB, scOp(OC_VALU)},
       {NADDL, scOp(OC_VALU)},
       {NADDW, scOp(OC_VALU)},
@@ -1439,6 +1442,7 @@ struct A32Emitter : Emitter {
         {VABS, 0x0EB00AC0, EF_VDP1},
         {VSQRT, 0x0EB10AC0, EF_VDP1},
         {NADD, 0xF2000800, EF_NQ_SZ},
+        {NRHADDU, 0xF3000100, EF_NQ_SZ},
         {NSUB, 0xF3000800, EF_NQ_SZ},
         {NMUL, 0xF2000910, EF_NQ_SZ},
         {NCEQ, 0xF3000810, EF_NQ_SZ},

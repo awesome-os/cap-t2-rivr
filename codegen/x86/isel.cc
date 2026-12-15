@@ -35,6 +35,8 @@ static const VecForm vecForms[] = {
     {::Op::Add, VL_64, VS_BIN, PADDQ},
     {::Op::UAddSat, VL_8, VS_BIN, PADDUSB},
     {::Op::UAddSat, VL_16, VS_BIN, PADDUSW},
+    {::Op::UAvg, VL_8, VS_BIN, PAVGB},
+    {::Op::UAvg, VL_16, VS_BIN, PAVGW},
     {::Op::Abs, VL_8, VS_UN, PABSB},
     {::Op::Abs, VL_16, VS_UN, PABSW},
     {::Op::Abs, VL_32, VS_UN, PABSD},
@@ -2337,6 +2339,7 @@ struct Sel : ISel {
     switch (op) {
     case ::Op::Add:
     case ::Op::Mul:
+    case ::Op::UAvg:
     case ::Op::And:
     case ::Op::Or:
     case ::Op::Xor:

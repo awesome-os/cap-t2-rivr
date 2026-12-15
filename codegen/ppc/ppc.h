@@ -185,6 +185,8 @@ enum Op : u16 {
   VADDUBS,
   VADDUHS,
   VADDUWS,
+  VAVGUB,
+  VAVGUH,
   VMINSB,
   VMINSH,
   VMINSW,

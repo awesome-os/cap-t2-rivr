@@ -938,6 +938,17 @@ struct Vectorizer : VecBase {
   // x as the lanes compute it: whole words, or a value that fits
   bool exact(Inst* x, bool sign) { return 8 * S >= M.wordBits || fits(range(x), 8 * S, sign); }
 
+  // The two adds are wider than the lanes. Only the inputs have to fit.
+  RIVR_NOINLINE Inst* avgSum(Inst* x) {
+    if (!U.avg || S > 2 || mixed || (x->op != Op::ShrL && x->op != Op::ShrA) || !isC(x->args[1]) || x->args[1]->imm != 1)
+      return nullptr;
+    Inst* a = x->args[0];
+    if (a->op != Op::Add || !laneValue(a) || dotDead[a->id] || !isC(a->args[1]) || a->args[1]->imm != 1)
+      return nullptr;
+    Inst* s = a->args[0];
+    return s->op == Op::Add && laneValue(s) && !dotDead[s->id] && exact(s->args[0], false) && exact(s->args[1], false) ? s : nullptr;
+  }
+
   // a lane operation the unit has (rotates also as shifts and or) that
   // computes the scalar code's bits in lanes of S bytes
   RIVR_NOINLINE bool laneOp(Inst* x) {
@@ -986,8 +997,11 @@ struct Vectorizer : VecBase {
     case Op::Not: return !fl && x->ty == IT_W && (c & VC_LOGIC);
     // constant counts below the lane width, as the scalar code defines them
     case Op::Shl: return !fl && x->ty == IT_W && cnt && (c & VC_SHL);
-    case Op::ShrL: return !fl && x->ty == IT_W && cnt && (c & VC_SHRL) && exact(x->args[0], false);
-    case Op::ShrA: return !fl && x->ty == IT_W && cnt && (c & VC_SHRA) && exact(x->args[0], true);
+    case Op::ShrL:
+    case Op::ShrA: {
+      bool sign = x->op == Op::ShrA;
+      return !fl && x->ty == IT_W && cnt && (avgSum(x) || ((c & (sign ? VC_SHRA : VC_SHRL)) && exact(x->args[0], sign)));
+    }
     case Op::RotL:
     case Op::RotR:
       return !fl && x->ty == IT_W && x->imm == bits && x->args[1]->op == Op::Const &&
@@ -2715,13 +2729,17 @@ struct Vectorizer : VecBase {
       coef[x->id] = (i64)a;
     }
     // the affine values that other lane values, stores or reductions use
-    for (Inst* x : seq)
-      for (Inst* y : x->args)
-        if (!x->dead && !dbg(x) && laneValue(y) && aff[y->id] && !(laneValue(x) && aff[x->id]) && aff[y->id] == 1 &&
+    for (Inst* x : seq) {
+      if (x->dead || dbg(x))
+        continue;
+      Inst* s = role[x->id] == 1 ? avgSum(x) : nullptr;
+      for (Inst* y : (s ? s : x)->args)
+        if (laneValue(y) && aff[y->id] == 1 && !(laneValue(x) && aff[x->id]) &&
             (role[x->id] == 1 || role[x->id] == 5 || x->op == Op::Store || x->op == Op::CondBr || x->op == Op::Switch)) {
           aff[y->id] = 2;
           inds.push(Ind{y, nullptr, nullptr});
         }
+    }
   }
 
   RIVR_NOINLINE bool feasible() {
@@ -2977,6 +2995,9 @@ struct Vectorizer : VecBase {
       Inst* y = x->args[x->args[0]->op == Op::Const && x->args[0]->imm == (1ll << sh) ? 1 : 0];
       return sh ? make(b, Op::Shl, t, vec(y), k(b, sh)) : vec(y);
     }
+    if (x->op == Op::ShrL || x->op == Op::ShrA)
+      if (Inst* sum = avgSum(x))
+        return make(b, Op::UAvg, t, vec(sum->args[0]), vec(sum->args[1]));
     Inst* a = vec(x->args[0]);
     // A NaN converted to a signed 64-bit word has zero low bits on these units.
     if (x->op == Op::FToI && M.wordBits > 8 * S)

@@ -142,6 +142,7 @@ enum Op : u16 {
   VMOVI,    // d, imm = the 8-bit immediate
   // NEON on q registers; imm = lane size (0 8, 1 16, 2 32 bits)
   NADD,
+  NRHADDU,
   NSUB,
   NMUL,
   NAND,

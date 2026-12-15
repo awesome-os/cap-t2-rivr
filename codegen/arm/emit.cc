@@ -122,6 +122,7 @@ static constexpr char names[] =
     "fcmgt.v\0"
     "fcmge.v\0"
     "uqadd.v\0"
+    "urhadd.v\0"
     "abs.v\0"
     "smin.v\0"
     "smax.v\0"
@@ -318,6 +319,7 @@ ARM::ARM(bool macos, bool krnl) {
   // the register file, as x86's (spill scratch, ld4/st4's v28-v31 outside them)
   vec.regs = 32;
   vec.seg = 4;  // ld2-ld4, st2-st4 into v28-v31
+  vec.avg = true;
   vec.splatLocal = true;
   vec.unpack = true;
   vec.slp = true;
@@ -477,6 +479,7 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {VFSQRT, scOp(OC_FDIV)},
       {VADD, scOp(OC_VALU)},
       {VUQADD, scOp(OC_VALU)},
+      {VURHADD, scOp(OC_VALU)},
       {VABS, scOp(OC_VALU)},
       {VSMIN, scOp(OC_VALU)},
       {VSMAX, scOp(OC_VALU)},
@@ -797,6 +800,7 @@ bool ARM::enableExt(std::string_view name) {
     return false;
   ext |= EXT_SVE | (sve2 ? (u32)EXT_SVE2 : 0u);
   vec.bytes = 0;
+  vec.avg = false;
   vec.reverse = false;
   vec.unpack = false;
   vec.slp = false;
@@ -1443,6 +1447,7 @@ struct A64Emitter : Emitter {
         {VORR, 0x4EA01C00, EF_RD_RN_RM},
         {VEOR, 0x6E201C00, EF_RD_RN_RM},
         {VUQADD, 0x6E200C00, EF_RD_RN_RM_SZ},
+        {VURHADD, 0x6E201400, EF_RD_RN_RM_SZ},
         {VABS, 0x4E20B800, EF_RD_RN_SZ},
         {VSMIN, 0x4E206C00, EF_RD_RN_RM_SZ},
         {VSMAX, 0x4E206400, EF_RD_RN_RM_SZ},
