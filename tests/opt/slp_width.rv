@@ -8,6 +8,7 @@
 // asm: pshufd
 // asm-count: 2 movdqu
 // asm-not: vpbroadcast
+// asm-not: zmm
 
 pub fn pair(*f64 dst, *f64 a, *f64 b, f64 scale) {
     f64 x = a[0] * scale + b[0], y = a[1] * scale + b[1];

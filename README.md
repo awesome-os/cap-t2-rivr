@@ -56,6 +56,9 @@ need them.
 On AVX-512, packed floating-point arithmetic uses 128 or 256 bits when
 all consumers need only those low lanes. Folded loads keep their exact
 width.
+When packed floating-point arithmetic fits in 128 bits, the allocator
+prefers the low registers so unmasked operations can use shorter VEX
+encodings.
 Byte scans can merge the input vectors before testing their sign bits,
 avoiding separate comparison masks on x86. Once earlier vectors have
 passed, the sign bits of their OR with the next vector identify its

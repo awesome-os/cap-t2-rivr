@@ -2257,6 +2257,16 @@ struct X64Emitter : Emitter {
     if (vexAll && !(aux & (X_VEX | X_EVEX | X_MMX)))
       aux |= X_VEX | X_V128;
     u32 x = xreg != NONE ? xreg : 0;
+    // Short VEX.128 forms for low registers and simple indirect operands.
+    if ((aux & X_EVEX) && (aux & X_V128) && !(aux & (X_MASK | X_KMASK)) &&
+        reg < ZMM16 && vvvv < ZMM16 && rmr < ZMM16 && (!mem || (!disp && xreg == NONE))) {
+      u16 op = cur->op;
+      if ((op >= ADDPS && op <= MAXPD) ||
+          ((op == MOVDQU_LD || op == MOVDQU_ST) && (aux & X_FLT)))
+        aux = (aux & ~(X_EVEX | X_W)) | X_VEX;
+      else if (op == VFMADD)
+        aux = (aux & ~X_EVEX) | X_VEX;
+    }
     if (aux & X_EVEX) {
       u32 r = zi(reg), v = zi(vvvv), b = mem ? rmr : zi(rmr), xx = mem ? x : b >> 1;
       bool masked = aux & X_MASK, kmasked = aux & X_KMASK;

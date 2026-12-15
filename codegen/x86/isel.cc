@@ -823,6 +823,7 @@ struct Sel : ISel {
   // Propagate the widest store back through lane-wise arithmetic.
   // Unknown uses, including phis and unvisited blocks, need all lanes.
   Vec<u8> fpBytes;
+  u32 maxFPBytes = 0;
   RIVR_NOINLINE void narrowFP(Block* b) {
     for (u32 j = b->insts.n; j-- > 0;) {
       Inst* i = b->insts[j];
@@ -842,6 +843,8 @@ struct Sel : ISel {
         bytes = std::max(bytes, n);
       }
       fpBytes[i->id] = bytes;
+      if (i->op != ::Op::VSplat)
+        maxFPBytes = std::max(maxFPBytes, bytes ? bytes : M.vec.width(i->ty));
     }
   }
   u32 fpSize(Inst* i) const {
@@ -5135,13 +5138,20 @@ RIVR_NOINLINE static void placePcBase(IRFunc& f, MFunc& mf, u32 pcb) {
 
 void X86::isel(IRModule& m, IRFunc& f, MFunc& mf) {
   // vectors and floats share the xmm registers (ymm with AVX2, zmm with
-  // AVX-512 and zmm16-31 first): vectors from xmm6 up, floats from xmm5
+  // AVX-512, zmm16-31 first unless packed FP math fits VEX.128): vectors from xmm6 up, floats from xmm5
   // down; the spill scratch pair after them (RegInfo::scratchFree). MMX:
   // mm0-mm5 and mm6, mm7. i386: xmm0-xmm5, scalar floats then on the x87
   bool vec = false;
   for (Block* b : f.blocks)
     for (Inst* i : b->insts)
       vec |= isVecTy(i->ty);
+  Sel s(m, f, mf);
+  s.unit = ext;
+  if (vec && s.evex()) {
+    s.fpBytes.assign(f.nextId, 0);
+    for (u32 j = f.blocks.n; j-- > 0;)
+      s.narrowFP(f.blocks[j]);
+  }
   if (vec && (ext & (EXT_MMX | EXT_3DNOW))) {
     for (u32 r = 0; r < 6; r++)
       mf.order[RC_VEC].push(MM0 + r);
@@ -5149,17 +5159,22 @@ void X86::isel(IRModule& m, IRFunc& f, MFunc& mf) {
     for (u32 r = 0; r < 6; r++)
       mf.order[RC_VEC].push(XMM0 + r);
   } else if (vec) {
-    if (ext & EXT_AVX512)
-      for (u32 r = 0; r < 16; r++)
-        mf.order[RC_VEC].push(ZMM16 + r);
+    bool lowFirst = s.maxFPBytes == 16;
+    auto high = [&]() {
+      if (s.evex())
+        for (u32 r = 0; r < 16; r++)
+          mf.order[RC_VEC].push(ZMM16 + r);
+    };
+    if (!lowFirst)
+      high();
     for (u32 r = 0; r < 14; r++)
       mf.order[RC_VEC].push(XMM0 + (r + 6) % 14);
+    if (lowFirst)
+      high();
     for (u32 r = 14; r-- > 0;)
       mf.order[RC_FP].push(XMM0 + (r + 6) % 14);
   }
-  Sel s(m, f, mf);
   s.m32 = m32;
-  s.unit = ext;
   s.scal = vec && !(ext & (EXT_MMX | EXT_3DNOW)) ? 0 : ext;
   s.T = this;
   s.tgt = this;
@@ -5195,11 +5210,6 @@ void X86::isel(IRModule& m, IRFunc& f, MFunc& mf) {
   bool mm = ext & (EXT_MMX | EXT_3DNOW);
   s.vec = mm ? vecForms : vecForms + N3DNOW;
   s.nvec = mm ? NVEC - NSSEF : NVEC - N3DNOW;
-  if (vec && s.evex()) {
-    s.fpBytes.assign(f.nextId, 0);
-    for (u32 j = f.blocks.n; j-- > 0;)
-      s.narrowFP(f.blocks[j]);
-  }
   s.initMuxFold();
   s.findLoops();
   s.run();
