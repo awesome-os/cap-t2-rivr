@@ -582,11 +582,18 @@ struct Lower {
       v = v->fwd;
     return v;
   }
+  // phis only go in at this end, so they are the block's first instructions:
+  // a binary search (a block of many variables' phis made a scan quadratic)
   RIVR_NOINLINE static u32 phiEnd(Block* b) {
-    u32 k = 0;
-    while (k < b->insts.n && b->insts[k]->op == Op::Phi)
-      k++;
-    return k;
+    u32 lo = 0, hi = b->insts.n;
+    while (lo < hi) {
+      u32 mid = lo + (hi - lo) / 2;
+      if (b->insts[mid]->op == Op::Phi)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    return lo;
   }
   // --- debug info, only with -g ---
   RIVR_NOINLINE u32 dbgType(Type* t) {
