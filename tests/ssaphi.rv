@@ -1,0 +1,24 @@
+// exit: 12
+// a loop in a loop whose condition has blocks of its own (an if
+// expression): a variable of the outer loop read after it. Its phis there
+// are trivial one after the other, and the value read is what the last of
+// them was replaced by, not a phi removed on the way
+fn isize count(*isize first, isize m, *isize from) {
+    isize total = 0;
+    for (isize g = 0; g < min(m, 8); g += 1) {
+        isize n = 0;
+        for (isize k = g; k < (if (g == 7) m else g + 1); k += 1) {
+            from[n] = first[k];
+            n += 1;
+        }
+        total += n;
+    }
+    total
+}
+
+fn isize main() {
+    [12]isize first, from;
+    for (isize i = 0; i < countof(first); i += 1)
+        first[i] = i;
+    count(&first[0], countof(first), &from[0])
+}

@@ -810,7 +810,8 @@ struct Lower {
       if (!phiWork[k]->dead)
         tryRemoveTrivialPhi(phiWork[k]);
     phiWork.resize(base);
-    return same;
+    // what a phi removed just now for being trivial too was replaced by
+    return res(same);
   }
   RIVR_NOINLINE void seal(Block* b) {
     if (b->id < incomplete.n) {
