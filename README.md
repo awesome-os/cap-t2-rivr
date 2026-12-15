@@ -75,7 +75,8 @@ loads split across cache lines (utf8 `valid` on mixed text: 835M to 748M
 cycles on Zen 5, AVX2 701M).
 Scalar passes also combine byte accesses in straight-line `inline` helpers
 before costing, lower single-bit products to masks, fold conditional bit
-toggles into a shifted XOR, propagate exact branch conditions into phi
+toggles into a shifted XOR, discard masks overwritten by later bitwise
+operations, propagate exact branch conditions into phi
 operands, bound guarded unit-step induction variables (through casts and
 signed limit offsets), fold power-of-two and bounded remainder-zero tests,
 carry shifted/masked load expressions across read-only loops, sink stores
