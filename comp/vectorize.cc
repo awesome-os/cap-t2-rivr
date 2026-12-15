@@ -4671,21 +4671,39 @@ struct Vectorizer : VecBase {
       if (ra)
         condbr(Q, soft, GU, G);
     } else if (!ordered) {
-      Inst* lt = mkW(GC, cmp->op, minEnd ? minEnd : use(i0, GC), use(n, GC));
       if (any) {
-        any = mkW(GC, Op::Or, any, make(GC, Op::Xor, IT_W, lt, k(GC, 1)));
+        Block* G2 = block();
         Inst* gb = make(GC, Op::CondBr, IT_VOID, any);
         gb->tgt[0] = H;
-        gb->tgt[1] = G;
+        gb->tgt[1] = G2;
         gb->aux = 1 + 50;
-        GC->succs.push(G);
+        GC->succs.push(G2);
+        G2->preds.push(GC);
+        Inst* lt = mkW(G2, cmp->op, minEnd ? minEnd : use(i0, G2), use(n, G2));
+        Inst* gb2 = make(G2, Op::CondBr, IT_VOID, lt);
+        gb2->tgt[0] = G;
+        gb2->tgt[1] = H;
+        G2->succs.push(G);
+        G2->succs.push(H);
+        G->preds.push(G2);
+        u32 hk = 0;
+        while (H->preds[hk] != GC)
+          hk++;
+        H->preds.insert(hk + 1, G2);
+        for (Inst* ph : H->insts)
+          if (!ph->dead && ph->op == Op::Phi) {
+            Inst* v = ph->args[hk];
+            ph->args.insert(hk + 1, v);
+            v->users.push(ph);
+          }
       } else {
+        Inst* lt = mkW(GC, cmp->op, minEnd ? minEnd : use(i0, GC), use(n, GC));
         Inst* gb = make(GC, Op::CondBr, IT_VOID, lt);
         gb->tgt[0] = G;
         gb->tgt[1] = H;
         GC->succs.insert(0, G);
+        G->preds.push(GC);
       }
-      G->preds.push(GC);
       br(G, start);
     } else if (any) {
       Inst* gb = make(G, Op::CondBr, IT_VOID, any);

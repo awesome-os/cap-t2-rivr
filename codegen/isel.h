@@ -454,6 +454,19 @@ struct ISel {
   bool foldable(Inst* c, Block* b);
   // the first user that is not a debug marker
   static Inst* realUser(Inst* x);
+  // bit-mux patterns in one block:
+  //   Xor(ev, And(Xor(tv, ev), m))         -> s0 = And, s1 = inner Xor, s2 = null
+  //   Or/Xor(And(tv, m), And(ev, Not(m)))  -> s0 = And0, s1 = And1, s2 = Not
+  // forms: bit 0 = Xor-And-Xor, bit 1 = And-Not-And
+  struct BitMux {
+    Inst *tv = nullptr, *ev = nullptr, *m = nullptr;
+    Inst *s0 = nullptr, *s1 = nullptr, *s2 = nullptr;
+  };
+  static bool matchBitMux(Inst* i, BitMux& r, u32 forms = 3);
+  // vector lane compare matchers shared across x86 (AVX-512), AArch64 (SVE), and RVV
+  static bool vecTestsOnly(Inst* x);
+  static bool vecFusedEq(Inst* e);
+  static bool vecFusedMaskAcc(Inst* e);
   // the block of b's jump table, its entries the successors' offsets
   u32 table(Block* b);
   void phiCopies(Block* b);

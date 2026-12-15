@@ -9,15 +9,16 @@ import std.crypto.chacha;
 
 pub const u16 TLS13_CHACHA20_POLY1305_SHA256 = 0x1303;
 pub const u16 TLS13_GROUP_X25519 = 0x001d;
-pub const u8  TLS_REC_HANDSHAKE = 22;
-pub const u8  TLS_REC_APPDATA   = 23;
-pub const u8  TLS_REC_ALERT     = 21;
+pub const u8 TLS_REC_HANDSHAKE = 22;
+pub const u8 TLS_REC_APPDATA = 23;
+pub const u8 TLS_REC_ALERT = 21;
 
 // RFC 5869 HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm)
 pub fn hkdf_extract_sha256(*u8 salt, isize slen, *u8 ikm, isize ilen, *u8 prk32) {
     [32]u8 z;
     if slen == 0 {
-        for (isize i = 0; i < 32; i += 1) z[i] = 0;
+        for (isize i = 0; i < 32; i += 1)
+            z[i] = 0;
         hmac_sha256(&z[0], 32, ikm, ilen, prk32);
     } else {
         hmac_sha256(salt, slen, ikm, ilen, prk32);
@@ -26,35 +27,39 @@ pub fn hkdf_extract_sha256(*u8 salt, isize slen, *u8 ikm, isize ilen, *u8 prk32)
 
 // RFC 8446 Section 7.1: HKDF-Expand-Label(Secret, Label, Context, Length)
 // HkdfLabel = uint16 length || opaque label<7..255> ("tls13 " + Label) || opaque context<0..255>
-pub fn hkdf_expand_label_sha256(*u8 secret32, *u8 label, isize llen,
-                                *u8 ctx, isize clen, *u8 out, isize olen) {
-    [160]u8 info;
-    isize p = 0;
-    info[p] = ((olen >> 8) & 0xff) as u8; p += 1;
-    info[p] = (olen & 0xff) as u8; p += 1;
-    info[p] = (6 + llen) as u8; p += 1;
-    info[p] = 't'; p += 1;
-    info[p] = 'l'; p += 1;
-    info[p] = 's'; p += 1;
-    info[p] = '1'; p += 1;
-    info[p] = '3'; p += 1;
-    info[p] = ' '; p += 1;
-    for (isize i = 0; i < llen; i += 1) {
-        info[p] = label[i];
-        p += 1;
-    }
-    info[p] = clen as u8; p += 1;
-    for (isize i = 0; i < clen; i += 1) {
-        info[p] = ctx[i];
-        p += 1;
-    }
-    info[p] = 1; // HKDF-Expand counter = 0x01 (olen <= 32)
-    p += 1;
+pub fn hkdf_expand_label_sha256(*u8 secret32, *u8 label, isize llen, *u8 ctx, isize clen, *u8 out,
+        isize olen) {
+    if (llen < 0 || llen > 249 || clen < 0 || clen > 255 || olen <= 0 || olen > 255 * 32)
+        return;
+    [3]u8 hdr;
+    hdr[0] = ((olen >> 8) & 0xff) as u8;
+    hdr[1] = (olen & 0xff) as u8;
+    hdr[2] = (6 + llen) as u8;
+    u8 clen_b = clen as u8;
+    HmacSha256 base;
+    base.init(secret32, 32);
 
-    [32]u8 block;
-    hmac_sha256(secret32, 32, &info[0], p, &block[0]);
-    for (isize i = 0; i < olen; i += 1)
-        out[i] = block[i];
+    [32]u8 prev;
+    isize pos = 0;
+    u8 ctr = 1;
+    while pos < olen {
+        HmacSha256 hm = base;
+        if (ctr > 1)
+            hm.update(&prev[0], 32);
+        hm.update(&hdr[0], sizeof(hdr));
+        hm.update("tls13 ", 6);
+        hm.update(label, llen);
+        hm.update(&clen_b, 1);
+        hm.update(ctx, clen);
+        hm.update(&ctr, 1);
+        hm.finish(&prev[0]);
+
+        isize left = olen - pos, take = if (left < 32) left else 32;
+        for (isize i = 0; i < take; i += 1)
+            out[pos + i] = prev[i];
+        pos += take;
+        ctr += 1;
+    }
 }
 
 // Derive-Secret(Secret, Label, Transcript-Hash)
@@ -72,12 +77,13 @@ pub fn tls13_derive_traffic_keys(*u8 traffic_secret32, *u8 key32, *u8 iv12) {
 // RFC 8446 Section 7.1 Key Schedule: Early -> Handshake -> Master
 pub fn tls13_early_secret(*u8 early32) {
     [32]u8 z;
-    for (isize i = 0; i < 32; i += 1) z[i] = 0;
+    for (isize i = 0; i < 32; i += 1)
+        z[i] = 0;
     hkdf_extract_sha256(&z[0], 32, &z[0], 32, early32);
 }
 
-pub fn tls13_handshake_secrets(*u8 early32, *u8 shared32, *u8 ch_sh_hash32,
-                               *u8 hs_secret32, *u8 c_hs32, *u8 s_hs32) {
+pub fn tls13_handshake_secrets(*u8 early32, *u8 shared32, *u8 ch_sh_hash32, *u8 hs_secret32,
+        *u8 c_hs32, *u8 s_hs32) {
     [32]u8 empty_hash;
     [1]u8 empty;
     sha256(&empty[0], 0, &empty_hash[0]);
@@ -92,7 +98,8 @@ pub fn tls13_app_secrets(*u8 hs_secret32, *u8 full_hs_hash32, *u8 c_app32, *u8 s
     [32]u8 empty_hash;
     [32]u8 z;
     [1]u8 empty;
-    for (isize i = 0; i < 32; i += 1) z[i] = 0;
+    for (isize i = 0; i < 32; i += 1)
+        z[i] = 0;
     sha256(&empty[0], 0, &empty_hash[0]);
     [32]u8 derived;
     [32]u8 master;
@@ -104,7 +111,8 @@ pub fn tls13_app_secrets(*u8 hs_secret32, *u8 full_hs_hash32, *u8 c_app32, *u8 s
 
 // RFC 8446 Section 5.3: per-record nonce = iv XOR left-padded 64-bit big-endian seq
 pub fn tls13_record_nonce(*u8 iv12, u64 seq, *u8 nonce12) {
-    for (isize i = 0; i < 12; i += 1) nonce12[i] = iv12[i];
+    for (isize i = 0; i < 12; i += 1)
+        nonce12[i] = iv12[i];
     for (isize i = 0; i < 8; i += 1) {
         u8 sb = ((seq >> ((56 - i * 8) as u64)) & 0xff) as u8;
         nonce12[4 + i] ^= sb;
@@ -112,9 +120,11 @@ pub fn tls13_record_nonce(*u8 iv12, u64 seq, *u8 nonce12) {
 }
 
 // Encrypt a TLS 1.3 TLSCiphertext record (5-byte header + encrypted(pt || inner_type) + 16-byte tag)
-// Returns total output bytes (5 + pt_len + 17)
-pub fn isize tls13_seal_record(*u8 key32, *u8 iv12, u64 seq, u8 inner_type,
-                               *u8 pt, isize pt_len, *u8 rec_out) {
+// Returns total output bytes (5 + pt_len + 17), or -1 if pt_len is out of [0, 16384].
+pub fn isize tls13_seal_record(*u8 key32, *u8 iv12, u64 seq, u8 inner_type, *u8 pt, isize pt_len,
+        *u8 rec_out) {
+    if (pt_len < 0 || pt_len > 16384)
+        return -1;
     isize ct_len = pt_len + 1 + 16;
     rec_out[0] = TLS_REC_APPDATA;
     rec_out[1] = 0x03;
@@ -122,21 +132,21 @@ pub fn isize tls13_seal_record(*u8 key32, *u8 iv12, u64 seq, u8 inner_type,
     rec_out[3] = ((ct_len >> 8) & 0xff) as u8;
     rec_out[4] = (ct_len & 0xff) as u8;
 
-    [1040]u8 inner;
-    for (isize i = 0; i < pt_len; i += 1) inner[i] = pt[i];
-    inner[pt_len] = inner_type;
+    for (isize i = 0; i < pt_len; i += 1)
+        rec_out[5 + i] = pt[i];
+    rec_out[5 + pt_len] = inner_type;
 
     [12]u8 nonce;
     tls13_record_nonce(iv12, seq, &nonce[0]);
-    chacha20_poly1305_seal(key32, &nonce[0], rec_out, 5,
-                           &inner[0], pt_len + 1, &rec_out[5], &rec_out[5 + pt_len + 1]);
+    chacha20_poly1305_seal(key32, &nonce[0], rec_out, 5, &rec_out[5], pt_len + 1, &rec_out[5],
+        &rec_out[5 + pt_len + 1]);
     5 + ct_len
 }
 
 // Decrypt and authenticate a TLS 1.3 TLSCiphertext record.
 // Returns plaintext length (>= 0) on success, or -1 on auth/format error.
-pub fn isize tls13_open_record(*u8 key32, *u8 iv12, u64 seq,
-                               *u8 rec, isize rec_len, *u8 pt_out, *u8 inner_type_out) {
+pub fn isize tls13_open_record(*u8 key32, *u8 iv12, u64 seq, *u8 rec, isize rec_len, *u8 pt_out,
+        *u8 inner_type_out) {
     if (rec_len < 22 || rec[0] != TLS_REC_APPDATA)
         return -1;
     isize body_len = ((rec[3] as isize) << 8) | (rec[4] as isize);
@@ -146,15 +156,14 @@ pub fn isize tls13_open_record(*u8 key32, *u8 iv12, u64 seq,
 
     [12]u8 nonce;
     tls13_record_nonce(iv12, seq, &nonce[0]);
-    if (!chacha20_poly1305_open(key32, &nonce[0], rec, 5,
-                                &rec[5], inner_len, &rec[5 + inner_len], pt_out))
+    if (!chacha20_poly1305_open(key32, &nonce[0], rec, 5, &rec[5], inner_len, &rec[5 + inner_len],
+            pt_out))
         return -1;
 
     // Strip zero padding from the end to locate the inner ContentType byte (RFC 8446 Section 5.4)
     isize end = inner_len;
-    while end > 0 && pt_out[end - 1] == 0 {
+    while (end > 0 && pt_out[end - 1] == 0)
         end -= 1;
-    }
     if (end == 0)
         return -1;
     *inner_type_out = pt_out[end - 1];
@@ -163,62 +172,155 @@ pub fn isize tls13_open_record(*u8 key32, *u8 iv12, u64 seq,
 
 // Build a TLS 1.3 ClientHello handshake message (without 5-byte record header)
 // Supports SNI, supported_versions=0x0304, supported_groups=x25519, key_share=x25519, sig_algs.
-pub fn isize tls13_build_client_hello(*u8 host, isize hlen, *u8 random32,
-                                      *u8 x25519_pub32, *u8 out) {
-    isize p = 4; // reserve 4-byte Handshake header (type=1, uint24 len)
-    out[p] = 0x03; p += 1; out[p] = 0x03; p += 1; // legacy_version = TLS 1.2
-    for (isize i = 0; i < 32; i += 1) { out[p] = random32[i]; p += 1; }
-    out[p] = 0; p += 1; // legacy_session_id = empty
+pub fn isize tls13_build_client_hello(*u8 host, isize hlen, *u8 random32, *u8 x25519_pub32,
+        *u8 out) {
+    if (hlen < 0 || hlen > 255)
+        return -1;
+    isize p = 4;  // reserve 4-byte Handshake header (type=1, uint24 len)
+    out[p] = 0x03;
+    p += 1;
+    out[p] = 0x03;
+    p += 1;  // legacy_version = TLS 1.2
+    for (isize i = 0; i < 32; i += 1) {
+        out[p] = random32[i];
+        p += 1;
+    }
+    out[p] = 0;
+    p += 1;  // legacy_session_id = empty
     // cipher_suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
-    out[p] = 0x00; p += 1; out[p] = 0x02; p += 1;
-    out[p] = 0x13; p += 1; out[p] = 0x03; p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x02;
+    p += 1;
+    out[p] = 0x13;
+    p += 1;
+    out[p] = 0x03;
+    p += 1;
     // legacy_compression_methods: null (0)
-    out[p] = 0x01; p += 1; out[p] = 0x00; p += 1;
+    out[p] = 0x01;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
 
     isize ext_len_pos = p;
-    p += 2; // reserve extensions length
+    p += 2;  // reserve extensions length
 
     // 1. server_name (0x0000)
     if hlen > 0 {
-        out[p] = 0x00; p += 1; out[p] = 0x00; p += 1;
+        out[p] = 0x00;
+        p += 1;
+        out[p] = 0x00;
+        p += 1;
         isize el = hlen + 5;
-        out[p] = ((el >> 8) & 0xff) as u8; p += 1; out[p] = (el & 0xff) as u8; p += 1;
+        out[p] = ((el >> 8) & 0xff) as u8;
+        p += 1;
+        out[p] = (el & 0xff) as u8;
+        p += 1;
         isize ll = hlen + 3;
-        out[p] = ((ll >> 8) & 0xff) as u8; p += 1; out[p] = (ll & 0xff) as u8; p += 1;
-        out[p] = 0x00; p += 1; // host_name
-        out[p] = ((hlen >> 8) & 0xff) as u8; p += 1; out[p] = (hlen & 0xff) as u8; p += 1;
-        for (isize i = 0; i < hlen; i += 1) { out[p] = host[i]; p += 1; }
+        out[p] = ((ll >> 8) & 0xff) as u8;
+        p += 1;
+        out[p] = (ll & 0xff) as u8;
+        p += 1;
+        out[p] = 0x00;
+        p += 1;  // host_name
+        out[p] = ((hlen >> 8) & 0xff) as u8;
+        p += 1;
+        out[p] = (hlen & 0xff) as u8;
+        p += 1;
+        for (isize i = 0; i < hlen; i += 1) {
+            out[p] = host[i];
+            p += 1;
+        }
     }
     // 2. supported_versions (0x002b): TLS 1.3 (0x0304)
-    out[p] = 0x00; p += 1; out[p] = 0x2b; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x03; p += 1;
-    out[p] = 0x02; p += 1; out[p] = 0x03; p += 1; out[p] = 0x04; p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x2b;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x03;
+    p += 1;
+    out[p] = 0x02;
+    p += 1;
+    out[p] = 0x03;
+    p += 1;
+    out[p] = 0x04;
+    p += 1;
     // 3. supported_groups (0x000a): x25519 (0x001d)
-    out[p] = 0x00; p += 1; out[p] = 0x0a; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x04; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x02; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x1d; p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x0a;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x04;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x02;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x1d;
+    p += 1;
     // 4. signature_algorithms (0x000d): ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256
-    out[p] = 0x00; p += 1; out[p] = 0x0d; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x08; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x06; p += 1;
-    out[p] = 0x08; p += 1; out[p] = 0x07; p += 1;
-    out[p] = 0x04; p += 1; out[p] = 0x03; p += 1;
-    out[p] = 0x08; p += 1; out[p] = 0x04; p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x0d;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x08;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x06;
+    p += 1;
+    out[p] = 0x08;
+    p += 1;
+    out[p] = 0x07;
+    p += 1;
+    out[p] = 0x04;
+    p += 1;
+    out[p] = 0x03;
+    p += 1;
+    out[p] = 0x08;
+    p += 1;
+    out[p] = 0x04;
+    p += 1;
     // 5. key_share (0x0033): x25519 (0x001d) + 32-byte public key
-    out[p] = 0x00; p += 1; out[p] = 0x33; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x26; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x24; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x1d; p += 1;
-    out[p] = 0x00; p += 1; out[p] = 0x20; p += 1;
-    for (isize i = 0; i < 32; i += 1) { out[p] = x25519_pub32[i]; p += 1; }
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x33;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x26;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x24;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x1d;
+    p += 1;
+    out[p] = 0x00;
+    p += 1;
+    out[p] = 0x20;
+    p += 1;
+    for (isize i = 0; i < 32; i += 1) {
+        out[p] = x25519_pub32[i];
+        p += 1;
+    }
 
     isize ext_len = p - ext_len_pos - 2;
-    out[ext_len_pos]     = ((ext_len >> 8) & 0xff) as u8;
+    out[ext_len_pos] = ((ext_len >> 8) & 0xff) as u8;
     out[ext_len_pos + 1] = (ext_len & 0xff) as u8;
 
     isize body_len = p - 4;
-    out[0] = 0x01; // HandshakeType::client_hello
+    out[0] = 0x01;  // HandshakeType::client_hello
     out[1] = ((body_len >> 16) & 0xff) as u8;
     out[2] = ((body_len >> 8) & 0xff) as u8;
     out[3] = (body_len & 0xff) as u8;
@@ -229,16 +331,17 @@ pub fn isize tls13_build_client_hello(*u8 host, isize hlen, *u8 random32,
 pub fn bool tls13_parse_server_hello(*u8 msg, isize mlen, *u8 peer_pub32) {
     if (mlen < 44 || msg[0] != 0x02)
         return false;
-    isize p = 4 + 2 + 32; // hdr + version + random
+    isize p = 4 + 2 + 32;  // hdr + version + random
     isize sid_len = msg[p] as isize;
     p += 1 + sid_len;
     if (p + 5 > mlen)
         return false;
-    p += 2 + 1; // cipher_suite + compression
+    p += 2 + 1;  // cipher_suite + compression
     isize ext_total = ((msg[p] as isize) << 8) | (msg[p + 1] as isize);
     p += 2;
     isize ext_end = p + ext_total;
-    if (ext_end > mlen) ext_end = mlen;
+    if (ext_end > mlen)
+        ext_end = mlen;
     while p + 4 <= ext_end {
         u16 etype = ((msg[p] as u16) << 8) | (msg[p + 1] as u16);
         isize elen = ((msg[p + 2] as isize) << 8) | (msg[p + 3] as isize);
@@ -249,7 +352,8 @@ pub fn bool tls13_parse_server_hello(*u8 msg, isize mlen, *u8 peer_pub32) {
             u16 grp = ((msg[p] as u16) << 8) | (msg[p + 1] as u16);
             isize klen = ((msg[p + 2] as isize) << 8) | (msg[p + 3] as isize);
             if grp == TLS13_GROUP_X25519 && klen == 32 && 4 + klen <= elen {
-                for (isize i = 0; i < 32; i += 1) peer_pub32[i] = msg[p + 4 + i];
+                for (isize i = 0; i < 32; i += 1)
+                    peer_pub32[i] = msg[p + 4 + i];
                 return true;
             }
         }

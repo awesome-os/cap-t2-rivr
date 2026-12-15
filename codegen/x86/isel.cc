@@ -350,7 +350,7 @@ struct Sel : ISel {
     }
     case ::Op::FEq:
     case ::Op::FNe: {
-      if (memLoad(a) || ((i->op == ::Op::FAdd || i->op == ::Op::FMul) && fpoolOk(a) && !memLoad(b) && !fpoolOk(b)))
+      if (memLoad(a))
         std::swap(a, b);
       ucomi(a, b, p);
       bool eq = i->op == ::Op::FEq;
@@ -2197,10 +2197,15 @@ struct Sel : ISel {
     Inst* ld = memLoad(a) ? a : memLoad(b) ? b
                             : memLoad(c)   ? c
                                            : nullptr;
-    bool f213 = ld && ld == c;
-    if (ld == a)
+    Inst* pool = !ld && !isVecTy(i->ty) ? (fpoolOk(c) ? c : fpoolOk(b) ? b
+                                                        : fpoolOk(a)   ? a
+                                                                       : nullptr)
+                                        : nullptr;
+    Inst* mem = ld ? ld : pool;
+    bool f213 = mem && mem == c;
+    if (mem == a)
       std::swap(a, b);
-    if (!ld) {
+    if (!mem) {
       auto preferDst = [&](Inst* x) -> int {
         for (Inst* u : i->users)
           if (u->op == ::Op::Phi) {
@@ -2226,13 +2231,18 @@ struct Sel : ISel {
       putMov(v(i), rd);
     MInst m = mP(VFMADD);
     m.nd = 1;
-    m.nu = 3;
+    m.nu = pool ? 2 : 3;
     m.r[0] = m.r[1] = v(i);
     m.r[2] = ra;
     m.aux = aux | (neg << X_FMA) | (f213 ? (u32)X_FMA213 : 0u);
     if (ld) {
       m.aux |= X_MEM;
       addrMode(ld->args[0], m, 3, isVecTy(i->ty) ? 16 : ld->size);
+    } else if (pool) {
+      bool s = pool->ty == IT_F32;
+      m.aux |= X_MEM;
+      m.flags = MF_DATA;
+      m.sym = T->poolEntry(M, s ? (u64)(u32)pool->imm : (u64)pool->imm, s ? 4 : 8);
     } else {
       m.r[3] = reg(f213 ? c : b);
     }
@@ -2518,36 +2528,9 @@ struct Sel : ISel {
   }
   // AVX-512: an integer lane compare that only VAll and VFirst take (also
   // through a not): each compares into k2 again, no vector mask
-  RIVR_NOINLINE static bool tests(Inst* x) {
-    for (Inst* u : x->users)
-      if (u->op != ::Op::DbgValue && u->op != ::Op::VAll && u->op != ::Op::VFirst)
-        return false;
-    return true;
-  }
-  bool isMaskCmp(Inst* e, Inst* u) {
-    return e && (e->op == ::Op::Eq || e->op == ::Op::LtS || e->op == ::Op::LtU) && isVecTy(e->ty) && !isVecFloat(e->ty) &&
-           realUser(e) == u && realUsers(e) == 1 && u->bb == e->bb && u->ty == e->ty;
-  }
-  RIVR_NOINLINE bool fusedMaskAcc(Inst* e) {
-    if (!evex())
-      return false;
-    Inst* u = realUser(e);
-    if (!u || !isMaskCmp(e, u))
-      return false;
-    return (u->op == ::Op::Sub && u->args[1] == e && u->args[0] != e) ||
-           (u->op == ::Op::Add && u->args[0] != u->args[1] &&
-            (u->args[0] == e || (u->args[1] == e && !isMaskCmp(u->args[0], u))));
-  }
-  RIVR_NOINLINE bool fusedEq(Inst* e) {
-    if (fusedMaskAcc(e))
-      return true;
-    if (!evex() || (e->op != ::Op::Eq && e->op != ::Op::LtS && e->op != ::Op::LtU) || !isVecTy(e->ty) || isVecFloat(e->ty))
-      return false;
-    for (Inst* u : e->users)
-      if (u->op != ::Op::DbgValue && u->op != ::Op::VAll && u->op != ::Op::VFirst && !(u->op == ::Op::Not && tests(u)))
-        return false;
-    return true;
-  }
+  static bool tests(Inst* x) { return vecTestsOnly(x); }
+  bool fusedMaskAcc(Inst* e) { return evex() && vecFusedMaskAcc(e); }
+  bool fusedEq(Inst* e) { return evex() && (vecFusedMaskAcc(e) || vecFusedEq(e)); }
   // the compare of fused e into k2..k5 (2 + kr); its lanes' log2 bytes
   RIVR_NOINLINE u32 kcompare(Inst* e, u32 kr = 0) {
     u32 lb = laneBytes(e->ty), lg = lb == 1 ? 0 : lb == 2 ? 1
@@ -2584,14 +2567,14 @@ struct Sel : ISel {
   // with AVX, EVEX.128 with AVX-512: d = a op b, d = a shifted
   u32 x128() const { return evex() ? X_EVEX | X_V128 : vex() ? X_VEX | X_V128
                                                              : 0u; }
-  RIVR_NOINLINE u32 xop(u16 op, u32 a, u32 b, i64 imm = 0) {
+  RIVR_NOINLINE u32 xop(u16 op, u32 a, u32 b, i64 imm = 0, bool full = false) {
     u32 d = newV(RC_VEC);
     if (vex()) {
       MInst& m = putRR(op, d, a);
       m.nu = 2;
       m.r[2] = b;
       m.imm = imm;
-      m.aux = x128();
+      m.aux = full ? (u32)X_VEX : x128();
       return d;
     }
     putRR(MOVDQA, d, a);
@@ -2609,6 +2592,24 @@ struct Sel : ISel {
     putRR(MOVDQA, d, a);
     put2i(op, d, n);
     return d;
+  }
+  RIVR_NOINLINE u32 xsxt(u32 v, u32 L, u32 s, bool full = false) {
+    u32 sh = (8u << L) - (8u << s);
+    return xshift(L == 1 ? PSRAW : PSRAD, xshift(L == 1 ? PSLLW : PSLLD, v, sh, full), sh, full);
+  }
+  RIVR_NOINLINE static bool knownByte(Inst* v) {
+    if (v->op == ::Op::ShrL && isC(v->args[1])) {
+      u32 bits = 8u * laneBytes(v->ty);
+      return v->args[1]->imm >= (i64)(bits - 8) && v->args[1]->imm < (i64)bits;
+    }
+    if (v->op == ::Op::And) {
+      for (u32 k = 0; k < 2; k++) {
+        Inst* y = v->args[k];
+        if (y->op == ::Op::VSplat && isC(y->args[0]) && (u64)y->args[0]->imm <= 0xff)
+          return true;
+      }
+    }
+    return false;
   }
   static u32 lgBytes(u32 b) { return b == 1 ? 0 : b == 2 ? 1
                                               : b == 4   ? 2
@@ -2703,40 +2704,25 @@ struct Sel : ISel {
       return;
     u32 L0 = lane, L = lane, s = lgBytes(i->size);
     if (evex()) {
-      auto satSrc = [&](Inst* v) -> Inst* {
-        if (v->op == ::Op::UMin && v->bb == i->bb && realUsers(v) == 1) {
-          u64 lim = (1ull << (8u << s)) - 1;
-          u64 lmask = L == 3 ? ~0ull : (1ull << (8u << L)) - 1;
-          auto isLim = [&](Inst* y) {
-            return y->op == ::Op::VSplat && isC(y->args[0]) && ((u64)y->args[0]->imm & lmask) == lim;
-          };
-          if (isLim(v->args[1]))
-            return v->args[0];
-          if (isLim(v->args[0]))
-            return v->args[1];
+      Inst* src = b;
+      if (b->op == ::Op::UMin && b->bb == i->bb && realUsers(b) == 1) {
+        u64 lim = (1ull << (8u << s)) - 1;
+        u64 lmask = L == 3 ? ~0ull : (1ull << (8u << L)) - 1;
+        for (u32 k = 2; k--;) {
+          Inst* y = b->args[k];
+          if (y->op == ::Op::VSplat && isC(y->args[0]) && ((u64)y->args[0]->imm & lmask) == lim) {
+            src = b->args[1 - k];
+            break;
+          }
         }
-        return nullptr;
-      };
-      Inst* sat = satSrc(b);
-      u8 base = sat ? 0x10 : 0x30;
-      Inst* src = sat ? sat : b;
+      }
+      u8 base = src != b ? 0x10 : 0x30;
       MInst& m = putAddrSt(VPMOVT, a, reg(src), 16, X_EVEX | (part ? (u32)X_MASK : 0u));
       m.msize = (u8)(base + (s == 0 ? L - 1 : s == 1 ? L + 1
                                                      : 5));
       return;
     }
     u32 x = reg(b);
-    auto knownByte = [](Inst* v) {
-      if (v->op == ::Op::ShrL && isC(v->args[1])) {
-        u32 bits = 8u * laneBytes(v->ty);
-        return v->args[1]->imm >= (i64)(bits - 8) && v->args[1]->imm < (i64)bits;
-      }
-      if (v->op == ::Op::And) {
-        auto mask = [](Inst* y) { return y->op == ::Op::VSplat && isC(y->args[0]) && (u64)y->args[0]->imm <= 0xff; };
-        return mask(v->args[0]) || mask(v->args[1]);
-      }
-      return false;
-    };
     bool packFast = (i->sign && (s == 0 || sse41())) || (s == 0 && knownByte(b));
     bool avxPair = avx() && !evex() && ((L == 1 && s == 0) || (L == 2 && s == 1));
     bool ssePair = !avx() && !evex() && !mmx() && L == 1 && s == 0;
@@ -2775,42 +2761,17 @@ struct Sel : ISel {
           Inst *loI = rev ? pair : i, *hiI = rev ? i : pair;
           Inst *loB = loI->args[1], *hiB = hiI->args[1];
           u32 lo = reg(loB), hi = reg(hiB);
-          bool loFast = loI->sign || (s == 0 && knownByte(loB));
-          bool hiFast = hiI->sign || (s == 0 && knownByte(hiB));
-          if (avxPair) {
-            u16 packOp;
-            if (loFast && hiFast) {
-              packOp = s == 0 ? PACKUSWB : PACKUSDW;
-            } else {
-              u32 sh = s == 0 ? 8 : 16;
-              u16 sl = s == 0 ? PSLLW : PSLLD, sr = s == 0 ? PSRAW : PSRAD;
-              lo = xshift(sr, xshift(sl, lo, sh, true), sh, true);
-              hi = xshift(sr, xshift(sl, hi, sh, true), sh, true);
-              packOp = s == 0 ? PACKSSWB : PACKSSDW;
-            }
-            u32 packed = newV(RC_VEC);
-            MInst& pk = putRR(packOp, packed, lo);
-            pk.nu = 2;
-            pk.r[2] = hi;
-            pk.aux = X_VEX;
-            u32 dst = newV(RC_VEC);
-            MInst& pm = putI(VPERMQ, dst, packed, 0xD8);
-            pm.aux = X_VEX;
-            MInst st = mSt(MOVDQU_ST, 0, dst, 0);
-            st.aux = X_VEX;
-            setAddr(base, st, 0);
-            put(st);
-            return;
+          bool fast = (loI->sign || (s == 0 && knownByte(loB))) && (hiI->sign || (s == 0 && knownByte(hiB)));
+          if (!fast) {
+            lo = xsxt(lo, L, s, avxPair);
+            hi = xsxt(hi, L, s, avxPair);
           }
-          if (loFast && hiFast) {
-            lo = xop(PACKUSWB, lo, hi);
-          } else {
-            lo = xshift(PSRAW, xshift(PSLLW, lo, 8), 8);
-            hi = xshift(PSRAW, xshift(PSLLW, hi, 8), 8);
-            lo = xop(PACKSSWB, lo, hi);
-          }
+          u16 packOp = fast ? (s == 0 ? PACKUSWB : PACKUSDW) : (s == 0 ? PACKSSWB : PACKSSDW);
+          lo = xop(packOp, lo, hi, 0, avxPair);
+          if (avxPair)
+            lo = vextract(VPERMQ, lo, 0xD8, X_VEX);
           MInst st = mSt(MOVDQU_ST, 0, lo, 0);
-          st.aux = x128();
+          st.aux = avxPair ? (u32)X_VEX : x128();
           setAddr(base, st, 0);
           put(st);
           return;
@@ -2818,47 +2779,26 @@ struct Sel : ISel {
       }
     }
     bool preShift = avx() && L < 3 && L > s && !packFast;
-    if (preShift) {
-      u32 sh = (8u << L) - (8u << s);
-      u16 sl = L == 1 ? PSLLW : PSLLD, sr = L == 1 ? PSRAW : PSRAD;
-      x = xshift(sr, xshift(sl, x, sh, true), sh, true);
-    }
+    if (preShift)
+      x = xsxt(x, L, s, true);
     u32 lo = x, hi = avx() ? vextract(VEXTRACTI128, x, 0, X_VEX) : 0;
     if (L == 3) {
-      if (hi)
-        lo = xop(SHUFPS, lo, hi, 0x88);
-      else {
-        u32 t = newV(RC_VEC);
-        MInst& p = putI(PSHUFD, t, lo, 0x08);
-        p.aux = x128();
-        lo = t;
-      }
+      lo = hi ? xop(SHUFPS, lo, hi, 0x88) : vextract(PSHUFD, lo, 0x08, x128());
       hi = 0;
       L = 2;
     }
     if (L > s) {
-      if (packFast) {
-        if (L == 2) {
-          lo = xop(s == 1 ? PACKUSDW : PACKSSDW, lo, hi ? hi : lo);
-          hi = 0;
-        }
-        if (s == 0)
-          lo = xop(PACKUSWB, lo, hi ? hi : lo);
-      } else {
-        if (!preShift) {
-          u32 sh = (8u << L) - (8u << s);
-          u16 sl = L == 1 ? PSLLW : PSLLD, sr = L == 1 ? PSRAW : PSRAD;
-          lo = xshift(sr, xshift(sl, lo, sh), sh);
-          if (hi)
-            hi = xshift(sr, xshift(sl, hi, sh), sh);
-        }
-        if (L == 2) {
-          lo = xop(PACKSSDW, lo, hi ? hi : lo);
-          hi = 0;
-        }
-        if (s == 0)
-          lo = xop(PACKSSWB, lo, hi ? hi : lo);
+      if (!packFast && !preShift) {
+        lo = xsxt(lo, L, s);
+        if (hi)
+          hi = xsxt(hi, L, s);
       }
+      if (L == 2) {
+        lo = xop(packFast && s == 1 ? PACKUSDW : PACKSSDW, lo, hi ? hi : lo);
+        hi = 0;
+      }
+      if (s == 0)
+        lo = xop(packFast ? PACKUSWB : PACKSSWB, lo, hi ? hi : lo);
     }
     u32 bytes = ((avx() ? 32u : 16u) >> L0) << s;
     if (bytes == 16)
@@ -3402,11 +3342,11 @@ struct Sel : ISel {
       return;
     }
     {
-      Inst *tv, *ev, *mk, *s0, *s1, *s2;
-      if (matchVecBitMux(i, tv, ev, mk, s0, s1, s2)) {
+      BitMux bm;
+      if (matchVecBitMux(i, bm)) {
         u16 bop = t == IT_VF32 ? BLENDVPS : t == IT_VF64 ? BLENDVPD
                                                          : PBLENDVB;
-        u32 rev = reg(ev), rtv = reg(tv), rmk = reg(mk);
+        u32 rev = reg(bm.ev), rtv = reg(bm.tv), rmk = reg(bm.m);
         if (vex()) {
           auto _h0 = v(i);
           auto _h1 = vaux();
@@ -3757,31 +3697,8 @@ struct Sel : ISel {
     return found;
   }
   // (e & f) ^ (~e & g) or (e & f) | (~e & g) -> ((f ^ g) & e) ^ g (4 insns, 1 reg)
-  RIVR_NOINLINE bool matchBitMux(Inst* i, Inst*& e, Inst*& f, Inst*& g, Inst*& notE) const {
-    if (bmi() || (i->op != ::Op::Xor && i->op != ::Op::Or) || i->ty != IT_W)
-      return false;
-    Inst *a = i->args[0], *b = i->args[1];
-    if (a->op != ::Op::And || b->op != ::Op::And || a->bb != i->bb || b->bb != i->bb)
-      return false;
-    if (!oneRealUse(a, i) || !oneRealUse(b, i))
-      return false;
-    for (u32 side = 0; side < 2; side++) {
-      Inst *na = side ? b : a, *pa = side ? a : b;
-      for (u32 j = 0; j < 2; j++) {
-        Inst* n = na->args[j];
-        if (n->op != ::Op::Not || n->ty != IT_W || n->bb != i->bb || !oneRealUse(n, na))
-          continue;
-        Inst* x = n->args[0];
-        if (pa->args[0] == x || pa->args[1] == x) {
-          e = x;
-          f = pa->args[0] == x ? pa->args[1] : pa->args[0];
-          g = na->args[1 - j];
-          notE = n;
-          return !isC(e) && !isC(f) && !isC(g);
-        }
-      }
-    }
-    return false;
+  RIVR_NOINLINE bool matchScalarBitMux(Inst* i, BitMux& r) const {
+    return !bmi() && i->ty == IT_W && matchBitMux(i, r, 2) && !isC(r.m) && !isC(r.tv) && !isC(r.ev);
   }
   RIVR_NOINLINE static bool isLaneMask(Inst* x, u32 depth = 0) {
     if (depth > 4)
@@ -3799,58 +3716,15 @@ struct Sel : ISel {
     }
     return false;
   }
-  RIVR_NOINLINE bool matchVecBitMux(Inst* i, Inst*& tv, Inst*& ev, Inst*& m, Inst*& s0, Inst*& s1, Inst*& s2) const {
-    if (evex() || !sse41() || !isVecTy(i->ty) || (i->op != ::Op::Xor && i->op != ::Op::Or))
+  RIVR_NOINLINE bool matchVecBitMux(Inst* i, BitMux& r) const {
+    if (evex() || !sse41() || !isVecTy(i->ty) || !matchBitMux(i, r) || !isLaneMask(r.m))
       return false;
-    Inst *a = i->args[0], *b = i->args[1];
-    s0 = s1 = s2 = nullptr;
-    if (i->op == ::Op::Xor) {
-      for (u32 side = 0; side < 2; side++) {
-        Inst *an = side ? b : a, *e = side ? a : b;
-        if (an->op != ::Op::And || an->bb != i->bb || !oneRealUse(an, i))
-          continue;
-        for (u32 j = 0; j < 2; j++) {
-          Inst *xr = an->args[j], *mk = an->args[1 - j];
-          if (xr->op != ::Op::Xor || xr->bb != i->bb || !oneRealUse(xr, an))
-            continue;
-          if ((xr->args[0] == e || xr->args[1] == e) && isLaneMask(mk)) {
-            ev = e;
-            tv = xr->args[0] == e ? xr->args[1] : xr->args[0];
-            s0 = an;
-            s1 = xr;
-            if (mk->op == ::Op::Not && mk->bb == i->bb && oneRealUse(mk, an)) {
-              s2 = mk;
-              mk = mk->args[0];
-              std::swap(tv, ev);
-            }
-            m = mk;
-            return true;
-          }
-        }
-      }
+    if (!r.s2 && r.m->op == ::Op::Not && r.m->bb == i->bb && oneRealUse(r.m, r.s0)) {
+      r.s2 = r.m;
+      r.m = r.m->args[0];
+      std::swap(r.tv, r.ev);
     }
-    if (a->op == ::Op::And && b->op == ::Op::And && a->bb == i->bb && b->bb == i->bb &&
-        oneRealUse(a, i) && oneRealUse(b, i)) {
-      for (u32 side = 0; side < 2; side++) {
-        Inst *na = side ? b : a, *pa = side ? a : b;
-        for (u32 j = 0; j < 2; j++) {
-          Inst* n = na->args[j];
-          if (n->op != ::Op::Not || n->bb != i->bb || !oneRealUse(n, na))
-            continue;
-          Inst* mk = n->args[0];
-          if ((pa->args[0] == mk || pa->args[1] == mk) && isLaneMask(mk)) {
-            m = mk;
-            tv = pa->args[0] == mk ? pa->args[1] : pa->args[0];
-            ev = na->args[1 - j];
-            s0 = a;
-            s1 = b;
-            s2 = n;
-            return true;
-          }
-        }
-      }
-    }
-    return false;
+    return true;
   }
   RIVR_NOINLINE void initMuxFold() {
     muxFold.assign(f.nextId, 0);
@@ -3860,18 +3734,13 @@ struct Sel : ISel {
         Inst* i = b->insts[k];
         if (i->dead || muxFold[i->id])
           continue;
-        Inst *e, *f_, *g, *n, *s0, *s1, *s2;
-        if (matchBitMux(i, e, f_, g, n)) {
+        BitMux bm;
+        if (matchScalarBitMux(i, bm) || matchVecBitMux(i, bm)) {
           muxFold[i->id] = 2;
-          muxFold[i->args[0]->id] = 1;
-          muxFold[i->args[1]->id] = 1;
-          muxFold[n->id] = 1;
-        } else if (matchVecBitMux(i, e, f_, g, s0, s1, s2)) {
-          muxFold[i->id] = 2;
-          muxFold[s0->id] = 1;
-          muxFold[s1->id] = 1;
-          if (s2)
-            muxFold[s2->id] = 1;
+          muxFold[bm.s0->id] = 1;
+          muxFold[bm.s1->id] = 1;
+          if (bm.s2)
+            muxFold[bm.s2->id] = 1;
         }
       }
   }
@@ -4110,7 +3979,7 @@ struct Sel : ISel {
       Inst *hi, *lo;
       u32 fk;
       bool f32;
-      Inst *me, *mf, *mg, *mn;
+      BitMux bm;
       if (matchFunnelShift(i, hi, lo, fk, f32) &&
           (folded[a->id] == F_PART || folded[b->id] == F_PART)) {
         u32 rlo = reg(lo), rhi = reg(hi), d = v(i);
@@ -4118,8 +3987,8 @@ struct Sel : ISel {
         MInst& m = put2(SHRDI, d, rhi);
         m.imm = fk;
         m.aux = f32 ? 1 : 0;
-      } else if (matchBitMux(i, me, mf, mg, mn)) {
-        u32 rf = reg(mf), rg = reg(mg), re = reg(me), d = v(i);
+      } else if (matchScalarBitMux(i, bm)) {
+        u32 rf = reg(bm.tv), rg = reg(bm.ev), re = reg(bm.m), d = v(i);
         putMv(d, rf);
         put2(XOR, d, rg);
         put2(AND, d, re);
@@ -4134,9 +4003,9 @@ struct Sel : ISel {
       break;
     }
     case ::Op::Xor: {
-      Inst *me, *mf, *mg, *mn;
-      if (matchBitMux(i, me, mf, mg, mn)) {
-        u32 rf = reg(mf), rg = reg(mg), re = reg(me), d = v(i);
+      BitMux bm;
+      if (matchScalarBitMux(i, bm)) {
+        u32 rf = reg(bm.tv), rg = reg(bm.ev), re = reg(bm.m), d = v(i);
         putMv(d, rf);
         put2(XOR, d, rg);
         put2(AND, d, re);
@@ -4566,7 +4435,11 @@ struct Sel : ISel {
         return;
       }
       u32 c;
-      if (folded[a->id] && isFCmp(a->op)) {
+      u32 cw = a->imm ? (u32)a->imm : (m32 ? 32u : 64u);
+      if ((vexScalar() || sse41()) && a->op == ::Op::LtS && !folded[a->args[0]->id] && isC(a->args[1]) &&
+          !a->args[1]->imm && cw == (p ? 64u : 32u)) {
+        c = reg(a->args[0]);
+      } else if (folded[a->id] && isFCmp(a->op)) {
         u8 cc = fcmp(a);
         bool eq = a->op == ::Op::FEq, two = eq || a->op == ::Op::FNe;
         c = newV(RC_INT);

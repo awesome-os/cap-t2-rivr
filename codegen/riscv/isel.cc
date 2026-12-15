@@ -175,7 +175,7 @@ RIVR_NOINLINE static bool splatFolded(Inst* s) {
 namespace {
 
 struct Sel : ISel {
-  Sel(IRModule& m, IRFunc& fn, MFunc& out, u32 e) : ISel(m, fn, out), exts(e) {
+  Sel(IRModule& m, IRFunc& fn, MFunc& out, u32 e, RISCV* t) : ISel(m, fn, out), exts(e), T(t) {
     vec = vecForms;
     nvec = countof(vecForms);
     foldsData = true;
@@ -377,6 +377,7 @@ struct Sel : ISel {
   Vec<u8> vmulFused, vwidenMul, vwidenAdd, vloadNarrow, vnarrowNot;
 
   u32 exts;  // Ext bits
+  RISCV* T;
   u32 fmaNegs(u8 ty) override { return 3; }
   bool zba() const { return exts & EXT_ZBA; }
   bool zbb() const { return exts & EXT_ZBB; }
@@ -417,7 +418,7 @@ struct Sel : ISel {
     return -1;
   }
 
-  // float constants: fli, else through an integer register
+  // float constants: fli, else pool load when li() exceeds 2 insns, else through an integer register
   RIVR_NOINLINE void fconst(u32 d, Inst* c) {
     i32 k = exts & EXT_ZFA ? fliIndex(c->ty, c->imm) : -1;
     if (k >= 0) {
@@ -429,8 +430,19 @@ struct Sel : ISel {
     }
     u32 t = ZERO;
     if (c->imm) {
+      u32 from = cb->insts.n;
       t = newV();
       li(cb->insts, t, c->imm, zbs(), zba());
+      if (cb->insts.n - from > 2 && (c->ty == IT_F32 || c->ty == IT_F64)) {
+        cb->insts.resize(from);
+        bool single = c->ty == IT_F32;
+        u64 bits = single ? (u64)(u32)c->imm : (u64)c->imm;
+        MInst m = mI(single ? FLW : FLD, d, ZERO, 0);
+        m.flags = MF_DATA;
+        m.sym = T->poolEntry(M, bits, single ? 4 : 8);
+        put(m);
+        return;
+      }
     }
     putI(FMV_FX, d, t, fpFmt(c->ty));
   }
@@ -780,10 +792,18 @@ struct Sel : ISel {
     return 0;
   }
 
-  // base + imm12 only, no indexed mode
-  bool dispOk(i64 d) override { return fits12(d); }
+  // base + imm12, or 32-bit displacement split into hi20 + lo12
+  bool dispOk(i64 d) override { return d >= INT32_MIN && d <= 0x7ffff7ffLL; }
+  bool dataNear(i64 d, u32) override { return fits12(d); }
   // auipc and the access with %pcrel_lo: any offset
   bool dataFold(Inst*, i64, u32) override { return !curInLoop(); }
+
+  struct HiBase {
+    u32 base, reg;
+    i64 hi;
+  };
+  MBlock* hiBlk = nullptr;
+  Vec<HiBase> hiCache;
 
   RIVR_NOINLINE void addrMode(Inst* a, MInst& m, u32 baseIdx, u32 size) {
     Addr r = address(a, size);
@@ -791,14 +811,46 @@ struct Sel : ISel {
       m.r[baseIdx] = SP;
       m.flags = MF_FRAME;
       m.sym = (u32)r.slot;
-    } else if (r.base->op == ::Op::Global && dataFolded(r.base, r.disp, size)) {
+      m.imm = r.disp;
+      return;
+    }
+    if (r.base->op == ::Op::Global && dataFolded(r.base, r.disp, size)) {
       m.r[baseIdx] = ZERO;
       m.flags = MF_DATA;
       m.sym = (u32)r.base->imm;
-    } else {
-      m.r[baseIdx] = reg(r.base);
+      m.imm = r.disp;
+      return;
     }
-    m.imm = r.disp;
+    u32 base = reg(r.base);
+    if (fits12(r.disp)) {
+      m.r[baseIdx] = base;
+      m.imm = r.disp;
+      return;
+    }
+    i64 hi = (r.disp + 0x800) & ~0xfffLL, lo = r.disp - hi;
+    if (cb != hiBlk) {
+      hiBlk = cb;
+      hiCache.clear();
+    }
+    u32 hb = 0;
+    for (const HiBase& e : hiCache)
+      if (e.base == base && e.hi == hi) {
+        hb = e.reg;
+        break;
+      }
+    if (!hb) {
+      u32 t = newV();
+      putU(LUI, t, (hi >> 12) & 0xfffff);
+      if (base == ZERO) {
+        hb = t;
+      } else {
+        hb = newV();
+        putR(ADD, hb, base, t);
+      }
+      hiCache.push(HiBase{base, hb, hi});
+    }
+    m.r[baseIdx] = hb;
+    m.imm = lo;
   }
 
   RIVR_NOINLINE void load(Inst* i) {
@@ -930,6 +982,7 @@ struct Sel : ISel {
   RIVR_NOINLINE void resetSlp() {
     slpSew = -1;
     slpVl = 0;
+    hiCache.clear();
   }
   void selectAsm(Inst* i) override {
     resetSlp();
@@ -1010,32 +1063,12 @@ struct Sel : ISel {
 
   // an integer lane compare that only VAll and VFirst take (also through
   // a not): each compares into v0 again, no vector mask
-  RIVR_NOINLINE static bool tests(Inst* x) {
-    for (Inst* u : x->users)
-      if (u->op != ::Op::DbgValue && u->op != ::Op::VAll && u->op != ::Op::VFirst)
-        return false;
-    return true;
-  }
-  RIVR_NOINLINE bool fusedMaskAcc(Inst* e) const {
-    if ((e->op != ::Op::Eq && e->op != ::Op::LtS && e->op != ::Op::LtU) || !isVecTy(e->ty) || isVecFloat(e->ty))
+  static bool tests(Inst* x) { return vecTestsOnly(x); }
+  bool fusedMaskAcc(Inst* e) const {
+    if (!vecFusedMaskAcc(e))
       return false;
-    Inst* u = nullptr;
-    u32 nu = 0;
-    for (Inst* x : e->users)
-      if (!x->dead && x->op != ::Op::DbgValue) {
-        u = x;
-        nu++;
-      }
-    if (nu != 1 || u->bb != e->bb || u->ty != e->ty)
-      return false;
-    if ((vmacMul.n && vmacMul[u->id]) || (vwidenAdd.n && vwidenAdd[u->id]))
-      return false;
-    if (u->op == ::Op::Sub)
-      return u->args[1] == e && u->args[0] != e;
-    if (u->op == ::Op::Add)
-      return (u->args[0] == e && u->args[1] != e) ||
-             (u->args[1] == e && u->args[0] != e && !fusedMaskAcc(u->args[0]));
-    return false;
+    Inst* u = realUser(e);
+    return !(vmacMul.n && vmacMul[u->id]) && !(vwidenAdd.n && vwidenAdd[u->id]);
   }
   RIVR_NOINLINE void emitCmpMask(Inst* e) {
     Inst *a = e->args[0], *b = e->args[1];
@@ -1068,14 +1101,7 @@ struct Sel : ISel {
       putR(VMSEQ_VV, V0, ra, rb);
     }
   }
-  RIVR_NOINLINE static bool fusedEq(Inst* e) {
-    if ((e->op != ::Op::Eq && e->op != ::Op::LtS && e->op != ::Op::LtU) || !isVecTy(e->ty) || isVecFloat(e->ty))
-      return false;
-    for (Inst* u : e->users)
-      if (u->op != ::Op::DbgValue && u->op != ::Op::VAll && u->op != ::Op::VFirst && !(u->op == ::Op::Not && tests(u)))
-        return false;
-    return true;
-  }
+  static bool fusedEq(Inst* e) { return vecFusedEq(e); }
   // v0 = the lanes that stop mask x: for a fused compare (or its not) the
   // compare again (eq: ne/eq; lts: le/lt), else the zero lanes of x
   // (nonzero ones of a not's operand)
@@ -2214,7 +2240,7 @@ struct Sel : ISel {
       Addr r = address(a, 1);
       MInst m = mP(PREFETCH);
       m.nu = 1;
-      bool fold = r.slot < 0 && !r.index && !(r.disp & 31);
+      bool fold = r.slot < 0 && !r.index && fits12(r.disp) && !(r.disp & 31);
       m.r[0] = fold ? reg(r.base) : reg(a);
       m.imm = (fold ? r.disp : 0) | (i->imm ? 3 : 1);
       put(m);
@@ -2500,35 +2526,62 @@ RIVR_NOINLINE static u32 vecMaxLive(IRFunc& f, const Sel& sel) {
   return best;
 }
 
-// forward dataflow elimination of redundant VLMAX vsetvli t1, zero, vt
+// forward dataflow elimination of redundant VLMAX and constant-AVL vsetvli t1, avl, vt
 static void elimRedundantVsetvli(MFunc& mf) {
   u32 nb = mf.blocks.n;
   if (!nb)
     return;
+  u32 nv = mf.nvregs > VREG0 ? mf.nvregs - VREG0 : 0;
+  Vec<u8> cdef;
+  Vec<i64> cval;
+  Vec<u32> cuse;
+  cdef.assign(nv, 0);
+  cval.resize(nv);
+  cuse.assign(nv, 0);
+  for (const MBlock& b : mf.blocks)
+    for (const MInst& m : b.insts) {
+      if (m.flags & MF_DBG)
+        continue;
+      for (u32 d = 0; d < m.nd; d++)
+        if (m.r[d] >= VREG0) {
+          u32 vi = m.r[d] - VREG0;
+          if (m.op == ADDI && m.r[1] == ZERO && !(m.flags & (MF_FRAME | MF_INARG | MF_DATA)) && !cdef[vi]) {
+            cdef[vi] = 1;
+            cval[vi] = m.imm;
+          } else {
+            cdef[vi] = 2;
+          }
+        }
+      for (u32 u = m.nd; u < (u32)(m.nd + m.nu); u++)
+        if (m.r[u] >= VREG0)
+          cuse[m.r[u] - VREG0]++;
+    }
   struct VlState {
-    u8 kind = 0;  // 0 unvisited, 1 VLMAX(vt), 2 unknown
+    u8 kind = 0;  // 0 unvisited, 1 VLMAX(vt), 2 unknown, 3 constAVL(vt, avl)
     u32 vt = 0;
+    i64 avl = 0;
   };
+  auto same = [](VlState a, VlState b) { return a.kind == b.kind && a.vt == b.vt && a.avl == b.avl; };
   auto meet = [](VlState a, VlState b) -> VlState {
     if (!a.kind)
       return b;
     if (!b.kind)
       return a;
-    if (a.kind == 1 && b.kind == 1 && a.vt == b.vt)
+    if (a.kind == b.kind && a.vt == b.vt && (a.kind == 1 || (a.kind == 3 && a.avl == b.avl)))
       return a;
-    return {2, 0};
+    return {2, 0, 0};
   };
   Vec<VlState> in, out;
   in.resize(nb);
   out.resize(nb);
-  in[0] = {2, 0};
-  auto step = [](const MInst& m, VlState& st, u32& vlReg, u32& vlVt) -> bool {
+  in[0] = {2, 0, 0};
+  auto step = [&](const MInst& m, VlState& st, u32& vlReg, VlState& vlSt) -> bool {
     if (m.flags & MF_DBG)
       return false;
     if (m.op == CSRR_VL) {
-      if (st.kind == 1) {
+      if (st.kind == 1 || st.kind == 3) {
         vlReg = m.r[0];
-        vlVt = st.vt;
+        vlSt = st;
       } else {
         vlReg = 0;
       }
@@ -2538,23 +2591,29 @@ static void elimRedundantVsetvli(MFunc& mf) {
       u32 rd = m.r[0], rs1 = m.r[1], vt = (u32)m.imm;
       if (rs1 == ZERO && rd != ZERO) {
         bool red = rd == T1 && st.kind == 1 && st.vt == vt;
-        st = {1, vt};
+        st = {1, vt, 0};
         return red;
       }
       if (rs1 == ZERO && rd == ZERO) {
-        if (!(st.kind == 1 && st.vt == vt))
-          st = {2, 0};
+        if (!((st.kind == 1 || st.kind == 3) && st.vt == vt))
+          st = {2, 0, 0};
         return false;
       }
-      if (vlReg && rs1 == vlReg && vt == vlVt)
-        st = {1, vt};
+      if (rs1 >= VREG0 && rs1 - VREG0 < nv && cdef[rs1 - VREG0] == 1) {
+        i64 avl = cval[rs1 - VREG0];
+        bool red = rd == T1 && st.kind == 3 && st.vt == vt && st.avl == avl;
+        st = {3, vt, avl};
+        return red;
+      }
+      if (vlReg && rs1 == vlReg && (vlSt.kind == 1 || vlSt.kind == 3) && vt == vlSt.vt)
+        st = vlSt;
       else
-        st = {2, 0};
+        st = {2, 0, 0};
       return false;
     }
     if ((m.op >= VLE8FF && m.op <= VLE64FF) || m.op == P_CALL || m.op == P_CALLR || m.op == P_TAIL || m.op == ECALL ||
         m.op == OP_ASM) {
-      st = {2, 0};
+      st = {2, 0, 0};
       vlReg = 0;
       return false;
     }
@@ -2569,15 +2628,15 @@ static void elimRedundantVsetvli(MFunc& mf) {
     for (u32 bi = 0; bi < nb; bi++) {
       if (!in[bi].kind)
         continue;
-      VlState st = in[bi];
-      u32 vlReg = 0, vlVt = 0;
+      VlState st = in[bi], vlSt;
+      u32 vlReg = 0;
       for (const MInst& m : mf.blocks[bi].insts)
-        step(m, st, vlReg, vlVt);
-      if (st.kind != out[bi].kind || st.vt != out[bi].vt) {
+        step(m, st, vlReg, vlSt);
+      if (!same(st, out[bi])) {
         out[bi] = st;
         for (u32 su : mf.blocks[bi].succs) {
           VlState m = meet(in[su], st);
-          if (m.kind != in[su].kind || m.vt != in[su].vt) {
+          if (!same(m, in[su])) {
             in[su] = m;
             ch = true;
           }
@@ -2589,11 +2648,18 @@ static void elimRedundantVsetvli(MFunc& mf) {
     if (!in[bi].kind)
       continue;
     MBlock& b = mf.blocks[bi];
-    VlState st = in[bi];
-    u32 vlReg = 0, vlVt = 0, w = 0;
-    for (u32 j = 0; j < b.insts.n; j++)
-      if (!step(b.insts[j], st, vlReg, vlVt))
-        b.insts[w++] = b.insts[j];
+    VlState st = in[bi], vlSt;
+    u32 vlReg = 0, w = 0;
+    for (u32 j = 0; j < b.insts.n; j++) {
+      const MInst& m = b.insts[j];
+      if (step(m, st, vlReg, vlSt)) {
+        if (m.r[1] >= VREG0 && w > 0 && b.insts[w - 1].op == ADDI && b.insts[w - 1].r[0] == m.r[1] &&
+            cuse[m.r[1] - VREG0] == 1)
+          w--;
+        continue;
+      }
+      b.insts[w++] = m;
+    }
     b.insts.n = w;
   }
 }
@@ -2601,7 +2667,7 @@ static void elimRedundantVsetvli(MFunc& mf) {
 }  // namespace
 
 void RISCV::isel(IRModule& m, IRFunc& f, MFunc& mf) {
-  Sel s(m, f, mf, ext);
+  Sel s(m, f, mf, ext, this);
   // the largest register groups the function's simultaneous live vector values fit in
   u32 need = vecMaxLive(f, s);
   if (need) {

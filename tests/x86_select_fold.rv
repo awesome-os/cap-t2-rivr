@@ -1,0 +1,43 @@
+// Regression test for x86 float Select with folded Load in LtS(Load, 0)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// modes: base pic obj soft
+
+fn f32 sel32(*i32 p, f32 a, f32 b) {
+    if (*p < 0) a else b
+}
+
+fn f64 sel64(*i64 p, f64 a, f64 b) {
+    if (*p < 0) a else b
+}
+
+fn isize main() {
+    [5]i32 xs32 = [-2147483648, -1, 0, 1, 2147483647];
+    [5]i64 xs64 = [-9223372036854775807 - 1, -1, 0, 1, 9223372036854775807];
+
+    for (isize i = 0; i < 5; i += 1) {
+        f32 r32 = sel32(&xs32[i], 1.5 as f32, 2.5 as f32);
+        f32 e32 = if (i < 2) 1.5 as f32 else 2.5 as f32;
+        if (r32 != e32)
+            return 1 + i;
+
+        f64 r64 = sel64(&xs64[i], 3.25, 4.75);
+        f64 e64 = if (i < 2) 3.25 else 4.75;
+        if (r64 != e64)
+            return 10 + i;
+    }
+
+    // Also test inside a loop where the load is directly fed to LtS(Load, 0) -> Select
+    f32 s32 = 0.0 as f32;
+    f64 s64 = 0.0;
+    for (isize i = 0; i < 5; i += 1) {
+        s32 += if (xs32[i] < 0) 1.0 as f32 else 10.0 as f32;
+        s64 += if (xs64[i] < 0) 2.0 else 20.0;
+    }
+    if (s32 != 32.0 as f32)
+        return 20;
+    if (s64 != 64.0)
+        return 21;
+
+    0
+}

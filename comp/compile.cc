@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "comp/abi.h"
 #include "comp/compile.h"
+#include "comp/ir_io.h"
 #include "front/ast.h"
 #include "codegen/emit.h"
 #include "codegen/cpu.h"
@@ -920,35 +921,56 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
   } owner{&m, opt.freeAtExit};
   u64 features = T.features & ~opt.noFeatures;
   u32 W = T.wordBits();
-  loadedPath.clear();
-  clearGenerics();
   bool lib = opt.object || opt.shared, own = false;
-  loadPreludes(m, T, features, own);
-  for (const char* path : inputs)
-    if (!loadOnce(m, path))
-      fatal("cannot open '%s'", path);
-  loadImports(m, opt, T.name);
-  for (Vec<Token>& t : srcToks) {
-    parseTokens(t, m);
-    t.reset();
-  }
-  srcToks.reset();
-  srcIds.reset();
-  srcFromLib.reset();
-  loadedPath.reset();
-  exitOnErrors();
-  sema(m, W / 8, T.maxAlign, !lib, T.syscallFn && !T.argsFn, &T, opt.dumpIr);
-  exitOnErrors();
+  if (inputs.n && isIRFile(inputs[0])) {
+    if (inputs.n > 1)
+      fatal("cannot combine a binary IR file with other inputs");
+    if (opt.emitIr)
+      fatal("--emit-ir takes source files, not binary IR");
+    readIR(inputs[0], M, T, own);
+    configureIRModule(M, T, opt, features, own);
+  } else {
+    loadedPath.clear();
+    clearGenerics();
+    loadPreludes(m, T, features, own);
+    for (const char* path : inputs) {
+      if (isIRFile(path))
+        fatal("cannot combine a binary IR file with other inputs");
+      if (!loadOnce(m, path))
+        fatal("cannot open '%s'", path);
+    }
+    loadImports(m, opt, T.name);
+    for (Vec<Token>& t : srcToks) {
+      parseTokens(t, m);
+      t.reset();
+    }
+    srcToks.reset();
+    srcIds.reset();
+    srcFromLib.reset();
+    loadedPath.reset();
+    exitOnErrors();
+    sema(m, W / 8, T.maxAlign, !lib, T.syscallFn && !T.argsFn, &T, opt.dumpIr);
+    exitOnErrors();
 
-  configureIRModule(M, T, opt, features, own);
-  lowerModule(m, M);
-  exitOnErrors();
-  m.funcs.reset();
-  m.structs.reset();
-  m.enums.reset();
-  m.globals.reset();
-  m.generics.reset();
-  m.A.reset();
+    configureIRModule(M, T, opt, features, own);
+    lowerModule(m, M);
+    exitOnErrors();
+    m.funcs.reset();
+    m.structs.reset();
+    m.enums.reset();
+    m.globals.reset();
+    m.generics.reset();
+    m.A.reset();
+    if (opt.emitIr) {
+      verifyIR(M, opt, "lower");
+      Vec<u8> live;
+      if (!opt.dumpIr)
+        reach(M, lib, true, live);
+      if (!writeIR(opt.emitIr, M, opt.dumpIr ? nullptr : &live))
+        fatal("cannot write '%s'", opt.emitIr);
+      return;
+    }
+  }
   if (opt.shared && !T.pe)
     o.got = indirectExported(M, T.mipsDynamic);
   verifyIR(M, opt, "lower");

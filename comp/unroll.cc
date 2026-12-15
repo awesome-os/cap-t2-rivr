@@ -407,11 +407,26 @@ struct Unroller {
     }
   }
 
-  RIVR_NOINLINE void transform(u32 K, i32 room) {
+  RIVR_NOINLINE static void rewriteUsers(Inst* from, Inst* to, const Vec<Inst*>& users) {
+    for (Inst* u : users) {
+      for (Inst*& a : u->args)
+        if (a == from) {
+          a = to;
+          to->users.push(u);
+        }
+      for (u32 q = from->users.n; q-- > 0;)
+        if (from->users[q] == u)
+          from->users.erase(q);
+    }
+  }
+
+  RIVR_NOINLINE void transform(u32 K, i32 room, bool exact) {
     loc = L->term()->loc;
-    grd = !down && guarded(iv->args[pk]) && noWrap();
-    if (down)
-      cmp->op = cont ? Op::Ne : Op::Eq;  // nonnegative even on the last step
+    if (!exact) {
+      grd = !down && guarded(iv->args[pk]) && noWrap();
+      if (down)
+        cmp->op = cont ? Op::Ne : Op::Eq;  // nonnegative even on the last step
+    }
     // constants move to P: shared by the copies, no exit phis (operands
     // such as a vector length stay constants)
     for (Block* b : body)
@@ -429,19 +444,21 @@ struct Unroller {
     while (f->blocks[at] != L)
       at++;
     at++;
-    // the exit X gets a block of its own, with phis of the loop's values used after it
-    Block* XE = block(at);
     Inst* lt0 = L->term();
-    lt0->tgt[cont ? 1 : 0] = XE;
-    replace(L->succs, X, XE);
-    replace(X->preds, L, XE);
-    XE->preds.push(L);
-    {
+    Block* XE = nullptr;
+    Vec<Inst*> outs, xphis, users;
+    Vec<Vec<Inst*>> outUsers;
+    if (!exact) {
+      // the exit X gets a block of its own, with phis of the loop's values used after it
+      XE = block(at);
+      lt0->tgt[cont ? 1 : 0] = XE;
+      replace(L->succs, X, XE);
+      replace(X->preds, L, XE);
+      XE->preds.push(L);
       Inst* j = make(XE, Op::Br, IT_VOID);
       j->tgt[0] = X;
       XE->succs.push(X);
     }
-    Vec<Inst*> outs, xphis, users;
     for (Block* b : body)
       for (Inst* v : b->insts) {
         if (v->dead || v == b->term())
@@ -457,6 +474,13 @@ struct Unroller {
             if (!seen)
               users.push(u);
           }
+        if (!users.n)
+          continue;
+        if (exact) {
+          outs.push(v);
+          outUsers.add() = std::move(users);
+          continue;
+        }
         if (!realOut) {
           for (Inst* u : users)
             clearDbg(u);
@@ -466,43 +490,42 @@ struct Unroller {
         XE->insts.pop();
         XE->insts.insert(0, p);
         addArg(p, v);
-        for (Inst* u : users) {
-          for (Inst*& a : u->args)
-            if (a == v) {
-              a = p;
-              p->users.push(u);
-            }
-          for (u32 q = v->users.n; q-- > 0;)
-            if (v->users[q] == u)
-              v->users.erase(q);
-        }
+        rewriteUsers(v, p, users);
         outs.push(v);
         xphis.push(p);
       }
 
-    // the entry test, K copies of the loop counted by u up to m, the test
-    // for a remainder and its preheader RJ joining both ways into the loop
-    at = 0;
-    while (f->blocks[at] != H)
-      at++;
-    Block* PE = block(at);
-    // A countdown supplies the remaining trip count directly: enter and repeat while K - 1 < count.
-    Inst *m = down ? count : steps(PE, K), *zero = down ? nullptr : k(PE, 0);
-    Inst* limit = down ? k(PE, K - 1) : zero;
-    Inst* enter = make(PE, Op::LtU, IT_W, limit, m);
-    Inst* pt = P->term();
-    for (u32 q = 0; q < countof(pt->tgt); q++)
-      if (pt->tgt[q] == H)
-        pt->tgt[q] = PE;
-    replace(P->succs, H, PE);
-    PE->preds.push(P);
+    Block* PE = nullptr;
+    Inst *m = nullptr, *zero = nullptr, *limit = nullptr, *enter = nullptr;
+    if (!exact) {
+      // the entry test, K copies of the loop counted by u up to m, the test
+      // for a remainder and its preheader RJ joining both ways into the loop
+      at = 0;
+      while (f->blocks[at] != H)
+        at++;
+      PE = block(at);
+      // A countdown supplies the remaining trip count directly: enter and repeat while K - 1 < count.
+      m = down ? count : steps(PE, K);
+      zero = down ? nullptr : k(PE, 0);
+      limit = down ? k(PE, K - 1) : zero;
+      enter = make(PE, Op::LtU, IT_W, limit, m);
+      Inst* pt = P->term();
+      for (u32 q = 0; q < countof(pt->tgt); q++)
+        if (pt->tgt[q] == H)
+          pt->tgt[q] = PE;
+      replace(P->succs, H, PE);
+      PE->preds.push(P);
+    }
 
-    Vec<Inst*> hphis, map, hv, phis0;
+    Vec<Inst*> hphis, map, hv, phis0, accIds;
     for (Inst* x : H->insts)
       if (!x->dead && x->op == Op::Phi)
         hphis.push(x);
     Vec<Op> redOp;
-    findReductions(hphis, K, room, redOp);
+    if (!exact || X->preds.n == 1)
+      findReductions(hphis, K, room, redOp);
+    else
+      redOp.assign(hphis.n, Op::Const);
     Vec<Vec<Inst*>> accPhis, accFin;
     accPhis.resize(hphis.n);
     accFin.resize(hphis.n);
@@ -512,20 +535,53 @@ struct Unroller {
     for (u32 q = 0; q < body.n; q++)
       idx[body[q]->id] = q;
     auto mapped = [&](Inst* a) { return inLoop(a) && a->id < map.n && map[a->id] ? map[a->id] : a; };
-    Block *H0 = nullptr, *prevL = nullptr;
+    Block *H0 = nullptr, *prevL = nullptr, *firstCb = nullptr;
     Inst* u = nullptr;
-    for (u32 j = 0; j < K; j++) {
+    if (exact) {
+      accIds.assign(hphis.n, nullptr);
+      for (u32 q = 0; q < hphis.n; q++)
+        if (redOp[q] != Op::Const) {
+          Inst* x = hphis[q];
+          accIds[q] = identityConst(P, x->ty, redOp[q]);
+          accPhis[q].push(x);
+          accFin[q].push(x->args[lk]);
+          for (u32 r = 1; r < K; r++) {
+            Inst* np = make(H, Op::Phi, x->ty);
+            H->insts.pop();
+            H->insts.insert(0, np);
+            accPhis[q].push(np);
+          }
+        }
+      map.resize(f->nextId);
+      for (Block* b : body)
+        for (Inst* x : b->insts)
+          if (!x->dead)
+            map[x->id] = x;
+      removeUser(lt0->args[0], lt0);
+      lt0->args.clear();
+      lt0->dead = true;
+      L->insts.pop();
+      L->succs.clear();
+      prevL = L;
+    }
+    for (u32 j = exact ? 1 : 0; j < K; j++) {
       hv.clear();
       for (u32 q = 0; q < hphis.n; q++)
-        hv.push(j && redOp[q] == Op::Const ? mapped(hphis[q]->args[lk]) : nullptr);
+        hv.push(j && redOp[q] == Op::Const ? mapped(hphis[q]->args[lk]) : exact ? accPhis[q][j]
+                                                                                : nullptr);
       cb.clear();
-      for (u32 q = 0; q < body.n; q++)
-        cb.push(block(at));
-      H0 = j ? H0 : cb[0];
+      for (u32 q = 0; q < body.n; q++) {
+        Block* nb = block(at);
+        if (exact)
+          nb->rem = true;
+        cb.push(nb);
+      }
+      if (!exact)
+        H0 = j ? H0 : cb[0];
       for (u32 q = 0; q < hphis.n; q++) {
         Inst* x = hphis[q];
         map.resize(f->nextId + 1);
-        if (!j) {
+        if (!exact && !j) {
           if (redOp[q] != Op::Const) {
             for (u32 r = 0; r < K; r++)
               accPhis[q].push(make(H0, Op::Phi, x->ty));
@@ -534,9 +590,10 @@ struct Unroller {
             phis0.push(make(H0, Op::Phi, x->ty));
           }
         }
-        map[x->id] = redOp[q] != Op::Const ? accPhis[q][j] : (j ? hv[q] : phis0[q]);
+        map[x->id] = exact ? hv[q] : redOp[q] != Op::Const ? accPhis[q][j]
+                                                           : (j ? hv[q] : phis0[q]);
       }
-      if (!j && !down)
+      if (!exact && !j && !down)
         u = make(H0, Op::Phi, IT_W);
       for (u32 b = 0; b < body.n; b++)
         for (Inst* x : body[b]->insts) {
@@ -569,293 +626,149 @@ struct Unroller {
       for (u32 q = 0; q < hphis.n; q++)
         if (redOp[q] != Op::Const)
           accFin[q].push(mapped(hphis[q]->args[lk]));
-      if (prevL)
-        br(prevL, cb[0]);
-      prevL = cb[idx[L->id]];
-    }
-    // guarded ascending loops run the remainder tc mod K times, counted by a counter
-    // of its own after a test of that count (the guard of counted loops)
-    Block *R = block(at), *RJ = block(at), *RH = grd ? block(at) : nullptr;
-    Inst* u1 = down ? nullptr : make(prevL, Op::Add, IT_W, u, k(prevL, 1));
-    Inst* more = down ? make(prevL, Op::LtU, IT_W, limit, mapped(down)) : make(prevL, Op::LtU, IT_W, u1, m);
-    condbr(prevL, more, H0, R);
-    condbr(PE, enter, H0, RJ);
-    // closed-form exit value of the counted IV after m unrolled iterations
-    Inst* iExit = nullptr;
-    u32 sh = step > 1 ? log2u(K) + log2u((u64)step) : 0;
-    if (!down && !inc->imm && sh < M.wordBits) {
-      Inst* delta = step == 1 ? make(R, Op::And, IT_W, tc, k(R, -(i64)K))
-                              : make(R, Op::Shl, IT_W, m, k(R, sh));
-      iExit = make(R, Op::Add, IT_W, iv->args[pk], delta);
-    }
-    if (grd)
-      br(R, RJ);
-    else if (iExit)
-      condbr(R, make(R, lt, IT_W, iExit, n), RJ, XE);
-    else if (cont)
-      condbr(R, mapped(cmp), RJ, XE);
-    else
-      condbr(R, mapped(cmp), XE, RJ);
-    if (u)
-      for (Block* p : H0->preds)
-        addArg(u, p == PE ? zero : u1);
-    // a loop value after the loop from PE (only where i0 < n fails: never)
-    Vec<Inst*> none;
-    for (Inst* v : outs) {
-      Inst* z = v->bb == H && v->op == Op::Phi ? v->args[pk] : make(PE, Op::Const, v->ty);
-      if (z->bb == PE) {
-        PE->insts.pop();
-        PE->insts.insert(PE->insts.n - 1, z);
-      }
-      none.push(z);
-    }
-    Vec<Inst*> redComb;
-    redComb.assign(f->nextId, nullptr);
-    if (iExit)
-      redComb[inc->id] = iExit;
-    for (u32 q = 0; q < hphis.n; q++) {
-      Inst *x = hphis[q], *init = x->args[pk], *fin = nullptr;
-      if (redOp[q] != Op::Const) {
-        Inst* id = identityConst(PE, x->ty, redOp[q]);
-        for (u32 j = 0; j < K; j++)
-          for (Block* p : H0->preds)
-            addArg(accPhis[q][j], p == PE ? (j ? id : init) : accFin[q][j]);
-        fin = combineTree(R, redOp[q], x->ty, accFin[q]);
-        redComb[x->args[lk]->id] = fin;
-      } else {
-        fin = mapped(x->args[lk]);
-        for (Block* p : H0->preds)
-          addArg(phis0[q], p == PE ? init : fin);
-        if (x == iv && iExit)
-          fin = iExit;
-      }
-      Inst* r = make(RJ, Op::Phi, x->ty);
-      for (Block* p : RJ->preds)
-        addArg(r, p == PE ? init : fin);
-      removeUser(init, x);
-      x->args[pk] = r;
-      r->users.push(x);
-    }
-    for (u32 j = 0; j < outs.n; j++) {
-      Inst* v = outs[j]->id < redComb.n && redComb[outs[j]->id] ? redComb[outs[j]->id] : mapped(outs[j]);
-      if (grd) {
-        Inst* r = make(RJ, Op::Phi, v->ty);
-        for (Block* p : RJ->preds)
-          addArg(r, p == PE ? none[j] : v);
-        v = r;
-      }
-      outs[j] = v;
-    }
-    Block* RL = RJ;
-    Inst* r = nullptr;
-    if (grd) {
-      Inst* km = before(PE, k(PE, K - 1));
-      r = before(PE, make(PE, Op::And, IT_W, tc, km));
-      condbr(RJ, make(RJ, Op::LtU, IT_W, zero, r), RH, XE);
-      RL = RH;
-    }
-    br(RL, H);
-    H->preds.pop();
-    H->preds[pk] = RL;
-    if (r) {
-      Inst* v = make(H, Op::Phi, IT_W);
-      H->insts.pop();
-      H->insts.insert(0, v);
-      Inst* lt0 = L->term();
-      Inst* one = before(L, k(L, 1));
-      Inst* v1 = before(L, make(L, Op::Add, IT_W, v, one));
-      Inst* c = before(L, make(L, cont ? Op::LtU : Op::LeU, IT_W, cont ? v1 : r, cont ? r : v1));
-      for (Block* p : H->preds)
-        addArg(v, p == L ? v1 : zero);
-      removeUser(lt0->args[0], lt0);
-      lt0->args[0] = c;
-      c->users.push(lt0);
-    }
-    for (u32 j = 0; j < outs.n; j++)
-      addArg(xphis[j], outs[j]);
-    for (Block* b : body)
-      b->rem = true;
-  }
-
-  // exact in-place unrolling when the trip count is a known multiple of K:
-  // no entry guard, remainder loop, or extra counter
-  RIVR_NOINLINE void transformExact(u32 K, i32 room) {
-    loc = L->term()->loc;
-    for (Block* b : body)
-      for (u32 k = 0; k < b->insts.n;) {
-        Inst* c = b->insts[k];
-        if (c->dead || c->op != Op::Const) {
-          k++;
-          continue;
-        }
-        b->insts.erase(k);
-        c->bb = P;
-        P->insts.insert(P->insts.n - 1, c);
-      }
-    Vec<Inst*> outs;
-    Vec<Vec<Inst*>> outUsers;
-    for (Block* b : body)
-      for (Inst* v : b->insts) {
-        if (v->dead || v == b->term())
-          continue;
-        Vec<Inst*> users;
-        for (Inst* u : v->users)
-          if (!inLoop(u)) {
-            bool seen = false;
-            for (Inst* w : users)
-              seen |= w == u;
-            if (!seen)
-              users.push(u);
-          }
-        if (users.n) {
-          outs.push(v);
-          outUsers.add() = std::move(users);
-        }
-      }
-    u32 at = 0;
-    while (f->blocks[at] != L)
-      at++;
-    at++;
-    Vec<u32> idx;
-    idx.resize(f->blocks.n);
-    for (u32 q = 0; q < body.n; q++)
-      idx[body[q]->id] = q;
-    Vec<Inst*> hphis, map, hv;
-    for (Inst* x : H->insts)
-      if (!x->dead && x->op == Op::Phi)
-        hphis.push(x);
-    Vec<Op> redOp;
-    if (X->preds.n == 1)
-      findReductions(hphis, K, room, redOp);
-    else
-      redOp.assign(hphis.n, Op::Const);
-    Vec<Vec<Inst*>> accPhis, accFin;
-    Vec<Inst*> accIds;
-    accPhis.resize(hphis.n);
-    accFin.resize(hphis.n);
-    accIds.assign(hphis.n, nullptr);
-    for (u32 q = 0; q < hphis.n; q++)
-      if (redOp[q] != Op::Const) {
-        Inst* x = hphis[q];
-        accIds[q] = identityConst(P, x->ty, redOp[q]);
-        accPhis[q].push(x);
-        accFin[q].push(x->args[lk]);
-        for (u32 r = 1; r < K; r++) {
-          Inst* np = make(H, Op::Phi, x->ty);
-          H->insts.pop();
-          H->insts.insert(0, np);
-          accPhis[q].push(np);
-        }
-      }
-    map.resize(f->nextId);
-    for (Block* b : body)
-      for (Inst* x : b->insts)
-        if (!x->dead)
-          map[x->id] = x;
-    auto mapped = [&](Inst* a) { return inLoop(a) && a->id < map.n && map[a->id] ? map[a->id] : a; };
-    Inst* lt0 = L->term();
-    removeUser(lt0->args[0], lt0);
-    lt0->args.clear();
-    lt0->dead = true;
-    L->insts.pop();
-    L->succs.clear();
-    Block *prevL = L, *firstCb = nullptr;
-    Vec<Block*> cb;
-    for (u32 j = 1; j < K; j++) {
-      hv.clear();
-      for (u32 q = 0; q < hphis.n; q++)
-        hv.push(redOp[q] == Op::Const ? mapped(hphis[q]->args[lk]) : accPhis[q][j]);
-      cb.clear();
-      for (u32 q = 0; q < body.n; q++) {
-        Block* nb = block(at);
-        nb->rem = true;
-        cb.push(nb);
-      }
-      for (u32 q = 0; q < hphis.n; q++) {
-        map.resize(f->nextId);
-        map[hphis[q]->id] = hv[q];
-      }
-      for (u32 b = 0; b < body.n; b++)
-        for (Inst* x : body[b]->insts) {
-          if (x->dead || (body[b] == H && x->op == Op::Phi))
-            continue;
-          Inst* c = clone(x, cb[b]);
-          map.resize(f->nextId);
-          map[x->id] = c;
-        }
-      for (u32 b = 0; b < body.n; b++) {
-        Block* o = body[b];
-        for (Inst* x : o->insts) {
-          if (x->dead || (o == H && x->op == Op::Phi))
-            continue;
-          Inst* c = map[x->id];
-          for (Inst* a : x->args)
-            addArg(c, mapped(a));
-          if (hasTgt(c->op))
-            for (u32 t = 0; t < countof(c->tgt); t++)
-              if (c->tgt[t])
-                c->tgt[t] = cb[idx[c->tgt[t]->id]];
-        }
-        if (o != H)
-          for (Block* p : o->preds)
-            cb[b]->preds.push(cb[idx[p->id]]);
-        if (o != L)
-          for (Block* s : o->succs)
-            cb[b]->succs.push(cb[idx[s->id]]);
-      }
-      for (u32 q = 0; q < hphis.n; q++)
-        if (redOp[q] != Op::Const)
-          accFin[q].push(mapped(hphis[q]->args[lk]));
-      if (prevL == L)
+      if (exact && prevL == L)
         firstCb = cb[0];
-      else
+      else if (prevL)
         br(prevL, cb[0]);
       prevL = cb[idx[L->id]];
     }
-    br(L, firstCb);
-    Inst* nt = make(prevL, Op::CondBr, IT_VOID, mapped(cmp));
-    nt->tgt[0] = cont ? H : X;
-    nt->tgt[1] = cont ? X : H;
-    prevL->succs.push(nt->tgt[0]);
-    prevL->succs.push(nt->tgt[1]);
-    replace(H->preds, L, prevL);
-    replace(X->preds, L, prevL);
-    Vec<Inst*> redComb;
-    redComb.assign(f->nextId, nullptr);
-    for (u32 q = 0; q < hphis.n; q++) {
-      Inst* x = hphis[q];
-      if (redOp[q] != Op::Const) {
-        for (u32 j = 1; j < K; j++)
-          for (u32 pi = 0; pi < H->preds.n; pi++)
-            addArg(accPhis[q][j], pi == pk ? accIds[q] : accFin[q][j]);
-        for (Inst* ov : outs)
-          if (ov == x->args[lk]) {
-            redComb[ov->id] = combineTree(prevL, redOp[q], x->ty, accFin[q]);
-            break;
-          }
-        continue;
+    if (exact) {
+      br(L, firstCb);
+      Inst* nt = make(prevL, Op::CondBr, IT_VOID, mapped(cmp));
+      nt->tgt[0] = cont ? H : X;
+      nt->tgt[1] = cont ? X : H;
+      prevL->succs.push(nt->tgt[0]);
+      prevL->succs.push(nt->tgt[1]);
+      replace(H->preds, L, prevL);
+      replace(X->preds, L, prevL);
+      Vec<Inst*> redComb;
+      redComb.assign(f->nextId, nullptr);
+      for (u32 q = 0; q < hphis.n; q++) {
+        Inst* x = hphis[q];
+        if (redOp[q] != Op::Const) {
+          for (u32 j = 1; j < K; j++)
+            for (u32 pi = 0; pi < H->preds.n; pi++)
+              addArg(accPhis[q][j], pi == pk ? accIds[q] : accFin[q][j]);
+          for (Inst* ov : outs)
+            if (ov == x->args[lk]) {
+              redComb[ov->id] = combineTree(prevL, redOp[q], x->ty, accFin[q]);
+              break;
+            }
+          continue;
+        }
+        Inst *old = x->args[lk], *nv = mapped(old);
+        if (nv != old) {
+          removeUser(old, x);
+          x->args[lk] = nv;
+          nv->users.push(x);
+        }
       }
-      Inst *old = x->args[lk], *nv = mapped(old);
-      if (nv != old) {
-        removeUser(old, x);
-        x->args[lk] = nv;
-        nv->users.push(x);
+      for (u32 q = 0; q < outs.n; q++) {
+        Inst *v = outs[q], *nv = v->id < redComb.n && redComb[v->id] ? redComb[v->id] : mapped(v);
+        if (nv != v)
+          rewriteUsers(v, nv, outUsers[q]);
       }
-    }
-    for (u32 q = 0; q < outs.n; q++) {
-      Inst *v = outs[q], *nv = v->id < redComb.n && redComb[v->id] ? redComb[v->id] : mapped(v);
-      if (nv == v)
-        continue;
-      for (Inst* u : outUsers[q]) {
-        for (Inst*& a : u->args)
-          if (a == v) {
-            a = nv;
-            nv->users.push(u);
-          }
-        for (u32 k = v->users.n; k-- > 0;)
-          if (v->users[k] == u)
-            v->users.erase(k);
+    } else {
+      // guarded ascending loops run the remainder tc mod K times, counted by a counter
+      // of its own after a test of that count (the guard of counted loops)
+      Block *R = block(at), *RJ = block(at), *RH = grd ? block(at) : nullptr;
+      Inst* u1 = down ? nullptr : make(prevL, Op::Add, IT_W, u, k(prevL, 1));
+      Inst* more = down ? make(prevL, Op::LtU, IT_W, limit, mapped(down)) : make(prevL, Op::LtU, IT_W, u1, m);
+      condbr(prevL, more, H0, R);
+      condbr(PE, enter, H0, RJ);
+      // closed-form exit value of the counted IV after m unrolled iterations
+      Inst* iExit = nullptr;
+      u32 sh = step > 1 ? log2u(K) + log2u((u64)step) : 0;
+      if (!down && !inc->imm && sh < M.wordBits) {
+        Inst* delta = step == 1 ? make(R, Op::And, IT_W, tc, k(R, -(i64)K))
+                                : make(R, Op::Shl, IT_W, m, k(R, sh));
+        iExit = make(R, Op::Add, IT_W, iv->args[pk], delta);
       }
+      if (grd)
+        br(R, RJ);
+      else if (iExit)
+        condbr(R, make(R, lt, IT_W, iExit, n), RJ, XE);
+      else if (cont)
+        condbr(R, mapped(cmp), RJ, XE);
+      else
+        condbr(R, mapped(cmp), XE, RJ);
+      if (u)
+        for (Block* p : H0->preds)
+          addArg(u, p == PE ? zero : u1);
+      // a loop value after the loop from PE (only where i0 < n fails: never)
+      Vec<Inst*> none;
+      for (Inst* v : outs) {
+        Inst* z = v->bb == H && v->op == Op::Phi ? v->args[pk] : make(PE, Op::Const, v->ty);
+        if (z->bb == PE) {
+          PE->insts.pop();
+          PE->insts.insert(PE->insts.n - 1, z);
+        }
+        none.push(z);
+      }
+      Vec<Inst*> redComb;
+      redComb.assign(f->nextId, nullptr);
+      if (iExit)
+        redComb[inc->id] = iExit;
+      for (u32 q = 0; q < hphis.n; q++) {
+        Inst *x = hphis[q], *init = x->args[pk], *fin = nullptr;
+        if (redOp[q] != Op::Const) {
+          Inst* id = identityConst(PE, x->ty, redOp[q]);
+          for (u32 j = 0; j < K; j++)
+            for (Block* p : H0->preds)
+              addArg(accPhis[q][j], p == PE ? (j ? id : init) : accFin[q][j]);
+          fin = combineTree(R, redOp[q], x->ty, accFin[q]);
+          redComb[x->args[lk]->id] = fin;
+        } else {
+          fin = mapped(x->args[lk]);
+          for (Block* p : H0->preds)
+            addArg(phis0[q], p == PE ? init : fin);
+          if (x == iv && iExit)
+            fin = iExit;
+        }
+        Inst* r = make(RJ, Op::Phi, x->ty);
+        for (Block* p : RJ->preds)
+          addArg(r, p == PE ? init : fin);
+        removeUser(init, x);
+        x->args[pk] = r;
+        r->users.push(x);
+      }
+      for (u32 j = 0; j < outs.n; j++) {
+        Inst* v = outs[j]->id < redComb.n && redComb[outs[j]->id] ? redComb[outs[j]->id] : mapped(outs[j]);
+        if (grd) {
+          Inst* r = make(RJ, Op::Phi, v->ty);
+          for (Block* p : RJ->preds)
+            addArg(r, p == PE ? none[j] : v);
+          v = r;
+        }
+        outs[j] = v;
+      }
+      Block* RL = RJ;
+      Inst* r = nullptr;
+      if (grd) {
+        Inst* km = before(PE, k(PE, K - 1));
+        r = before(PE, make(PE, Op::And, IT_W, tc, km));
+        condbr(RJ, make(RJ, Op::LtU, IT_W, zero, r), RH, XE);
+        RL = RH;
+      }
+      br(RL, H);
+      H->preds.pop();
+      H->preds[pk] = RL;
+      if (r) {
+        Inst* v = make(H, Op::Phi, IT_W);
+        H->insts.pop();
+        H->insts.insert(0, v);
+        Inst* lt0 = L->term();
+        Inst* one = before(L, k(L, 1));
+        Inst* v1 = before(L, make(L, Op::Add, IT_W, v, one));
+        Inst* c = before(L, make(L, cont ? Op::LtU : Op::LeU, IT_W, cont ? v1 : r, cont ? r : v1));
+        for (Block* p : H->preds)
+          addArg(v, p == L ? v1 : zero);
+        removeUser(lt0->args[0], lt0);
+        lt0->args[0] = c;
+        c->users.push(lt0);
+      }
+      for (u32 j = 0; j < outs.n; j++)
+        addArg(xphis[j], outs[j]);
     }
     for (Block* b : body)
       b->rem = true;
@@ -938,14 +851,26 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
       if (K < 2)
         continue;
     } else if (room < (exact || m.addr.intRegs < 8 ? -2 : 0)) {
-      continue;
+      u32 shiftPhis = 0;
+      if (exact)
+        for (Inst* p : u.H->insts)
+          if (!p->dead && p->op == Op::Phi) {
+            Inst* bk = p->args[u.lk];
+            shiftPhis += bk && !bk->dead && bk->bb == u.H && bk->op == Op::Phi && bk != p;
+          }
+      if (shiftPhis < 3)
+        continue;
+      while (K > 4)
+        K /= 2;
+      while (K >= 2 && (ctc < K || (ctc % K) != 0))
+        K /= 2;
+      if (K < 2)
+        continue;
     }
-    if (exact && ctc >= K && !(ctc % K))
-      u.transformExact(K, room);
-    else if (u.ops <= UNROLL_BODY)
-      u.transform(K, room);
-    else
+    bool doExact = exact && ctc >= K && !(ctc % K);
+    if (!doExact && u.ops > UNROLL_BODY)
       continue;
+    u.transform(K, room, doExact);
     f->cfgEpoch++;
     any = stale = true;
   }

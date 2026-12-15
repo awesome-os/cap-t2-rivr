@@ -101,7 +101,8 @@ fn bool send_record_enc(*TlsConn c, u8 ctype, *u8 pt, isize pt_len) {
         return false;
     if c.is_tls13 {
         [TLS_RECORD_HDR + TLS_MAX_PLAIN + 1 + 16]u8 rec;
-        isize rlen = tls13_seal_record(&c.t13_ckey[0], &c.t13_civ[0], c.client_seq, ctype, pt, pt_len, &rec[0]);
+        isize rlen = tls13_seal_record(&c.t13_ckey[0], &c.t13_civ[0], c.client_seq, ctype, pt,
+            pt_len, &rec[0]);
         if (rlen <= 0)
             return false;
         c.client_seq += 1;
@@ -164,21 +165,26 @@ fn i64 recv_record_enc(*TlsConn c, *u8 ctype_out, *u8 out, *isize pt_len_out) {
         if (hdr[1] != 0x03)
             return -1;
         isize rlen = load_be16(&hdr[3]) as isize;
+        // Ignore middlebox compatibility ChangeCipherSpec (type 20) in TLS 1.3
+        if hdr[0] == CT_CCS {
+            if (rlen != 1)
+                return -1;
+            [1]u8 ccs;
+            if (read_exact(c.fd, &ccs[0], 1) != 1)
+                return -1;
+            *ctype_out = CT_CCS;
+            *pt_len_out = 0;
+            return 1;
+        }
         if (rlen < 17 || rlen > TLS_MAX_CIPHER - TLS_RECORD_HDR)
             return -1;
         [TLS_MAX_CIPHER]u8 rec;
         mem_copy(&rec[0], &hdr[0], TLS_RECORD_HDR);
         if (read_exact(c.fd, &rec[TLS_RECORD_HDR], rlen) != 1)
             return -1;
-        // Ignore middlebox compatibility ChangeCipherSpec (type 20) in TLS 1.3
-        if hdr[0] == CT_CCS {
-            *ctype_out = CT_CCS;
-            *pt_len_out = 0;
-            return 1;
-        }
         u8 inner_ct = 0;
         isize pt_len = tls13_open_record(&c.t13_skey[0], &c.t13_siv[0], c.server_seq, &rec[0],
-            TLS_RECORD_HDR + rlen, &inner_ct, out);
+            TLS_RECORD_HDR + rlen, out, &inner_ct);
         if (pt_len < 0)
             return -1;
         c.server_seq += 1;
@@ -348,6 +354,7 @@ fn bool build_client_hello(Str host, *u8 client_random, bool alpn_h2, *Vec<u8> o
 // perform TLS 1.2 client handshake on connected TCP socket fd
 pub fn bool tls_connect(i64 fd, Str host, *TlsConn c) {
     c.fd = fd;
+    c.is_tls13 = false;
     c.client_seq = c.server_seq = 0;
     c.rpos = c.rlen = 0;
     c.established = c.closed = false;
@@ -599,9 +606,13 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
     mem_set(c as *u8, 0, sizeof(TlsConn));
     c.fd = fd;
     c.is_tls13 = true;
+    if host.n < 0 || host.n > 255 {
+        c.err = "invalid host name";
+        return false;
+    }
 
     [32]u8 client_rand, priv_key, pub_key;
-    if (!rand_bytes(&client_rand[0], 32) || !rand_bytes(&priv_key[0], 32)) {
+    if !rand_bytes(&client_rand[0], 32) || !rand_bytes(&priv_key[0], 32) {
         c.err = "RNG failed";
         return false;
     }
@@ -609,7 +620,7 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
 
     [512]u8 ch;
     isize ch_len = tls13_build_client_hello(host.p, host.n, &client_rand[0], &pub_key[0], &ch[0]);
-    if (ch_len <= 0) {
+    if ch_len <= 0 {
         c.err = "ClientHello build failed";
         return false;
     }
@@ -618,7 +629,7 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
     transcript.init();
     transcript.update(&ch[0], ch_len);
 
-    if (!send_record_plain(fd, CT_HANDSHAKE, &ch[0], ch_len)) {
+    if !send_record_plain(fd, CT_HANDSHAKE, &ch[0], ch_len) {
         c.err = "ClientHello send failed";
         return false;
     }
@@ -626,12 +637,13 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
     // Receive ServerHello
     u8 rtype = 0;
     isize sh_len = 0;
-    if (recv_record_raw(fd, &rtype, &c.rbuf[0], sizeof(c.rbuf), &sh_len) != 1 || rtype != CT_HANDSHAKE) {
+    if recv_record_raw(fd, &rtype, &c.rbuf[0], sizeof(c.rbuf), &sh_len) != 1 ||
+            rtype != CT_HANDSHAKE {
         c.err = "ServerHello recv failed";
         return false;
     }
     [32]u8 peer_pub;
-    if (!tls13_parse_server_hello(&c.rbuf[0], sh_len, &peer_pub[0])) {
+    if !tls13_parse_server_hello(&c.rbuf[0], sh_len, &peer_pub[0]) {
         c.err = "ServerHello parse failed";
         return false;
     }
@@ -648,25 +660,43 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
     tls13_derive_traffic_keys(&s_hs[0], &c.t13_skey[0], &c.t13_siv[0]);
 
     // Read encrypted server handshake flight until Finished (type 20)
+    Vec<u8> hs_buf;
+    isize hs_pos = 0;
     bool got_fin = false;
     while !got_fin {
+        if hs_pos > 0 {
+            isize rem = hs_buf.len() - hs_pos;
+            if (rem > 0)
+                mem_move(hs_buf.data(), &hs_buf.data()[hs_pos], rem);
+            hs_buf.truncate(rem);
+            hs_pos = 0;
+        }
         u8 ct = 0;
         isize plen = 0;
-        if (recv_record_enc(c, &ct, &c.rbuf[0], &plen) != 1) {
+        if recv_record_enc(c, &ct, &c.rbuf[0], &plen) != 1 {
             c.err = "TLS 1.3 handshake recv failed";
             return false;
         }
         if (ct == CT_CCS)
             continue;
-        if (ct != CT_HANDSHAKE) {
+        if ct != CT_HANDSHAKE {
             c.err = "unexpected TLS 1.3 record";
             return false;
         }
-        isize off = 0;
-        while off + 4 <= plen {
-            u8 htype = c.rbuf[off];
-            isize hlen = rd24(&c.rbuf[off + 1]);
-            if (off + 4 + hlen > plen)
+        if plen == 0 {
+            c.err = "empty TLS 1.3 handshake record";
+            return false;
+        }
+        push_bytes(&hs_buf, &c.rbuf[0], plen);
+        while hs_buf.len() - hs_pos >= 4 {
+            *u8 p = &hs_buf.data()[hs_pos];
+            u8 htype = p[0];
+            isize hlen = rd24(&p[1]);
+            if hlen < 0 || hlen > 262144 {
+                c.err = "TLS 1.3 handshake message too large";
+                return false;
+            }
+            if (hs_buf.len() - hs_pos < 4 + hlen)
                 break;
             if htype == HS_FINISHED {
                 [32]u8 pre_hash, fin_key, exp_fin;
@@ -675,16 +705,17 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
                 t_pre.finish(&pre_hash[0]);
                 hkdf_expand_label_sha256(&s_hs[0], "finished", 8, &empty[0], 0, &fin_key[0], 32);
                 hmac_sha256(&fin_key[0], 32, &pre_hash[0], 32, &exp_fin[0]);
-                if (hlen != 32 || !ct_eq(&c.rbuf[off + 4], &exp_fin[0], 32)) {
+                if hlen != 32 || !ct_eq(&p[4], &exp_fin[0], 32) {
                     c.err = "TLS 1.3 server Finished mismatch";
                     return false;
                 }
-                transcript.update(&c.rbuf[off], 4 + hlen);
+                transcript.update(p, 4 + hlen);
+                hs_pos += 4 + hlen;
                 got_fin = true;
                 break;
             }
-            transcript.update(&c.rbuf[off], 4 + hlen);
-            off += 4 + hlen;
+            transcript.update(p, 4 + hlen);
+            hs_pos += 4 + hlen;
         }
     }
 
@@ -701,7 +732,7 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
     cfin_msg[0] = HS_FINISHED;
     wr24(&cfin_msg[1], 32);
     hmac_sha256(&cfin_key[0], 32, &full_hash[0], 32, &cfin_msg[4]);
-    if (!send_record_enc(c, CT_HANDSHAKE, &cfin_msg[0], 36)) {
+    if !send_record_enc(c, CT_HANDSHAKE, &cfin_msg[0], 36) {
         c.err = "TLS 1.3 client Finished send failed";
         return false;
     }

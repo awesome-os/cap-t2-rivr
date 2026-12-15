@@ -93,7 +93,7 @@ struct Opt : OptEpochs {
   Vec<ValBounds> btab;
   u32 inductionWidth(Inst* p);
   void computeBounds();
-  ValBounds bounds(Inst* x);
+  RIVR_NOINLINE ValBounds bounds(Inst* x);
   RIVR_NOINLINE ValBounds boundsTo(Inst* x, u32 depth);
   u32 width(Inst* x) { return bounds(x).u; }
   u32 signWidth(Inst* x) { return bounds(x).s; }
@@ -105,6 +105,12 @@ struct Opt : OptEpochs {
   bool foldAbsMinMax(Inst* i);
   bool foldBitToggle(Inst* i);
   bool foldSelectArms(Inst* i);
+  RIVR_NOINLINE bool mutate1(Inst* i, Op op, Inst* a);
+  RIVR_NOINLINE bool mutate2(Inst* i, Op op, Inst* a, Inst* b);
+  RIVR_NOINLINE bool mutate2K(Inst* i, Op op, Inst* a, i64 k, u8 ty = IT_W);
+  RIVR_NOINLINE bool toUnary(Inst* i, Op op, Inst* a);
+  RIVR_NOINLINE bool simplifySelect(Inst* i);
+  RIVR_NOINLINE bool simplifyPhi(Inst* i);
   bool simplifyInst(Inst* i);
   Vec<Inst*> simpWl;
   Vec<u8> simpIn;
@@ -212,7 +218,7 @@ struct Opt : OptEpochs {
   Vec<Entry> ents;
   Vec<i32> heads;
   static bool samePhi(Inst* x, Inst* y);
-  void cseBlock(Block* b);
+  void cseBlock(Block* b, u32 mask);
   void cse();
 
   bool dominates(Block* a, Block* b) {
