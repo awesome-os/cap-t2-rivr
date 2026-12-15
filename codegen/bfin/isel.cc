@@ -580,6 +580,21 @@ struct Sel : ISel {
     case ::Op::ShrL:
     case ::Op::ShrA: {
       u32 d = v(i);
+      if (isVecTy(i->ty)) {
+        // both halves by a constant: 16 or more leave nothing, or the sign alone
+        u32 n = (u32)b->imm;
+        if (!isC(b))
+          fatal("internal: lanes shifted by a variable count");
+        if (n >= 16 && i->op != ::Op::ShrA)
+          putU(LI, d, 0);
+        else if (!n)
+          putI(P_MV, d, toR(a));
+        else
+          putI(i->op == ::Op::Shl ? VSHL16 : i->op == ::Op::ShrL ? VSHRL16
+                                                                 : VSHRA16,
+               d, toR(a), n < 15 ? n : 15);
+        break;
+      }
       putI(P_MV, d, toR(a));
       if (isC(b)) {
         u32 sh = (u32)b->imm & 31;

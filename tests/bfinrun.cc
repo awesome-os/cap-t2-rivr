@@ -605,6 +605,20 @@ struct Cpu {
       R[(hw0 >> 9) & 7] = ((uint32_t)hi << 16) | lo;
       return;
     }
+    // dsp32shiftimm of both halves of a Dreg (sopcde 1), as sopcde 2 by lanes
+    if (hw1 == 0xC681 && !(hw0 & 0x7000)) {
+      uint32_t s = R[hw0 & 7], n = (hw0 >> 3) & 63;
+      auto lane = [&](uint16_t x) -> uint16_t {
+        if (n < 32)
+          return n < 16 ? (uint16_t)(x << n) : 0;
+        uint32_t r = 64 - n;
+        if (hw0 & 0x8000)
+          return r < 16 ? (uint16_t)(x >> r) : 0;
+        return (uint16_t)((int16_t)x >> (r < 16 ? r : 15));
+      };
+      R[(hw0 >> 9) & 7] = (uint32_t)lane((uint16_t)(s >> 16)) << 16 | lane((uint16_t)s);
+      return;
+    }
     // dsp32shiftimm of a Dreg (sopcde 2): sop 2 logical, 0 arithmetic; the
     // six-bit count negative to the right
     if (hw1 == 0xC682 && !(hw0 & 0x7000)) {

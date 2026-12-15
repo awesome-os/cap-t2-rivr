@@ -72,6 +72,9 @@ static constexpr char names[] =
     "vsub16\0"
     "vmin16\0"
     "vmax16\0"
+    "vshl16\0"
+    "vshrl16\0"
+    "vshra16\0"
     "vpackll\0"
     "mv\0"
     "j\0"
@@ -127,7 +130,7 @@ BFIN::BFIN() {
   vec.bytes = 4;
   vec.align = 4;
   vec.regs = 4;
-  vec.caps[IT_V16 - IT_V8] = VC_ADD | VC_LOGIC | VC_ABS | VC_SMIN;
+  vec.caps[IT_V16 - IT_V8] = VC_ADD | VC_LOGIC | VC_ABS | VC_SMIN | VC_SHL | VC_SHRL | VC_SHRA;
   // [Preg++]: loads and stores of 1, 2 and 4 bytes step by their size
   addr.post = 0x77;
 
@@ -1116,6 +1119,15 @@ struct BfinEmit : Emitter {
     case VMIN16:
       e32(0xC406, (u16)(0x4000 | ((m.r[0] & 7) << 9) | ((m.r[1] & 7) << 3) | (m.r[2] & 7)));
       break;
+    // dsp32shiftimm of both halves (0xC681): the count negative to the right, sop 2 logical
+    case VSHL16:
+    case VSHRL16:
+    case VSHRA16: {
+      u32 n = (u32)m.imm & 15;
+      e32(0xC681, (u16)((m.op == VSHRA16 ? 0 : 0x8000) | ((m.r[0] & 7) << 9) | (((m.op == VSHL16 ? n : 0 - n) & 63) << 3) |
+                        (m.r[1] & 7)));
+      break;
+    }
     case VPACKLL:
       // PACK (r1.L, r2.L): the high half's source in the low field
       e32(0xC604, (u16)(((m.r[0] & 7) << 9) | ((m.r[2] & 7) << 3) | (m.r[1] & 7)));

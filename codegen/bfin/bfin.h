@@ -153,6 +153,10 @@ enum Op : u16 {
   VSUB16,
   VMIN16,
   VMAX16,
+  // both halves by imm (1 to 15): to the left, right with zeros, right with the sign
+  VSHL16,
+  VSHRL16,
+  VSHRA16,
   VPACKLL,
   // Pseudos
   P_MV,

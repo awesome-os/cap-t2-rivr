@@ -1,0 +1,82 @@
+// exit: 0
+// shifts of 16-bit lanes by constants, each element against the scalar
+// operation (called through a value, so that it stays one): to the left,
+// to the right with zeros and with copies of the sign, by 1 to 15, and the
+// half of a sum that wraps
+fn left(*i16 a, *i16 o, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = a[i] << 3;
+}
+
+fn zeros(*u16 a, *u16 o, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = a[i] >> 5;
+}
+
+fn signs(*i16 a, *i16 o, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = a[i] >> 2;
+}
+
+fn top(*i16 a, *i16 o, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = a[i] >> 15;
+}
+
+fn most(*i16 a, *i16 o, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = a[i] << 15;
+}
+
+fn half(*i16 a, *i16 b, *i16 o, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = (a[i] + b[i]) >> 1;
+}
+
+fn i16 one(i16 x, i16 y, isize how) {
+    switch how {
+    case 0:
+        return x << 3;
+    case 1:
+        return (x as u16 >> 5) as i16;
+    case 2:
+        return x >> 2;
+    case 3:
+        return x >> 15;
+    case 4:
+        return x << 15;
+    default:
+        return (x + y) >> 1;
+    }
+}
+
+fn isize main() {
+    const isize N = 67;
+    *i16 a = map(4096, 3) as *i16, b = &a[N], o = &b[N];
+    fn i16(i16, i16, isize) f = one;
+    isize bad = 0;
+    for (isize i = 0; i < N; i += 1) {
+        a[i] = (i * 1171 - 32768) as i16;
+        b[i] = (i * 733 + 29000) as i16;
+    }
+    for (isize how = 0; how < 6; how += 1) {
+        switch how {
+        case 0:
+            left(a, o, N);
+        case 1:
+            zeros(a as *u16, o as *u16, N);
+        case 2:
+            signs(a, o, N);
+        case 3:
+            top(a, o, N);
+        case 4:
+            most(a, o, N);
+        default:
+            half(a, b, o, N);
+        }
+        for (isize i = 0; i < N; i += 1)
+            if (o[i] != f(a[i], b[i], how))
+                bad += 1;
+    }
+    bad
+}
