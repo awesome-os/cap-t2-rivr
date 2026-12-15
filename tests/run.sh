@@ -854,6 +854,13 @@ part_jit() {
 				echo "FAIL $TARGET $OPT jit debug (gdb)"; gdb_log $OUT/jit-debug.gdb; fail=$((fail+1))
 			fi
 		fi
+		if $RIVR --emit-ir --target $TARGET $OPT -o $OUT/ir_jit.rvir lib/sys/$TARGET.rv lib/std.rv tests/fib.rv 2> $OUT/ir_jit.err \
+			&& $RIVR --verify-ir --jit --target $TARGET $OPT $OUT/ir_jit.rvir > $OUT/ir_jit.out 2>> $OUT/ir_jit.err \
+			&& diff -u tests/fib.expect $OUT/ir_jit.out >> $OUT/ir_jit.err; then
+			pass=$((pass+1))
+		else
+			echo "FAIL $TARGET $OPT jit emit-ir"; cat $OUT/ir_jit.err; fail=$((fail+1))
+		fi
 		summary "$TARGET $OPT jit"
 	elif [ -n "$RUN" ] && [ "$RUN" != tests/remote.sh ] && [ -x objs/cross/$TARGET/rivr ]; then
 		cpu=$(qemu_cpu_host $TARGET)

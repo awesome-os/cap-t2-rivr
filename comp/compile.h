@@ -22,6 +22,7 @@ struct CompileOptions {
   bool object = false;    // relocatable object: all functions, main optional
   bool shared = false;    // shared object: as an object, exported data reached through words of its address
   bool dumpIr = false, dumpMir = false, dumpAsm = false;
+  const char* emitIr = nullptr;   // --emit-ir: write binary SSA IR after lowering and stop
   bool verifyIr = false;          // --verify-ir: check SSA IR invariants between passes
   u64 noFeatures = 0;             // target features to replace by generic code
   bool freeAtExit = false;        // destroy what compile() allocates (leak checkers)

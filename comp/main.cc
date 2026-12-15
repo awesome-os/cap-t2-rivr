@@ -49,6 +49,8 @@ static void usage() {
           "                and pointers by width, floats by width; not bytes or union\n"
           "                members) never overlap, from -O2 on (default there)\n"
           "  -S            print assembly after register allocation\n"
+          "  --emit-ir     write binary SSA IR after lowering (default FILE.rvir);\n"
+          "                the output can be passed back as input for AOT or --jit\n"
           "  --dump-ir     print SSA IR\n"
           "  --verify-ir   verify SSA IR invariants between passes\n"
           "  --dump-mir    print machine IR before register allocation\n"
@@ -129,7 +131,7 @@ int main(int argc, char** argv) {
     return formatMain(argc - 2, argv + 2);
   struct Cli {
     const char *out = nullptr, *soname = nullptr, *manifest = nullptr, *icon = nullptr, *target = nullptr;
-    bool jit = false, object = false, shared = false, pic = false;
+    bool jit = false, object = false, shared = false, pic = false, emitIr = false;
     CompileOptions opt;
   } cli;
   const char* host = hostTarget();
@@ -172,6 +174,7 @@ int main(int argc, char** argv) {
       {"-c", CK_BOOL, 1, 0, (u16)offsetof(Cli, object)},
       {"-shared", CK_BOOL, 1, 0, (u16)offsetof(Cli, shared)},
       {"--pic", CK_BOOL, 1, 0, (u16)offsetof(Cli, pic)},
+      {"--emit-ir", CK_BOOL, 1, 0, (u16)offsetof(Cli, emitIr)},
       {"-S", CK_BOOL, 1, 0, (u16)offsetof(Cli, opt.dumpAsm)},
       {"--dump-ir", CK_BOOL, 1, 0, (u16)offsetof(Cli, opt.dumpIr)},
       {"--verify-ir", CK_BOOL, 1, 0, (u16)offsetof(Cli, opt.verifyIr)},
@@ -358,6 +361,8 @@ int main(int argc, char** argv) {
     fatal("program arguments after -- need --jit");
   if (jit && (out || haveBase || object))
     fatal("--jit writes no file, -o, -c and --image-base do not apply");
+  if (cli.emitIr && (jit || haveBase))
+    fatal("--emit-ir writes binary IR, --jit and --image-base do not apply");
   if (object && haveBase)
     fatal("--image-base does not apply to objects, the linker places them");
   if (shared && (jit || object || haveBase))
@@ -407,7 +412,23 @@ int main(int argc, char** argv) {
   opt.startStub = !jit && !shared;
   opt.object = object;
   opt.shared = shared;
+  StrBuf irPath;
+  if (cli.emitIr) {
+    if (out)
+      irPath.put(out);
+    else {
+      std::string_view in = inputs[0];
+      if (size_t sl = in.rfind('/'); sl != std::string_view::npos)
+        in.remove_prefix(sl + 1);
+      if (in.size() > 3 && svSub(in, in.size() - 3) == ".rv")
+        in.remove_suffix(3);
+      irPath.put(in).put(".rvir");
+    }
+    opt.emitIr = irPath.c_str();
+  }
   compile(inputs, *T, opt, M, o);
+  if (cli.emitIr)
+    return done(0);
 
   if (jit) {
     JitImage img;
@@ -418,7 +439,7 @@ int main(int argc, char** argv) {
     // argv[0] main's source file, then the arguments after --, null last
     const IRFunc* mf = M.funcs[M.mainIdx];
     Vec<char*> args;
-    args.push((char*)srcFiles[mf->loc.file].name);
+    args.push((char*)(mf->loc.file < srcFiles.n ? srcFiles[mf->loc.file].name : inputs[0]));
     for (int i = progArgs; i < argc; i++)
       args.push(argv[i]);
     args.push(nullptr);
