@@ -110,6 +110,7 @@ struct Compiler {
     bool basic, posix, literal;
     ReMode on;  // Icase, Multiline and Dotall where the parser is
     Buf<Node> nodes;
+    Buf<u8> need, run;  // the longest run of bytes every match has; the one being read
     *Buf<Inst> prog, back;
     *Buf<ByteSet> sets;
     *Buf<Named> names;  // the named groups, their names in ntext
@@ -764,6 +765,41 @@ struct Compiler {
         }
     }
 
+    // the run of bytes being read ends: need keeps the longest
+    fn longest() {
+        if run.n > need.n {
+            need.n = 0;
+            for (isize k = 0; k < run.n; k += 1)
+                need.push(run.p[k]);
+        }
+        run.n = 0;
+    }
+
+    // the bytes that every match of node k has, in a row, go to run: those
+    // of a sequence and its groups (an anchor takes no place between them),
+    // and of what is repeated at least once, on its own
+    fn required(isize k) {
+        Node d = nodes.p[k];
+        switch d.op {
+        case Op.Byte:
+            run.push(d.a as u8);
+        case Op.Assert:
+            {}
+        case Op.Cat:
+            for (isize c = d.a; c >= 0; c = nodes.p[c].next)
+                required(c);
+        case Op.Group:
+            required(d.a);
+        case Op.Plus, Op.Rep:
+            longest();
+            if (d.op == Op.Plus || d.lo > 0)
+                required(d.a);
+            longest();
+        default:
+            longest();
+        }
+    }
+
     // the program of n >= 1 patterns as alternatives: Save 0, the
     // patterns, Save 1, Match; an error's position is in its pattern
     fn compile(*Str pats, isize n) {
@@ -784,6 +820,10 @@ struct Compiler {
         }
         if (err >= 0)
             return;
+        if n == 1 {
+            required(nodes.p[root].a);
+            longest();
+        }
         inst(Op.Save, 0, 0);
         emit(root);
         inst(Op.Save, 1, 0);
@@ -872,6 +912,44 @@ fn isize find_byte2(*u8 p, isize n, u8 a, u8 b) {
     -1
 }
 
+// the first i < n where p[i] is one of the four bytes at a and q[i] one of
+// the next four, -1 if none (vectorizes)
+fn isize find_sets(*u8 p, *u8 q, isize n, *u8 a) {
+    u8 a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], b0 = a[4], b1 = a[5], b2 = a[6], b3 = a[7];
+    for (isize i = 0; i < n; i += 1) {
+        u8 c = p[i], d = q[i];
+        u8 x = (c == a0) as u8 | (c == a1) as u8 | (c == a2) as u8 | (c == a3) as u8;
+        u8 y = (d == b0) as u8 | (d == b1) as u8 | (d == b2) as u8 | (d == b3) as u8;
+        if ((x & y) != 0)
+            return i;
+    }
+    -1
+}
+
+// the first i < n where one alternative has the bytes at i, i + 1 and i + 2
+// at its first three places, -1 if none: by the bytes' halves in six tables
+// of 16 at tabs, a place's two giving the alternatives that have a byte of
+// that lower half, of that upper half there (some that have not the byte: a
+// lookup a table, as the vector units have them; G. Langdale's Teddy of
+// Hyperscan, X. Wang et al., NSDI 2019). Vectorizes where __vec_table
+fn isize find_halves(*u8 p, isize n, *u8 tabs) {
+    [HALF]u8 l0, h0, l1, h1, l2, h2;
+    for (isize k = 0; k < HALF; k += 1) {
+        l0[k] = tabs[k];
+        h0[k] = tabs[HALF + k];
+        l1[k] = tabs[2 * HALF + k];
+        h1[k] = tabs[3 * HALF + k];
+        l2[k] = tabs[4 * HALF + k];
+        h2[k] = tabs[5 * HALF + k];
+    }
+    for (isize i = 0; i < n; i += 1) {
+        u8 c = p[i], d = p[i + 1], e = p[i + 2];
+        if ((l0[c & 15] & h0[c >> 4] & l1[d & 15] & h1[d >> 4] & l2[e & 15] & h2[e >> 4]) != 0)
+            return i;
+    }
+    -1
+}
+
 // the symbols of the DFAs: the bytes in the classes no instruction tells
 // apart (cls; rep a byte of each, nl the newline's), then the text's end (n)
 const isize NBYTE = 256;
@@ -909,13 +987,46 @@ pub const isize TABLES_MOST = 2 * DFA_ROOM * sizeof(i32);
 // the numbers of a line of a generated table
 const isize PER_LINE = 16;
 
+// the first places of a match whose bytes are searched for; a rough share
+// of the bytes of text, of 1000: a lower case letter, any other but the
+// space; the most places of 1000 x 1000 x 1000 that may have such bytes in a
+// row
+const isize LEAD = 3;
+const isize LEAD_ALTS = 8;
+const isize LEAD_STEP = 16;
+const isize SHARE_LETTER = 25;
+const isize SHARE_OTHER = 2;
+const isize SHARE_ALL = 1000;
+const isize LEAD_SHARE = 30 * SHARE_ALL * SHARE_ALL;
+
+fn isize share(isize b) return if (b == ' ') SHARE_ALL else if (b >= 'a' &&
+    b <= 'z') SHARE_LETTER else SHARE_OTHER;
+
+// the most bytes of a place that vectors search for (find_sets), and the
+// bytes of text such a search is worth (measured: its start costs about that
+// much of the table's way): after one that passed fewer the table goes on
+// alone that far, as within fewer bytes
+const isize LEAD_BYTES = 4;
+const isize VEC_RUN = 64;
+
+// the values of half a byte: the entries of a table find_halves looks up
+const isize HALF = 16;
+
+// the registers of byte lanes find_sets takes: its bytes, the text's vectors
+// and what the vectorizer keeps for a loop
+const isize VEC_SETS = 16;
+
 // how a scan passes the text no match starts in (ahead): not at all; by the
 // set of a match's first bytes (the VM alone: a DFA's state stays there), by
-// its one or two first bytes, by its literal prefix
+// its one or two first bytes, by its literal prefix, by the lead's table, and
+// with that by vectors of the bytes of two places or of all places' halves
 const isize SKIP_NONE = 0;
 const isize SKIP_SET = 1;
 const isize SKIP_BYTE2 = 2;
 const isize SKIP_PREFIX = 3;
+const isize SKIP_LEAD = 4;
+const isize SKIP_SETS = 5;
+const isize SKIP_HALVES = 6;
 
 // whether a state stays through text: not known yet, it does (no lower case
 // letter and no space leaves it, the bytes text is mostly made of, as
@@ -982,6 +1093,11 @@ pub struct Pattern {
     Scan fwd, rev;
     *u8 pre;
     isize npre, first;
+    *u8 need;  // nneed bytes every match has, in a line: searched for first
+    isize nneed;
+    // by byte, a byte of the entry for each of a match's first places: the
+    // alternatives (a bit each) that have the byte there
+    *i32 lead;
     // with tables: the names of its groups in their order, a ',' after each
     // (alone for a group without one); null: no group has a name
     *u8 names;
@@ -1029,12 +1145,20 @@ pub struct Regex {
     private Finder pref;
     private ByteSet first;
     private u8 first0, first1;
-    private bool plain, block_safe;
-    private isize skip;        // how ahead passes text (SKIP_)
+    private bool plain, block_safe, use_need;
+    private isize skip;    // how ahead passes text (SKIP_)
+    private Buf<u8> nlit;  // the needle: bytes every match has
+    private Finder needle;
     private Buf<Named> names;  // the named groups, their names in ntext
     private Buf<u8> ntext;
-    private Buf<u8> symbuf;  // made here: the symbols' memory
-    private bool longest;    // the POSIX syntaxes: of the leftmost start the longest match
+    private *i32 lead;         // by byte and place: the alternatives that have it there (Pattern.lead)
+    private Buf<i32> leadbuf;  // made here: the lead's and the symbols' memory
+    private Buf<u8> symbuf;
+    private bool longest;              // the POSIX syntaxes: of the leftmost start the longest match
+    private [2 * LEAD_BYTES]u8 vbyte;  // the bytes of the places vat[0] and vat[1], for find_sets
+    private [2]isize vat;
+    private [2 * LEAD * HALF]u8 halves;  // by place: the alternatives by a byte's lower half, by its upper (find_halves)
+    private isize vwait, vback;          // the bytes the table goes on alone, of how many
     private isize lstart, lend, room;
     private Symbols sy;
     private Dfa fwd, rev;
@@ -1080,7 +1204,11 @@ pub struct Regex {
         sy.n = pattern.syms;
         fwd.fixed = pattern.fwd;
         rev.fixed = pattern.rev;
-        if pattern.npre > 0 {
+        if pattern.lead != null {
+            lead = pattern.lead;
+            skip = SKIP_LEAD;
+            narrow();
+        } else if pattern.npre > 0 {
             Str l(pattern.pre, pattern.npre);
             pref = finder(l);
             skip = SKIP_PREFIX;
@@ -1088,6 +1216,11 @@ pub struct Regex {
             first0 = (pattern.first - 1) as u8;
             first1 = ((pattern.first - 1) >> 8) as u8;
             skip = SKIP_BYTE2;
+        }
+        if pattern.nneed > 0 {
+            Str l(pattern.need, pattern.nneed);
+            needle = finder(l);
+            use_need = true;
         }
     }
 
@@ -1187,7 +1320,7 @@ pub struct Regex {
         scratch = &stack[FRAME * (2 * pn + 1)];
         for (isize i = best.n; i < nslots; i += 1)
             best.push(-1);
-        analyze(m);
+        analyze(m, &c.need);
     }
 
     // the bytes instruction in takes, into s
@@ -1244,11 +1377,127 @@ pub struct Regex {
         m
     }
 
+    // The bytes a match may have at each of its first LEAD places, kept
+    // apart by the instruction that takes its first byte (the places after
+    // the m of them at cur.pc, none a match's end): an alternative
+    // each (the last of LEAD_ALTS takes the rest), whose later places are
+    // what its threads take there, every byte once a shorter text matches. A
+    // position where one alternative has all its places is searched for
+    // (ahead) where, by a rough share of each byte in text, few places have
+    // such bytes in a row and no literal prefix of several bytes does better
+    private fn leads(isize m) {
+        *isize heads = cur.pc, from = next.pc, to = cur.caps;
+        [LEAD_ALTS]ByteSet own;
+        for (isize b = leadbuf.n; b < NBYTE; b += 1)
+            leadbuf.push(0);
+        *i32 tab = leadbuf.p;
+        for (isize k = 0; k < m; k += 1)
+            bytes_of(&own[min(k, LEAD_ALTS - 1)], prog.p[heads[k] - 1]);
+        // a share of 1000: lower case letters and the others; spaces come
+        // in rows, a place that takes one tells nothing
+        isize part = 0, share = 1;
+        for (isize b = 0; b < NBYTE; b += 1) {
+            for (isize g = 0; g < LEAD_ALTS; g += 1)
+                if (own[g].has(b as u8))
+                    tab[b] |= (1 << g) as i32;
+            if (tab[b] != 0)
+                part += share(b);
+        }
+        // no letter among the first bytes: the state that waits for them
+        // stays, or they are searched for, which is faster
+        if (part < SHARE_LETTER)
+            return;
+        for (isize g = 0; g < min(m, LEAD_ALTS); g += 1) {
+            isize n = 0, last = if (g == LEAD_ALTS - 1) m else g + 1;
+            for (isize k = g; k < last; k += 1) {
+                from[n] = heads[k];
+                n += 1;
+            }
+            bool over = false;
+            for (isize lv = 1; lv < LEAD; lv += 1) {
+                ByteSet set;
+                if (!over)
+                    n = reach(from, n, to, &set, &over);
+                for (isize b = 0; b < NBYTE; b += 1)
+                    if (over || set.has(b as u8))
+                        tab[b] |= (1 << (8 * lv + g)) as i32;
+                *isize keep = from;
+                from = to;
+                to = keep;
+            }
+        }
+        for (isize lv = 0; lv < LEAD; lv += 1) {
+            part = 0;
+            for (isize b = 0; b < NBYTE; b += 1)
+                if ((tab[b] >> (8 * lv) as i32 & 255) != 0)
+                    part += share(b);
+            share *= min(part, SHARE_ALL);
+        }
+        if share <= LEAD_SHARE && lit.n <= 1 {
+            lead = tab;
+            skip = SKIP_LEAD;
+            narrow();
+        }
+    }
+
+    // The places of the lead that have a few bytes, none a space: vectors
+    // search for the two of the least share (one alone: twice) before the
+    // table tells of all places
+    private fn narrow() {
+        *i32 l = lead;
+        [2]isize part = [SHARE_ALL, SHARE_ALL];
+        vat[0] = vat[1] = -1;
+        for (isize lv = 0; lv < LEAD; lv += 1) {
+            [LEAD_BYTES]u8 bytes;
+            isize n = 0, sum = 0;
+            for (isize b = 0; b < NBYTE; b += 1) {
+                if ((l[b] >> (8 * lv) as i32 & 255) == 0)
+                    continue;
+                sum += share(b);
+                if (n < LEAD_BYTES)
+                    bytes[n] = b as u8;
+                n += 1;
+            }
+            // in place of the larger share so far
+            isize k = if (part[0] > part[1]) 0 else 1;
+            if (n == 0 || n > LEAD_BYTES || sum >= part[k])
+                continue;
+            vat[k] = lv;
+            part[k] = sum;
+            for (isize i = 0; i < LEAD_BYTES; i += 1)
+                vbyte[k * LEAD_BYTES + i] = bytes[if (i < n) i else 0];
+        }
+        if vat[1] >= 0 && __vec_regs >= VEC_SETS {
+            if vat[0] < 0 {
+                vat[0] = vat[1];
+                for (isize i = 0; i < LEAD_BYTES; i += 1)
+                    vbyte[i] = vbyte[LEAD_BYTES + i];
+            }
+            skip = SKIP_SETS;
+            return;
+        }
+        // places of more bytes: by the bytes' halves, where vectors look
+        // those up
+        if (!__vec_table)
+            return;
+        for (isize b = 0; b < NBYTE; b += 1) {
+            for (isize lv = 0; lv < LEAD; lv += 1) {
+                u8 alts = (l[b] >> (8 * lv) as i32) as u8;
+                halves[2 * HALF * lv + (b & 15)] |= alts;
+                halves[2 * HALF * lv + HALF + (b >> 4)] |= alts;
+            }
+        }
+        skip = SKIP_HALVES;
+    }
+
     // What the program tells of where its matches are, for the scans to
     // pass the rest: a literal prefix (not with Icase), else the bytes a
-    // match starts with. block_safe: no match is empty, has a newline or
-    // asks for a place
-    private fn analyze(ReMode m) {
+    // match starts with; the first places' bytes by alternative (leads); a
+    // needle of `need`, bytes every match has, where no match has a newline,
+    // so each lies in a line with the needle (not where a prefix is as long,
+    // nor a single letter or space, which most lines have). block_safe: no
+    // match is empty, has a newline or asks for a place
+    private fn analyze(ReMode m, *Buf<u8> need) {
         bool newline = false, anchor = false;
         for (isize i = 0; i < prog.n; i += 1) {
             Inst in = prog.p[i];
@@ -1280,7 +1529,7 @@ pub struct Regex {
         *isize heads = cur.pc, from = next.pc;
         bool empty = false;
         from[0] = 0;
-        reach(from, 1, heads, &first, &empty);
+        isize n = reach(from, 1, heads, &first, &empty);
         block_safe = !newline && !anchor && !empty;
         if lit.n > 0 {
             Str l(lit.p, lit.n);
@@ -1299,6 +1548,17 @@ pub struct Regex {
             }
             skip = if (cnt == 1 || cnt == 2) SKIP_BYTE2 else SKIP_SET;
         }
+        if (!empty)
+            leads(n);
+
+        u8 one = if (need.n == 1) need.p[0] | 32 else 0;
+        if (newline || need.n == 0 || lit.n >= need.n || one == ' ' || (one >= 'a' && one <= 'z'))
+            return;
+        for (isize i = 0; i < need.n; i += 1)
+            nlit.push(need.p[i]);
+        Str l(nlit.p, nlit.n);
+        needle = finder(l);
+        use_need = true;
     }
 
     // the position of a syntax error in the pattern, -1 if none; its message
@@ -1409,6 +1669,51 @@ pub struct Regex {
 
     // the first position from pos on where a match may start, -1: none
     private fn isize ahead(Str t, isize pos) {
+        if skip >= SKIP_LEAD {
+            // each of the next bytes among those a match has there; the
+            // text's last two are left to the matcher
+            *i32 l = lead;
+            isize end = t.n - (LEAD - 1);
+            for (;;) {
+                if skip > SKIP_LEAD && vwait == 0 && end - pos >= VEC_RUN {
+                    isize i = if (skip == SKIP_SETS) find_sets(&t.p[pos + vat[0]],
+                        &t.p[pos + vat[1]], end - pos, &vbyte[0]) else find_halves(&t.p[pos],
+                        end - pos, &halves[0]);
+                    if (i < 0)
+                        return end;
+                    pos += i;
+                    // passed too little: the table alone, twice as far each
+                    // time in a row
+                    vback = if (i >= VEC_RUN) 0 else if (vback == 0) VEC_RUN else min(2 * vback,
+                        VEC_RUN * VEC_RUN);
+                    vwait = vback;
+                    if ((l[t.p[pos]] & l[t.p[pos + 1]] >> 8 & l[t.p[pos + 2]] >> 16 & 255) != 0)
+                        return pos;
+                    pos += 1;
+                    continue;
+                }
+                isize at = pos, stop = if (vwait > 0) min(end, pos + vwait) else end;
+                // a lookup a byte, shared by the positions it is part of:
+                // LEAD_STEP of them a step, then the one
+                for (; pos + LEAD_STEP <= stop; pos += LEAD_STEP) {
+                    i32 some = 0, a = l[t.p[pos]], b = l[t.p[pos + 1]];
+                    for (isize k = 0; k < LEAD_STEP; k += 1) {
+                        i32 c = l[t.p[pos + k + 2]];
+                        some |= a & b >> 8 & c >> 16;
+                        a = b;
+                        b = c;
+                    }
+                    if ((some & 255) != 0)
+                        break;
+                }
+                for (; pos < stop; pos += 1)
+                    if ((l[t.p[pos]] & l[t.p[pos + 1]] >> 8 & l[t.p[pos + 2]] >> 16 & 255) != 0)
+                        break;
+                vwait -= min(vwait, pos - at);
+                if (pos < stop || pos >= end)
+                    return pos;
+            }
+        }
         if (skip == SKIP_PREFIX)
             return pref.find(t, pos);
         if skip == SKIP_BYTE2 {
@@ -1782,7 +2087,7 @@ pub struct Regex {
             isize letters = 'z' - 'a' + 2, kind = STAYS;
             DState q = d.st.p[i];
             bool idle = q.len == 0 && (q.flags & ST_RESTART) != 0;
-            bool search = idle && skip == SKIP_PREFIX && lit.n > 1;
+            bool search = idle && (skip >= SKIP_LEAD || (skip == SKIP_PREFIX && lit.n > 1));
             if (!search && (d.tab.n + letters * w > room || d.lists.n + letters * prog.n > room))
                 kind = LEAVES;
             for (isize b = 'a' - 1; b <= 'z' && kind == STAYS && !search; b += 1) {
@@ -1887,6 +2192,29 @@ pub struct Regex {
         last
     }
 
+    // a search from `from` on for a pattern whose matches lie within a line
+    // and have the needle: only the lines with it are scanned (as grep
+    // does). The match's end, its start at *start; -1: none, or a DFA gave up
+    private fn isize by_needle(Str t, isize from, *isize start, bool any) {
+        for (isize pos = from; pos <= t.n;) {
+            isize q = needle.find(t, pos);
+            if (q < 0)
+                break;
+            isize ls = q, le = t.find_byte('\n', q);
+            while (ls > pos && t.p[ls - 1] != '\n')
+                ls -= 1;
+            if (le < 0)
+                le = t.n;
+            isize e = forward(t, ls, false, le, any);
+            if e >= 0 || fwd.off {
+                *start = if (e < 0) -1 else if (any) ls else backward(t, ls, e);
+                return e;
+            }
+            pos = le + 1;
+        }
+        -1
+    }
+
     // the start of the match that ends at end: the least from `from` on, by
     // the reversed program's DFA; -1 when it gave up
     private fn isize backward(Str t, isize from, isize end) {
@@ -1941,9 +2269,13 @@ pub struct Regex {
         from = max(0, min(from, t.n));
         if room > 0 && !fwd.off && !rev.off {
             isize e, s = from;
-            e = forward(t, from, full, t.n, any);
-            if (e >= 0 && !full && !any)
-                s = backward(t, from, e);
+            if use_need && !full {
+                e = by_needle(t, from, &s, any);
+            } else {
+                e = forward(t, from, full, t.n, any);
+                if (e >= 0 && !full && !any)
+                    s = backward(t, from, e);
+            }
             if !fwd.off && !rev.off && (e < 0 || s >= 0) {
                 // the groups by the program
                 if (e >= 0 && ngroups > 0 && !any)
@@ -2069,10 +2401,13 @@ pub struct Regex {
                 return false;
             for (isize i = 1; i <= fwd.st.n; i += 1)
                 dstay(&fwd, i * (sy.n + 1), 0, 0);
-            isize bytes = NBYTE + (fwd.tab.n + rev.tab.n) * sizeof(i32);
+            isize bytes = NBYTE + ((if (skip >= SKIP_LEAD) NBYTE else 0) + fwd.tab.n + rev.tab.n) *
+                sizeof(i32);
             if (bytes > most)
                 return false;
             numbers(o, name, "_cls", sy.cls, null, NBYTE);
+            if (skip >= SKIP_LEAD)
+                numbers(o, name, "_lead", null, lead, NBYTE);
             numbers(o, name, "_fwd", null, fwd.tab.p, fwd.tab.n);
             numbers(o, name, "_rev", null, rev.tab.p, rev.tab.n);
         }
@@ -2091,6 +2426,18 @@ pub struct Regex {
         } else if tables && skip == SKIP_BYTE2 {
             o.append_c(", .first = ");
             o.append_i64(1 + (first0 as i64 | (first1 as i64) << 8));
+        }
+        if tables && skip >= SKIP_LEAD {
+            o.append_c(", .lead = &");
+            o.append(name);
+            o.append_c("_lead[0]");
+        }
+        if tables && use_need {
+            Str l(nlit.p, nlit.n);
+            o.append_c(", .need = ");
+            quoted(o, l);
+            o.append_c(", .nneed = ");
+            o.append_i64(nlit.n as i64);
         }
         if ngroups > 0 {
             o.append_c(", .groups = ");

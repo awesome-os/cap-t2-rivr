@@ -1,4 +1,4 @@
-// flags: lib/std/string.rv lib/std/vector.rv lib/std/regex.rv lib/testing.rv
+// flags: lib/std/string.rv lib/std/vector.rv lib/std/regex.rv lib/testing.rv tests/mod/regexapart.rv
 // std.regex: each syntax element, anchors, empty matches, alternation and
 // greediness by priority, groups and their captures, syntax errors, linear
 // time on a pattern exponential for a backtracker, groups without a number,
@@ -736,6 +736,32 @@ fn versus(*u8 name, **u8 pats, isize n, *u8 bytes, ReMode m) {
     printf("%s: %d patterns, %d wrong\n", name, n, wrong);
 }
 
+// patterns whose matches have certain bytes and no newline: only the lines
+// with those bytes are scanned; and patterns whose first bytes are searched
+// for, each among those a match has at its place
+fn searches() {
+    ReMode perl;
+    all("[a-z]+ing ", "x\nsing ring \nthing");
+    all("b+@c", "@c\nab@c b@\nbb@cb@c");
+    all("(?m)^a+@$", "a@\naa@ \n@\naaa@");
+    all("(a|b)@@(b+)", "a@b\n\nb@@b a@@\na@@bb");
+    [9]*u8 needles = ["[a-z]+ing ", "b+@c", "(?m)^a+@$", "(a|b)@@(b+)", "a*@b?", "(ab)+@",
+        "@[ab]+@", "a{2,3}b @", "\\w+@\\w+"];
+    versus("needles", &needles[0], countof(needles), "ab@ \ncing", perl);
+
+    all("abc|bca|cab", "xbcab abca\ncabc");
+    all("(?i)ab|ca", "xAB Ca cA");
+    [10]*u8 leads = ["abc|bca|cab", "(?i)ab|ca", "(a|b)c[ab]+", "ab|b", "a(b|c)(a|b)c",
+        "(?m)^(ab|ba)c$", "(abc|acb)+", "a|bcb",
+        // more alternatives than the table keeps apart, and of several lengths
+        "ab|ba|ca|cb|Aa|Ab|Ca|Cb|ac|bcA", "a|bc|cab|Abca|C"];
+    versus("leads", &leads[0], countof(leads), "abc \nAC", perl);
+    [9]*u8 far = ["abc|bca|cab", "(?i)ab|ca", "(a|b)c[ab]+", "ab|b", "a(b|c)(a|b)c", "(abc|acb)+",
+        "a|bcb", "ab|ba|ca|cb|Aa|Ab|Ca|Cb|ac|bcA", "a|bc|cab|Abca|C"];
+    apart("leads apart", &far[0], countof(far), 9);
+    apart("leads near", &far[0], countof(far), 2);
+}
+
 // the POSIX syntaxes: of the matches at the leftmost start the longest,
 // whatever the order of the alternatives (as regexec; the Perl syntax takes
 // the first), by the DFAs and by the Pike VM
@@ -949,6 +975,7 @@ fn main() {
     posix();
     modes();
     utf8();
+    searches();
     words();
     named();
     longest();
