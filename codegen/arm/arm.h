@@ -166,9 +166,12 @@ enum Op : u16 {
   VUSHR,
   VSSHR,  // d, n; imm = count, aux = lane bits
   VSRI,   // d, d, n: shift right and insert
+  VUSRA,  // d, d, n: shift right and accumulate
   VDUPR,
   VDUPE,  // d from a general register / element 0 of n
   VZIP1,  // d, n, m: zip1 vd.<T>, vn.<T>, vm.<T> (imm = log2 lane bytes)
+  VUZP1,
+  VUDOT,  // d, d, n, m: four unsigned byte products per word
   VREV64,
   VEXT,   // d, n, m: ext vd.16b, vn.16b, vm.16b, #imm
   VCMEQ,  // d, n, m: lane masks of equality
@@ -301,7 +304,8 @@ enum Ext : u32 { EXT_SVE = 1u << 0,
                  EXT_SVE2 = 1u << 1,
                  EXT_FP16 = 1u << 2,
                  EXT_FHM = 1u << 3,
-                 EXT_MOPS = 1u << 4 };
+                 EXT_MOPS = 1u << 4,
+                 EXT_DOTPROD = 1u << 5 };
 
 enum Cond : u8 { EQ = 0,
                  NE = 1,

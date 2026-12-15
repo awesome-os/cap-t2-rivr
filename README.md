@@ -36,7 +36,12 @@ across loop branches, adjacent array-row disjointness, descending unit-stride
 accesses (x86-64, AArch64 NEON), and clamped float-to-integer lane conversions.
 For unsigned byte and halfword inputs, the widened expression
 `(a + b + 1) >> 1` can use a single rounded average on SSE2, NEON or
-AltiVec.
+AltiVec. In alpha blending, NEON can combine a right shift and add.
+SSE2 can replace both shifts and the add with `pmulhuw` when the sum fits.
+Four-byte pixel groups can stay packed for a dot product with constant
+weights on AltiVec (`vmsumubm`), AArch64 NEON (`--cpu +dotprod`, `udot`)
+and x86-64 (`--cpu +avx512vnni`, `vpdpbusd`). The x86 path can bias
+pixels to use unsigned weights above 127 and restore the offset in the sum.
 When deferring all stores in an unrolled vector loop would exceed the register
 budget, it can defer smaller batches so adjacent narrowing stores still pair.
 For independent fixed-width integer loops with one output, the cleanup loop

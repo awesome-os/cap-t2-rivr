@@ -4,16 +4,50 @@
 // modes: cpu ext
 // ir-target: ppc64
 // ir-flags: --cpu power10
+// ir: vdotb.4.u
 // asm: cnttzw
 // asm: cnttzd
+// asm: vavgub
+// asm: vavguh
+// asm: vmsumubm
+// asm: vpkuwum
 
 pub fn u64 counts(u64 x) {
     ctz(x) + ctz(x as u32) as u64 + ctz(x as u16) as u64 + ctz(x as u8) as u64
+}
+
+pub fn avg8(*u8 d, *u8 a, *u8 b, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = ((a[i] as u32 + b[i] as u32 + 1) >> 1) as u8;
+}
+
+pub fn avg16(*u16 d, *u16 a, *u16 b, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = ((a[i] as u32 + b[i] as u32 + 1) >> 1) as u16;
+}
+
+// Whole halfword stores exercise the lane order without any other pack on POWER8 LE.
+pub fn weighted(*u16 d, *u8 p, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = (175 * p[4 * i] as u32 + 190 * p[4 * i + 1] as u32 +
+            29 * p[4 * i + 2] as u32) as u16;
 }
 
 fn isize main() {
     fn u64(u64) count = counts;
     if (count(0) != 120 || count(0x100000000) != 88 || count(0x4000) != 50)
         return 1;
+    const isize N = 67;
+    [4 * N]u8 p;
+    [N]u16 d;
+    for (isize i = 0; i < countof(p); i += 1)
+        p[i] = (i * 37 + 11) as u8;
+    weighted(&d[0], &p[0], N);
+    for (isize i = 0; i < N; i += 1) {
+        isize j = 4 * i;
+        u32 want = p[j] as u32 * 175 + p[j + 1] as u32 * 190 + p[j + 2] as u32 * 29;
+        if (d[i] != want as u16)
+            return 2;
+    }
     0
 }

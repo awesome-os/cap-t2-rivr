@@ -1945,6 +1945,14 @@ struct Sel : ISel {
     }
     if ((!sve && vshrnSkip.n && vshrnSkip[i->id]) || (vmulFused.n && vmulFused[i->id]))
       return;
+    if (!sve)
+      if (Inst* sh = neonSra(i, vshrnSkip)) {
+        if (sh != i) {
+          vmove(v(i), reg(sh->args[0]));
+          putRI(VUSRA, v(i), v(i), v(i), sh->args[1]->imm).aux = 8 * laneBytes(i->ty);
+        }
+        return;
+      }
     if (!sve && vbsl.n && vbsl[i->id].m) {
       const Bsl& bs = vbsl[i->id];
       u32 rm = reg(bs.m), rtv = reg(bs.tv), rev = reg(bs.ev);
@@ -2016,6 +2024,19 @@ struct Sel : ISel {
       c.nd = 1;
       c.r[0] = v(i);
       c.imm = sz;
+      break;
+    }
+    case ::Op::VDotB: {
+      // UZP1 keeps the low half of each word in pixel order.
+      u32 coeff = reg(i->args[2]);
+      auto dot = [&](Inst* x) {
+        u32 d = newV(RC_VEC);
+        putI(VDUPR, d, XZR, 2);
+        putR3(VUDOT, d, d, reg(x), coeff);
+        return d;
+      };
+      u32 lo = dot(a), hi = dot(b);
+      putVm(VUZP1, v(i), lo, hi, 1);
       break;
     }
     case ::Op::VField: break;  // by its VLoad

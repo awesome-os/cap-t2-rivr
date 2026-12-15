@@ -185,7 +185,7 @@ struct Sel : ISel {
         }
       }
     }
-    // POWER8 little endian: lane order matters to byte permutes, partial stores,
+    // POWER8 little endian: lane order matters to byte permutes and dots, partial stores,
     // and when narrow accesses mix with full-vector loads (not feeding VUnpack),
     // full-vector stores or VFirst; lanes in memory order then (lxvd2x + xxswapd)
     if (vsx() && !isa3() && !be) {
@@ -194,7 +194,7 @@ struct Sel : ISel {
         for (Inst* i : b->insts) {
           if (i->dead)
             continue;
-          if (i->op == ::Op::VPerm || (i->op == ::Op::VStore && i->aux == 4 && i->size < 16))
+          if (i->op == ::Op::VPerm || i->op == ::Op::VDotB || (i->op == ::Op::VStore && i->aux == 4 && i->size < 16))
             swapLE = true;
           if (i->op == ::Op::VUnpack || narrow(i))
             hasNarrow = true;
@@ -2110,6 +2110,13 @@ struct Sel : ISel {
       putR3(VPERM, d, be ? ra : z, be ? z : ra, c);
       if (i->args.n > 2)
         putR(VOR, v(i), d, reg(i->args[2]));
+      break;
+    }
+    case ::Op::VDotB: {
+      u32 c = reg(i->args[2]), z = vecZero(), lo = newV(RC_VEC), hi = newV(RC_VEC);
+      putR3(VMSUMUBM, lo, reg(a), c, z);
+      putR3(VMSUMUBM, hi, reg(b), c, z);
+      putR(VPKUWUM, v(i), be ? lo : hi, be ? hi : lo);
       break;
     }
     case ::Op::VNarrow: {

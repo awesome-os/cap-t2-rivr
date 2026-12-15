@@ -1370,14 +1370,13 @@ struct Vectorizer : VecBase {
         return false;
     return true;
   }
-  // stride-2 or stride-4 unsigned byte group consumed solely by a constant-
-  // weighted linear combination in i16 lanes whose pairwise products cannot
-  // saturate vpmaddubsw (either signed i8 coeffs directly, or unsigned u8
-  // coeffs with pixels biased by -128 via xor 0x80)
+  // Constant-weighted byte groups into i16 lanes. Pair sums must not
+  // saturate; four-byte products accumulated in words narrow modulo 2^16.
   RIVR_NOINLINE bool dotbFits(Group& g, u32 gi) {
     if (g.store || g.sz != 1 || (g.st != 2 && g.st != 4) || g.sign)
       return false;
-    if (S != 2 || isVecFloat(lane) || !U.bytes || U.bytes < 16 || !(caps() & VC_DOTB) || mixed)
+    auto dot = g.st == 4 ? U.dot4 : VecUnit::NONE;
+    if (S != 2 || isVecFloat(lane) || U.bytes < 16 || (!dot && !(caps() & VC_DOTB)) || mixed)
       return false;
     Block* bb = g.first->bb;
     Vec<Inst*> loads;
@@ -1426,9 +1425,10 @@ struct Vectorizer : VecBase {
       inTree.clear();
       inTree.resize(f->nextId);
       nodes.clear();
-      i64 coeff[4] = {}, constOff = 0;
+      i16 coeff[sizeof(g.dotC)] = {};
+      u64 constOff = 0;
       u32 seenLoads = 0, steps = 0;
-      auto parse = [&](auto& self, Inst* x, i64 scale) -> bool {
+      auto parse = [&](auto& self, Inst* x, u64 scale) -> bool {
         if (++steps > 64)
           return false;
         if (x->op == Op::Const) {
@@ -1445,7 +1445,7 @@ struct Vectorizer : VecBase {
             seenLoads++;
           }
           u32 pos = (u32)(mem[mi].disp - g.start);
-          coeff[pos] += scale;
+          coeff[pos] = (i16)(coeff[pos] + scale);
           return true;
         }
         if (!isLin(x))
@@ -1489,14 +1489,14 @@ struct Vectorizer : VecBase {
       if (nonzero < 2)
         continue;
       // check unbiased (signed i8 coeffs) then biased (unsigned u8 coeffs, pixels ^ 0x80)
-      bool unb = true, bia = true;
+      bool unb = dot != VecUnit::U8U8, bia = true;
       for (u32 p = 0; p < g.st; p++) {
         if (coeff[p] < -128 || coeff[p] > 127)
           unb = false;
         if (coeff[p] < 0 || coeff[p] > 255)
           bia = false;
       }
-      for (u32 j = 0; j < g.st; j += 2) {
+      for (u32 j = 0; !dot && j < g.st; j += 2) {
         i64 a = coeff[j], b = coeff[j + 1];
         i64 hi = 255 * (a > 0 ? a : 0) + 255 * (b > 0 ? b : 0);
         i64 lo = 255 * (a < 0 ? a : 0) + 255 * (b < 0 ? b : 0);
@@ -1507,9 +1507,9 @@ struct Vectorizer : VecBase {
       }
       if (!unb && !bia)
         continue;
-      g.dotBias = !unb;
+      g.dotBias = dot != VecUnit::U8U8 && !unb;
       i64 sumC = 0;
-      for (u32 p = 0; p < 4; p++) {
+      for (u32 p = 0; p < countof(g.dotC); p++) {
         i64 c = p < g.st ? coeff[p] : 0;
         g.dotC[p] = (u8)c;
         sumC += c;
@@ -2999,6 +2999,16 @@ struct Vectorizer : VecBase {
       if (Inst* sum = avgSum(x))
         return make(b, Op::UAvg, t, vec(sum->args[0]), vec(sum->args[1]));
     Inst* a = vec(x->args[0]);
+    // (v + (v >> k)) >> (16 - k) = high16(v * (2^k + 1)).
+    // laneOp proved both logical shifts exact at this width.
+    if (U.mulhi16 && t == IT_V16 && x->op == Op::ShrL && x->args[0]->op == Op::Add && a->op == Op::Add && x->args[1]->imm) {
+      u32 k = 16 - (u32)x->args[1]->imm;
+      for (u32 j = 0; j < 2; j++) {
+        Inst *v = a->args[j], *r = a->args[1 - j];
+        if (r->op == Op::ShrL && r->args[0] == v && r->args[1]->imm == k)
+          return make(b, Op::MulHU, t, v, splatK(splats[x->id], (1u << k) + 1));
+      }
+    }
     // A NaN converted to a signed 64-bit word has zero low bits on these units.
     if (x->op == Op::FToI && M.wordBits > 8 * S)
       a = mkV(b, Op::And, make(b, Op::FEq, lane, a, a), a);
@@ -3773,7 +3783,7 @@ struct Vectorizer : VecBase {
               d = make(b, Op::VDotB, IT_V16, v0, g.dotVec);
             }
             d->imm = g.st;
-            d->aux = g.dotBias ? 1 : 0;
+            d->aux = U.dot4 == VecUnit::U8U8 && g.st == 4 ? 2 : g.dotBias;
             if (g.dotOff)
               d = make(b, Op::Add, IT_V16, d, g.dotOffVec);
             vmap[x->id] = d;

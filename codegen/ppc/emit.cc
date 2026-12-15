@@ -245,6 +245,7 @@ static constexpr char names[] =
     "vsubfp\0"
     "vmaddfp\0"
     "vmladduhm\0"
+    "vmsumubm\0"
     "vmsumuhm\0"
     "vperm\0"
     "vsel\0"
@@ -627,6 +628,7 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {VMULUWM, scOp(OC_VMUL)},
       {VMULOUH, scOp(OC_VMUL)},
       {VMULOSH, scOp(OC_VMUL)},
+      {VMSUMUBM, scOp(OC_VMUL)},
       {VMSUMUHM, scOp(OC_VMUL)},
       {VMLADDUHM, scOp(OC_VMUL)},
       {XVADDSP, scOp(OC_VFP)},
@@ -835,6 +837,7 @@ bool PPC::enableExt(std::string_view name) {
   vec = VecUnit();
   vec.bytes = 16;
   vec.avg = true;
+  vec.dot4 = VecUnit::U8U8;
   // AltiVec and VSX: 28 of v2..v31 (v20..v31 saved by the callees)
   vec.regs = 28;
   if (ext & EXT_VSX) {
@@ -1288,6 +1291,7 @@ struct PpcEmitter : Emitter {
         {VCMPGTUW, 646, EF_VC},
         {VCMPGTUD, 711, EF_VC},
         {VMLADDUHM, 34, EF_VA},
+        {VMSUMUBM, 36, EF_VA},
         {VMSUMUHM, 38, EF_VA},
         {VSEL, 42, EF_VA},
         {VPERM, 43, EF_VA},

@@ -92,7 +92,7 @@ bool X86::enableExt32(std::string_view name) {
   for (u32& c : vec.caps)
     c = 0;
   vec.partial = false;
-  vec.avg = false;
+  vec.avg = vec.mulhi16 = false;
   vec.perm = 0;
   vec.permPart = vec.permMem = false;
   vec.cvtBits = 0;
@@ -118,7 +118,7 @@ bool X86::enableExt32(std::string_view name) {
   } else if (name == "sse2" || all) {
     ext = (ext & ~(u32)(EXT_MMX | EXT_3DNOW | EXT_3DNOWEXT | EXT_SSSE3 | EXT_SSE41)) | EXT_SSE | EXT_SSE2;
     features = (features | FT_FMOVE) & ~(u32)FT_MADD;
-    vec.avg = true;
+    vec.avg = vec.mulhi16 = true;
     vec.bytes = 16;
     vec.regs = 8;
     vec.caps[0] = VC_ADD | VC_LOGIC | VC_CMP | VC_LT | VC_USAT | VC_UMIN | VC_NARROW;

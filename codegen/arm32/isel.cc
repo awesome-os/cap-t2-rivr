@@ -1105,6 +1105,13 @@ struct Sel : ISel {
   RIVR_NOINLINE void vinst(Inst* i) {
     if (vskip.n && vskip[i->id])
       return;
+    if (Inst* sh = neonSra(i, vskip)) {
+      if (sh != i) {
+        putMov(v(i), reg(sh->args[0]), false);
+        putRI(NSRAU, v(i), v(i), v(i), sh->args[1]->imm).aux = 8 * laneBytes(i->ty);
+      }
+      return;
+    }
     if (vecMulAcc(i) || notMask(i))
       return;
     if (vnarrow.n && vnarrow[i->id] == 2) {

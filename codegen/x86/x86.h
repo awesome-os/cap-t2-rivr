@@ -85,6 +85,7 @@ const u32 EXT_BMI = 1u << 11, EXT_BMI2 = 1u << 12, EXT_LZCNT = 1u << 13, EXT_POP
 const u32 EXT_ERMS = 1u << 20, EXT_FSRM = 1u << 21;
 // FMA4 (AMD Family 15h; with AVX): four operand fused multiply-adds
 const u32 EXT_FMA4 = 1u << 22;
+const u32 EXT_AVX512VNNI = 1u << 23;
 const u32 EXT_SCALAR = EXT_BMI | EXT_BMI2 | EXT_LZCNT | EXT_POPCNT | EXT_MOVBE | EXT_ERMS | EXT_FSRM;
 const u32 EXT_SSE42 = 1u << 16;
 const u32 EXT_PCLMUL = 1u << 18;
@@ -201,6 +202,7 @@ enum Op : u16 {
   POR,
   PXOR,
   PMULLW,
+  PMULHUW,
   PCMPEQD,
   ADDPS,
   SUBPS,
@@ -314,6 +316,7 @@ enum Op : u16 {
   PMULUDQ,    // like PCMPGTD: the even dwords' 64-bit unsigned products
   PMADDWD,    // SSE2 66 0F F5: signed i16 pairs multiplied and added to i32 lanes
   PMADDUBSW,  // SSSE3/AVX2/AVX-512BW 66 0F 38 04: u8*i8 pairs summed into i16 lanes
+  VPDPBUSD,   // AVX-512 VNNI: d, d, a, b accumulates groups of four u8*i8 products in dwords
   PHADDW,     // SSSE3/AVX2 66 0F 38 01: horizontal i16 pair sums
   VPERMQ,     // AVX2 66 0F 3A W1 00 ib: permute 64-bit lanes across 256-bit vector
   VPMOVWB,    // AVX-512BW F3 0F 38 30: truncate 32x i16 in zmm to 32x i8 in ymm

@@ -17,6 +17,21 @@ RIVR_NOINLINE inline bool neonSplatConst(Inst* x, u32 bits, u64 want) {
   return ((u64)x->args[0]->imm & mask) == (want & mask);
 }
 
+// t + (t >> k) uses the accumulator for both inputs of the shift and add.
+RIVR_NOINLINE inline Inst* neonSra(Inst* i, const Vec<u8>& skip) {
+  Inst* sum = i->op == ::Op::ShrL ? ISel::realUser(i) : i;
+  if (!sum || sum->op != ::Op::Add || (skip.n && skip[sum->id]))
+    return nullptr;
+  for (u32 k = 0; k < 2; k++) {
+    Inst* sh = sum->args[k];
+    if ((i == sum || i == sh) && sh->op == ::Op::ShrL && sh->bb == sum->bb && sh->args[0] == sum->args[1 - k] &&
+        ISel::isC(sh->args[1]) && sh->args[1]->imm > 0 && sh->args[1]->imm < 8 * laneBytes(sh->ty) &&
+        ISel::realUsers(sh) == 1)
+      return sh;
+  }
+  return nullptr;
+}
+
 // match shrn / rshrn: right shift (with optional rounding add) feeding a narrowing store
 RIVR_NOINLINE inline bool neonMatchShrn(Inst* val, Block* b, u32 nbBits, Vec<u8>& skip, NeonShrn& out) {
   if ((val->op != ::Op::ShrL && val->op != ::Op::ShrA) || val->bb != b || ISel::realUsers(val) != 1 ||

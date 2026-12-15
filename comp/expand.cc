@@ -1227,7 +1227,7 @@ struct Expander {
       return w(Op::Xor, e, w(Op::And, w(Op::Xor, t, e), mkMask(false)));
     }
     case Op::MulHU:
-      if (!has(FT_MUL | FT_MULSTEP) && !ownProduct())
+      if (i->ty == IT_W && !has(FT_MUL | FT_MULSTEP) && !ownProduct())
         return mulHU(a, i->args[1]);
       return nullptr;
     case Op::DivS:

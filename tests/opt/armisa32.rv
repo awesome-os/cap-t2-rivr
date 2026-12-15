@@ -8,6 +8,8 @@
 // asm-not: mulhu
 // asm: rbit
 // asm: clz
+// asm: vrhadd.u
+// asm: vsra.u
 
 pub fn u64 wide(u32 a, u32 b) {
     a as u64 * b as u64
@@ -17,6 +19,16 @@ pub fn u32 bits(u32 x) {
     bitrev(x as u16) as u32 + ctz(x as u8) as u32
 }
 
+pub fn average(*u8 d, *u8 x, *u8 y, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = ((x[i] as u32 + y[i] as u32 + 1) >> 1) as u8;
+}
+
+pub fn scale(*u16 d, *u16 x, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = x[i] + (x[i] >> 8);
+}
+
 fn isize main() {
     fn u64(u32, u32) product = wide;
     fn u32(u32) check = bits;
@@ -24,5 +36,13 @@ fn isize main() {
         return 1;
     if (check(0xff008000) != 9 || check(0xffff0008) != 0x1003)
         return 2;
+    const isize N = 41;
+    [N]u16 x, d;
+    for (isize i = 0; i < N; i += 1)
+        x[i] = (65535 - 1317 * i) as u16;
+    scale(&d[0], &x[0], N);
+    for (isize i = 0; i < N; i += 1)
+        if (d[i] != (x[i] as u32 * 257 >> 8) as u16)
+            return 3;
     0
 }

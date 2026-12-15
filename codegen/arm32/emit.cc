@@ -125,6 +125,7 @@ static constexpr char names[] =
     "vshr.u\0"
     "vshr.s\0"
     "vsri\0"
+    "vsra.u\0"
     "vdup\0"
     "vdup.32\0"
     "vld1.8\0"
@@ -444,6 +445,7 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
       {NSHRU, scOp(OC_VALU)},
       {NSHRS, scOp(OC_VALU)},
       {NSRI, scOp(OC_VALU)},
+      {NSRAU, scOp(OC_VALU)},
       {NDUP, scOp(OC_VALU)},
       {NDUPS, scOp(OC_VALU)},
       {NMOVL, scOp(OC_VALU)},
@@ -1523,6 +1525,7 @@ struct A32Emitter : Emitter {
         {NSHRU, 0xF3800010, EF_NSH},
         {NSHRS, 0xF2800010, EF_NSH},
         {NSRI, 0xF3800410, EF_NSH},
+        {NSRAU, 0xF3800110, EF_NSH},
         {CMPI, DP_CMP, EF_CMPI},
         {CMNI, DP_CMN, EF_CMPI},
         {VCVTDS, 0x0EB70AC0, EF_VCVT},
@@ -1583,7 +1586,7 @@ struct A32Emitter : Emitter {
       case EF_CARRYR: dpr(base & 15, d, a, b, (u32)m.imm, AL, base >> 4); break;
       case EF_CARRYI: dpi(base & 15, d, a, (u32)armImm((u32)m.imm), AL, base >> 4); break;
       case EF_NSH:
-        nshift(base, d, m.op == NSRI ? b : a, (m.op == NSHL ? m.aux + (u32)m.imm : 2 * m.aux - (u32)m.imm));
+        nshift(base, d, m.nu == 2 ? b : a, (m.op == NSHL ? m.aux + (u32)m.imm : 2 * m.aux - (u32)m.imm));
         break;
       case EF_CMPI: dpi(base, 0, d, (u32)armImm((u32)m.imm), AL, 1); break;
       case EF_VCVT: {

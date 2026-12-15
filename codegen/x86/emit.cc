@@ -116,6 +116,7 @@ static constexpr char names[] =
     "por\0"
     "pxor\0"
     "pmullw\0"
+    "pmulhuw\0"
     "pcmpeqd\0"
     "addps\0"
     "subps\0"
@@ -218,6 +219,7 @@ static constexpr char names[] =
     "pmuludq\0"
     "pmaddwd\0"
     "pmaddubsw\0"
+    "vpdpbusd\0"
     "phaddw\0"
     "vpermq\0"
     "vpmovwb\0"
@@ -410,7 +412,7 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows) {
   // than or arithmetic right shift; 32-bit products and 64-bit equality as sequences
   vec.bytes = 16;
   vec.reverse = true;
-  vec.avg = true;
+  vec.avg = vec.mulhi16 = true;
   // the register file: its spill scratch pair is allocated where nothing spills
   vec.regs = 16;
   vec.splatLocal = true;
@@ -785,10 +787,12 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
       {PFRSQIT1, scOp(OC_VFP)},
       {PFRCPIT2, scOp(OC_VFP)},
       {PMULLW, scOp(OC_VMUL)},
+      {PMULHUW, scOp(OC_VMUL)},
       {PMULLD, scOp(OC_VMUL)},
       {PMULUDQ, scOp(OC_VMUL)},
       {PMADDWD, scOp(OC_VMUL)},
       {PMADDUBSW, scOp(OC_VMUL)},
+      {VPDPBUSD, scOp(OC_VMUL)},
       {PSADBW, scOp(OC_VMUL)},
       {PCLMULQDQ, scOp(OC_VMUL)},
       {FAND, scOp(OC_VALU)},
@@ -1138,6 +1142,7 @@ static bool vecCommutOp(u16 op) {
   case POR:
   case PXOR:
   case PMULLW:
+  case PMULHUW:
   case PCMPEQD:
   case ADDPS:
   case MULPS:
@@ -1439,6 +1444,10 @@ bool X86::enableExt64(std::string_view name) {
     vec.caps[4] |= VC_HALF;
     return ext & (EXT_AVX | EXT_AVX2 | EXT_AVX512) ? true : enableExt("avx");
   }
+  if (name == "avx512vnni") {
+    ext |= EXT_AVX512VNNI;
+    name = "avx512";
+  }
   const Profile* p = nullptr;
   for (const Profile& e : profs)
     if (name == e.name) {
@@ -1455,7 +1464,8 @@ bool X86::enableExt64(std::string_view name) {
     halfFromDouble = false;
     vec.caps[4] |= VC_HALF;
   }
-  vec.avg = !p->isMmx;
+  vec.avg = vec.mulhi16 = !p->isMmx;
+  vec.dot4 = !p->isMmx && (ext & EXT_AVX512VNNI) ? VecUnit::U8S8 : VecUnit::NONE;
   if (p->isMmx) {
     ext = (ext & (EXT_SCALAR | EXT_PCLMUL)) | p->extAdd;
     features &= ~(FT_FROUND | FT_CRC32C | FT_FSELECT);
@@ -1493,7 +1503,7 @@ bool X86::enableExt64(std::string_view name) {
     vec.fpBytes = (ext & EXT_AVX) && !(ext & EXT_AVX2) ? 32 : 0;
     return true;
   }
-  ext = (ext & EXT_SCALAR) | p->extAdd;
+  ext = (ext & (EXT_SCALAR | EXT_AVX512VNNI)) | p->extAdd;
   vec.bytes = p->bytes;
   vec.fpBytes = 0;
   vec.entry = 0;
@@ -2732,7 +2742,7 @@ struct X64Emitter : Emitter {
          (((m.op >= PADDB && m.op <= PSRLQ) || (m.op >= PMINSB && m.op <= PMAXUD) ||
            (m.op >= BLENDVPS && m.op <= PBLENDVB)) &&
           !(m.aux & (X_VEX | X_EVEX))) ||
-         m.op == CMOVCC || m.op == CMOVCCM || (m.op == SETCC && m.nu) || m.op == PCLMULQDQ || m.op == VPTERNLOG || (m.op >= ADDM && m.op <= IMULM) || ((m.op >= FADDM && m.op <= FMAXM) && !vexAll) ||
+         m.op == CMOVCC || m.op == CMOVCCM || (m.op == SETCC && m.nu) || m.op == PCLMULQDQ || m.op == VPTERNLOG || m.op == VPDPBUSD || (m.op >= ADDM && m.op <= IMULM) || ((m.op >= FADDM && m.op <= FMAXM) && !vexAll) ||
          (m.op >= BTS && m.op <= BTCI)) &&
         r0 != r1)
       fatal("internal: two-address operands differ");
@@ -2876,6 +2886,7 @@ struct X64Emitter : Emitter {
         {PSUBD, vxB(0x66, 1, 0xFA), (9 << 4) | 2},
         {PSUBQ, vxB(0x66, 1, 0xFB), (9 << 4) | 2},
         {PMULLW, vxB(0x66, 1, 0xD5), (9 << 4) | 2},
+        {PMULHUW, vxB(0x66, 1, 0xE4), (9 << 4) | 2},
         {PCMPEQD, vxB(0x66, 1, 0x76), (9 << 4) | 2},
         {ADDPS, vxB(0, 1, 0x58), (9 << 4) | 2},
         {SUBPS, vxB(0, 1, 0x5C), (9 << 4) | 2},
@@ -3490,6 +3501,7 @@ struct X64Emitter : Emitter {
       vxAm(X_EVEX | X_V128 | X_W, vxB(sse(m), 1, 0x7B), r0, r0, m.op == VCVTUSI2FM ? mb : r1, m.op == VCVTUSI2FM, m.imm);
       evexN = 64;
       break;
+    case VPDPBUSD: vxr(vxB(0x66, 2, 0x50), r0, r2, m.r[3]); break;
     case VPTERNLOG:
       vxr(vxB(0x66, 3, 0x25), r0, r2, m.r[3]);
       b8((u32)m.imm);

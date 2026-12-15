@@ -266,6 +266,7 @@ enum Op : u16 {
   VSUBFP,     // d, a, b (AltiVec f32)
   VMADDFP,    // d, a, c, b: a * c + b
   VMLADDUHM,  // d, a, b, c: a * b + c in 16-bit lanes
+  VMSUMUBM,   // d, a, b, c: the words of c plus their bytes' products of a and b
   VMSUMUHM,   // d, a, b, c: the words of c plus their halves' products of a and b
   VPERM,      // d, a, b, c: the bytes of a:b that c's bytes select
   VSEL,       // d, a, b, c: b where c is set, else a

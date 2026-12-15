@@ -179,6 +179,7 @@ enum Op : u16 {
   NSHRU,
   NSHRS,  // d, a; imm = count, aux = lane bits
   NSRI,   // d, d, a: shift right (as NSHRU) and insert
+  NSRAU,  // d, d, a: shift right and accumulate
   NDUP,   // d, core register a
   NDUPS,  // d, the single in a's low half
   NLD1,

@@ -66,6 +66,7 @@ static const VecForm vecForms[] = {
     {::Op::Xor, VL_INT | VL_F32 | VL_F64, VS_BIN, PXOR},
     // EVEX.W1 turns vpmulld into vpmullq, vpsrad into vpsraq
     {::Op::Mul, VL_16, VS_BIN, PMULLW},
+    {::Op::MulHU, VL_16, VS_BIN, PMULHUW},
     {::Op::Mul, VL_32 | VL_64, VS_BIN, PMULLD},
     {::Op::Shl, VL_16, VS_SHIFT, PSLLW},
     {::Op::Shl, VL_32, VS_SHIFT, PSLLD},
@@ -2339,6 +2340,7 @@ struct Sel : ISel {
     switch (op) {
     case ::Op::Add:
     case ::Op::Mul:
+    case ::Op::MulHU:
     case ::Op::UAvg:
     case ::Op::And:
     case ::Op::Or:
@@ -3500,8 +3502,16 @@ struct Sel : ISel {
     }
     case ::Op::VDotB: {
       bool st4 = i->imm == 4;
+      bool vnni = st4 && (unit & EXT_AVX512VNNI);
       u32 rc = reg(i->args[st4 ? 2 : 1]);
-      auto dot = [&](u32 d, u32 rv) { vbin(PMADDUBSW, d, i->aux ? rc : rv, i->aux ? rv : rc); };
+      auto dot = [&](u32 d, u32 rv) {
+        u32 u = i->aux ? rc : rv, s = i->aux ? rv : rc;
+        if (vnni) {
+          vm(putU(VZERO, d, 0));
+          vm(putR3(VPDPBUSD, d, d, u, s));
+        } else
+          vbin(PMADDUBSW, d, u, s);
+      };
       if (!st4) {
         dot(v(i), reg(a));
         break;
@@ -3510,10 +3520,13 @@ struct Sel : ISel {
       dot(p0, reg(a));
       dot(p1, reg(b));
       if (evex()) {
-        u32 ones = newV(RC_VEC), s0 = newV(RC_VEC), s1 = newV(RC_VEC), n0 = newV(RC_VEC), n1 = newV(RC_VEC);
-        vshift(PSRLW, ones, vconst(VONES), 15);
-        vbin(PMADDWD, s0, p0, ones);
-        vbin(PMADDWD, s1, p1, ones);
+        u32 s0 = vnni ? p0 : newV(RC_VEC), s1 = vnni ? p1 : newV(RC_VEC), n0 = newV(RC_VEC), n1 = newV(RC_VEC);
+        if (!vnni) {
+          u32 ones = newV(RC_VEC);
+          vshift(PSRLW, ones, vconst(VONES), 15);
+          vbin(PMADDWD, s0, p0, ones);
+          vbin(PMADDWD, s1, p1, ones);
+        }
         putVmRR(VPMOVDW, n0, s0);
         putVmRR(VPMOVDW, n1, s1);
         vshuf2(VSHUFI32X4, v(i), n0, n1, 0x44, X_EVEX);
