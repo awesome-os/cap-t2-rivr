@@ -29,7 +29,7 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
 - **Front end (`front/`)**: C-like declarations, Rust-like precedence, `if`/`switch` expressions, RAII (`defer`, destructors, destructive `move` + local escape checking), single inheritance & virtual dispatch, monomorphized generics & variadics, inline `asm` (raw bytes/words with register constraints & clobbers), clang-style diagnostics, and a built-in formatter (`rivr --format`).
 - **Optimizer (`comp/`)**: SSA value numbering, constant/algebraic folding, TBAA (`-fstrict-aliasing`, including read-only `TC_RO`), SROA, load/store forwarding, Load PRE, dead store elimination, inlining, bounded specialization across nested calls for integer and boolean constants that control branches (from `-O2`), unused parameter elimination for generated functions, propagation of conditional values through comparisons and shifts, branch-to-select conversion that accounts for dependent selects, argument promotion, loop rotation/unswitching/LICM/IV reduction/LFTR/unrolling (including unswitching invariant comparisons in mixed conditions, eliminating redundant extensions of guarded counters, guarded unit-step countdowns and multi-accumulator reduction splitting), bulk `MemCopy`/`MemSet` idiom lowering, size optimization (`-Os`, `-Oz`), binary SSA IR serialization/loading (`--emit-ir`, `.rvir` input for AOT and `--jit`), generic target-feature expansion & 64-bit legalization, and a loop + early-exit + 2/4-wide SLP vectorizer.
 - **Code generator (`codegen/`)**: shared instruction selection driver, linear-scan register allocator with splitting/coalescing/rematerialization, machine LICM/CSE, shrink-wrapping, sibling tail calls, CPU-model list scheduler, delay-slot filler, ELF/DWARF/unwinder emitter, and JIT (with gdb JIT debug registration).
-- **Standard library & tools (`lib/`, `tests/tools/`)**: freestanding Linux syscall runtime, memory/collections, `fmt`/`printf`, `regex`, `deflate`, `crypto`/`tls`, `net`/`http2`, `uring`, IEEE `math`, and 130 Unix utilities (`sh`, `awk`, `sed`, `grep`, `vi`, `tmux`, `rurl`, `ssh`, `tar`, `gzip`, `make`, `fdisk`, …).
+- **Standard library & tools (`lib/`, `tests/tools/`)**: freestanding Linux syscall runtime, memory/collections, `fmt`/`printf`, `regex` (lazy DFAs with a Pike VM for groups; POSIX, Perl and UTF-8 syntax), `deflate`, `crypto`/`tls`, `net`/`http2`, `uring`, IEEE `math`, and 131 Unix utilities (`sh`, `awk`, `sed`, `grep`, `vi`, `tmux`, `rurl`, `ssh`, `tar`, `gzip`, `make`, `fdisk`, …).
 
 The vectorizer handles unswitched counted loops, private vector accumulators
 across loop branches, adjacent array-row disjointness, descending unit-stride
@@ -265,7 +265,7 @@ See [HISTORY.md](HISTORY.md) for detailed per-target benchmarks across x86-64, i
 - `comp/` — SSA IR, optimizer passes, loop/SLP vectorizer, ABI, expansion, legalization, CLI driver
 - `codegen/` — target-independent ISel, regalloc, LICM, scheduler, delay slots, ELF/DWARF/JIT, and per-ISA backends
 - `lib/` — standard library (`std.*`) and per-target Linux syscall layers (`sys/`)
-- `tests/` — compiler/runtime/IR/scheduler/error test suites, benchmark harnesses (`tests/bench/`), and 129 Unix tool ports (`tests/tools/`)
+- `tests/` — compiler/runtime/IR/scheduler/error test suites, benchmark harnesses (`tests/bench/`), and 131 Unix tool ports (`tests/tools/`)
 
 ## Further Reading
 
