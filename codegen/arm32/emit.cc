@@ -38,6 +38,7 @@ static constexpr char names[] =
     "cmn\0"
     "mul\0"
     "mulhu\0"
+    "umull\0"
     "sdiv\0"
     "udiv\0"
     "mla\0"
@@ -205,7 +206,7 @@ ARM32::ARM32() {
   shAdd = 0xfffffffe;  // add with a shifted register
   shAddCls = OC_SHIFT;
   features = FT_MUL | FT_ROT32 | FT_BSWAP | FT_MISALIGNED | FT_SELECT | FT_FSQRT | FT_FMINMAX | FT_FMOVE |
-             FT_INDEXED | FT_FDIV | FT_CARRY | FT_CLZ;
+             FT_INDEXED | FT_FDIV | FT_CARRY | FT_CLZ | FT_CTZ | FT_BITREV;
   // ldr/ldrb any shift of the index, ldrh unscaled; immediates of ldrh, ldrd: 8 bits
   addr.index(0);
   addr.shifts[0] = addr.shifts[2] = 0xff;
@@ -248,6 +249,7 @@ ARM32::ARM32() {
 bool ARM32::enableExt(std::string_view name) {
   if (name == "v6") {
     ext |= EXT_V6;
+    features &= ~(FT_CTZ | FT_BITREV);
     return true;
   }
   bool hadNeon = ext & EXT_NEON;
@@ -383,6 +385,7 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
       {MUL, scOp(OC_MUL)},
       {MLA, scOp(OC_MUL)},
       {MLS, scOp(OC_MUL)},
+      {UMULL, scOp(OC_MUL64)},
       {SDIV, scOp(OC_DIV)},
       {UDIV, scOp(OC_DIV)},
       {SEL, scOp(OC_ALU, 1, 0)},
@@ -1602,6 +1605,7 @@ struct A32Emitter : Emitter {
     case CMPR: dpr(DP_CMP, 0, d, a, (u32)m.imm, AL, 1); break;
     // umull into a scratch low word: r12, else lr (r12 is the result only as spill scratch, in a frame)
     case MULHU: w(cc, 0x00800090 | d << 16 | (d == R12 ? LR : R12) << 12 | b << 8 | a); break;
+    case UMULL: w(cc, 0x00800090 | a << 16 | d << 12 | m.r[3] << 8 | b); break;
     // msb = lsb + width - 1; bfc is bfi from r15
     case BFI:
     case BFC: {

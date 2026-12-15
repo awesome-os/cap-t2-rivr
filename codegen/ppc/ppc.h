@@ -275,6 +275,8 @@ enum Op : u16 {
   // addme d = a - 1 + CA; xori d, a, uimm
   CNTLZW,
   CNTLZD,
+  CNTTZW,
+  CNTTZD,
   POPCNTW,
   POPCNTD,
   SUBFC,
@@ -364,7 +366,7 @@ enum Ext : u32 {
   EXT_LDBRX = 1u << 4,    // ldbrx, stdbrx (ISA 2.06, POWER7)
   EXT_FSQRT = 1u << 5,    // fsqrt, fsqrts (POWER4 and later servers, not the e500 family)
   EXT_FPRND = 1u << 6,    // frin, friz, frip, frim (ISA 2.02, POWER5+)
-  EXT_ISA3 = 1u << 7,     // ISA 3.0 (POWER9+): lxv/stxv/lxvx/stxvx, mod*, xxspltib
+  EXT_ISA3 = 1u << 7,     // ISA 3.0 (POWER9+): lxv/stxv/lxvx/stxvx, mod*, cnttz*, xxspltib
   EXT_ISA31 = 1u << 8,    // ISA 3.1 (POWER10): brh, brw, brd, setbc, setbcr
 };
 

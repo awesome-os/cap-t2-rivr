@@ -383,6 +383,13 @@ struct Sel : ISel {
         putSse1(CVTSI2F, v(i), s, q);
         break;
       }
+      if (evex()) {
+        if (memLoad(a))
+          putMemLoad(VCVTUSI2FM, v(i), a, q);
+        else
+          putSse1(VCVTUSI2F, v(i), reg(a), q);
+        break;
+      }
       u32 s = reg(a);
       // u64: halve with the low bit kept for rounding when the top bit is set, then select
       u32 h = newV(), lo = newV(), big = newV(RC_FP), small = newV(RC_FP), m = newV(), xm = newV(RC_FP);
@@ -994,7 +1001,8 @@ struct Sel : ISel {
       return true;
     }
     if (u->op == ::Op::IToF)
-      return u->sign && u->args.n == 1 && sseF(u->ty) && (l->size == W || (l->size == 4 && l->sign));
+      return u->args.n == 1 && sseF(u->ty) &&
+             (u->sign ? l->size == W || (l->size == 4 && l->sign) : evex() && l->size == 8);
     if (isCmp(u->op))
       return l->size == W || u->imm == 32;
     if (l->size == 4 && W == 8 && !low32(u))
@@ -1207,6 +1215,16 @@ struct Sel : ISel {
 
   static bool sameOpnd(Inst* x, Inst* y) {
     return x == y || (isC(x) && isC(y) && x->ty == y->ty && x->imm == y->imm);
+  }
+  RIVR_NOINLINE void wideMul(Inst* hi, Inst* lo) {
+    u32 ra = reg(hi->args[0]), rb = reg(hi->args[1]);
+    putMv(RAX, ra);
+    MInst& m = putP(hi->op == ::Op::MulHS ? IMULW : MULW);
+    m.nu = 1;
+    m.r[0] = rb;
+    if (lo)
+      putMv(v(lo), RAX);
+    putMv(v(hi), RDX);
   }
   RIVR_NOINLINE void divide(Inst* i, bool sign, bool rem) {
     if (blkDone[i->id])
@@ -3806,6 +3824,8 @@ struct Sel : ISel {
       }
   }
   void foldMore(Block* b) override {
+    if (m32 && M.level)
+      pairProducts(b);
     if (mmx())
       return;
     for (u32 k = b->insts.n; k-- > 0;) {
@@ -3995,6 +4015,10 @@ struct Sel : ISel {
     case ::Op::AddC: carry(ADC, ADCI, i, a, b); break;
     case ::Op::SubC: carry(SBB, SBBI, i, a, b); break;
     case ::Op::Mul:
+      if (Inst* hi = productMate(i)) {
+        wideMul(hi, i);
+        break;
+      }
       if (aluMem(IMULM, i, a, b, true))
         break;
       if (cImm(a))
@@ -4006,15 +4030,7 @@ struct Sel : ISel {
       break;
     case ::Op::DivS: divide(i, true, false); break;
     case ::Op::MulHU:
-    case ::Op::MulHS: {
-      u32 ra = reg(a), rb = reg(b);
-      putMv(RAX, ra);
-      MInst& m = putP(i->op == ::Op::MulHS ? IMULW : MULW);
-      m.nu = 1;
-      m.r[0] = rb;
-      putMv(v(i), RDX);
-      break;
-    }
+    case ::Op::MulHS: wideMul(i, productMate(i)); break;
     case ::Op::DivU: divide(i, false, false); break;
     case ::Op::RemS: divide(i, true, true); break;
     case ::Op::RemU: divide(i, false, true); break;

@@ -54,6 +54,11 @@ across branches even when another path needs the computed pointer.
 On x86, different conditional moves can share the same register comparison.
 On x86-64, a 32-bit operation can supply a zero-extended result even when
 other users also read the low bits.
+ARMv7 uses `rbit` for bit reversal and combines it with `clz` to count
+trailing zeros. Power ISA 3.0 uses `cnttzw` and `cnttzd`. On ARM and i386,
+one unsigned multiply supplies both halves of a 32×32-bit product.
+On x86-64 with AVX-512, `vcvtusi2ss` and `vcvtusi2sd` convert an unsigned
+64-bit integer from a register or memory directly to a float.
 For nested loops, the emitter can move alignment padding to the outer loop
 entry so the inner loop stays within a fetch line without executing that
 padding on every outer iteration.

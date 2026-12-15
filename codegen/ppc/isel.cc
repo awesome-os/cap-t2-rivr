@@ -2428,6 +2428,17 @@ struct Sel : ISel {
       }
       break;
     }
+    case ::Op::Ctz: {
+      u32 n = (u32)i->imm, src = reg(a);
+      if (n < 32 && !i->sign) {
+        // A set bit just above the input makes zero count n.
+        u32 t = newV();
+        putI(n == 16 ? ORIS : ORI, t, src, 1u << (n & 15));
+        src = t;
+      }
+      putI(n == 64 ? CNTTZD : CNTTZW, v(i), src, 0);
+      break;
+    }
     case ::Op::Popcnt: {
       u32 n = (u32)i->imm, ra = reg(a);
       if (n == 64) {

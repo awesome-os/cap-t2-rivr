@@ -1,0 +1,19 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// ir-target: i386
+// asm-count: 1 mul
+// asm-not: imul
+
+pub fn u64 product(u32 a, u32 b) {
+    a as u64 * b as u64
+}
+
+fn isize main() {
+    fn u64(u32, u32) f = product;
+    if (f(0xffffffff, 0xffffffff) != 0xfffffffe00000001)
+        return 1;
+    if (f(0x80000001, 3) != 0x180000003)
+        return 2;
+    0
+}

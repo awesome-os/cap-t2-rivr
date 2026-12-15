@@ -85,6 +85,7 @@ static constexpr char names[] =
     "vfmadd\0"
     "ucomi\0"
     "cvtsi2f\0"
+    "vcvtusi2f\0"
     "cvttf2si\0"
     "cvtf2f\0"
     "movq.fx\0"
@@ -269,6 +270,7 @@ static constexpr char names[] =
     "ucomi.m\0"
     "fsqrt.m\0"
     "cvtsi2f.m\0"
+    "vcvtusi2f.m\0"
     "cvtf2f.m\0"
     "cvttf2si.m\0"
     "cmp.mr\0"
@@ -736,6 +738,7 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
       {FMIN, scOp(OC_FADD)},
       {FMAX, scOp(OC_FADD)},
       {CVTSI2F, scOp(OC_FADD)},
+      {VCVTUSI2F, scOp(OC_FADD)},
       {CVTTF2SI, scOp(OC_FADD)},
       {CVTTPS2DQ, scOp(OC_FADD)},
       {CVTF2F, scOp(OC_FADD)},
@@ -1008,6 +1011,7 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
       s.defs.push(FLAGS);
       break;
     case FSQRTM: mem(OC_FDIV, true, false, 1, m.aux & 1 ? 8 : 4); break;
+    case VCVTUSI2FM:
     case CVTSI2FM: mem(OC_FADD, true, false, 1, m.aux & 2 || m32 ? 4 : 8); break;
     case CVTF2FM:
     case CVTTF2SIM: mem(OC_FADD, true, false, 1, m.aux & 1 ? 8 : 4); break;
@@ -2031,7 +2035,7 @@ void X86::finalize(MFunc& f) {
     auto needsZero = [&](const MInst& m) {
       if (m.flags & MF_DBG)
         return false;
-      if (m.op == CVTSI2F || m.op == CVTSI2FM || m.op == CVTF2FM || m.op == FSQRTM)
+      if (m.op == CVTSI2F || m.op == CVTSI2FM || m.op == VCVTUSI2F || m.op == VCVTUSI2FM || m.op == CVTF2FM || m.op == FSQRTM)
         return m.r[0] >= XMM0 && m.r[0] <= XMM15;
       if (!vexAll && (m.op == CVTF2F || m.op == FSQRT || m.op == ROUNDS))
         return m.r[0] != m.r[1] && m.r[0] >= XMM0 && m.r[0] <= XMM15;
@@ -3469,6 +3473,12 @@ struct X64Emitter : Emitter {
       break;
     case KMOVQG:
       vxAr(X_VEX | X_V128 | X_W, vxB(0xF2, 1, 0x93), r0, 0, 2);
+      break;
+    case VCVTUSI2F:
+    case VCVTUSI2FM:
+      evexN = 8;
+      vxAm(X_EVEX | X_V128 | X_W, vxB(sse(m), 1, 0x7B), r0, r0, m.op == VCVTUSI2FM ? mb : r1, m.op == VCVTUSI2FM, m.imm);
+      evexN = 64;
       break;
     case VPTERNLOG:
       vxr(vxB(0x66, 3, 0x25), r0, r2, m.r[3]);

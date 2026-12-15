@@ -1,0 +1,28 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: cpu ext
+// ir-target: arm
+// ir-flags: --cpu +neon
+// asm: umull
+// asm-not: mulhu
+// asm: rbit
+// asm: clz
+
+pub fn u64 wide(u32 a, u32 b) {
+    a as u64 * b as u64
+}
+
+pub fn u32 bits(u32 x) {
+    bitrev(x as u16) as u32 + ctz(x as u8) as u32
+}
+
+fn isize main() {
+    fn u64(u32, u32) product = wide;
+    fn u32(u32) check = bits;
+    if (product(0x80000003, 0x80000001) != 0x4000000200000003)
+        return 1;
+    if (check(0xff008000) != 9 || check(0xffff0008) != 0x1003)
+        return 2;
+    0
+}

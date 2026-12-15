@@ -421,6 +421,31 @@ Inst* ISel::carryUser(Inst* s) {
   return nullptr;
 }
 
+// Both halves of one word product, as legalization makes them for a wide multiply.
+void ISel::pairProducts(Block* b) {
+  for (Inst* hi : b->insts) {
+    if (hi->dead || hi->op != Op::MulHU || hi->ty != IT_W || folded[hi->id])
+      continue;
+    Inst *x = hi->args[0], *y = hi->args[1];
+    if (x->users.n > y->users.n)
+      std::swap(x, y);
+    for (Inst* lo : x->users) {
+      if (lo->dead || lo->bb != b || lo->op != Op::Mul || lo->ty != IT_W || folded[lo->id] || productMate(lo))
+        continue;
+      if (lo->args[lo->args[0] == x ? 1 : 0] != y || absorbed(lo))
+        continue;
+      Inst *first = hi, *second = lo;
+      if (at[lo->id] < at[hi->id])
+        std::swap(first, second);
+      if (!products.n)
+        products.resize(f.nextId);
+      products[first->id] = second;
+      folded[second->id] = F_EXT32;
+      break;
+    }
+  }
+}
+
 static bool peelableOr(Inst* a) {
   if (a->op != Op::Or || !ISel::isC(a->args[1]))
     return false;

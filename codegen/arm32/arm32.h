@@ -89,6 +89,7 @@ enum Op : u16 {
   CMNI,  // a, b (shifted by imm) / a, imm
   MUL,
   MULHU,
+  UMULL,  // lo, hi, a, b
   SDIV,
   UDIV,  // d, a, b (mulhu: umull into a scratch low word)
   MLA,   // d, a, b, c: d = c + a * b

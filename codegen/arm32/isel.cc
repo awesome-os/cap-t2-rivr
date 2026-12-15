@@ -1292,6 +1292,11 @@ struct Sel : ISel {
     cb->insts.back().imm = r.width | r.lsb << 8;
   }
 
+  void foldMore(Block* b) override {
+    if (M.level)
+      pairProducts(b);
+  }
+
   void inst(Inst* i) override {
     if (vskip.n && vskip[i->id])
       return;
@@ -1303,6 +1308,17 @@ struct Sel : ISel {
     Inst* b = i->args.n > 1 ? i->args[1] : nullptr;
     u32 lsb, w;
     bool sgn;
+    if (Inst* p = productMate(i)) {
+      bool low = i->op == ::Op::Mul;
+      u32 ra = reg(a), rb = reg(b);
+      MInst& m = putP(UMULL);
+      m.nd = m.nu = 2;
+      m.r[0] = v(low ? i : p);
+      m.r[1] = v(low ? p : i);
+      m.r[2] = ra;
+      m.r[3] = rb;
+      return;
+    }
     if (!(T.ext & EXT_V6) && bitField(i, 32, x, lsb, w, sgn)) {
       putI(sgn ? SBFX : UBFX, v(i), reg(x), w | lsb << 8);
       return;
@@ -1544,6 +1560,22 @@ struct Sel : ISel {
     }
     case ::Op::Neg: putI(RSBI, v(i), reg(a), 0); break;
     case ::Op::Not: putI(MVNR, v(i), reg(a), 0); break;
+    case ::Op::BitRev:
+    case ::Op::Ctz: {
+      bool count = i->op == ::Op::Ctz;
+      u32 n = (u32)i->imm, src = reg(a), rev = count || n < 32 ? newV() : v(i);
+      if (count && n < 32 && !i->sign) {
+        u32 t = newV();
+        putI(ORRI, t, src, 1u << n);
+        src = t;
+      }
+      putI(RBIT, rev, src);
+      if (count)
+        putI(CLZ, v(i), rev);
+      else if (n < 32)
+        putI(LSRI, v(i), rev, 32 - n);
+      break;
+    }
     case ::Op::Clz: {
       // a narrower field goes to the top, with a one below it so that 0 counts its width
       u32 n = (u32)i->imm, ra = reg(a);

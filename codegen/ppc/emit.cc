@@ -250,6 +250,8 @@ static constexpr char names[] =
     "lvsr\0"
     "cntlzw\0"
     "cntlzd\0"
+    "cnttzw\0"
+    "cnttzd\0"
     "popcntw\0"
     "popcntd\0"
     "subfc\0"
@@ -417,6 +419,8 @@ static bool ppcRecordable(u16 op) {
   case EXTSW:
   case CNTLZW:
   case CNTLZD:
+  case CNTTZW:
+  case CNTTZD:
   case SUBFC:
   case SUBFE:
   case ADDE:
@@ -483,6 +487,8 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {CLRRDI, scOp(OC_ALU)},
       {CNTLZW, scOp(OC_ALU)},
       {CNTLZD, scOp(OC_ALU)},
+      {CNTTZW, scOp(OC_ALU)},
+      {CNTTZD, scOp(OC_ALU)},
       {POPCNTW, scOp(OC_ALU)},
       {POPCNTD, scOp(OC_ALU)},
       {P_MV, scOp(OC_ALU)},
@@ -815,8 +821,8 @@ bool PPC::enableExt(std::string_view name) {
       {"ldbrx", EXT_LDBRX, 0},
       {"fsqrt", EXT_FSQRT, FT_FSQRT},
       {"fprnd", EXT_FPRND, FT_FROUND},
-      {"isa3", EXT_ISA3, FT_REM},
-      {"isa31", EXT_ISA31 | EXT_ISA3, FT_REM | FT_BSWAP},
+      {"isa3", EXT_ISA3, FT_REM | FT_CTZ},
+      {"isa31", EXT_ISA31 | EXT_ISA3, FT_REM | FT_CTZ | FT_BSWAP},
       {"prefetch", 0, FT_PREFETCH},
   };
   if (!enableExtTable(name, w32 ? exts32 : exts64, w32 ? countof(exts32) : countof(exts64)))
@@ -1109,6 +1115,8 @@ struct PpcEmitter : Emitter {
         {NEG, px(104, 5), EF_X},
         {CNTLZW, px(26, 7), EF_X},
         {CNTLZD, px(58, 7), EF_X},
+        {CNTTZW, px(538, 7), EF_X},
+        {CNTTZD, px(570, 7), EF_X},
         {POPCNTW, px(378, 6), EF_X},
         {POPCNTD, px(506, 6), EF_X},
         {SUBFC, px(8, 1), EF_X},

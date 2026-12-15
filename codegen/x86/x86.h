@@ -169,8 +169,9 @@ enum Op : u16 {
   VFMADD,  // FMA3 d, d, a, b: d = a * b + d (vfmadd231)
   UCOMI,   // a, b
   CVTSI2F,
-  CVTTF2SI,  // d, s with a 64-bit integer side
-  CVTF2F,    // d, s; imm = source precision
+  VCVTUSI2F,  // AVX-512F: u64 to f32 or f64
+  CVTTF2SI,   // d, s with a 64-bit integer side
+  CVTF2F,     // d, s; imm = source precision
   MOVQ_FX,
   MOVQ_XF,  // bit moves between register files
   LDF,
@@ -366,9 +367,10 @@ enum Op : u16 {
   FMAXM,    // d, d, mem
   CMOVCCM,  // d, d, mem; aux = (cc << 1) | (w32 ? 1 : 0)
   CMPM,
-  UCOMIM,     // a, mem: cmp a, [m] / ucomis a, [m]
-  FSQRTM,     // d, mem
-  CVTSI2FM,   // d, mem; aux = p | (i32 ? 2 : 0)
+  UCOMIM,    // a, mem: cmp a, [m] / ucomis a, [m]
+  FSQRTM,    // d, mem
+  CVTSI2FM,  // d, mem; aux = p | (i32 ? 2 : 0)
+  VCVTUSI2FM,
   CVTF2FM,    // d, mem; aux = source precision
   CVTTF2SIM,  // d, mem; aux = source precision
   // as the stores (mem, value; MF_DATA: value), msize bytes: cmp [m], b /
