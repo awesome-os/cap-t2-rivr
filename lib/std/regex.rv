@@ -1028,6 +1028,11 @@ const isize SKIP_LEAD = 4;
 const isize SKIP_SETS = 5;
 const isize SKIP_HALVES = 6;
 
+// the most slots of groups a one-pass table's entry tells of, and where
+// its row is in the entry
+const isize ONE_SLOTS = 30;
+const u64 ONE_ROW = 32;
+
 // whether a state stays through text: not known yet, it does (no lower case
 // letter and no space leaves it, the bytes text is mostly made of, as
 // searches for rare bytes go by their frequency), it does not
@@ -1098,6 +1103,7 @@ pub struct Pattern {
     // by byte, a byte of the entry for each of a match's first places: the
     // alternatives (a bit each) that have the byte there
     *i32 lead;
+    *u64 one;  // the one-pass table of its groups, null: by the program
     // with tables: the names of its groups in their order, a ',' after each
     // (alone for a group without one); null: no group has a name
     *u8 names;
@@ -1162,7 +1168,10 @@ pub struct Regex {
     private isize lstart, lend, room;
     private Symbols sy;
     private Dfa fwd, rev;
-    private Pattern made;                                         // with cls: matched by its tables
+    private Pattern made;  // with cls: matched by its tables
+    private Buf<u64> one;  // the one-pass table, a row per place and an entry per symbol
+    private *u64 onetab;   // the table in use: the Pattern's or one, null: none
+    private bool one_tried;
     private fn isize(*Regex, isize, isize, isize, isize) engine;  // regex_engine, null: tables alone
     private *u8 why;                                              // generate: why the Pattern needs its program, null: it does not
 
@@ -1222,6 +1231,12 @@ pub struct Regex {
             needle = finder(l);
             use_need = true;
         }
+        if pattern.one != null {
+            for (isize i = 0; i < nslots; i += 1)
+                best.push(-1);
+            onetab = pattern.one;
+            one_tried = true;
+        }
     }
 
     ~Regex() {
@@ -1262,6 +1277,11 @@ pub struct Regex {
         case EN_GROUPS:
             if (mem == null)
                 program(EN_COMPILE, 0, 0, 0);
+            if !one_tried {
+                one_build();
+                if (onetab != null && one_pass(text, a, b))
+                    return 1;
+            }
             return vm(text, a, true, c != 0) as isize;
         default:
             if (mem == null)
@@ -1301,7 +1321,8 @@ pub struct Regex {
             return;
 
         // the lists, marks, the stack of add (at most 2 pushes per
-        // instruction) and a set of slots in one block; a match's slots
+        // instruction) and a set of slots in one block; a match's slots (a
+        // Pattern with a one-pass table has them already)
         isize pn = prog.n;
         nslots = 2 * (ngroups + 1);
         i64 pn64 = pn as i64, ns64 = nslots as i64;
@@ -1784,6 +1805,113 @@ pub struct Regex {
             nl = l;
         }
         matched
+    }
+
+    // The table of a program that is one-pass (R. Cox, "Regular Expression
+    // Matching in the Wild", 2010): from each place after a byte, a byte
+    // leads on in one way at most, so a match's groups need one thread. A
+    // row per place, per symbol the next place's row + 1 above the slots
+    // saved on the way there, a last entry where the place can end a match.
+    // Assertions are taken to hold: the walk is of a match the DFAs found,
+    // whose one way is this one. Not where a second way to an instruction
+    // comes after one (the first may have failed at it, as the VM knows),
+    // with more slots, or beyond the DFAs' room
+    private fn one_build() {
+        one_tried = true;
+        if (nslots - 2 > ONE_SLOTS)
+            return;
+        if (sy.rep == null)
+            symbols();
+        isize pn = prog.n, w = sy.n + 1;
+        Buf<isize> row, todo;  // the row + 1 of a place, and the places to do
+        for (isize i = 0; i < pn; i += 1) {
+            mark[i] = 0;
+            row.push(0);
+        }
+        row.p[0] = 1;
+        todo.push(0);
+        for (isize c = 0; c < w; c += 1)
+            one.push(0);
+        for (isize q = 0; q < todo.n; q += 1) {
+            isize base = (row.p[todo.p[q]] - 1) * w, sp = 2;
+            bool asserted = false;
+            stack[0] = todo.p[q];
+            stack[1] = 0;
+            // in priority order, as add: the first way to an instruction counts
+            while sp > 0 {
+                sp -= 2;
+                isize pc = stack[sp], saved = stack[sp + 1];
+                if mark[pc] == q + 1 {
+                    if (asserted)
+                        return;
+                    continue;
+                }
+                mark[pc] = q + 1;
+                Inst in = prog.p[pc];
+                switch in.op {
+                case Op.Jmp:
+                    stack[sp] = in.x;
+                    sp += 2;
+                case Op.Split:
+                    stack[sp] = in.y;
+                    stack[sp + 2] = in.x;
+                    stack[sp + 3] = saved;
+                    sp += 4;
+                case Op.Save:
+                    stack[sp] = pc + 1;
+                    if (in.x >= 2)
+                        stack[sp + 1] = saved | 1 << (in.x - 2);
+                    sp += 2;
+                case Op.Assert:
+                    asserted = true;
+                    stack[sp] = pc + 1;
+                    sp += 2;
+                case Op.Match:
+                    one.p[base + sy.n] = (1 as u64) << ONE_ROW | saved as u64;
+                default:
+                    for (isize c = 0; c < sy.n; c += 1) {
+                        if (!takes(in, sy.rep[c]))
+                            continue;
+                        // a second way on with this byte: not one-pass
+                        if (one.p[base + c] != 0)
+                            return;
+                        if row.p[pc + 1] == 0 {
+                            if (one.n + w > room)
+                                return;
+                            row.p[pc + 1] = one.n / w + 1;
+                            todo.push(pc + 1);
+                            for (isize k = 0; k < w; k += 1)
+                                one.push(0);
+                        }
+                        one.p[base + c] = (row.p[pc + 1] as u64) << ONE_ROW | saved as u64;
+                    }
+                }
+            }
+        }
+        onetab = one.p;
+    }
+
+    // the groups of the match from s to e by the one-pass table, as the
+    // Pike VM's from s; false: no way there (the VM tells)
+    private fn bool one_pass(Str t, isize s, isize e) {
+        for (isize i = 0; i < nslots; i += 1)
+            best.p[i] = -1;
+        best.p[0] = s;
+        best.p[1] = e;
+        isize w = sy.n + 1, base = 0;
+        *u64 tab = onetab;
+        *u8 cls = sy.cls;
+        for (isize pos = s;; pos += 1) {
+            u64 en = tab[base + (if (pos < e) cls[t.p[pos]] as isize else sy.n)];
+            if (en == 0)
+                return false;
+            for (u32 m = en as u32; m != 0; m &= m - 1)
+                best.p[2 + ctz(m) as isize] = pos;
+            if (pos == e)
+                return true;
+            base = ((en >> ONE_ROW) as isize - 1) * w;
+        }
+        false
     }
 
     // whether instruction in takes byte c
@@ -2277,9 +2405,11 @@ pub struct Regex {
                     s = backward(t, from, e);
             }
             if !fwd.off && !rev.off && (e < 0 || s >= 0) {
-                // the groups by the program
+                // by the one-pass table, which a Pattern may come with,
+                // else by the program
                 if (e >= 0 && ngroups > 0 && !any)
-                    return slow(EN_GROUPS, s, e, full as isize) != 0;
+                    return (onetab != null && one_pass(t, s, e)) ||
+                        slow(EN_GROUPS, s, e, full as isize) != 0;
                 lstart = if (e < 0) -1 else s;
                 lend = e;
                 for (isize i = 0; i < best.n; i += 1)
@@ -2310,18 +2440,19 @@ pub struct Regex {
         d.flush_at < 0 && !d.off
     }
 
-    // the array NAME KIND of n numbers as source at o: the bytes at b or
-    // the entries at e
-    private fn numbers(*String o, Str name, *u8 kind, *u8 b, *i32 e, isize n) {
+    // the array NAME KIND of n numbers as source at o: the bytes at b, the
+    // entries at e, or those of a one-pass table at w
+    private fn numbers(*String o, Str name, *u8 kind, *u8 b, *i32 e, *u64 w, isize n) {
         o.append_c("const [");
         o.append_i64(n as i64);
-        o.append_c(if (b != null) "]u8 " else "]i32 ");
+        o.append_c(if (b != null) "]u8 " else if (e != null) "]i32 " else "]u64 ");
         o.append(name);
         o.append_c(kind);
         o.append_c(" = [");
         for (isize i = 0; i < n; i += 1) {
             o.append_c(if (i % PER_LINE == 0) "\n    " else " ");
-            o.append_i64(if (b != null) b[i] as i64 else e[i] as i64);
+            o.append_i64(if (b != null) b[i] as i64 else if (e !=
+                null) e[i] as i64 else w[i] as i64);
             if (i + 1 < n)
                 o.push(',');
         }
@@ -2371,13 +2502,14 @@ pub struct Regex {
     // the pattern (its text given again) as rivr source at o: the constant
     // Pattern NAME with its DFAs, every state made, as the tables NAME_fwd
     // and NAME_rev and the symbols NAME_cls, of at most `most` bytes
-    // together. With most 0, or for a pattern without operators, the
-    // constant alone: the pattern is compiled when the program runs. False:
-    // an error in the pattern, or DFAs of more bytes
+    // together, and where it has groups and those bytes hold it too the
+    // one-pass table NAME_one. With most 0, or for a pattern without
+    // operators, the constant alone: the pattern is compiled when the
+    // program runs. False: an error in the pattern, or DFAs of more bytes
     fn bool generate(*String o, Str name, Str pattern, isize most) {
         if (err >= 0)
             return false;
-        bool tables = most > 0 && !plain;
+        bool tables = most > 0 && !plain, groups = false;
         why = null;
         Scan f, r;
         if tables {
@@ -2405,11 +2537,16 @@ pub struct Regex {
                 sizeof(i32);
             if (bytes > most)
                 return false;
-            numbers(o, name, "_cls", sy.cls, null, NBYTE);
+            if (ngroups > 0 && !one_tried)
+                one_build();
+            groups = onetab != null && bytes + one.n * sizeof(u64) <= most;
+            numbers(o, name, "_cls", sy.cls, null, null, NBYTE);
             if (skip >= SKIP_LEAD)
-                numbers(o, name, "_lead", null, lead, NBYTE);
-            numbers(o, name, "_fwd", null, fwd.tab.p, fwd.tab.n);
-            numbers(o, name, "_rev", null, rev.tab.p, rev.tab.n);
+                numbers(o, name, "_lead", null, lead, null, NBYTE);
+            numbers(o, name, "_fwd", null, fwd.tab.p, null, fwd.tab.n);
+            numbers(o, name, "_rev", null, rev.tab.p, null, rev.tab.n);
+            if (groups)
+                numbers(o, name, "_one", null, null, one.p, one.n);
         }
         o.append_c("pub const Pattern ");
         o.append(name);
@@ -2453,6 +2590,11 @@ pub struct Regex {
             o.append_c(", .rev");
             scan(o, name, "_rev", r);
         }
+        if groups {
+            o.append_c(", .one = &");
+            o.append(name);
+            o.append_c("_one[0]");
+        }
         if tables && names.n > 0 {
             // in the order of the groups, as the names are
             String list;
@@ -2470,8 +2612,8 @@ pub struct Regex {
         }
         if (!tables && !plain)
             why = "the pattern has no tables";
-        else if (ngroups > 0 && !plain)
-            why = "the pattern's groups need the Pike VM";
+        else if (ngroups > 0 && !groups && !plain)
+            why = "the pattern's groups need the Pike VM, or their table more bytes";
         if (why != null)
             o.append_c(", .slow = regex_engine");
         o.append_c(" };\n");

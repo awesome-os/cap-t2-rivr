@@ -760,6 +760,19 @@ fn searches() {
         "a|bcb", "ab|ba|ca|cb|Aa|Ab|Ca|Cb|ac|bcA", "a|bc|cab|Abca|C"];
     apart("leads apart", &far[0], countof(far), 9);
     apart("leads near", &far[0], countof(far), 2);
+
+    // groups by one thread where a byte leads on in one way only, by the Pike
+    // VM where not (the last three), or beyond 15 groups
+    [11]*u8 one = ["(a+)(b*)c", "(a|b)*c", "(a)|(b)", "(?:(a)|b)*c", "((a)|(b))+", "(a?)(b?)(c?)",
+        "(a)(b)?(?:(c)|a)*", "(|a)+b", "(a*)(a*)", "(a|ab)(c|bcd)?",
+        "(a)(a)(a)(a)(a)(a)(a)(a)(b)(b)(b)(b)(b)(b)(b)(b)c*"];
+    versus("one pass", &one[0], countof(one), "abc", perl);
+    // with assertions, taken to hold; by the VM where a second way to an
+    // instruction follows one (the last four: the first may have failed)
+    [12]*u8 held = ["^(a+)(b*)$", "(?m)^(a+)(b*)$", "\\b(a+)\\b(c*)", "(a+)\\B(b)", "(a)$|(b)",
+        "(?m)(a*)$(\\n)?(b*)", "(^a|b)(c)?", "\\A(a)|(c)\\z", "(?:\\b()|())a", "(?:^)?(a)(b)?",
+        "(?:\\b|(c))*(a)", "(?m)(?:^()|()$|())b"];
+    versus("one pass, assertions", &held[0], countof(held), "ab c\n", perl);
 }
 
 // the POSIX syntaxes: of the matches at the leftmost start the longest,

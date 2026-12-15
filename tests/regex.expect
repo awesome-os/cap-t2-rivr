@@ -211,6 +211,8 @@ abc|bca|cab in xbcab abca\ncabc: 1,4 6,9 11,14
 leads: 10 patterns, 0 wrong
 leads apart: 9 patterns, 0 wrong
 leads near: 9 patterns, 0 wrong
+one pass: 11 patterns, 0 wrong
+one pass, assertions: 12 patterns, 0 wrong
 \bfoo\b ~ a foo.bar food foo: 2,5
 a\b ~ a: 0,1
 \ba ~ a: 0,1
