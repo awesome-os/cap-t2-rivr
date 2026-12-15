@@ -2546,7 +2546,7 @@ RIVR_NOINLINE void Opt::foldSwitch(Block* b, Inst* t) {
 
 // s's operations if it is a side from B to J that may run unconditionally
 RIVR_NOINLINE static bool ifcSafe(Inst* i) {
-  // VFirst on fixed-width vectors needs a known zero lane.
+  // VFirst stays behind its guard: the branch has the sign bits it needs
   if (i->op == Op::VFirst)
     return false;
   return i->op != Op::Phi && isPure(i) && i->op != Op::Load && i->op != Op::VLoad && !isVecTy(i->ty) &&
