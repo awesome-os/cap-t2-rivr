@@ -2642,11 +2642,11 @@ struct Sel : ISel {
     if (blkDone[i->id])
       return;
     u32 L = lane, s = lgBytes(i->size), d = v(i);
-    bool pairOk = !mmx() && !part && !i->vol && L == s + 1 && (avx() || evex() || (L == 1 && !i->sign));
-    u32 step = evex() ? 32u : avx() ? 16u
-                                    : 8u;
-    u32 n = (step * 2u) >> L;
-    if (pairOk && isC(i->args[1]) && (u64)i->args[1]->imm == n) {
+    // SSE2 lacks pmovzxbw; pair two 8-byte loads into one 16-byte movdqu + punpcklbw/hbw.
+    // AVX2/AVX-512 have single-uop vpmovzx/sx reg, mem, so splitting into load + extract + 2x pmovx
+    // adds permute-pipe pressure and regresses stencil loops (blur/sobel).
+    bool pairOk = !avx() && !evex() && !mmx() && !part && !i->vol && L == 1 && s == 0 && !i->sign;
+    if (pairOk && isC(i->args[1]) && (u64)i->args[1]->imm == 8) {
       Addr ai = address(a, 16);
       Inst* pair = nullptr;
       bool rev = false;
@@ -2655,10 +2655,10 @@ struct Sel : ISel {
         if (w->dead || w->op == ::Op::DbgValue)
           continue;
         if (w->op == ::Op::VLoad && w->aux != 4 && w->size == i->size && w->ty == i->ty && w->sign == i->sign &&
-            isC(w->args[1]) && (u64)w->args[1]->imm == n && !w->vol && !blkDone[w->id]) {
+            isC(w->args[1]) && (u64)w->args[1]->imm == 8 && !w->vol && !blkDone[w->id]) {
           Addr aw = address(w->args[0], 16);
           if (aw.base == ai.base && aw.slot == ai.slot && aw.index == ai.index && aw.shift == ai.shift &&
-              (aw.disp == ai.disp + (i64)step || aw.disp == ai.disp - (i64)step)) {
+              (aw.disp == ai.disp + 8 || aw.disp == ai.disp - 8)) {
             pair = w;
             rev = aw.disp < ai.disp;
             break;
@@ -2671,27 +2671,18 @@ struct Sel : ISel {
       if (pair) {
         Addr base = ai;
         if (rev)
-          base.disp -= (i64)step;
+          base.disp -= 8;
         if (dispOk(base.disp)) {
           blkDone[pair->id] = 1;
           u32 raw = newV(RC_VEC);
           MInst ld = mLd(MOVDQU_LD, raw, 0, 0);
-          ld.aux = evex() ? (u32)X_EVEX : avx() ? (u32)X_VEX
-                                                : x128();
+          ld.aux = x128();
           setAddr(base, ld, 1);
           put(ld);
           u32 d0 = v(rev ? pair : i), d1 = v(rev ? i : pair);
-          if (avx() || evex()) {
-            u32 hi = vextract(evex() ? VEXTRACTI64X4 : VEXTRACTI128, raw, 1, evex() ? X_EVEX : X_VEX);
-            u8 msz = (u8)((i->sign ? 0x20 : 0x30) + (s == 0 ? L - 1 : s == 1 ? L + 1
-                                                                             : 5));
-            putVmRR(PMOVXR, d0, raw).msize = msz;
-            putVmRR(PMOVXR, d1, hi).msize = msz;
-          } else {
-            u32 z = vconst(VZERO);
-            vbin(PUNPCKLBW, d0, raw, z);
-            vbin(PUNPCKHBW, d1, raw, z);
-          }
+          u32 z = vconst(VZERO);
+          vbin(PUNPCKLBW, d0, raw, z);
+          vbin(PUNPCKHBW, d1, raw, z);
           return;
         }
       }

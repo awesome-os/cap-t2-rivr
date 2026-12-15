@@ -565,6 +565,8 @@ RIVR_NOINLINE static void checkIRWarnings(IRModule& M, IRFunc* f) {
     for (const Deref& d : derefs) {
       if (d.p != p || d.loc.site != t->loc.site || d.loc.file != t->loc.file)
         continue;
+      if (!d.loc.site && ((d.loc.line < f->loc.line) != (t->loc.line < f->loc.line) || t->loc.line < d.loc.line))
+        continue;
       if (irDominates(f->domIdom, d.bb, cb)) {
         if (uniq(d.loc, 4)) {
           warnAt(W_NULL_DEREFERENCE, d.loc, "pointer dereferenced before null check");

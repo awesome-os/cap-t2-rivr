@@ -2108,12 +2108,18 @@ void ISel::run() {
   bool doIns = M.level && hasInsert();
   bool doFu = hasFoldsUse();
   // A value's known zero bits (zeroAbove) are its register's: the instructions
-  // of its users take them as zero, also where they read fewer bits. Only a
-  // value without them is computed for just the bits its users read (lowBits).
+  // of its users take them as zero, also where they read fewer bits. Never use
+  // both zeroAbove and lowBits on the same value: when lowBits < zeroAbove
+  // (e.g. u32 Add with zeroAbove=33, lowBits=32), users only read lowBits so
+  // drop zeroAbove to keep narrow 32-bit forms; otherwise drop lowBits.
   for (Block* b : f.blocks)
     for (Inst* i : b->insts)
-      if (i->zeroAbove)
-        i->lowBits = 0;
+      if (i->zeroAbove && i->lowBits) {
+        if (i->lowBits < i->zeroAbove)
+          i->zeroAbove = 0;
+        else
+          i->lowBits = 0;
+      }
   vr.resize(f.nextId);
   folded.resize(f.nextId);
   bool doAt = hasMemOps() || doUpd;
