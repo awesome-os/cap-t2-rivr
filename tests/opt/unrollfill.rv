@@ -1,0 +1,19 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 143
+// ir-target: x86-64
+// ir-count: 7 store64
+// A fill can reuse its temporaries even with many arguments live across it.
+import std.string;
+
+pub fn u64 fill(*u64 dst, isize n, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h, u64 i,
+        u64 j, u64 k, u64 l, u64 m, u64 o, u64 p, u64 q) {
+    mem_set(dst as *u8, 7, n * sizeof(u64));
+    return a + b + c + d + e + f + g + h + i + j + k + l + m + o + p + q;
+}
+
+fn isize main() {
+    [9]u64 dst;
+    (fill(&dst[0], 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16) +
+        (dst[8] & 255)) as isize
+}
