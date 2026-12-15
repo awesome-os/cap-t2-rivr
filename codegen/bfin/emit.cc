@@ -72,7 +72,6 @@ static constexpr char names[] =
     "vsub16\0"
     "vmin16\0"
     "vmax16\0"
-    "vabs16\0"
     "vpackll\0"
     "mv\0"
     "j\0"
@@ -1116,9 +1115,6 @@ struct BfinEmit : Emitter {
       break;
     case VMIN16:
       e32(0xC406, (u16)(0x4000 | ((m.r[0] & 7) << 9) | ((m.r[1] & 7) << 3) | (m.r[2] & 7)));
-      break;
-    case VABS16:
-      e32(0xC406, (u16)(0x8000 | ((m.r[0] & 7) << 9) | ((m.r[1] & 7) << 3)));
       break;
     case VPACKLL:
       // PACK (r1.L, r2.L): the high half's source in the low field

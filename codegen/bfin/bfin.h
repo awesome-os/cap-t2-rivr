@@ -153,7 +153,6 @@ enum Op : u16 {
   VSUB16,
   VMIN16,
   VMAX16,
-  VABS16,
   VPACKLL,
   // Pseudos
   P_MV,

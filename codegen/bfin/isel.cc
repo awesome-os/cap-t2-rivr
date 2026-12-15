@@ -611,9 +611,14 @@ struct Sel : ISel {
     case ::Op::Not:
       putI(NOT, v(i), toR(a));
       break;
-    case ::Op::Abs:
-      putI(VABS16, v(i), toR(a));
+    // ABS (V) saturates: the wrapping one is the greater of x and 0 - x
+    case ::Op::Abs: {
+      u32 x = toR(a), z = newV(), n = newV();
+      putU(LI, z, 0);
+      putR(VSUB16, n, z, x);
+      putR(VMAX16, v(i), x, n);
       break;
+    }
     case ::Op::SMin:
       putR(VMIN16, v(i), toR(a), toR(b));
       break;

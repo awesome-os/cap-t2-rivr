@@ -1,0 +1,23 @@
+// exit: 0
+// the absolute value of 16-bit lanes wraps as the scalar one does: the
+// most negative value stays (a unit whose instruction saturates must not
+// take it)
+fn each(*i16 a, *i16 o, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = abs(a[i]);
+}
+
+fn isize main() {
+    *i16 m = map(4096, 3) as *i16;
+    const isize N = 64;
+    for (isize i = 0; i < N; i += 1)
+        m[i] = (i * 1171 - 32768) as i16;
+    each(m, &m[N], N);
+    isize bad = 0;
+    for (isize i = 0; i < N; i += 1) {
+        i16 x = m[i], want = if (x < 0) (0 - x) as i16 else x;
+        if (m[N + i] != want)
+            bad += 1;
+    }
+    bad
+}
