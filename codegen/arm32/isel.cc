@@ -86,9 +86,16 @@ static bool neonNonNeg(Inst* x, i64 lim) {
 namespace {
 
 struct Sel : ISel {
+  struct NPost {
+    Inst *base = nullptr, *step = nullptr;
+    u32 gid = 0;
+    u8 post = 0;
+  };
   ARM32& T;
   Vec<Shrn> vshrn;
   Vec<u8> vskip, vnarrow, wmul, wadd, wshl, invMask;
+  Vec<NPost> npost;
+  Vec<u32> npostReg;
   Sel(IRModule& m, IRFunc& fn, MFunc& out, ARM32& t) : ISel(m, fn, out), T(t) {
     tgt = &t;
     vec = neonForms;
@@ -299,6 +306,110 @@ struct Sel : ISel {
         if (all)
           vskip[i->id] = 1;
       }
+    if (M.level)
+      analyzeNeonPost();
+  }
+  RIVR_NOINLINE void analyzeNeonPost() {
+    npost.resize(f.nextId);
+    Vec<u32> pos;
+    pos.resize(f.nextId);
+    auto neonBytes = [&](Inst* i) -> u32 {
+      if (i->dead || (i->op != ::Op::VLoad && i->op != ::Op::VStore) || i->imm >= 2)
+        return 0;
+      u8 t = i->op == ::Op::VStore ? i->args[1]->ty : i->ty;
+      u32 bytes = 16u >> (lanes(t) - (u32)__builtin_ctz(i->size));
+      return bytes == 4 || bytes == 8 || bytes == 16 ? bytes : 0;
+    };
+    struct Chain {
+      Inst* base;
+      u32 bytes, cnt;
+      Inst* acc[8];
+    };
+    for (Block* b : f.blocks) {
+      Vec<Chain> chains;
+      for (u32 k = 0; k < b->insts.n; k++) {
+        Inst* i = b->insts[k];
+        pos[i->id] = k;
+        u32 bytes = neonBytes(i);
+        if (!bytes)
+          continue;
+        Inst* a = i->args[0];
+        Inst* base = a;
+        i64 off = 0;
+        if (a->op == ::Op::Add && a->bb == b && isC(a->args[1]) && a->args[1]->imm > 0 && realUsers(a) == 1) {
+          base = a->args[0];
+          off = a->args[1]->imm;
+        }
+        if (base->op == ::Op::Slot || base->op == ::Op::Global || base->op == ::Op::Const || base->op == ::Op::Func ||
+            base->op == ::Op::Sp)
+          continue;
+        bool found = false;
+        for (Chain& c : chains) {
+          if (c.base != base)
+            continue;
+          found = true;
+          if (c.bytes == bytes && off == (i64)c.cnt * (i64)bytes && c.cnt < countof(c.acc))
+            c.acc[c.cnt++] = i;
+          break;
+        }
+        if (!found && !off) {
+          Chain c{base, bytes, 1, {i}};
+          chains.push(c);
+        }
+      }
+      for (Chain& c : chains) {
+        bool scalarMem = false;
+        Inst* step = nullptr;
+        u32 lastPos = pos[c.acc[c.cnt - 1]->id];
+        for (Inst* u : c.base->users) {
+          if (u->dead || u->op == ::Op::DbgValue)
+            continue;
+          if (u->bb == b && (u->op == ::Op::Load || u->op == ::Op::Store) && u->args[0] == c.base)
+            scalarMem = true;
+          if (!step && u->bb == b && u->op == ::Op::Add && u->args[0] == c.base && isC(u->args[1]) &&
+              u->args[1]->imm == (i64)(c.cnt * c.bytes) && !vskip[u->id]) {
+            bool ok = true;
+            for (Inst* w : u->users)
+              if (!w->dead && w->op != ::Op::DbgValue && w->op != ::Op::Phi && w->bb == b && pos[w->id] <= lastPos)
+                ok = false;
+            if (ok)
+              step = u;
+          }
+        }
+        if (scalarMem)
+          step = nullptr;
+        if (step) {
+          u32 gid = npostReg.n + 1;
+          npostReg.push(0);
+          vskip[step->id] = 1;
+          for (u32 j = 0; j < c.cnt; j++) {
+            if (j)
+              vskip[c.acc[j]->args[0]->id] = 1;
+            npost[c.acc[j]->id] = NPost{j ? nullptr : c.base, step, gid, 1};
+          }
+        } else if (c.cnt >= 2) {
+          bool deadBase = true;
+          for (Inst* u : c.base->users) {
+            if (u->dead || u->op == ::Op::DbgValue)
+              continue;
+            bool inChain = u == c.acc[0];
+            for (u32 j = 1; j < c.cnt && !inChain; j++)
+              inChain = u == c.acc[j]->args[0];
+            if (!inChain)
+              deadBase = false;
+          }
+          if (deadBase || c.cnt >= 3) {
+            u32 gid = npostReg.n + 1;
+            npostReg.push(0);
+            for (u32 j = 0; j < c.cnt; j++) {
+              if (j)
+                vskip[c.acc[j]->args[0]->id] = 1;
+              npost[c.acc[j]->id] = NPost{j ? nullptr : c.base, nullptr, gid, (u8)(j + 1 < c.cnt)};
+            }
+          }
+        }
+      }
+    }
   }
 
   bool fp(u32 r) { return isVreg(r) ? mf.vregClass(r) == RC_FP : dOf(r) >= D0; }
@@ -1028,11 +1139,36 @@ struct Sel : ISel {
     Inst* b = i->args.n > 1 ? i->args[1] : nullptr;
     u8 t = i->op == ::Op::VStore ? b->ty : i->op == ::Op::VAll || i->op == ::Op::VFirst ? a->ty
                                                                                         : i->ty;
+    auto neonAddr = [&](Inst* m, bool& post) -> u32 {
+      if (npost.n && npost[m->id].gid) {
+        const NPost& np = npost[m->id];
+        u32& r = npostReg[np.gid - 1];
+        if (np.base) {
+          r = np.step ? v(np.step) : newV();
+          copyTo(r, np.base);
+        }
+        post = np.post != 0;
+        return r;
+      }
+      post = false;
+      return reg(m->args[0]);
+    };
     switch (i->op) {
     case ::Op::VLoad: {
       u32 s = (u32)__builtin_ctz(i->size), L = lanes(t), end = vnarrow.n && vnarrow[i->id] ? L - 1 : L;
-      u32 cur = s < end ? newV(RC_VEC) : v(i);
-      putIA(NLD1, cur, reg(a), 0, 16u >> (L - s));
+      u32 cur = s < end ? newV(RC_VEC) : v(i), bytes = 16u >> (L - s);
+      bool post = false;
+      u32 ra = neonAddr(i, post);
+      if (post) {
+        MInst m = mI(NLD1, cur, ra, 0);
+        m.nd = 2;
+        m.nu = 1;
+        m.r[1] = m.r[2] = ra;
+        m.aux = bytes | AUX_POST;
+        put(m);
+      } else {
+        putIA(NLD1, cur, ra, 0, bytes);
+      }
       for (u32 w = s; w < end; w++) {
         u32 d = w + 1 == end ? v(i) : newV(RC_VEC);
         putIA(NMOVL, d, cur, w, i->sign);
@@ -1043,8 +1179,8 @@ struct Sel : ISel {
     // narrower elements: vqmovun, vshrn/vrshrn, or vmovn a lane width at a time
     case ::Op::VStore: {
       Shrn sh = vshrn.n ? vshrn[b->id] : Shrn{};
-      u32 ra = reg(a), rv = sh.src ? reg(sh.src) : reg(b);
-      u32 s = (u32)__builtin_ctz(i->size), L = lanes(t);
+      u32 rv = sh.src ? reg(sh.src) : reg(b);
+      u32 s = (u32)__builtin_ctz(i->size), L = lanes(t), bytes = 16u >> (L - s);
       for (u32 w = L; w > s; w--) {
         u32 d = newV(RC_VEC);
         if (w == L && sh.sat)
@@ -1055,7 +1191,20 @@ struct Sel : ISel {
           putI(NMOVN, d, rv, w - 1);
         rv = d;
       }
-      putSA(NST1, ra, rv, 0, 16u >> (L - s));
+      bool post = false;
+      u32 ra = neonAddr(i, post);
+      if (post) {
+        MInst m = mS(NST1, ra, rv, 0);
+        m.nd = 1;
+        m.nu = 2;
+        m.r[0] = m.r[1] = ra;
+        m.r[2] = rv;
+        m.aux = bytes | AUX_POST;
+        m.flags |= MF_SIDE;
+        put(m);
+      } else {
+        putSA(NST1, ra, rv, 0, bytes);
+      }
       break;
     }
     // -1 < b (inverted for VAll/VFirst) or a < 0 as vclt #0; a < b as b > a
@@ -1142,6 +1291,8 @@ struct Sel : ISel {
   }
 
   void inst(Inst* i) override {
+    if (vskip.n && vskip[i->id])
+      return;
     if (isVecTy(i->ty) || i->op == ::Op::VStore || i->op == ::Op::VAll || i->op == ::Op::VFirst) {
       vinst(i);
       return;

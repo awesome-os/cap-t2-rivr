@@ -271,8 +271,9 @@ enum Op : u16 {
   VLE8FF,
   VLE16FF,
   VLE32FF,
-  VLE64FF,  // fault-only-first loads, like VLE8
-  CSRR_VL,  // d = vl
+  VLE64FF,     // fault-only-first loads, like VLE8
+  CSRR_VL,     // d = vl
+  CSRWI_VXRM,  // csrwi vxrm, 0 (rnu)
   // narrower elements in lanes: vzext/vsext.vf2, vf4, vf8 d, s (early defs:
   // no overlap with the narrower source), vnsrl.wi d, s, imm
   VZEXT_VF2,
@@ -514,5 +515,7 @@ struct RISCV : Target {
   u8 symKind(u16 op) override;
   u32 dwarfReg(u32 r) override;
 };
+
+RIVR_NOINLINE void elimRedundantVsetvli(MFunc& f, bool preAlloc);
 
 }  // namespace riscv

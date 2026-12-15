@@ -145,6 +145,21 @@ struct Sel : ISel {
   }
   static u32 narrowQ(Inst* x) { return x->op == ::Op::VUnpack ? (u32)x->imm & 1u : 0u; }
   static bool isSplatConst(Inst* x, u32 bits, u64 want) { return neonSplatConst(x, bits, want); }
+  static bool disjSlotGlobal(Inst* a, Inst* b) {
+    return (a->op == ::Op::Slot || a->op == ::Op::Global) && (b->op == ::Op::Slot || b->op == ::Op::Global) &&
+           (a->op != b->op || a->imm != b->imm);
+  }
+  static bool isMemBarrier(::Op op) {
+    return op == ::Op::Load || op == ::Op::Store || op == ::Op::Call || op == ::Op::CallInd || op == ::Op::Syscall ||
+           isMemOp(op) || op == ::Op::Asm;
+  }
+  static u32 narrowPairSign(Inst* a, Inst* c, u32 L) {
+    if (narrowFit(a, L, false) && narrowFit(c, L, false))
+      return 1;
+    if (narrowFit(a, L, true) && narrowFit(c, L, true))
+      return 2;
+    return 0;
+  }
   RIVR_NOINLINE void analyzeNeonShrn() {
     // 1. shrn / rshrn / uqxtn: right shift or unsigned clamp feeding a truncating vector store
     for (Block* b : f.blocks)
@@ -191,9 +206,7 @@ struct Sel : ISel {
         if (i->dead || !isVecTy(i->ty) || isVecFloat(i->ty) || laneBytes(i->ty) < 2)
           continue;
         bool ns = isNarrowSrc(i);
-        if (!ns && !(i->op == ::Op::VSplat && isC(i->args[0])))
-          continue;
-        if (!realUsers(i))
+        if ((!ns && !(i->op == ::Op::VSplat && isC(i->args[0]))) || !realUsers(i))
           continue;
         bool ok = true;
         for (Inst* u : i->users) {
@@ -207,68 +220,58 @@ struct Sel : ISel {
         if (ok)
           vnarrow[i->id] = 1;
       }
-    for (Block* b : f.blocks)
-      for (Inst* m : b->insts) {
-        if (m->dead || m->op != ::Op::Mul || (m->ty != IT_V16 && m->ty != IT_V32))
-          continue;
-        Inst *a = m->args[0], *c = m->args[1];
-        if (!vnarrow[a->id] || !vnarrow[c->id] || (!isNarrowSrc(a) && !isNarrowSrc(c)))
-          continue;
-        if (isNarrowSrc(a) && isNarrowSrc(c) && narrowQ(a) != narrowQ(c))
-          continue;
-        u32 L = lg(laneBytes(m->ty)), q = isNarrowSrc(a) ? narrowQ(a) : narrowQ(c);
-        if (narrowFit(a, L, false) && narrowFit(c, L, false))
-          wmul[m->id] = (u8)(1 | q << 2);
-        else if (narrowFit(a, L, true) && narrowFit(c, L, true))
-          wmul[m->id] = (u8)(2 | q << 2);
-      }
-    // 3. integer mla / mls (and umlal / smlal / umlsl / smlsl) on v8, v16, v32
-    for (Block* b : f.blocks)
-      for (Inst* s : b->insts) {
-        if (s->dead || vshrnSkip[s->id] || (s->op != ::Op::Add && s->op != ::Op::Sub))
-          continue;
-        if (!isVecTy(s->ty) || isVecFloat(s->ty) || laneBytes(s->ty) > 4)
-          continue;
-        Inst* pick = nullptr;
-        for (u32 k = s->op == ::Op::Sub ? 1 : 0; k < 2; k++) {
-          Inst* m = s->args[k];
-          if (m->op != ::Op::Mul || m->ty != s->ty || m->bb != b || realUsers(m) != 1 || vmulFused[m->id])
-            continue;
-          if (!pick || (wmul[m->id] && !wmul[pick->id]))
-            pick = m;
-        }
-        if (pick) {
-          vmulFused[pick->id] = 1;
-          vmlaMul[s->id] = pick;
-        }
-      }
     auto pickWadd = [&](Inst* s) -> u8 {
       Inst *a = s->args[0], *c = s->args[1];
       u32 L = lg(laneBytes(s->ty));
       bool na = isNarrowSrc(a) && vnarrow[a->id], nc = isNarrowSrc(c) && vnarrow[c->id];
-      if (na && nc && narrowQ(a) == narrowQ(c)) {
-        if (narrowFit(a, L, false) && narrowFit(c, L, false))
-          return (u8)(1 | 4 | narrowQ(a) << 3);
-        if (narrowFit(a, L, true) && narrowFit(c, L, true))
-          return (u8)(1 | narrowQ(a) << 3);
-      }
-      if (nc && a != c) {
-        bool uns = narrowFit(c, L, false);
-        if (uns || narrowFit(c, L, true))
-          return (u8)(2 | (u32)uns << 2 | narrowQ(c) << 3);
-      }
-      if (na && a != c && s->op == ::Op::Add) {
-        bool uns = narrowFit(a, L, false);
-        if (uns || narrowFit(a, L, true))
-          return (u8)(3 | (u32)uns << 2 | narrowQ(a) << 3);
-      }
+      if (na && nc && narrowQ(a) == narrowQ(c))
+        if (u32 sg = narrowPairSign(a, c, L))
+          return (u8)(1 | (sg == 1 ? 4u : 0u) | narrowQ(a) << 3);
+      auto pickOne = [&](Inst* x, u32 kind) -> u8 {
+        bool uns = narrowFit(x, L, false);
+        return (uns || narrowFit(x, L, true)) ? (u8)(kind | (u32)uns << 2 | narrowQ(x) << 3) : 0;
+      };
+      if (nc && a != c)
+        if (u8 r = pickOne(c, 2))
+          return r;
+      if (na && a != c && s->op == ::Op::Add)
+        return pickOne(a, 3);
       return 0;
     };
+    // 2b/3. wmul, integer mla/mls (and umlal/smlal/umlsl/smlsl), and wadd in one SSA-order pass
     for (Block* b : f.blocks)
-      for (Inst* s : b->insts)
-        if (!s->dead && !vshrnSkip[s->id] && !vmlaMul[s->id] && (s->op == ::Op::Add || s->op == ::Op::Sub) &&
-            isVecTy(s->ty) && !isVecFloat(s->ty) && laneBytes(s->ty) >= 2)
-          wadd[s->id] = pickWadd(s);
+      for (Inst* i : b->insts) {
+        if (i->dead || !isVecTy(i->ty) || isVecFloat(i->ty))
+          continue;
+        if (i->op == ::Op::Mul && (i->ty == IT_V16 || i->ty == IT_V32)) {
+          Inst *a = i->args[0], *c = i->args[1];
+          if (!vnarrow[a->id] || !vnarrow[c->id] || (!isNarrowSrc(a) && !isNarrowSrc(c)))
+            continue;
+          if (isNarrowSrc(a) && isNarrowSrc(c) && narrowQ(a) != narrowQ(c))
+            continue;
+          u32 L = lg(laneBytes(i->ty)), q = isNarrowSrc(a) ? narrowQ(a) : narrowQ(c);
+          if (u32 sg = narrowPairSign(a, c, L))
+            wmul[i->id] = (u8)(sg | q << 2);
+        } else if (!vshrnSkip[i->id] && (i->op == ::Op::Add || i->op == ::Op::Sub)) {
+          if (laneBytes(i->ty) <= 4) {
+            Inst* pick = nullptr;
+            for (u32 k = i->op == ::Op::Sub ? 1 : 0; k < 2; k++) {
+              Inst* m = i->args[k];
+              if (m->op != ::Op::Mul || m->ty != i->ty || m->bb != b || realUsers(m) != 1 || vmulFused[m->id])
+                continue;
+              if (!pick || (wmul[m->id] && !wmul[pick->id]))
+                pick = m;
+            }
+            if (pick) {
+              vmulFused[pick->id] = 1;
+              vmlaMul[i->id] = pick;
+              continue;
+            }
+          }
+          if (laneBytes(i->ty) >= 2)
+            wadd[i->id] = pickWadd(i);
+        }
+      }
     bool chg = true;
     while (chg) {
       chg = false;
@@ -278,12 +281,9 @@ struct Sel : ISel {
             continue;
           bool ok = true;
           for (Inst* u : i->users) {
-            if (u->op == ::Op::DbgValue)
+            if (u->op == ::Op::DbgValue || wmul[u->id])
               continue;
-            if (wmul[u->id])
-              continue;
-            u8 wa = wadd[u->id];
-            u32 kind = wa & 3;
+            u32 kind = wadd[u->id] & 3;
             bool usedNarrow = kind == 1 || (kind == 2 && u->args[1] == i && u->args[0] != i) ||
                               (kind == 3 && u->args[0] == i && u->args[1] != i);
             if (!usedNarrow)
@@ -307,68 +307,66 @@ struct Sel : ISel {
     // 2b. FEAT_FHM: widening f16 -> f32 FMA (fmlal / fmlal2 / fmlsl / fmlsl2)
     if (!fhm)
       return;
-    {
-      auto isF16Src = [](Inst* x) {
-        return x->ty == IT_VF32 && x->size == 2 &&
-               (x->op == ::Op::VUnpack || (x->op == ::Op::VLoad && x->imm < 2));
-      };
-      auto fmaMulArg = [&](Inst* fma, u32 k) -> Inst* {
-        Inst* x = fma->args[k];
-        if (M.level && x->op == ::Op::FNeg && x->bb == fma->bb && realUsers(x) == 1)
-          return x->args[0];
-        return x;
-      };
+    auto isF16Src = [](Inst* x) {
+      return x->ty == IT_VF32 && x->size == 2 &&
+             (x->op == ::Op::VUnpack || (x->op == ::Op::VLoad && x->imm < 2));
+    };
+    auto fmaMulArg = [&](Inst* fma, u32 k) -> Inst* {
+      Inst* x = fma->args[k];
+      if (M.level && x->op == ::Op::FNeg && x->bb == fma->bb && realUsers(x) == 1)
+        return x->args[0];
+      return x;
+    };
+    for (Block* b : f.blocks)
+      for (Inst* i : b->insts) {
+        if (i->dead || i->op != ::Op::FMA || i->ty != IT_VF32)
+          continue;
+        Inst *fa = fmaMulArg(i, 0), *fb = fmaMulArg(i, 1);
+        if (!isF16Src(fa) || !isF16Src(fb) || narrowQ(fa) != narrowQ(fb))
+          continue;
+        vfhm[i->id] = (u8)(1u | narrowQ(fa) << 1);
+      }
+    auto usedByVfhm = [&](Inst* x) {
+      if (!realUsers(x))
+        return false;
+      for (Inst* u : x->users) {
+        if (u->dead || u->op == ::Op::DbgValue)
+          continue;
+        if (u->op == ::Op::FMA && vfhm[u->id] && (u->args[0] == x || u->args[1] == x) && u->args[2] != x)
+          continue;
+        if (M.level && u->op == ::Op::FNeg && realUsers(u) == 1) {
+          Inst* fma = realUser(u);
+          if (fma && fma->op == ::Op::FMA && fma->bb == u->bb && vfhm[fma->id] &&
+              (fma->args[0] == u || fma->args[1] == u) && fma->args[2] != u)
+            continue;
+        }
+        return false;
+      }
+      return true;
+    };
+    for (bool chg = true; chg;) {
+      chg = false;
       for (Block* b : f.blocks)
         for (Inst* i : b->insts) {
-          if (i->dead || i->op != ::Op::FMA || i->ty != IT_VF32)
+          if (i->dead || !vfhm[i->id])
             continue;
-          Inst *fa = fmaMulArg(i, 0), *fb = fmaMulArg(i, 1);
-          if (!isF16Src(fa) || !isF16Src(fb) || narrowQ(fa) != narrowQ(fb))
-            continue;
-          vfhm[i->id] = (u8)(1u | narrowQ(fa) << 1);
+          if (!usedByVfhm(fmaMulArg(i, 0)) || !usedByVfhm(fmaMulArg(i, 1))) {
+            vfhm[i->id] = 0;
+            chg = true;
+          }
         }
-      auto usedByVfhm = [&](Inst* x) {
-        if (!realUsers(x))
-          return false;
-        for (Inst* u : x->users) {
-          if (u->dead || u->op == ::Op::DbgValue)
-            continue;
-          if (u->op == ::Op::FMA && vfhm[u->id] && (u->args[0] == x || u->args[1] == x) && u->args[2] != x)
-            continue;
-          if (M.level && u->op == ::Op::FNeg && realUsers(u) == 1) {
-            Inst* fma = realUser(u);
-            if (fma && fma->op == ::Op::FMA && fma->bb == u->bb && vfhm[fma->id] &&
-                (fma->args[0] == u || fma->args[1] == u) && fma->args[2] != u)
-              continue;
-          }
-          return false;
-        }
-        return true;
-      };
-      bool chg2 = true;
-      while (chg2) {
-        chg2 = false;
-        for (Block* b : f.blocks)
-          for (Inst* i : b->insts) {
-            if (i->dead || !vfhm[i->id])
-              continue;
-            Inst *fa = fmaMulArg(i, 0), *fb = fmaMulArg(i, 1);
-            if (!usedByVfhm(fa) || !usedByVfhm(fb)) {
-              vfhm[i->id] = 0;
-              chg2 = true;
-            }
-          }
-      }
-      for (Block* b : f.blocks)
-        for (Inst* i : b->insts)
-          if (!i->dead && vfhm[i->id]) {
-            vnarrow[fmaMulArg(i, 0)->id] = 1;
-            vnarrow[fmaMulArg(i, 1)->id] = 1;
-          }
     }
+    for (Block* b : f.blocks)
+      for (Inst* i : b->insts)
+        if (!i->dead && vfhm[i->id]) {
+          vnarrow[fmaMulArg(i, 0)->id] = 1;
+          vnarrow[fmaMulArg(i, 1)->id] = 1;
+        }
   }
-  RIVR_NOINLINE void analyzeNeonStores() {
+  RIVR_NOINLINE void analyzeNeonMem() {
     // 4. combine adjacent narrowing stores (2-way 8B or 4-way 4B) into 16B str q or st2-4.16b/8h
+    // 5. pair full 16-byte NEON VLoad/VStore from the same base at [off, off+16] into ldp/stp q
+    // 6. NEON bsl: Xor(ev, And(Xor(tv, ev), m)) or Or/Xor(And(tv, m), And(ev, Not(m)))
     struct Open {
       Inst* base;
       i64 off0;
@@ -376,8 +374,14 @@ struct Sel : ISel {
       Inst* st[4];
       u8 cnt;
     };
+    struct QOpen {
+      Inst *base, *inst;
+      i64 off;
+      bool st, noAlias;
+    };
     for (Block* b : f.blocks) {
       Vec<Open> open;
+      Vec<QOpen> qopen;
       for (Inst* i : b->insts) {
         if (i->dead)
           continue;
@@ -388,16 +392,9 @@ struct Sel : ISel {
             u32 want = L == s + 1 ? 2u : 4u, step = (16u / want) * n;
             i64 off;
             Inst* base = addrBase(i->args[0], off);
-            for (u32 k = open.n; k-- > 0;) {
-              Open& o = open[k];
-              if (o.base == base)
-                continue;
-              bool disj = (o.base->op == ::Op::Slot || o.base->op == ::Op::Global) &&
-                          (base->op == ::Op::Slot || base->op == ::Op::Global) &&
-                          (o.base->op != base->op || o.base->imm != base->imm);
-              if (!disj)
+            for (u32 k = open.n; k-- > 0;)
+              if (open[k].base != base && !disjSlotGlobal(open[k].base, base))
                 open[k] = open[--open.n];
-            }
             bool matched = false;
             for (u32 k = 0; k < open.n; k++) {
               Open& o = open[k];
@@ -427,13 +424,11 @@ struct Sel : ISel {
               }
               break;
             }
-            if (!matched) {
-              Open o{base, off, i->size, n, L, want, {i, nullptr, nullptr, nullptr}, 1};
-              open.push(o);
-            }
-            continue;
+            if (!matched)
+              open.push(Open{base, off, i->size, n, L, want, {i, nullptr, nullptr, nullptr}, 1});
+          } else {
+            open.clear();
           }
-          open.clear();
         } else if (i->op == ::Op::VLoad) {
           i64 loff;
           Inst* lbase = addrBase(i->args[0], loff);
@@ -442,44 +437,21 @@ struct Sel : ISel {
           for (u32 k = open.n; k-- > 0;) {
             Open& o = open[k];
             i64 sbytes = (i64)((16u / o.want) * o.n * o.cnt);
-            bool disj = (o.base->op == ::Op::Slot || o.base->op == ::Op::Global) &&
-                        (lbase->op == ::Op::Slot || lbase->op == ::Op::Global) &&
-                        (o.base->op != lbase->op || o.base->imm != lbase->imm);
-            if (o.base == lbase ? (loff < o.off0 + sbytes && loff + lbytes > o.off0) : !disj)
+            if (o.base == lbase ? (loff < o.off0 + sbytes && loff + lbytes > o.off0) : !disjSlotGlobal(o.base, lbase))
               open[k] = open[--open.n];
           }
-        } else if (i->op == ::Op::Load || i->op == ::Op::Store || i->op == ::Op::Call ||
-                   i->op == ::Op::CallInd || i->op == ::Op::Syscall || isMemOp(i->op) || i->op == ::Op::Asm) {
+        } else if (isMemBarrier(i->op)) {
           open.clear();
         }
-      }
-    }
-  }
-  RIVR_NOINLINE void analyzeNeonPairs() {
-    // 5. pair full 16-byte NEON VLoad/VStore from the same base at [off, off+16] into ldp/stp q
-    struct QOpen {
-      Inst *base, *inst;
-      i64 off;
-      bool st, noAlias;
-    };
-    for (Block* b : f.blocks) {
-      Vec<QOpen> qopen;
-      for (Inst* i : b->insts) {
-        if (i->dead)
-          continue;
         bool isLd = i->op == ::Op::VLoad && i->imm < 2 && i->size == laneBytes(i->ty) && realUsers(i) > 0;
         bool isSt = i->op == ::Op::VStore && i->imm < 2 && i->size == laneBytes(i->args[1]->ty);
         if (isLd || isSt) {
           i64 off;
           Inst* base = addrBase(i->args[0], off);
-          // invalidate open stores overlapped by this load, or open loads whose second half [off+16, off+32) is overlapped by this store
           for (u32 k = qopen.n; k-- > 0;) {
             QOpen& o = qopen[k];
             i64 lo = o.st ? o.off : o.off + 16;
-            bool disj = (o.noAlias && i->ptr) ||
-                        ((o.base->op == ::Op::Slot || o.base->op == ::Op::Global) &&
-                         (base->op == ::Op::Slot || base->op == ::Op::Global) &&
-                         (o.base->op != base->op || o.base->imm != base->imm));
+            bool disj = (o.noAlias && i->ptr) || disjSlotGlobal(o.base, base);
             if ((o.st != isSt && (o.base == base ? (off < lo + 16 && off + 16 > lo) : !disj)) ||
                 (o.st && isSt && o.base != base && !disj))
               qopen[k] = qopen[--qopen.n];
@@ -497,27 +469,19 @@ struct Sel : ISel {
                     vqPair[o.inst->id] = i;
                     vqSkip[i->id] = 1;
                   }
-                  qopen[k] = qopen[--qopen.n];
                   matched = true;
-                } else {
-                  qopen[k] = qopen[--qopen.n];
                 }
+                qopen[k] = qopen[--qopen.n];
                 break;
               }
             }
             if (!matched && !(off & 15) && off >= -1024 && off <= 1008)
               qopen.push(QOpen{base, i, off, isSt, i->ptr});
           }
-        } else if (i->op == ::Op::VLoad || i->op == ::Op::VStore || i->op == ::Op::Load || i->op == ::Op::Store ||
-                   i->op == ::Op::Call || i->op == ::Op::CallInd || i->op == ::Op::Syscall || isMemOp(i->op) || i->op == ::Op::Asm) {
+        } else if (i->op == ::Op::VLoad || i->op == ::Op::VStore || isMemBarrier(i->op)) {
           qopen.clear();
         }
       }
-    }
-  }
-  RIVR_NOINLINE void analyzeNeonBsl() {
-    // 6. NEON bsl: Xor(ev, And(Xor(tv, ev), m)) or Or/Xor(And(tv, m), And(ev, Not(m)))
-    for (Block* b : f.blocks)
       for (u32 k = b->insts.n; k-- > 0;) {
         Inst* i = b->insts[k];
         BitMux bm;
@@ -531,28 +495,20 @@ struct Sel : ISel {
         if (bm.s2)
           vshrnSkip[bm.s2->id] = 1;
       }
+    }
   }
   RIVR_NOINLINE void analyzeNeon() {
-    vnarrow.resize(f.nextId);
-    wmul.resize(f.nextId);
-    wadd.resize(f.nextId);
-    vmulFused.resize(f.nextId);
-    vshrnSkip.resize(f.nextId);
+    for (Vec<u8>* a : {&vnarrow, &wmul, &wadd, &vmulFused, &vshrnSkip, &vstoreGpos, &vstoreGlen, &vqSkip, &vfhm})
+      a->resize(f.nextId);
     vmlaMul.resize(f.nextId);
     vstoreGid.resize(f.nextId);
-    vstoreGpos.resize(f.nextId);
-    vstoreGlen.resize(f.nextId);
-    vqSkip.resize(f.nextId);
-    vfhm.resize(f.nextId);
     vqPair.resize(f.nextId);
     vshrnInfo.resize(f.nextId);
     vbsl.resize(f.nextId);
     analyzeNeonShrn();
     analyzeNeonWide();
     analyzeNeonFhm();
-    analyzeNeonStores();
-    analyzeNeonPairs();
-    analyzeNeonBsl();
+    analyzeNeonMem();
   }
   RIVR_NOINLINE void analyzeSve() {
     vmulFused.resize(f.nextId);

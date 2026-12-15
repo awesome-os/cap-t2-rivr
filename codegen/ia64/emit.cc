@@ -4939,20 +4939,21 @@ struct IaEmitter : Emitter {
       ok &= redef || !out.has(d);
       if (ok && last >= 0) {
         // dead after k and not written up to the last reader
+        RegSet written;
+        for (u32 j = k + 1; j <= (u32)last; j++) {
+          if (in[j].flags & MF_DBG)
+            continue;
+          renameOpers(in[j], sol, us, ds, clob);
+          for (u32 u : ds)
+            if (u < NPHYS)
+              written.set(u);
+        }
         i32 pick = -1;
         for (u32 r : pool) {
-          if (r == d || T.ri.cls[r] != T.ri.cls[d] || live[k].has(r) || tick[r] >= (pick < 0 ? tick[d] : tick[(u32)pick]))
+          if (r == d || T.ri.cls[r] != T.ri.cls[d] || live[k].has(r) || written.has(r) ||
+              tick[r] >= (pick < 0 ? tick[d] : tick[(u32)pick]))
             continue;
-          bool free = true;
-          for (u32 j = k + 1; free && j <= (u32)last; j++) {
-            if (in[j].flags & MF_DBG)
-              continue;
-            renameOpers(in[j], sol, us, ds, clob);
-            for (u32 u : ds)
-              free &= u != r;
-          }
-          if (free)
-            pick = (i32)r;
+          pick = (i32)r;
         }
         if (pick >= 0) {
           u32 r = (u32)pick;

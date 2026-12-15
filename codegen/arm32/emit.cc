@@ -507,8 +507,8 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
     case VSTRD: mem(OC_STORE, true, isQ(m.r[1]) ? 16 : 8); break;
     case VLDRS: mem(OC_FLOAD, false, 4); break;
     case VLDRD: mem(OC_FLOAD, false, isQ(m.r[0]) ? 16 : 8); break;
-    case NLD1: mem(OC_FLOAD, false, m.aux == 4 || m.aux == 8 ? (u8)m.aux : 16); break;
-    case NST1: mem(OC_STORE, true, m.aux == 4 || m.aux == 8 ? (u8)m.aux : 16); break;
+    case NLD1: mem(OC_FLOAD, false, (m.aux & 31) == 4 || (m.aux & 31) == 8 ? (u8)(m.aux & 31) : 16); break;
+    case NST1: mem(OC_STORE, true, (m.aux & 31) == 4 || (m.aux & 31) == 8 ? (u8)(m.aux & 31) : 16); break;
     default: break;
     }
   }
@@ -1375,7 +1375,8 @@ struct A32Emitter : Emitter {
     u32 d = m.r[0], a = m.r[1], b = m.r[2];
     u32 cc = m.pred ? (u32)(m.pred - 1) : (u32)AL;
     // an update form's store: the value after the base
-    if ((m.aux & (AUX_POST | AUX_PRE)) && (m.op == STR || m.op == STRB || m.op == STRH || m.op == VSTRS || m.op == VSTRD))
+    if ((m.aux & (AUX_POST | AUX_PRE)) &&
+        (m.op == STR || m.op == STRB || m.op == STRH || m.op == VSTRS || m.op == VSTRD || m.op == NST1))
       a = m.r[2];
     enum : u8 { EF_MUL = 1,
                 EF_UN,
@@ -1625,9 +1626,12 @@ struct A32Emitter : Emitter {
     case NLD1:
     case NST1: {
       bool ld = m.op == NLD1;
-      u32 op = (m.aux == 4 ? 0xF480080F : m.aux == 8 ? 0xF400070F
-                                                     : 0xF4000A0F) |
+      u32 bytes = m.aux & 31;
+      u32 op = (bytes == 4 ? 0xF480080Fu : bytes == 8 ? 0xF400070Fu
+                                                      : 0xF4000A0Fu) |
                (ld ? 0x00200000u : 0u);
+      if (m.aux & AUX_POST)
+        op = (op & ~15u) | 0xDu;
       b32(op | dd(qLow(ld ? d : a)) | (ld ? a : d) << 16);
       break;
     }
