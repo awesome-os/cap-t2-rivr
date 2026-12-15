@@ -1,0 +1,35 @@
+// warning: self-comparison always evaluates to true
+// warning: self-comparison always evaluates to false
+// warning: explicitly assigning value of variable 'x' to itself
+// warning: write of 1 byte at offset 8 is out of bounds for 4-byte global object
+// warning: read of 1 byte at offset -1 is out of bounds for 8-byte local object
+// warning: dereference of null pointer
+[4]u8 gbuf;
+
+fn u8 read_oob(bool flag) {
+    [8]u8 buf;
+    *u8 p = &buf[0];
+    *u8 gp = &gbuf[0];
+    *u8 np = null;
+    if flag {
+        gp[8] = 1;
+        u8 a = p[-1];
+        u8 b = *np;
+        return a + b;
+    }
+    return buf[0];
+}
+
+fn isize main(isize argc, **u8 argv) {
+    isize x = argc;
+    f64 f = 1.0;
+    bool a = x == x;
+    bool b = x < x;
+    bool nan = f != f;
+    x = x;
+    if a || b || nan || argv != null {
+        u8 v = read_oob(argc > 0);
+        return v as isize;
+    }
+    return 0;
+}

@@ -116,7 +116,8 @@ static void usage() {
           "  --error-limit N  stop after N errors (default 20, 0 = no limit)\n"
           "warnings: unused-variable, unused-parameter, unused-function, unused-value,\n"
           "  unreachable-code, tautological-compare, shift-count-overflow,\n"
-          "  division-by-zero, shadow\n");
+          "  division-by-zero, shadow, dangling, null-dereference, array-bounds,\n"
+          "  self-assign\n");
   exit(1);
 }
 

@@ -21,6 +21,9 @@ const WarnInfo warnInfo[W_COUNT] = {
     {"division-by-zero", true},
     {"shadow", false},
     {"dangling", true},
+    {"null-dereference", true},
+    {"array-bounds", true},
+    {"self-assign", true},
 };
 
 struct State {

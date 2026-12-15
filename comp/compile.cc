@@ -343,9 +343,94 @@ RIVR_NOINLINE static void noFloats(IRModule& M, Target& T, const Vec<u8>& live, 
   exitOnErrors();
 }
 
+RIVR_NOINLINE static void checkIRWarnings(IRModule& M, IRFunc* f) {
+  bool chkNull = warnEnabled(W_NULL_DEREFERENCE) && M.wordBits >= 32;
+  bool chkBounds = warnEnabled(W_ARRAY_BOUNDS);
+  if ((!chkNull && !chkBounds) || !f->blocks.n)
+    return;
+  if (f->loc.file < srcFiles.n && std::string_view(srcFiles[f->loc.file].name) == "<builtin>")
+    return;
+  markReachable(f);
+  SmallVec<u64, 8> seen;
+  auto uniq = [&](const Loc& l, u8 kind) {
+    u64 key = ((u64)l.file << 48) ^ ((u64)l.line << 16) ^ ((u64)l.col << 2) ^ kind;
+    for (u64 k : seen)
+      if (k == key)
+        return false;
+    seen.push(key);
+    return true;
+  };
+  auto checkAddr = [&](Inst* a, u64 bytes, const Loc& loc, const char* what) {
+    if (!bytes)
+      return;
+    i64 off = 0;
+    for (u32 hop = 0; hop < 4 && (a->op == Op::Add || a->op == Op::Sub) && a->args.n == 2; hop++) {
+      Op op = a->op;
+      Inst* c = a->args[1];
+      if (c->op != Op::Const)
+        if (op == Op::Add && a->args[0]->op == Op::Const) {
+          c = a->args[0];
+          a = a->args[1];
+        } else
+          break;
+      else
+        a = a->args[0];
+      if (op == Op::Sub && c->imm == INT64_MIN)
+        return;
+      i64 delta = op == Op::Sub ? -c->imm : c->imm;
+      if ((delta > 0 && off > INT64_MAX - delta) || (delta < 0 && off < INT64_MIN - delta))
+        return;
+      off += delta;
+    }
+    if (chkNull && a->op == Op::Const && a->imm == 0 && off >= 0 && off < 4096) {
+      if (uniq(loc, 1))
+        warnAt(W_NULL_DEREFERENCE, loc, "dereference of null pointer");
+      return;
+    }
+    if (!chkBounds)
+      return;
+    u64 sz = 0;
+    const char* kind = nullptr;
+    if (a->op == Op::Slot && (u32)a->imm < f->slots.n) {
+      sz = f->slots[(u32)a->imm].size;
+      kind = "local object";
+    } else if (a->op == Op::Global && (u32)a->imm < M.globals.n) {
+      sz = M.globals[(u32)a->imm].size;
+      kind = "global object";
+    }
+    if (sz && (off < 0 || (u64)off > sz || bytes > sz - (u64)off)) {
+      if (uniq(loc, 2))
+        warnAt(W_ARRAY_BOUNDS, loc, "%s of %llu byte%s at offset %lld is out of bounds for %llu-byte %s",
+               what, (unsigned long long)bytes, bytes == 1 ? "" : "s", (long long)off,
+               (unsigned long long)sz, kind);
+    }
+  };
+  for (Block* b : f->blocks) {
+    if (!b->reachable)
+      continue;
+    for (Inst* i : b->insts) {
+      if (i->dead || i->vol)
+        continue;
+      if (i->op == Op::Load)
+        checkAddr(i->args[0], irAccessBytes(i), i->loc, "read");
+      else if (i->op == Op::Store)
+        checkAddr(i->args[0], irAccessBytes(i), i->loc, "write");
+      else if (i->op == Op::MemCopy && i->args[2]->op == Op::Const && i->args[2]->imm > 0) {
+        u64 n = (u64)i->args[2]->imm;
+        checkAddr(i->args[0], n, i->loc, "memory copy write");
+        checkAddr(i->args[1], n, i->loc, "memory copy read");
+      } else if (i->op == Op::MemSet && i->args[2]->op == Op::Const && i->args[2]->imm > 0) {
+        checkAddr(i->args[0], (u64)i->args[2]->imm, i->loc, "memory fill");
+      }
+    }
+  }
+}
+
 // build_error: its message where its operand folded to a constant in code
 // that runs, at the outermost call it was inlined from; then it goes
 static void buildErrorsFunc(IRModule& M, IRFunc* f, bool active) {
+  if (active)
+    checkIRWarnings(M, f);
   for (Block* b : f->blocks) {
     u32 n = 0;
     for (Inst* i : b->insts) {

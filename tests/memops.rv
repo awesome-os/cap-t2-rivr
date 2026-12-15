@@ -1,6 +1,7 @@
 // bulk memory operations: zeroMem, copyMem, byte/word fill loops,
 // non-overlapping and overlapping copy loops, and strlen scan loops
 // modes: soft cpu ext
+// flags: -Wno-self-assign
 struct Big {
     [128]u8 a;
     [32]u64 b;

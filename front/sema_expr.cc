@@ -119,8 +119,20 @@ void Sema::checkDivisor(Tok op, Expr* d) {
     warnAt(W_DIVISION_BY_ZERO, d->loc, "%s by zero", op == T_SLASH ? "division" : "remainder");
 }
 
-// unsigned x < 0 and x >= 0 (also mirrored) do not depend on x
+static bool isNullExpr(const Expr* e) {
+  while (e && e->k == EK::Cast)
+    e = e->a;
+  return e && e->k == EK::Null;
+}
+
+// unsigned x < 0 and x >= 0 (also mirrored), and non-float self-comparisons
 RIVR_NOINLINE void Sema::checkTautology(Expr* e, Type* t) {
+  if (!t->isFloat() && e->a->k == EK::Name && e->b->k == EK::Name && e->a->var && e->a->var == e->b->var &&
+      !e->a->var->ty->vol) {
+    const char* res = e->op == T_EQ || e->op == T_LE || e->op == T_GE ? "true" : "false";
+    warnAt(W_TAUTOLOGICAL_COMPARE, e->loc, "self-comparison always evaluates to %s", res);
+    return;
+  }
   if (!t->isInt() || t->sign)
     return;
   const char* res = nullptr;
@@ -791,6 +803,8 @@ Type* Sema::index(Expr* e, Type* bt) {
       errorAt(e->a->loc, "indexed array is not a place");
     t = bt->elem;
   } else if (bt->kind == Type::Ptr) {
+    if (isNullExpr(e->a))
+      warnAt(W_NULL_DEREFERENCE, e->loc, "dereference of null pointer");
     t = bt->elem;
   } else if (!bad(bt)) {
     errorAt(e->loc, "cannot index type '%s'", typeName(bt));
@@ -897,9 +911,11 @@ RIVR_NOINLINE Type* Sema::expr(Expr* e, Type* ex) {
   case EK::Index: t = index(e, expr(e->a, nullptr)); break;
   case EK::Deref: {
     Type* pt = value(e->a, nullptr);
-    if (pt->kind == Type::Ptr)
+    if (pt->kind == Type::Ptr) {
+      if (isNullExpr(e->a))
+        warnAt(W_NULL_DEREFERENCE, e->loc, "dereference of null pointer");
       t = pt->elem;
-    else if (!bad(pt))
+    } else if (!bad(pt))
       errorAt(e->loc, "dereference of non-pointer '%s'", typeName(pt));
     break;
   }
@@ -2031,6 +2047,9 @@ RIVR_NOINLINE void Sema::stmt(Stmt* s) {
         else if (ek == 1 && fn->name != symMain)
           warnAt(W_DANGLING, s->e->loc, "address of local variable '%s' stored in global", S(esc->name));
       }
+      if (s->op == T_EOF && s->lhs->k == EK::Name && s->e->k == EK::Name && s->lhs->var &&
+          s->lhs->var == s->e->var && !s->lhs->var->ty->vol)
+        warnAt(W_SELF_ASSIGN, s->loc, "explicitly assigning value of variable '%s' to itself", S(s->lhs->var->name));
       if (s->lhs->k == EK::Name && s->op == T_EOF && s->lhs->var && !s->lhs->var->global) {
         setMoveState(s->lhs->var, 0);
         s->lhs->var->localTarget = esc;
