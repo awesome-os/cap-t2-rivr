@@ -26,7 +26,7 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
   machine code buffer --> static ELF / .o / .so (AOT) or executable memory (JIT)
 ```
 
-- **Front end (`front/`)**: C-like declarations, Rust-like precedence, `if`/`switch` expressions, RAII (`defer`, destructors, destructive `move` + local escape checking), single inheritance & virtual dispatch, monomorphized generics & variadics, inline `asm` (raw bytes/words with register constraints & clobbers), clang-style diagnostics, and a built-in formatter (`rivr --format`).
+- **Front end (`front/`)**: C-like declarations, Rust-like precedence, `if`/`switch` expressions, RAII (`defer`, destructors, destructive `move` + local escape checking), single inheritance & virtual dispatch, monomorphized generics & variadics, inline `asm` (raw bytes/words with register constraints & clobbers), clang-style diagnostics (including `-Wnull-dereference`, `-Warray-bounds`, `-Wuse-after-free`, `-Wdangling`, `-Wsizeof-pointer`, `-Wself-assign`, `-Wduplicated-branches`), and a built-in formatter (`rivr --format`).
 - **Optimizer (`comp/`)**: SSA value numbering, constant/algebraic folding, TBAA (`-fstrict-aliasing`, including read-only `TC_RO`), SROA, load/store forwarding, Load PRE, dead store elimination, inlining, bounded specialization across nested calls for integer and boolean constants that control branches (from `-O2`), unused parameter elimination for generated functions, propagation of conditional values through comparisons and shifts, branch-to-select conversion that accounts for dependent selects, argument promotion, loop rotation/unswitching/LICM/IV reduction/LFTR/unrolling (including unswitching invariant comparisons in mixed conditions, eliminating redundant extensions of guarded counters, guarded unit-step countdowns and multi-accumulator reduction splitting), bulk `MemCopy`/`MemSet` idiom lowering, size optimization (`-Os`, `-Oz`), binary SSA IR serialization/loading (`--emit-ir`, `.rvir` input for AOT and `--jit`), generic target-feature expansion & 64-bit legalization, and a loop + early-exit + 2/4-wide SLP vectorizer.
 - **Code generator (`codegen/`)**: shared instruction selection driver, linear-scan register allocator with splitting/coalescing/rematerialization, machine LICM/CSE, shrink-wrapping, sibling tail calls, CPU-model list scheduler, delay-slot filler, ELF/DWARF/unwinder emitter, and JIT (with gdb JIT debug registration).
 - **Standard library & tools (`lib/`, `tests/tools/`)**: freestanding Linux syscall runtime, memory/collections, `fmt`/`printf`, `regex` (lazy DFAs with a Pike VM for groups; POSIX, Perl and UTF-8 syntax), `deflate`, `crypto`/`tls`, `net`/`http2`, `uring`, IEEE `math`, and 131 Unix utilities (`sh`, `awk`, `sed`, `grep`, `vi`, `tmux`, `rurl`, `ssh`, `tar`, `gzip`, `make`, `fdisk`, …).
@@ -238,6 +238,7 @@ build/rivr -c -O2 lib.rv -o lib.o            # relocatable object for system lin
 build/rivr -shared -O2 lib.rv -o libx.so     # shared library
 build/rivr -g -O2 prog.rv -o prog            # DWARF debug info (-g never changes generated code)
 build/rivr --format -i prog.rv               # format source per STYLE.md
+build/rivr --emit-ir -o prog.rvir prog.rv    # save binary SSA IR (usable as AOT or --jit input)
 build/rivr --dump-ir -S -O2 prog.rv          # inspect SSA IR and allocated assembly
 build/rivr --verify-ir -O2 prog.rv           # check SSA invariants between passes without changing optimization
 ```
@@ -257,14 +258,14 @@ default `arm` target retains its ARMv7-A and VFPv3 instruction set.
 
 Host x86-64 (`Ryzen 9 9950X3D`, `rivr -O2` vs `gcc 16.1`):
 
-- **SHA-256**: 627.8 MB/s (1.35× `cc -O2`)
-- **Dhrystone**: 176,107 DMIPS (2.58× `gcc -O2`)
-- **Adler-32** (`avx512`): `bytes` 43.2 GB/s (7.85× `gcc -O3`, 7.64× `zlib`), `sums` 60.9 GB/s (1.91× `gcc -O3`)
-- **LINPACK** (`avx2` / `avx512`): 19.3–30.7 GFLOPS (1.04–1.34× `gcc -O3 -march=native`)
-- **SciMark 2.0** (`avx512`): 8,909 MFLOPS composite (1.15× `gcc -O3 -march=native`; `FFT` 7,092 = 1.26×, `sparse` 8,765 = 1.21×)
-- **CoreMark workloads / Richards**: 67,119 iter/s (1.15×) / 17.8–18.1 ms (1.27–1.29× faster than `gcc -O3 -march=native`)
-- **Image (`avx512`) / NN16 (`avx2`/`avx512`) / UTF-8 (`avx512`)**: `blur` 25.8 / `sobel` 21.3 Gpx/s (1.27× / 1.15×) / 1.04–53.3× across all 5 kernels (`relu` 148.2 G/s) / up to 245 GB/s (up to 11.9× `gcc -O3 -march=native`)
-- **Compile time & RSS**: 5,800-line `tests/tools/sh.rv` compiles in ~30 ms at `-O0` and ~330 ms at `-O2` (~35 MB RSS); `tests/tools/rurl.rv` in ~35 ms at `-O0` and ~370 ms at `-O2` (39.5 MB RSS).
+- **SHA-256**: 673.1 MB/s (1.46× `cc -O2`)
+- **Dhrystone**: 178,127 DMIPS (2.63× `gcc -O2`)
+- **Adler-32** (`avx512`): `bytes` 43.1 GB/s (8.16× `gcc -O3`, 7.64× `zlib`), `sums` 61.5 GB/s (1.95× `gcc -O3`)
+- **LINPACK** (`avx2` / `avx512`): 21.2–33.9 GFLOPS (1.16–1.50× `gcc -O3 -march=native`)
+- **SciMark 2.0** (`avx512`): 9,344 MFLOPS composite (1.21× `gcc -O3 -march=native`; `FFT` 7,195, `LU` 23,100 = 1.23×)
+- **CoreMark workloads / Richards**: 70,514 iter/s (1.20×) / 18.0–18.7 ms (1.19–1.24× faster than `gcc -O3 -march=native`)
+- **Image (`avx512`) / NN16 (`avx2`/`avx512`) / UTF-8 (`avx512`)**: `thresh` 84.1 / `blur` 25.3 / `sobel` 21.4 Gpx/s (1.15–1.24×) / 1.03–43.1× across all 5 kernels (`relu` 125.1 G/s) / up to 265 GB/s (`count` 13.2×, `valid-m` 875 MB/s = 1.73× `gcc -O3 -march=native`)
+- **Compile time & RSS**: `tests/tools/sh.rv` compiles in ~30 ms at `-O0` and ~300 ms at `-O2` (~29 MiB RSS); `tests/tools/rurl.rv` in ~40 ms at `-O0` and ~310 ms at `-O2` (~30 MiB RSS).
 
 HP rx2660 (`Itanium 2 9140M`, `ia64`, `rivr -O2` vs `gcc 16.1`):
 

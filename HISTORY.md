@@ -6540,13 +6540,16 @@ CPU models and list scheduling (`--cpu NAME`, `codegen/cpu.cc`,
     NN16 `-O2` relu 25,761 / gelu 230 / softmax 208 Melem/s, NN16 `-O3 +fhm`
     matvec 21,593 / matmul 20,686 MFLOPS.
   - **AMD Ryzen 9 3950X (`x86-64`, Zen 2, `PIN=0`, `rivr -O2` vs `gcc 16.2.0`)**:
-    SHA-256 309.0 / 314.1 MB/s (0.94–0.95x), Dhrystone 81,990 DMIPS (2.03x),
-    CoreMark 36,646 iter/s (1.07x), Richards 35.0–36.1 ms (1.00–1.03x),
-    SciMark 4,446 MFLOPS (1.02x `-O3`), LINPACK 10,984 / 12,833 / 10,964 / 13,445 MFLOPS,
-    UTF-8 79.0 / 90.1 / 49.7 / 32.7 / 79.0 / 0.52 GB/s, Adler-32 3,942 / 20,110 MB/s
-    (1.18x / 3.47x), Image 8,934 / 16,110 / 1,944 / 14,612 / 35,152 / 50,679 /
-    7,777 / 6,817 Mpx/s (1.71–4.54x `-O3`, blur 2.09x), NN16 2,873 / 3,140 /
-    1,276 / 117 / 134.
+    SHA-256 352.1 / 387.3 MB/s (1.07–1.18x), Dhrystone 118,714 DMIPS (2.94x),
+    CoreMark 36,835 / 40,518 iter/s (1.09–1.20x), Richards 29.5–34.5 ms
+    (1.11x faster scalar), SciMark 4,848 MFLOPS (1.10x `-O3`, `LU` 11,977 =
+    1.08x), LINPACK 11,628 / 13,380 / 10,950 / 13,632 MFLOPS (0.97–1.05x
+    `-O3`), UTF-8 105.5 / 102.7 / 53.5 / 35.5 / 104.9 / 0.62 GB/s (18.0x
+    `count`, SSE2 `valid-m` 631 MB/s = 1.52x), Adler-32 25,420 / 20,498 MB/s
+    (5.73x / 3.56x `-O3`, 6.04x `zlib`), Image 12,566 / 16,720 / 1,934 /
+    16,006 / 35,537 / 50,823 / 9,200 / 7,856 Mpx/s (1.00–4.98x `-O3`, blur
+    2.48x, sobel 1.96x), NN16 3,157 / 3,355 / 70,551 / 161 / 186 (1.02–68.0x
+    `-O3`, 5/5 wins).
   - **AMD Ryzen 9 7950X (`x86-64`, Zen 4, `PIN=0`, `rivr -O2` vs `gcc 16.2.0`)**:
     SHA-256 486.0 MB/s (0.97x), Dhrystone 139,784 DMIPS (2.58x),
     CoreMark 54,625 iter/s (1.06x `-O3`), Richards 21.1 ms (1.02x `-O3`),
