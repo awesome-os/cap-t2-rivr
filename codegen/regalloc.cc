@@ -1475,12 +1475,12 @@ i32 Allocator::pickSpillOrCallSplit(u32 x, u8 c, u32 pos, u32 end, bool avoid, c
         double saveCost = weight[x] == HUGE_VAL ? 0 : weight[x] * (callCost / spillCost);
         i32 csPick = -1, csBest = -1;
         double limit = budget - saveCost;
-        // Saving across calls in a free register can cost less than evicting
-        // a long-lived interval even when its weight per instruction is low.
+        // For a free register compare the geometric means of total and
+        // normalized costs, so a long interval alone cannot dominate.
         bool preferFree = false;
         if (pick >= 0 && limit <= 0)
           for (u32 y : active)
-            if (assign[y] == pick && !callSplit[y] && sc.raw[y] > callCost)
+            if (assign[y] == pick && !callSplit[y] && weight[y] * sc.raw[y] > saveCost * callCost)
               preferFree = true;
         RegSet freeNoCall;
         bool nonSplitHit = c == RC_VEC && nonSplitCalls.n && ix.intersect(nonSplitCalls) != NONE;

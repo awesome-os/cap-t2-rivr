@@ -94,9 +94,9 @@ Under register pressure, linear scan compares saving a value around calls with
 spilling or evicting other live values, reuses stack slots for saves around
 separate calls, and at `-O2`+ can rematerialize indexed addresses at less
 frequent uses to keep loop invariants in registers.
-When a caller-saved register is free across the rest of an interval,
-linear scan also checks the total spill cost before evicting a long-lived
-value to avoid a save around a call.
+When a caller-saved register is otherwise free, linear scan also compares
+the geometric means of total and per-instruction costs before evicting
+a long-lived value to avoid a save around a call.
 
 ## Targets
 
