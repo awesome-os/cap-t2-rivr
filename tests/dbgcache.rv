@@ -1,0 +1,55 @@
+// -g changed x86-64 code: debug markers renewed the cached value bounds
+// (irEpoch), irCleanup renumbered and detached users by counts that included
+// them, so known zero bits and with them an operation width differed
+// flags: -Wno-unused-variable
+// exit: 0
+fn T gsel<T>(T a, T b, bool c) {
+    if (c) a else b
+}
+
+fn u64 rwide(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h, u64 i, i32 n) {
+    if (n <= 0)
+        return a ^ i;
+    rwide(b, c, d, e, f, g, h, i, a + n as u64, n - 1)
+}
+
+struct P1 {
+    u8 m0;
+}
+
+P1 gs_1;
+
+struct P2 {
+    P1 m0;
+}
+
+P2 gs_2;
+[64]i8 ga_i8_1;
+[64]u8 ga_u8_1;
+i32 g_i32_0 = 0;
+i32 g_i32_1 = 130306837;
+f64 g_f64_1 = (-155.0);
+const f64 K_f64 = (-177.0);
+bool g_bool_1 = true;
+
+fn u16 f3() {
+    u64 h = 0x40000000000;
+    if ((((-25.0) + g_f64_1) + ((ga_i8_1[36] & 7) as f64)) !=
+            (((434.0 as f32) * ((-391.0) as f32)) as f64))
+        return ((h ^ (h >> 17)) as u16);
+    for (isize i0 = 0; i0 < 6; i0 += 1) {
+        h = gsel<u64>((((i0 as u64) | (i0 as u64)) % 15), ((abs(K_f64) as u32) as u64),
+            ((popcount(ga_u8_1[43]) as u8) < ((i0 as u8) ^ gs_2.m0.m0)));
+        i16 v2 = ((rwide((i0 as u64), 1, 2, 3, 4, 5, 6, 7, ({
+            u64 t3 = (i0 as u64);
+            (t3 * 68538)
+        }), ((if (g_bool_1) g_i32_0 else g_i32_1) & 7)) as i16) / 1024);
+    }
+    h = ((h <<< 7) + ((gs_1.m0 / ((popcount(bitrev((35 as u8))) as u8) | 1)) as u64));
+    (h as u16)
+}
+
+fn isize main(isize argc, **u8 argv) {
+    u64 r = (f3() as u64);
+    0
+}

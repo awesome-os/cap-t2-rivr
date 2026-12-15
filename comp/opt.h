@@ -297,6 +297,8 @@ struct Opt : OptEpochs {
       return v ? v : atEntry(b);
     }
     Inst* atEntry(Block* b, bool make = true);
+    // a copy of the constant x in the entry block
+    Inst* entryConst(Inst* x);
     // the uses of v outside the defining blocks and the blocks in skip
     void rewrite(Inst* v, const Vec<u8>* skip = nullptr);
     // x of block b also comes as nx from its copy c: every use of x reads the

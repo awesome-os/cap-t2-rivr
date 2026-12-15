@@ -509,7 +509,8 @@ void Opt::computeBounds() {
   bool hasInd = false;
   for (Block* b : po)
     for (Inst* x : b->insts) {
-      if (x->dead || x->ty != IT_W || !x->users.n)
+      // (debug markers are no users: -g must not change the code)
+      if (x->dead || x->ty != IT_W || !hasRealUser(x))
         continue;
       Op op = x->op;
       if (op == Op::Const) {
@@ -2071,7 +2072,7 @@ void Opt::simplify() {
   if (wEpoch != irEpoch)
     wEpoch = 0;
   wKeep = true;
-  u32 next0 = f->nextId;
+  u32 next0 = f->realIds;
   simpWl.clear();
   simpIn.resize(f->nextId);
   if (simpIn.n)
@@ -2109,7 +2110,7 @@ void Opt::simplify() {
   }
   simpActive = false;
   wKeep = false;
-  if (wEpoch && f->nextId == next0)
+  if (wEpoch && f->realIds == next0)
     wEpoch = irEpoch;
   simpEpoch = irEpoch;
   simpCfgEpoch = f->cfgEpoch;
@@ -4294,6 +4295,18 @@ Inst* Opt::Repair::atEntry(Block* b, bool make) {
   return v;
 }
 
+// after the arguments, slots and their debug markers (-g must not move it)
+Inst* Opt::Repair::entryConst(Inst* x) {
+  Block* e = o.f->blocks[0];
+  u32 at = 0;
+  while (at < e->insts.n &&
+         (e->insts[at]->op == Op::Arg || e->insts[at]->op == Op::Slot || e->insts[at]->op == Op::DbgValue))
+    at++;
+  Inst* c = o.insertAt(e, at, Op::Const, x->ty, x->loc);
+  c->imm = x->imm;
+  return c;
+}
+
 RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
   us.clear();
   if (seen.n < o.f->nextId)
@@ -4311,26 +4324,15 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
     if (v->bb == o.f->blocks[0])
       return;
     Inst* c = nullptr;
-    auto entryConst = [&]() -> Inst* {
-      if (!c) {
-        Block* e = o.f->blocks[0];
-        u32 at = 0;
-        while (at < e->insts.n && (e->insts[at]->op == Op::Arg || e->insts[at]->op == Op::Slot))
-          at++;
-        c = o.insertAt(e, at, Op::Const, v->ty, v->loc);
-        c->imm = v->imm;
-      }
-      return c;
-    };
     for (Inst* u : us) {
       if (u->dead || u->op == Op::DbgValue)
         continue;
       if (u->op == Op::Phi) {
         for (u32 k = 0; k < u->args.n; k++)
           if (u->args[k] == v)
-            o.setArg(u, k, entryConst());
+            o.setArg(u, k, c ? c : c = entryConst(v));
       } else if (!isDef(u->bb->id)) {
-        o.swapArg(u, v, entryConst());
+        o.swapArg(u, v, c ? c : c = entryConst(v));
       }
     }
     for (Inst* u : us) {
@@ -4390,12 +4392,7 @@ void Opt::Repair::copied(Block* b, Inst* x, Block* c, Inst* nx) {
   if (x->op == Op::Const) {
     if (x->bb == o.f->blocks[0])
       return;
-    Block* e = o.f->blocks[0];
-    u32 at = 0;
-    while (at < e->insts.n && (e->insts[at]->op == Op::Arg || e->insts[at]->op == Op::Slot))
-      at++;
-    Inst* ec = o.insertAt(e, at, Op::Const, x->ty, x->loc);
-    ec->imm = x->imm;
+    Inst* ec = entryConst(x);
     own.clear();
     for (Inst* u : x->users)
       if (u->op == Op::Phi || u->bb != b)
@@ -7315,9 +7312,9 @@ RIVR_NOINLINE void Opt::tidy() {
     auto clean = [&]() {
       if (changed) {
         bool keepW = wEpoch == irEpoch;
-        u32 prevNext = f->nextId;
+        u32 prevNext = f->realIds;
         irCleanup(f, false);
-        if (keepW && f->nextId == prevNext)
+        if (keepW && f->realIds == prevNext)
           wEpoch = irEpoch;
         any = true;
         changed = false;
@@ -7829,9 +7826,9 @@ RIVR_NOINLINE void Opt::fixpoint(bool late) {
     auto clean = [&](bool cyc = false) {
       if (changed) {
         bool keepW = wEpoch == irEpoch;
-        u32 prevNext = f->nextId;
+        u32 prevNext = f->realIds;
         irCleanup(f, cyc);
-        if (keepW && f->nextId == prevNext)
+        if (keepW && f->realIds == prevNext)
           wEpoch = irEpoch;
         any = true;
         didAny = true;

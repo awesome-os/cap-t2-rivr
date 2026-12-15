@@ -408,9 +408,20 @@ bool readOnlyObject(const IRModule& m, Inst* obj) {
 
 u64 irEpoch = 1;
 u64 memEpoch = 1;
+u64 dbgEpoch = 1;
+
+// a debug marker's operands are no part of the code: analyses cached by
+// irEpoch stay valid when they change (-g must not change the code); only
+// irCleanup, which removes dead markers, goes by dbgEpoch too
+static void bump(const Inst* i) {
+  if (i->op == Op::DbgValue)
+    dbgEpoch++;
+  else
+    irEpoch++;
+}
 
 void addArg(Inst* i, Inst* a) {
-  irEpoch++;
+  bump(i);
   if (isMemOrAddrOp(i->op) || isMemOrAddrOp(a->op))
     memEpoch++;
   i->args.push(a);
@@ -424,6 +435,7 @@ Inst* IRFunc::newInst(Op op, u8 ty, Block* bb, const Loc& loc) {
   i->op = op;
   i->ty = ty;
   i->id = nextId++;
+  realIds += op != Op::DbgValue;
   i->bb = bb;
   i->loc = loc;
   return i;
@@ -528,7 +540,7 @@ Block* IRFunc::newBlock(bool sealed, bool push) {
 }
 
 RIVR_NOINLINE void removeUser(Inst* v, Inst* user) {
-  irEpoch++;
+  bump(user);
   if (isMemOrAddrOp(user->op) || isMemOrAddrOp(v->op))
     memEpoch++;
   if (v->users.n == 1) {
@@ -858,7 +870,7 @@ static void removePred(Block* s, Block* p) {
 }
 
 void killInst(Inst* i) {
-  irEpoch++;
+  bump(i);
   if (isMemOrAddrOp(i->op))
     memEpoch++;
   for (Inst* a : i->args)
@@ -912,6 +924,19 @@ void cutUnreachable(IRFunc* f) {
         removeEdge(f, b, b->succs[0]);
 }
 
+// whether irCleanup detaches users of a in one pass at the end (keeping
+// their order) rather than one by one: by the users that are no debug
+// markers, so -g keeps the others' order
+static bool manyUsers(const Inst* a) {
+  if (a->users.n <= 16)
+    return false;
+  u32 n = 0;
+  for (const Inst* u : a->users)
+    if (u->op != Op::DbgValue && ++n > 16)
+      return true;
+  return false;
+}
+
 static RIVR_NOINLINE bool irCompactRenumber(IRFunc* f, bool renumber, const u32* dirty, u32 dirtyGen) {
   bool renumbered = false;
   u32 nid = 0, nb = f->blocks.n;
@@ -929,7 +954,7 @@ static RIVR_NOINLINE bool irCompactRenumber(IRFunc* f, bool renumber, const u32*
           i->users.reset();
         continue;
       }
-      if (renumber) {
+      if (renumber && i->op != Op::DbgValue) {
         if (i->id != nid) {
           i->id = nid;
           renumbered = true;
@@ -940,16 +965,24 @@ static RIVR_NOINLINE bool irCompactRenumber(IRFunc* f, bool renumber, const u32*
     }
     b->insts.n = k;
   }
-  if (renumber && f->nextId != nid) {
-    f->nextId = nid;
+  if (!renumber)
+    return false;
+  // debug markers after the others: their ids change none of the others'
+  // (only the others' are a change for the analyses)
+  if (f->realIds != nid)
     renumbered = true;
-  }
+  f->realIds = nid;
+  for (Block* b : f->blocks)
+    for (Inst* i : b->insts)
+      if (i->op == Op::DbgValue)
+        i->id = nid++;
+  f->nextId = nid;
   return renumbered;
 }
 
 void irCleanup(IRFunc* f, bool cyclicDce) {
   bool cfgSame = f->cleanCfgEpoch == f->cfgEpoch && f->cleanBlocks == f->blocks.n;
-  if (cfgSame && f->cleanEpoch == irEpoch && f->cleanNext == f->nextId && (!cyclicDce || f->cleanCyclic))
+  if (cfgSame && f->cleanEpoch == irEpoch && f->cleanDbg == dbgEpoch && f->cleanNext == f->realIds && (!cyclicDce || f->cleanCyclic))
     return;
   bool hasPhi = false;
   if (!cfgSame) {
@@ -958,7 +991,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
         f->blocks[0]->reachable = true;
         f->blocks[0]->id = 0;
       }
-      if (f->cleanEpoch == irEpoch && f->cleanBlocks == f->blocks.n && f->cleanNext == f->nextId && (!cyclicDce || f->cleanCyclic)) {
+      if (f->cleanEpoch == irEpoch && f->cleanDbg == dbgEpoch && f->cleanBlocks == f->blocks.n && f->cleanNext == f->realIds && (!cyclicDce || f->cleanCyclic)) {
         f->cleanCfgEpoch = f->cfgEpoch;
         return;
       }
@@ -969,7 +1002,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
       if (all) {
         for (Block* b : f->blocks)
           b->reachable = true;
-        if (f->cleanEpoch == irEpoch && f->cleanBlocks == f->blocks.n && f->cleanNext == f->nextId &&
+        if (f->cleanEpoch == irEpoch && f->cleanDbg == dbgEpoch && f->cleanBlocks == f->blocks.n && f->cleanNext == f->realIds &&
             (!cyclicDce || f->cleanCyclic)) {
           f->cleanCfgEpoch = f->cfgEpoch;
           return;
@@ -986,7 +1019,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
             if (s->reachable)
               removePred(s, b);
           for (Inst* i : b->insts) {
-            irEpoch++;
+            bump(i);
             for (Inst* a : i->args)
               if (a->bb->reachable)
                 removeUser(a, i);
@@ -1045,9 +1078,10 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     if (renumbered)
       irEpoch++;
     f->cleanEpoch = irEpoch;
+    f->cleanDbg = dbgEpoch;
     f->cleanCfgEpoch = f->cfgEpoch;
     f->cleanBlocks = f->blocks.n;
-    f->cleanNext = f->nextId;
+    f->cleanNext = f->realIds;
     f->cleanCyclic = cleanCyclic;
     trimVec(cs.rpoOrd, 65536);
   };
@@ -1157,10 +1191,10 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     u8 mark = 0;
     u8* uMarkP = nullptr;
     bool deadAny = false, slotDead = false, sawPhi = false;
-    u32 alive = 0;
+    u32 alive = 0, dbgAlive = 0;  // (renumbering goes by the others)
     auto detachUser = [&](Inst* a, Inst* u) {
-      if (a->users.n > 16) {
-        irEpoch++;
+      if (manyUsers(a)) {
+        bump(u);
         if (isMemOrAddrOp(u->op) || isMemOrAddrOp(a->op))
           memEpoch++;
         if (!uMarkP) {
@@ -1241,8 +1275,10 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
         }
         if (op != Op::DbgValue && isPure(op) && !i->vol && (!hasDbg || !hasRealUser(i)))
           killDead(i);
-        else
+        else {
           alive++;
+          dbgAlive += op == Op::DbgValue;
+        }
       }
       if (!sawPhi && canCyclePhi(b)) {
         for (u32 idx = 0; idx < ni; idx++) {
@@ -1305,7 +1341,8 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
         }
       trimVec(used);
     }
-    bool renumber = f->nextId > alive + (alive >> 2) + 64;
+    u32 real = alive - dbgAlive;
+    bool renumber = f->realIds > real + (real >> 2) + 64;
     bool renumbered = (deadAny || renumber) && irCompactRenumber(f, renumber, dSp, dirtyGen);
     trimVec(dirtyStamp, 65536);
     finish(renumbered, cyclicDce || !sawPhi);
@@ -1402,7 +1439,8 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
 
   bool renumbered = false;
   if (liveCount + dbgSeen == totalAlive) {
-    bool renumber = f->nextId > totalAlive + (totalAlive >> 2) + 64;
+    u32 real = totalAlive - dbgSeen;
+    bool renumber = f->realIds > real + (real >> 2) + 64;
     if (deadSeen || renumber)
       renumbered = irCompactRenumber(f, renumber, nullptr, 0);
   } else {
@@ -1410,7 +1448,9 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     Vec<Inst*>& dirtyUsers = cs.dirtyUsers;
     dirtyUsers.clear();
     auto detachUser = [&](Inst* a, Inst* u) {
-      if (a->users.n > 16) {
+      if (manyUsers(a)) {
+        // as removeUser (a's debug markers count here, -g must not change the code)
+        bump(u);
         if (isMemOrAddrOp(u->op) || isMemOrAddrOp(a->op))
           memEpoch++;
         if (liveP[a->id] == mark) {
@@ -1420,8 +1460,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
       } else
         removeUser(a, u);
     };
-    bool needRenumber = false;
-    u32 id = 0;
+    u32 real = 0;
     for (Block* b : f->blocks) {
       Inst** ip = b->insts.p;
       u32 ni = b->insts.n, k = 0;
@@ -1449,9 +1488,7 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
           i->dead = true;
           continue;
         }
-        if (i->id != id)
-          needRenumber = true;
-        id++;
+        real += i->op != Op::DbgValue;
         ip[k++] = i;
       }
       b->insts.n = k;
@@ -1466,14 +1503,8 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
       a->users.n = w;
     }
     trimVec(dirtyUsers, 65536);
-    if (f->nextId > id + (id >> 2) + 64) {
-      if (needRenumber)
-        renumbered = irCompactRenumber(f, true, nullptr, 0);
-      else if (f->nextId != id) {
-        f->nextId = id;
-        renumbered = true;
-      }
-    }
+    if (f->realIds > real + (real >> 2) + 64)
+      renumbered = irCompactRenumber(f, true, nullptr, 0);
   }
   finish(renumbered, true);
   trimVec(wl, 65536);

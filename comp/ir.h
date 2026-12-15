@@ -452,9 +452,12 @@ struct IRFunc {
   Vec<Slot> slots;
   FuncArena A;  // owns this function's Inst and Block nodes
   u32 nextId = 0;
-  // irCleanup's state at its end: the IR epoch, CFG epoch, blocks and ids
+  // ids given to instructions that are no debug markers: what renumbering
+  // and the caches go by (-g must not change the code)
+  u32 realIds = 0;
+  // irCleanup's state at its end: the IR epoch, CFG epoch, blocks and realIds
   u64 cfgEpoch = 1, cleanCfgEpoch = 0;
-  u64 cleanEpoch = 0;
+  u64 cleanEpoch = 0, cleanDbg = 0;
   u32 cleanBlocks = 0, cleanNext = 0;
   bool cleanCyclic = false;
   // cached reverse postorder, keyed by cfgEpoch and blocks.n
