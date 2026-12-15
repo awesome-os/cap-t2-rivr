@@ -516,6 +516,46 @@ bool Opt::privateAtLoop(u32 slot) {
   return true;
 }
 
+// the instructions that may write any object and each slot's and global's
+// addresses, found again only when f made such instructions
+void Opt::writerIndex() {
+  if (writersAt == f->writerGen + 1)
+    return;
+  sideInsts.clear();
+  objAddrs.clear();
+  for (Block* b : f->blocks)
+    for (Inst* i : b->insts) {
+      if (i->dead)
+        continue;
+      if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op))
+        sideInsts.push(i);
+      else if (i->op == Op::Slot || i->op == Op::Global)
+        objAddrs.push(ObjAddr{(u64)(i->op == Op::Global) << 32 | (u32)i->imm, i});
+    }
+  msort(objAddrs, [](const ObjAddr& a, const ObjAddr& b) { return a.key < b.key; });
+  writersAt = f->writerGen + 1;
+}
+
+// the Slot or Global instructions of an object (n of them)
+Inst* const* Opt::objectAddrs(bool slot, u32 obj, u32& n) {
+  writerIndex();
+  u64 key = (u64)!slot << 32 | obj;
+  u32 lo = 0, hi = objAddrs.n;
+  while (lo < hi) {
+    u32 mid = lo + (hi - lo) / 2;
+    if (objAddrs[mid].key < key)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  static Vec<Inst*> found;
+  found.clear();
+  for (u32 k = lo; k < objAddrs.n && objAddrs[k].key == key; k++)
+    found.push(objAddrs[k].i);
+  n = found.n;
+  return found.p;
+}
+
 // privateAtLoop or globalPrivate of one object by its own address uses
 // where slotEscapeAnalysis is out of date (it would look at every object);
 // objAt keeps where the slot is private for writes()
@@ -529,14 +569,14 @@ bool Opt::objectPrivateAtLoop(bool slot, u32 obj) {
     return false;
   static Vec<Inst*> esc;
   esc.clear();
-  for (Block* b : f->blocks)
-    for (Inst* i : b->insts)
-      if (!i->dead && i->op == (slot ? Op::Slot : Op::Global) && (u32)i->imm == obj) {
-        if (!slot && addressEscapes(i))
-          return false;
-        if (slot)
-          addressEscapes(i, &esc);
-      }
+  u32 n;
+  for (Inst* const* a = objectAddrs(slot, obj, n); n--; a++)
+    if (!(*a)->dead) {
+      if (!slot && addressEscapes(*a))
+        return false;
+      if (slot)
+        addressEscapes(*a, &esc);
+    }
   objAt = OBJ_ALL;
   if (!esc.n)
     return true;
@@ -573,6 +613,7 @@ bool Opt::objectPrivateAtLoop(bool slot, u32 obj) {
 }
 
 RIVR_NOINLINE bool Opt::memoryAt(KnownMem& km) {
+  writerIndex();
   for (u32 k = 0; k < f->blocks.n; k++)
     f->blocks[k]->id = k;
   bool priv = objectPrivateAtLoop(km.slot, km.obj);
@@ -616,14 +657,38 @@ RIVR_NOINLINE bool Opt::memoryAt(KnownMem& km) {
         work.push(p);
       }
   }
-  // anc: 1 reaches the preheader, 2 also writes the object
-  for (Block* b : f->blocks)
-    if (anc[b->id])
-      for (Inst* i : b->insts)
-        if (!i->dead && writes(i, km.slot, km.obj, off)) {
-          anc[b->id] = 2;
-          break;
-        }
+  // anc: 1 reaches the preheader, 2 also writes the object: by a call or the
+  // like (the index), or a store to an address of the object (its uses)
+  auto mark = [&](Inst* i) {
+    if (!i->dead && anc[i->bb->id] == 1 && writes(i, km.slot, km.obj, off))
+      anc[i->bb->id] = 2;
+  };
+  for (Inst* i : sideInsts)
+    mark(i);
+  static Vec<Inst*> addrs;
+  addrs.clear();
+  if (++addrGen == 0) {
+    addrSeen.fill(0);
+    addrGen = 1;
+  }
+  auto add = [&](Inst* a) {
+    if (addrSeen.n < f->nextId)
+      addrSeen.resize(f->nextId);
+    if (addrSeen[a->id] != addrGen) {
+      addrSeen[a->id] = addrGen;
+      addrs.push(a);
+    }
+  };
+  u32 na;
+  for (Inst* const* a = objectAddrs(km.slot, km.obj, na); na--; a++)
+    if (!(*a)->dead)
+      add(*a);
+  for (u32 k = 0; k < addrs.n; k++)
+    for (Inst* u : addrs[k]->users)
+      if (u->op == Op::Add || u->op == Op::Sub || u->op == Op::Phi)
+        add(u);
+      else if (u->op == Op::Store || u->op == Op::VStore)
+        mark(u);
   Vec<i16> pool;
   pool.assign(sz, -1);  // state 0: no byte known
   u32 initId = 0;

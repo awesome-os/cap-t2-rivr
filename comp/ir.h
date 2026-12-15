@@ -455,6 +455,9 @@ struct IRFunc {
   // ids given to instructions that are no debug markers: what renumbering
   // and the caches go by (-g must not change the code)
   u32 realIds = 0;
+  // instructions made that may write objects (calls, system calls, asm,
+  // memory operations) or are their addresses (slots, globals): memoryAt's index
+  u32 writerGen = 0;
   // irCleanup's state at its end: the IR epoch, CFG epoch, blocks and realIds
   u64 cfgEpoch = 1, cleanCfgEpoch = 0;
   u64 cleanEpoch = 0, cleanDbg = 0;

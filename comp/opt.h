@@ -25,6 +25,7 @@ struct OptEpochs {
   u64 domCondEpoch = 0, domCondCfgEpoch = 0;
   u64 domEpoch = 0, loopHeadersEpoch = 0;
   u64 escEpoch = 0, escCfgEpoch = 0;
+  u32 writersAt = 0;  // memoryAt's index: IRFunc::writerGen + 1 when built
   u64 aoEpoch = 0;
   u64 memOpsEpoch = 0;
   u64 blkMemEpoch = 0, blkMemCfgEpoch = 0;
@@ -468,6 +469,17 @@ struct Opt : OptEpochs {
   bool writes(Inst* i, bool slot, u32 obj, i64& off);
   bool privateAtLoop(u32 slot);
   bool objectPrivateAtLoop(bool slot, u32 obj);
+  // memoryAt's index (writerIndex): writers of any object, objects' addresses
+  struct ObjAddr {
+    u64 key;  // global << 32 | index
+    Inst* i;
+  };
+  Vec<Inst*> sideInsts;
+  Vec<ObjAddr> objAddrs;
+  Vec<u32> addrSeen;
+  u32 addrGen = 0;
+  void writerIndex();
+  Inst* const* objectAddrs(bool slot, u32 obj, u32& n);
   // where objectPrivateAtLoop's slot is private: by slotPrivateAt, everywhere,
   // nowhere, where objMark is 0
   enum { OBJ_ANALYSIS,
