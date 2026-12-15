@@ -3520,16 +3520,24 @@ struct Sel : ISel {
       dot(p0, reg(a));
       dot(p1, reg(b));
       if (evex()) {
-        u32 s0 = vnni ? p0 : newV(RC_VEC), s1 = vnni ? p1 : newV(RC_VEC), n0 = newV(RC_VEC), n1 = newV(RC_VEC);
+        u32 s0 = vnni ? p0 : newV(RC_VEC), s1 = vnni ? p1 : newV(RC_VEC);
         if (!vnni) {
           u32 ones = newV(RC_VEC);
           vshift(PSRLW, ones, vconst(VONES), 15);
           vbin(PMADDWD, s0, p0, ones);
           vbin(PMADDWD, s1, p1, ones);
         }
-        putVmRR(VPMOVDW, n0, s0);
-        putVmRR(VPMOVDW, n1, s1);
-        vshuf2(VSHUFI32X4, v(i), n0, n1, 0x44, X_EVEX);
+        // Select the low word of each dword from both halves without saturation.
+        u8 indices[64] = {};
+        for (u32 j = 0; j < countof(indices); j += 2)
+          indices[j] = (u8)j;
+        u32 ctl = newV(RC_VEC);
+        MInst& ld = vm(putLd(MOVDQU_LD, ctl, 0, 0));
+        ld.nu = 0;
+        ld.flags = MF_DATA;
+        ld.sym = T->vecPoolEntry(M, indices, sizeof indices);
+        vcopy(v(i), s0);
+        vm(putR3(VPERMT2W, v(i), v(i), ctl, s1)).aux |= X_W;
       } else if (avx()) {
         u32 h = newV(RC_VEC);
         vbin(PHADDW, h, p0, p1);

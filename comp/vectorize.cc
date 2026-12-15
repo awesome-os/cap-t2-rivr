@@ -4001,8 +4001,12 @@ struct Vectorizer : VecBase {
   }
   RIVR_NOINLINE bool canDeferLoopStores(u32 copies, u32& batch) {
     batch = copies;
-    if (copies <= 1 || hasDep() || groups.n || ralOk)
+    if (copies <= 1 || hasDep() || ralOk)
       return false;
+    // Byte dot groups only read. Their strided ranges passed the alias checks.
+    for (const Group& g : groups)
+      if (!g.dotb)
+        return false;
     u32 nstores = 0;
     for (u32 j = 0; j < mem.n; j++) {
       if (mem[j].op->op == Op::Store) {

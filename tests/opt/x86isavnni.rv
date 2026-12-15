@@ -6,6 +6,8 @@
 // ir: vdotb.4.b
 // ir: vdotb.4 %
 // asm: vpdpbusd
+// asm: vpermt2w
+// asm-not: vpmovdw
 // asm-not: pmaddubsw
 // modes: ext
 

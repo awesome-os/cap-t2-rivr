@@ -220,6 +220,7 @@ static constexpr char names[] =
     "pmaddwd\0"
     "pmaddubsw\0"
     "vpdpbusd\0"
+    "vpermt2w\0"
     "phaddw\0"
     "vpermq\0"
     "vpmovwb\0"
@@ -793,6 +794,7 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
       {PMADDWD, scOp(OC_VMUL)},
       {PMADDUBSW, scOp(OC_VMUL)},
       {VPDPBUSD, scOp(OC_VMUL)},
+      {VPERMT2W, scOp(OC_VALU)},
       {PSADBW, scOp(OC_VMUL)},
       {PCLMULQDQ, scOp(OC_VMUL)},
       {FAND, scOp(OC_VALU)},
@@ -2742,7 +2744,8 @@ struct X64Emitter : Emitter {
          (((m.op >= PADDB && m.op <= PSRLQ) || (m.op >= PMINSB && m.op <= PMAXUD) ||
            (m.op >= BLENDVPS && m.op <= PBLENDVB)) &&
           !(m.aux & (X_VEX | X_EVEX))) ||
-         m.op == CMOVCC || m.op == CMOVCCM || (m.op == SETCC && m.nu) || m.op == PCLMULQDQ || m.op == VPTERNLOG || m.op == VPDPBUSD || (m.op >= ADDM && m.op <= IMULM) || ((m.op >= FADDM && m.op <= FMAXM) && !vexAll) ||
+         m.op == CMOVCC || m.op == CMOVCCM || (m.op == SETCC && m.nu) || m.op == PCLMULQDQ || m.op == VPTERNLOG ||
+         m.op == VPDPBUSD || m.op == VPERMT2W || (m.op >= ADDM && m.op <= IMULM) || ((m.op >= FADDM && m.op <= FMAXM) && !vexAll) ||
          (m.op >= BTS && m.op <= BTCI)) &&
         r0 != r1)
       fatal("internal: two-address operands differ");
@@ -3502,6 +3505,7 @@ struct X64Emitter : Emitter {
       evexN = 64;
       break;
     case VPDPBUSD: vxr(vxB(0x66, 2, 0x50), r0, r2, m.r[3]); break;
+    case VPERMT2W: vxr(vxB(0x66, 2, 0x7D), r0, r2, m.r[3]); break;
     case VPTERNLOG:
       vxr(vxB(0x66, 3, 0x25), r0, r2, m.r[3]);
       b8((u32)m.imm);

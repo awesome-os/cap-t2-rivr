@@ -317,6 +317,7 @@ enum Op : u16 {
   PMADDWD,    // SSE2 66 0F F5: signed i16 pairs multiplied and added to i32 lanes
   PMADDUBSW,  // SSSE3/AVX2/AVX-512BW 66 0F 38 04: u8*i8 pairs summed into i16 lanes
   VPDPBUSD,   // AVX-512 VNNI: d, d, a, b accumulates groups of four u8*i8 products in dwords
+  VPERMT2W,   // AVX-512BW: d, d, indices, b selects words from d and b
   PHADDW,     // SSSE3/AVX2 66 0F 38 01: horizontal i16 pair sums
   VPERMQ,     // AVX2 66 0F 3A W1 00 ib: permute 64-bit lanes across 256-bit vector
   VPMOVWB,    // AVX-512BW F3 0F 38 30: truncate 32x i16 in zmm to 32x i8 in ymm

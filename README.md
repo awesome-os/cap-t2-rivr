@@ -42,6 +42,9 @@ Four-byte pixel groups can stay packed for a dot product with constant
 weights on AltiVec (`vmsumubm`), AArch64 NEON (`--cpu +dotprod`, `udot`)
 and x86-64 (`--cpu +avx512vnni`, `vpdpbusd`). The x86 path can bias
 pixels to use unsigned weights above 127 and restore the offset in the sum.
+AVX-512BW combines the low halves of two vectors of 32-bit sums with
+`vpermt2w`. On AVX2, neighboring byte dot products can share one pack and
+store when the input and output ranges are disjoint.
 When deferring all stores in an unrolled vector loop would exceed the register
 budget, it can defer smaller batches so adjacent narrowing stores still pair.
 For independent fixed-width integer loops with one output, the cleanup loop
