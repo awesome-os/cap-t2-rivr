@@ -529,6 +529,11 @@ RIVR_NOINLINE void removeUser(Inst* v, Inst* user) {
   irEpoch++;
   if (isMemOrAddrOp(user->op) || isMemOrAddrOp(v->op))
     memEpoch++;
+  if (v->users.n == 1) {
+    if (v->users.p[0] == user)
+      v->users.n = 0;
+    return;
+  }
   for (u32 k = v->users.n; k-- > 0;)
     if (v->users[k] == user) {
       if (user->op == Op::DbgValue) {
@@ -1117,28 +1122,63 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
     }
     u32* dSp = dirtyStamp.p;
     bool hasDbg = f->dbgVars.n != 0;
-    bool deadAny = false, slotDead = false, hasSlotEnd = false, sawPhi = false;
+    bool hasSlots = f->slots.n != 0;
+    Vec<Inst*>&slotInsts = cs.slotInsts, &slotEnds = cs.slotEnds, &dirtyUsers = cs.dirtyUsers;
+    slotInsts.clear();
+    slotEnds.clear();
+    dirtyUsers.clear();
+    u8 mark = 0;
+    u8* uMarkP = nullptr;
+    bool deadAny = false, slotDead = false, sawPhi = false;
     u32 alive = 0;
+    auto detachUser = [&](Inst* a, Inst* u) {
+      if (a->users.n > 16) {
+        irEpoch++;
+        if (isMemOrAddrOp(u->op) || isMemOrAddrOp(a->op))
+          memEpoch++;
+        if (!uMarkP) {
+          Vec<u8>& uMarkVec = cs.live;
+          u8& uMark = cs.liveMark;
+          uMark += 2;
+          if (uMark == 0) {
+            uMark = 2;
+            if (uMarkVec.n)
+              memset(uMarkVec.p, 0, uMarkVec.n);
+          }
+          if (uMarkVec.n < f->nextId) {
+            u32 old = uMarkVec.n;
+            uMarkVec.resize(f->nextId);
+            memset(uMarkVec.p + old, 0, f->nextId - old);
+          }
+          mark = uMark;
+          uMarkP = uMarkVec.p;
+        }
+        if (uMarkP[a->id] != mark) {
+          uMarkP[a->id] = mark;
+          dirtyUsers.push(a);
+        }
+        return true;
+      }
+      removeUser(a, u);
+      return false;
+    };
     auto killDead = [&](Inst* i) {
       if (i->op == Op::Slot)
         slotDead = true;
+      i->dead = true;
       if (hasDbg)
         for (Inst* u : i->users)
           if (u->op == Op::DbgValue) {
             for (Inst* a : u->args)
               if (a != i && !a->dead)
-                removeUser(a, u);
+                detachUser(a, u);
             u->args.reset();
           }
       i->users.reset();
       for (Inst* a : i->args)
-        if (!a->dead) {
-          removeUser(a, i);
-          if ((!hasDbg ? !a->users.n : !hasRealUser(a)) && isPure(a->op) && !a->vol)
-            deadWl.push(a);
-        }
+        if (!a->dead && !detachUser(a, i) && (!hasDbg ? !a->users.n : !hasRealUser(a)) && isPure(a->op) && !a->vol)
+          deadWl.push(a);
       i->args.reset();
-      i->dead = true;
       dSp[i->bb->id] = dirtyGen;
       deadAny = true;
     };
@@ -1155,13 +1195,20 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
           deadAny = true;
           continue;
         }
-        if (!hasDbg && i->users.n) {
+        Op op = i->op;
+        if (hasSlots) {
+          if (op == Op::Slot)
+            slotInsts.push(i);
+          else if (op == Op::SlotEnd) {
+            slotEnds.push(i);
+            alive++;
+            continue;
+          }
+        } else if (op == Op::SlotEnd) {
           alive++;
           continue;
         }
-        Op op = i->op;
-        if (op == Op::SlotEnd) {
-          hasSlotEnd = true;
+        if (!hasDbg && i->users.n) {
           alive++;
           continue;
         }
@@ -1181,34 +1228,54 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
         }
       }
     }
-    while (deadWl.n) {
-      Inst* i = deadWl.back();
-      deadWl.pop();
-      if (!i->dead && (!hasDbg ? !i->users.n : !hasRealUser(i)) && isPure(i->op) && !i->vol) {
-        killDead(i);
-        alive--;
+    while (deadWl.n || dirtyUsers.n) {
+      while (deadWl.n) {
+        Inst* i = deadWl.back();
+        deadWl.pop();
+        if (!i->dead && (!hasDbg ? !i->users.n : !hasRealUser(i)) && isPure(i->op) && !i->vol) {
+          killDead(i);
+          alive--;
+        }
       }
+      if (!dirtyUsers.n)
+        break;
+      u32 dn = dirtyUsers.n;
+      for (u32 di = 0; di < dn; di++) {
+        Inst* a = dirtyUsers[di];
+        uMarkP[a->id] = 0;
+        if (a->dead)
+          continue;
+        u32 w = 0;
+        for (u32 k = 0; k < a->users.n; k++) {
+          Inst* u = a->users[k];
+          if (!u->dead && !(u->op == Op::DbgValue && !u->args.n))
+            a->users[w++] = u;
+        }
+        a->users.n = w;
+        if ((!hasDbg ? !a->users.n : !hasRealUser(a)) && isPure(a->op) && !a->vol)
+          deadWl.push(a);
+      }
+      dirtyUsers.clear();
     }
     trimVec(deadWl, 65536);
-    if (hasSlotEnd && slotDead && f->slots.n) {
+    trimVec(dirtyUsers, 65536);
+    if (slotEnds.n && slotDead) {
       Vec<u8>& used = cs.used;
       if (used.n < f->slots.n)
         used.resize(f->slots.n);
       memset(used.p, 0, f->slots.n);
-      for (Block* b : f->blocks)
-        for (Inst* i : b->insts)
-          if (!i->dead && i->op == Op::Slot)
-            used.p[(u32)i->imm] = 1;
-      for (Block* b : f->blocks)
-        for (Inst* i : b->insts)
-          if (!i->dead && i->op == Op::SlotEnd && !used.p[(u32)i->imm]) {
-            i->args.reset();
-            i->users.reset();
-            i->dead = true;
-            dSp[b->id] = dirtyGen;
-            deadAny = true;
-            alive--;
-          }
+      for (Inst* s : slotInsts)
+        if (!s->dead)
+          used.p[(u32)s->imm] = 1;
+      for (Inst* e : slotEnds)
+        if (!e->dead && !used.p[(u32)e->imm]) {
+          e->args.reset();
+          e->users.reset();
+          e->dead = true;
+          dSp[e->bb->id] = dirtyGen;
+          deadAny = true;
+          alive--;
+        }
       trimVec(used);
     }
     bool renumber = f->nextId > alive + (alive >> 2) + 64;

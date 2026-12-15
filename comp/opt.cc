@@ -509,7 +509,7 @@ void Opt::computeBounds() {
   bool hasInd = false;
   for (Block* b : po)
     for (Inst* x : b->insts) {
-      if (x->dead || x->ty != IT_W)
+      if (x->dead || x->ty != IT_W || !x->users.n)
         continue;
       Op op = x->op;
       if (op == Op::Const) {
@@ -1690,20 +1690,16 @@ bool Opt::simplifyInst(Inst* i) {
         // a - (x + c) -> (a - x) + -c when a - x is already computed before i in the block
         if (b->op == Op::Add && b->ty == IT_W && isC(b->args[1])) {
           Inst* sx = b->args[0];
+          u32 iPos = ~0u;
           for (Inst* u : a->users)
             if (u != i && !u->dead && u->op == Op::Sub && u->ty == IT_W && u->args[0] == a && u->args[1] == sx &&
                 u->bb == i->bb) {
-              bool before = false;
-              for (Inst* q : i->bb->insts) {
-                if (q == u) {
-                  before = true;
-                  break;
-                }
-                if (q == i)
-                  break;
-              }
-              if (before)
-                return mutate2K(i, Op::Add, u, canonW((i64)(0 - (u64)b->args[1]->imm), W));
+              if (iPos == ~0u)
+                iPos = indexOf(i->bb, i);
+              Inst** ip = i->bb->insts.p;
+              for (u32 k = 0; k < iPos; k++)
+                if (ip[k] == u)
+                  return mutate2K(i, Op::Add, u, canonW((i64)(0 - (u64)b->args[1]->imm), W));
             }
         }
         // (2^k - 1) - x -> x ^ (2^k - 1) when x fits in k bits (no borrow)
@@ -6483,8 +6479,11 @@ void Opt::sinkCompares() {
         Block* b = tests[0]->bb;
         u32 at = b->insts.n;
         for (Inst* u : tests)
-          if (u->bb == b && indexOf(b, u) < at)
-            at = indexOf(b, u);
+          if (u->bb == b) {
+            u32 p = indexOf(b, u);
+            if (p < at)
+              at = p;
+          }
         Inst* d = insertAt(b, at, c->op, c->ty, c->loc);
         d->imm = c->imm;
         d->size = c->size;

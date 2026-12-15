@@ -1996,6 +1996,74 @@ bool Opt::hoistInvariants(bool pureOnly) {
         }
       }
     }
+    // Sink loop-exit-only narrow/extend ops to a single loop-dominated exit block.
+    if (!pureOnly) {
+      Block* exitB = nullptr;
+      bool oneExit = true;
+      for (Block* ex : exiting)
+        for (Block* s : ex->succs)
+          if (!L.in[s->id]) {
+            if (!exitB)
+              exitB = s;
+            else if (exitB != s)
+              oneExit = false;
+          }
+      if (oneExit && exitB) {
+        bool domExit = true;
+        for (Block* p : exitB->preds)
+          if (!L.in[p->id]) {
+            domExit = false;
+            break;
+          }
+        if (domExit) {
+          for (Block* b : rpoBlocks) {
+            if (!dominates(b, exitB))
+              continue;
+            for (u32 j = b->insts.n; j-- > 0;) {
+              Inst* x = b->insts[j];
+              if (x->dead || (x->op != Op::ZExt && x->op != Op::SExt && x->op != Op::Trunc64))
+                continue;
+              bool hasUse = false, allOut = true;
+              for (Inst* u : x->users) {
+                if (u->op == Op::DbgValue)
+                  continue;
+                hasUse = true;
+                if (L.in[u->bb->id]) {
+                  allOut = false;
+                  break;
+                }
+                if (u->op == Op::Phi) {
+                  for (u32 k = 0; k < u->args.n; k++)
+                    if (u->args[k] == x && !dominates(exitB, u->bb->preds[k])) {
+                      allOut = false;
+                      break;
+                    }
+                } else if (!dominates(exitB, u->bb)) {
+                  allOut = false;
+                }
+                if (!allOut)
+                  break;
+              }
+              if (!hasUse || !allOut)
+                continue;
+              xs.clear();
+              for (Inst* u : x->users)
+                if (u->op == Op::DbgValue && !dominates(exitB, u->bb))
+                  xs.push(u);
+              for (Inst* u : xs)
+                kill(u);
+              b->insts.erase(j);
+              u32 at = 0;
+              while (at < exitB->insts.n && exitB->insts[at]->op == Op::Phi)
+                at++;
+              exitB->insts.insert(at, x);
+              x->bb = exitB;
+              any = changed = true;
+            }
+          }
+        }
+      }
+    }
   }
   return any;
 }
@@ -2728,9 +2796,14 @@ RIVR_NOINLINE static bool applyIVPlan(Opt& O, const Opt::Loop& L, Block* H, Inst
       Inst* first = nullptr;
       if (g.back) {
         st = O.op2(Op::Sub, st, rs, P, j, loc);
-        for (Inst* a : g.uses)
-          if (!first || Opt::indexOf(g.at, a) < Opt::indexOf(g.at, first))
+        u32 firstPos = ~0u;
+        for (Inst* a : g.uses) {
+          u32 p = Opt::indexOf(g.at, a);
+          if (!first || p < firstPos) {
             first = a;
+            firstPos = p;
+          }
+        }
       }
       Inst* q = newIV(st, cm, g.at, rs, first);
       if (rwg) {
@@ -2742,8 +2815,14 @@ RIVR_NOINLINE static bool applyIVPlan(Opt& O, const Opt::Loop& L, Block* H, Inst
       Inst* next = q->args[L.pk == 0 ? 1 : 0];
       // stepped after x: addresses after the step take it, q dies there
       bool after = !g.back && !rs && g.at == x->bb;
-      for (Inst* a : g.uses)
-        after &= a->bb == g.at ? Opt::indexOf(g.at, a) > Opt::indexOf(g.at, next) : O.dominates(g.at, a->bb);
+      if (after) {
+        u32 nextPos = Opt::indexOf(g.at, next);
+        for (Inst* a : g.uses) {
+          after &= a->bb == g.at ? Opt::indexOf(g.at, a) > nextPos : O.dominates(g.at, a->bb);
+          if (!after)
+            break;
+        }
+      }
       Inst* from = g.back || after ? next : q;
       for (u32 u = 0; u < g.uses.n; u++) {
         Inst* a = g.uses[u];
@@ -2782,9 +2861,11 @@ RIVR_NOINLINE static bool applyIVPlan(Opt& O, const Opt::Loop& L, Block* H, Inst
     Inst* t = nullptr;
     if (one) {
       u32 j = Opt::indexOf(B, g.uses[0]);
-      for (Inst* a : g.uses)
-        if (Opt::indexOf(B, a) < j)
-          j = Opt::indexOf(B, a);
+      for (u32 u = 1; u < g.uses.n; u++) {
+        u32 p = Opt::indexOf(B, g.uses[u]);
+        if (p < j)
+          j = p;
+      }
       t = O.op2(Op::Add, g.b, sc ? j0 : O.scaleK(iv, g.m, B, j, loc), B, j, loc);
       if (inb && t != g.b && t->op == Op::Add)
         t->ptr = true;
@@ -3321,6 +3402,7 @@ bool Opt::unswitchLoops(i32& budget, bool early) {
   u32 limit = M.level >= 3 ? 128 : 64;
   bool any = false;
   Loop L;
+  Vec<Inst*> brCands;
   for (bool again = true; again;) {
     again = false;
     dominators();
@@ -3334,6 +3416,7 @@ bool Opt::unswitchLoops(i32& budget, bool early) {
         continue;
       const Vec<Block*>& body = L.blocks;
       Inst *c = nullptr, *cs = nullptr, *part = nullptr;
+      brCands.clear();
       bool memory = false;
       i32 ops = 0;
       for (Block* b : body)
@@ -3342,15 +3425,15 @@ bool Opt::unswitchLoops(i32& budget, bool early) {
             continue;
           ops++;
           memory |= i->op == Op::Load || i->op == Op::Store;
-          if (!c && i->op == Op::CondBr && i->tgt[0] != i->tgt[1] && !isC(i->args[0]) &&
+          if (i->op == Op::CondBr && i->tgt[0] != i->tgt[1] && !isC(i->args[0]) &&
               (!early || (L.in[i->tgt[0]->id] && L.in[i->tgt[1]->id])) && liftable(L, i->args[0]))
-            c = i->args[0];
+            brCands.push(i);
           else if (!early && !cs && i->op == Op::Select && i->args[0]->ty == IT_W && !isC(i->args[0]) &&
                    liftable(L, i->args[0]) && (!liftable(L, i->args[1]) || !liftable(L, i->args[2])))
             cs = i->args[0];
           // Unswitch an invariant comparison in a mixed condition. One arm can
           // discard the whole test, the other still tests the varying operand.
-          if (!early && !c && !part && i->op == Op::CondBr) {
+          if (!early && !brCands.n && !part && i->op == Op::CondBr) {
             Inst* test = i->args[0];
             if (mixed(test))
               for (Inst* a : test->args)
@@ -3360,9 +3443,36 @@ bool Opt::unswitchLoops(i32& budget, bool early) {
                 }
           }
         }
+      i32 netGrowth = ops;
+      if (brCands.n) {
+        auto exclusiveOps = [&](Inst* br, Block* tgt) -> i32 {
+          if (tgt == H || tgt == br->bb || !L.in[tgt->id])
+            return 0;
+          for (Block* p : tgt->preds)
+            if (p != br->bb && !dominates(tgt, p))
+              return 0;
+          i32 n = 0;
+          for (Block* b : body)
+            if (dominates(tgt, b))
+              for (Inst* i : b->insts)
+                n += !i->dead && i->op != Op::Phi && i->op != Op::DbgValue && !isC(i);
+          return n;
+        };
+        i32 bestGrowth = ops + 1;
+        for (Inst* br : brCands) {
+          i32 g = ops - exclusiveOps(br, br->tgt[0]) - exclusiveOps(br, br->tgt[1]);
+          if (g < 1)
+            g = 1;
+          if (g < bestGrowth) {
+            bestGrowth = g;
+            c = br->args[0];
+          }
+        }
+        netGrowth = bestGrowth;
+      }
       if (!c)
         c = cs ? cs : part;
-      if (!c || ops > (i32)limit || (early && !memory))
+      if (!c || netGrowth > (i32)limit || (early && !memory))
         continue;
       // Both passes spend the same function-wide growth budget.
       if (budget < 0) {
@@ -3371,9 +3481,9 @@ bool Opt::unswitchLoops(i32& budget, bool early) {
           for (Inst* i : b->insts)
             budget += !i->dead && i->op != Op::Phi && i->op != Op::DbgValue && !isC(i);
       }
-      if (ops > budget)
+      if (netGrowth > budget)
         continue;
-      budget -= ops;
+      budget -= netGrowth;
       if (L.P->succs.n != 1) {
         L.P = splitEdge(H, L.pk);
         L.in.resize(f->blocks.n + 1);
@@ -4466,11 +4576,16 @@ void Opt::rebaseAccess(Inst* u, Inst* from, Inst* to, i64 k) {
 // x after a in its block, its debug markers following it
 RIVR_NOINLINE void Opt::moveAfter(Block* B, Inst* x, Inst* a) {
   B->insts.erase(indexOf(B, x));
-  putAt(B, indexOf(B, a) + 1, x);
+  u32 xPos = indexOf(B, a) + 1;
+  putAt(B, xPos, x);
   for (Inst* u : x->users)
-    if (u->op == Op::DbgValue && u->bb == B && indexOf(B, u) < indexOf(B, x)) {
-      B->insts.erase(indexOf(B, u));
-      putAt(B, indexOf(B, x) + 1, u);
+    if (u->op == Op::DbgValue && u->bb == B) {
+      u32 uPos = indexOf(B, u);
+      if (uPos < xPos) {
+        B->insts.erase(uPos);
+        xPos--;
+        putAt(B, xPos + 1, u);
+      }
     }
 }
 

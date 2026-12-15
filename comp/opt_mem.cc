@@ -947,32 +947,42 @@ RIVR_NOINLINE bool Opt::mayAlias(Inst* s, u32 n, Inst* l, u32 m, Block* at, u8 c
         break;
     Inst* diff = nullptr;
     i64 da = os, db = ol;
-    u32 na = n, nb = m, sh = 0;
+    u32 na = n, nb = m;
+    u64 commonScale = 1;
     {
       Inst *ts = ps, *tl = pl;
       i64 tas = da, tbl = db;
-      u32 shs = 0, shl = 0;
-      auto peelShl = [&](Inst*& p, i64& off, u32& s) {
-        while (p->op == Op::Shl && isC(p->args[1]) && p->args[1]->imm > 0 && p->args[1]->imm <= 8 &&
-               s + (u32)p->args[1]->imm <= 8 && s + (u32)p->args[1]->imm < M.wordBits) {
-          u32 ns = s + (u32)p->args[1]->imm;
+      u64 scs = 1, scl = 1;
+      __int128 lo = -((__int128)1 << (M.wordBits - 2)), hi = ((__int128)1 << (M.wordBits - 2)) - 1;
+      auto peelScale = [&](Inst*& p, i64& off, u64& sc) {
+        for (;;) {
+          u64 f = 0;
+          if (p->op == Op::Shl && isC(p->args[1]) && p->args[1]->imm > 0 && p->args[1]->imm <= 8 &&
+              (u32)p->args[1]->imm < M.wordBits)
+            f = 1ull << (u32)p->args[1]->imm;
+          else if (p->op == Op::Mul && isC(p->args[1]) && p->args[1]->imm > 1 && p->args[1]->imm < (1ll << 32))
+            f = (u64)p->args[1]->imm;
+          else
+            break;
+          __int128 nsc = (__int128)sc * f;
+          if (nsc >= ((__int128)1 << 32) || nsc >= ((__int128)1 << (M.wordBits - 1)))
+            break;
           Inst* q = p->args[0];
           if (q->op == Op::Add && isC(q->args[1])) {
-            __int128 sc = (__int128)q->args[1]->imm << ns;
-            __int128 lo = -((__int128)1 << (M.wordBits - 2)), hi = ((__int128)1 << (M.wordBits - 2)) - 1;
-            if (sc < lo || sc > hi)
+            __int128 add = (__int128)q->args[1]->imm * nsc;
+            if (add < lo || add > hi)
               break;
-            off += (i64)sc;
+            off += (i64)add;
             q = q->args[0];
           }
-          s = ns;
+          sc = (u64)nsc;
           p = q;
         }
       };
-      peelShl(ts, tas, shs);
-      peelShl(tl, tbl, shl);
-      if (shs && shs == shl) {
-        sh = shs;
+      peelScale(ts, tas, scs);
+      peelScale(tl, tbl, scl);
+      if (scs > 1 && scs == scl) {
+        commonScale = scs;
         ps = ts;
         pl = tl;
         da = tas;
@@ -996,9 +1006,9 @@ RIVR_NOINLINE bool Opt::mayAlias(Inst* s, u32 n, Inst* l, u32 m, Block* at, u8 c
     if (diff) {
       Inst* k = nullptr;
       u64 stride = 0;
-      if (sh) {
+      if (commonScale > 1) {
         k = diff;
-        stride = 1ull << sh;
+        stride = commonScale;
       } else if (diff->op == Op::Shl && isC(diff->args[1]) && diff->args[1]->imm > 0 && diff->args[1]->imm < 32) {
         k = diff->args[0];
         stride = 1ull << (u32)diff->args[1]->imm;
@@ -2106,8 +2116,15 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
             continue;
           copyInstVec(in[b->id], av);
         }
+        if (!b->succs.n) {
+          done[b->id] = 1;
+          continue;
+        }
         if (av.n || hasLS)
           transferLoads(b, memOps.p + memOff[b->id], cnt, av, false);
+      } else if (!b->succs.n) {
+        done[b->id] = 1;
+        continue;
       }
       bool same = done[b->id] && av.n == out[b->id].n;
       for (u32 k = 0; same && k < av.n; k++)
@@ -2128,9 +2145,11 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
       meet(b, true);
       if (blkMem[b->id].flags & (BM_LOAD | BM_STORE))
         copyInstVec(in[b->id], av);
-      if (u32 cnt = memCnt[b->id])
-        transferLoads(b, memOps.p + memOff[b->id], cnt, av, false);
-      copyInstVec(out[b->id], av);
+      if (b->succs.n) {
+        if (u32 cnt = memCnt[b->id])
+          transferLoads(b, memOps.p + memOff[b->id], cnt, av, false);
+        copyInstVec(out[b->id], av);
+      }
       done[b->id] = 1;
     }
   }
