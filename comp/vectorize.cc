@@ -175,7 +175,7 @@ struct VecBase {
   virtual bool fitsVal(Inst* x, u32 bits, bool sign) { return fitsBits(x, bits, sign); }
 
   // whether word x is known to fit in b bits (signed or unsigned)
-  [[gnu::noinline]] static bool fitsBits(Inst* x, u32 b, bool sign) {
+  [[gnu::noinline]] static bool fitsBits(Inst* x, u32 b, bool sign, u32 depth = 4) {
     if (b >= 64)
       return true;
     if (x->op == Op::Const)
@@ -188,10 +188,11 @@ struct VecBase {
       u32 w = (u32)x->imm;
       return w < b ? (x->op == Op::ZExt || sign) : w == b && (x->op == Op::SExt) == sign;
     }
-    if (x->op == Op::And && !sign)
-      for (Inst* a : x->args)
-        if (a->op == Op::Const && a->imm >= 0 && (u64)a->imm < (1ull << b))
-          return true;
+    // logic of operands that fit does; an And clears what one operand lacks
+    if ((x->op == Op::And || x->op == Op::Or || x->op == Op::Xor) && depth) {
+      bool l = fitsBits(x->args[0], b, sign, depth - 1), r = fitsBits(x->args[1], b, sign, depth - 1);
+      return (l && r) || (x->op == Op::And && !sign && (l || r));
+    }
     return false;
   }
   // a compare's operands as the lanes hold them: a 32-bit compare (imm 32)
@@ -4811,6 +4812,7 @@ struct EarlyExit : VecBase {
   };
   Vec<Mem> mem;
   Vec<Inst*> inP;
+  Vec<u8> mask;                  // by id: a compare or logic of compares, its lanes all ones or zero
   static const u32 PAGE = 4096;  // the smallest page of every target
 
   bool ff;  // first-faulting loads: lane 0 safe is enough
@@ -4825,15 +4827,25 @@ struct EarlyExit : VecBase {
     if (a->op != Op::Add || !inLoop(a))
       return false;
     for (u32 k = 0; k < 2; k++) {
-      Inst *t = a->args[k], *b = a->args[1 - k];
-      bool idx = S == 1 ? t == iv
-                        : t->op == Op::Shl && t->args[0] == iv && isC(t->args[1]) && (u64)t->args[1]->imm < 64 &&
-                              (1ull << t->args[1]->imm) == S;
-      if (!idx || !invariant(b))
+      Inst *t = a->args[k], *b = a->args[1 - k], *i = t;
+      if (S != 1) {
+        if (t->op != Op::Shl || !isC(t->args[1]) || (u64)t->args[1]->imm >= 64 || (1ull << t->args[1]->imm) != S)
+          continue;
+        i = t->args[0];
+      }
+      // the index i + c, c elements on
+      Inst* at = i;
+      if (i->op == Op::Add && inLoop(i) && i->args[0] == iv && isC(i->args[1]))
+        i = iv;
+      if (i != iv || !invariant(b))
         continue;
+      if (at != iv)
+        disp = (i64)((u64)disp + (u64)at->args[1]->imm * S);
       role[a->id] = 2;
-      if (t != iv)
+      if (t != iv && t != inc)
         role[t->id] = 2;
+      if (at != iv && at != inc)
+        role[at->id] = 2;
       base = b;
       return true;
     }
@@ -4887,16 +4899,18 @@ struct EarlyExit : VecBase {
       Inst* t = b->term();
       if (!t)
         return false;
-      if (b == L) {
-        if (t->op != Op::Br || t->tgt[0] != H)
-          return false;
+      if (b == L && t->op == Op::Br && t->tgt[0] == H)
         break;
-      }
       if (t->op != Op::CondBr)
         return false;
       u32 k = in[t->tgt[0]->id] ? 0 : 1;
       Block* next = t->tgt[k];
-      if (!in[next->id] || in[t->tgt[1 - k]->id] || next == H || next->preds.n != 1)
+      if (!in[next->id] || in[t->tgt[1 - k]->id])
+        return false;
+      // a latch that leaves or goes on: transform() gives the way back a block
+      if (b == L)
+        break;
+      if (next == H || next->preds.n != 1)
         return false;
       b = next;
     }
@@ -4916,6 +4930,7 @@ struct EarlyExit : VecBase {
     if (!inLoop(inc) || !irMatchConstStep(inc, iv, stride) || stride != 1)
       return false;
     role.assign(f->nextId, 0);
+    mask.assign(f->nextId, 0);
     role[inc->id] = 3;
     // loads fix the lane size
     for (Block* b : chain)
@@ -4976,10 +4991,20 @@ struct EarlyExit : VecBase {
       for (Inst* x : b->insts) {
         if (x->dead || x->op == Op::DbgValue)
           continue;
-        if (role[x->id] == 1)
-          for (Inst* a : x->args)
+        if (role[x->id] == 1) {
+          // a compare is 0 or 1 as a word, all ones or zero in its lanes:
+          // masks combine with masks only, never with numbers
+          u32 masks = 0;
+          for (Inst* a : x->args) {
             if (!operand(a))
               return false;
+            masks += mask[a->id];
+          }
+          bool logic = x->op == Op::And || x->op == Op::Or || x->op == Op::Xor;
+          if (masks && !(logic && masks == x->args.n) && x->op != Op::SExt && x->op != Op::ZExt)
+            return false;
+          mask[x->id] = isCmp(x->op) || masks;
+        }
         for (Inst* u : x->users) {
           if (u->op == Op::DbgValue || !inLoop(u))
             continue;
@@ -4997,11 +5022,11 @@ struct EarlyExit : VecBase {
         }
         if (x->op == Op::CondBr) {
           Inst* c = x->args[0];
-          if (!inLoop(c) || (role[c->id] != 4 && !(isCmp(c->op) && role[c->id] == 1)))
+          if (!inLoop(c) || (role[c->id] != 4 && !mask[c->id]))
             return false;
           if (role[c->id] == 4 && !in[x->tgt[0]->id])
             return false;
-          if (role[c->id] == 1)
+          if (mask[c->id])
             hasCond = true;
         }
       }
@@ -5290,6 +5315,18 @@ struct EarlyExit : VecBase {
 
   RIVR_NOINLINE void transform() {
     loc = H->term()->loc;
+    if (L->term()->op == Op::CondBr) {
+      Vec<u32> lk;
+      for (u32 k = 0; k < H->preds.n; k++)
+        if (H->preds[k] == L)
+          lk.push(k);
+      L = splitEdges(M, f, H, lk, L, loc);
+      chain.push(L);
+      // the dominators' next computation numbers the blocks anew: now,
+      // and the loop's blocks by the new numbers
+      ensureDominators(f);
+      irLoopBody(f, H, L, in);
+    }
     // first-faulting units check one lane, the vector holds the lanes all loads read
     u32 lanes = ff ? 1 : U.bytes / S;
     // a preheader for the splats as the Vectorizer's

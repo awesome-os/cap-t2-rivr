@@ -1,0 +1,75 @@
+// exit: 0
+// search loops for the bytes of a text at places apart: an and of compares,
+// an or of differences, either of two bytes at each place, the next place
+// as the loop's step (a latch that leaves); every match ends at the last
+// byte before memory without access, which a vector must not read
+// ir-target: x86-64
+// ir-count: 44 vall
+// modes: ext
+fn isize pair(*u8 p, isize n, u8 a, u8 b) {
+    for (isize i = 0; i < n; i += 1)
+        if (((p[i] == a) as u8 & (p[i + 1] == b) as u8) != 0)
+            return i;
+    -1
+}
+
+fn isize apart(*u8 p, isize n, u8 a, u8 b) {
+    for (isize i = 0; i < n; i += 1)
+        if (((p[i] ^ a) | (p[i + 3] ^ b)) == 0)
+            return i;
+    -1
+}
+
+fn isize either(*u8 p, isize n, u8 a0, u8 a1, u8 b0, u8 b1) {
+    for (isize i = 0; i < n; i += 1) {
+        u8 c = p[i], d = p[i + 2];
+        if ((((c == a0) as u8 | (c == a1) as u8) & ((d == b0) as u8 | (d == b1) as u8)) != 0)
+            return i;
+    }
+    -1
+}
+
+fn isize next(*u8 p, isize n, u8 a, u8 b) {
+    for (isize i = 0; i < n; i += 1)
+        if (p[i] == a || p[i + 1] == b)
+            return i;
+    -1
+}
+
+// a text with x at k and y at k + last, its last byte before the memory
+// without access, and an X right before k that matches nothing
+fn *u8 text(*u8 m, isize end, isize k, isize last, u8 x, u8 y) {
+    *u8 s = &m[end - 1 - k - last];
+    for (isize j = 0; j <= k + last; j += 1) {
+        u8 c = (j % 25 + 'a') as u8;
+        if (j == k - 1)
+            c = 'X';
+        if (j == k + last)
+            c = y;
+        if (j == k)
+            c = x;
+        s[j] = c;
+    }
+    s
+}
+
+fn isize main() {
+    const isize REGION = 65536, FAR = 1 << 20;
+    *u8 m = map((2 * REGION) as i64, 3);
+    protect(&m[REGION], REGION as i64, 0);
+    isize bad = 0;
+    for (isize k = 0; k <= 100; k += 1) {
+        if (pair(text(m, REGION, k, 1, 'X', 'Y'), FAR, 'X', 'Y') != k)
+            bad += 1;
+        if (apart(text(m, REGION, k, 3, 'X', 'Y'), FAR, 'X', 'Y') != k)
+            bad += 1;
+        u8 x = if (k % 2 == 0) 'X' else 'Z', y = if (k % 3 == 0) 'W' else 'Y';
+        if (either(text(m, REGION, k, 2, x, y), FAR, 'X', 'Z', 'Y', 'W') != k)
+            bad += 1;
+        // by the next byte, or by this one alone: the next is not read
+        x = if (k % 2 == 0) 'x' else 'Q';
+        if (next(text(m, REGION, k, 1 - k % 2, x, 'Y'), FAR, 'Q', 'Y') != k)
+            bad += 1;
+    }
+    bad
+}

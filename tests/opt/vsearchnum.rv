@@ -1,0 +1,27 @@
+// exit: 0
+// a compare's result as a number among a search loop's values: 0 or 1 as a
+// word, where a vector's lanes would hold all ones; the loop stays scalar
+// ir-target: x86-64
+// ir-count: 0 vall
+// modes: ext
+fn isize counted(*u8 p, isize n, *u8 q, u8 b, u8 a) {
+    for (isize i = 0; i < n; i += 1)
+        if (p[i] + (q[i] == b) as u8 == a)
+            return i;
+    -1
+}
+
+fn isize main() {
+    const isize ROOM = 4096;
+    *u8 p = map(ROOM as i64, 3), q = map(ROOM as i64, 3);
+    isize bad = 0;
+    for (isize k = 0; k <= 100; k += 1) {
+        for (isize j = 0; j < ROOM; j += 1) {
+            p[j] = 'A';
+            q[j] = if (j == k) 'Y' else 'a';
+        }
+        if (counted(p, ROOM, q, 'Y', 'B') != k)
+            bad += 1;
+    }
+    bad
+}
