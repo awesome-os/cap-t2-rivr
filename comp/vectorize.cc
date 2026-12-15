@@ -105,18 +105,24 @@ bool decrementNegative(Inst* x) {
 // code placed in p for h's loop would run in that loop. Natural loops of
 // the back edges t -> d (d dominates t): d and what reaches t avoiding d
 bool otherLoop(IRFunc* f, Block* p, Block* h) {
-  Vec<Block*> rpo;
-  Vec<i32> order, idom;
-  dominatorTree(f, rpo, order, idom);
+  ensureDominators(f);
+  const Vec<i32>& idom = f->domIdom;
+  if (p->id >= f->domOrder.n || f->domOrder[p->id] < 0)
+    return false;
+  // the headers d of such loops dominate p: p's dominator chain
   Vec<u8> in;
-  for (Block* d : rpo)
-    for (Block* t : d->preds) {
-      if (!irDominates(idom, d, t) || !irDominates(idom, d, p))
-        continue;
-      irLoopBody(f, d, t, in);
-      if (in[p->id] && !in[h->id])
-        return true;
-    }
+  for (Block* d = p;;) {
+    for (Block* t : d->preds)
+      if (irDominates(idom, d, t)) {
+        irLoopBody(f, d, t, in);
+        if (in[p->id] && !in[h->id])
+          return true;
+      }
+    i32 id = idom[d->id];
+    if (id < 0 || (u32)id == d->id)
+      break;
+    d = f->blocks[(u32)id];
+  }
   return false;
 }
 
