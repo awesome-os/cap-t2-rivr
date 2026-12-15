@@ -702,6 +702,13 @@ part_ext() {
 		[ -n "$cpu" ] && unset QEMU_CPU
 		RUN=$run0 EXTS=$exts0
 	done
+	# Fixed-width dot products need extensions outside the usual vector variants.
+	if [ "$TARGET" = arm64 ] && [ "$RUN" != tests/remote.sh ] &&
+	    { [ -n "$RUN" ] || grep -qw asimddp /proc/cpuinfo 2>/dev/null; }; then
+		EXTS=dotprod tally run_test tests/opt/armisa64.rv armisa64-dotprod
+	elif [ "$TARGET" = x86-64 ] && [ -z "$RUN" ] && host_ext "$TARGET" && grep -qw avx512_vnni /proc/cpuinfo 2>/dev/null; then
+		EXTS=avx512vnni tally run_test tests/opt/x86isavnni.rv x86isavnni-vnni
+	fi
 	summary "$TARGET $OPT ext$exthow"
 }
 

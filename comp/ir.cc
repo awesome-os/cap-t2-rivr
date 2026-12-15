@@ -127,7 +127,8 @@ static constexpr char opNames[] =
     "subc\0"
     "memcopy\0"
     "memset\0"
-    "asm\0";
+    "asm\0"
+    "uavg\0";
 static_assert(countStrs(opNames) == (u32)Op::COUNT, "opNames out of sync");
 
 const char* opName(Op o) { return nthStr(opNames, (int)o); }
@@ -1555,7 +1556,8 @@ void irPrint(IRModule& m, FILE* out, const Vec<u8>* only) {
             fprintf(out, ".s");
           break;
         case Op::VDotB:
-          fprintf(out, ".%lld%s", (long long)i->imm, i->aux ? ".b" : "");
+          fprintf(out, ".%lld%s", (long long)i->imm, i->aux == 2 ? ".u" : i->aux ? ".b"
+                                                                                 : "");
           break;
         case Op::FMA:
           if (i->aux)

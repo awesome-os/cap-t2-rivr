@@ -20,9 +20,9 @@ struct ISel {
   ISel(IRModule& m, IRFunc& fn, MFunc& out);
   virtual ~ISel();
 
-  // folded[] codes: 1 a condition its branch or selects compute, 2 an
-  // extension its operand's 32-bit form computes (or a step its access's
-  // update form), 3 a load its user reads from memory, 4 a load or
+  // folded[] codes: 1 a condition its branch or selects compute, 2 a
+  // result computed by another instruction (extension, update step,
+  // product half), 3 a load its user reads from memory, 4 a load or
   // operation its store updates memory with, 5 a negation its fused
   // multiply-add takes (or a multiply-add its negation computes), 6 a bit
   // mask its compare with 0 tests, 7 a part of a condition its user
@@ -102,6 +102,9 @@ struct ISel {
   static bool isK0(Inst* i) { return isC(i) && !isFloatTy(i->ty) && !i->imm; }
   // the AddC or SubC reading the carry of s, right after it (comp/expand.cc)
   static Inst* carryUser(Inst* s);
+  Vec<Inst*> products;
+  void pairProducts(Block* b);
+  Inst* productMate(Inst* i) { return products.n ? products[i->id] : nullptr; }
 
   // --- addresses: base (a value or a stack slot) + (index << shift) + disp ---
   struct Addr {

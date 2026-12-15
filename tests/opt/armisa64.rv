@@ -1,0 +1,55 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: ext
+// ir-target: arm64
+// ir-flags: --cpu +dotprod
+// ir: vdotb.4.u
+// asm: udot.v
+// asm: uzp1.v
+// asm: urhadd.v
+// asm: usra.v
+
+pub fn weighted(*u8 d, *u8 p, isize n) {
+    for (isize i = 0; i < n; i += 1) {
+        u32 r = p[4 * i] as u32, g = p[4 * i + 1] as u32;
+        u32 b = p[4 * i + 2] as u32, a = p[4 * i + 3] as u32;
+        d[i] = ((130 * r + 90 * g + 15 * b + 21 * a + 128) >> 8) as u8;
+    }
+}
+
+pub fn average(*u16 d, *u16 x, *u16 y, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = ((x[i] as u32 + y[i] as u32 + 1) >> 1) as u16;
+}
+
+// The inner sum wraps at 16 bits, so a multiply-high would be incorrect.
+pub fn scale(*u16 d, *u16 x, isize n) {
+    for (isize i = 0; i < n; i += 1) {
+        u16 t = x[i];
+        d[i] = ((t >> 8) + t) >> 8;
+    }
+}
+
+fn isize main() {
+    const isize N = 49;
+    [4 * N]u8 p;
+    [N]u8 d;
+    [N]u16 x, y;
+    for (isize i = 0; i < countof(p); i += 1)
+        p[i] = (255 - i * 89) as u8;
+    weighted(&d[0], &p[0], N);
+    for (isize i = 0; i < N; i += 1)
+        x[i] = (65535 - 139 * i) as u16;
+    scale(&y[0], &x[0], N);
+    for (isize i = 0; i < N; i += 1) {
+        isize j = 4 * i;
+        u32 sum = 130 * p[j] as u32 + 90 * p[j + 1] as u32 + 15 * p[j + 2] as u32 +
+            21 * p[j + 3] as u32;
+        if (d[i] as u32 != (sum + 128) >> 8)
+            return 1;
+        if (y[i] as u32 != ((x[i] as u32 * 257 >> 16) & 255))
+            return 2;
+    }
+    0
+}

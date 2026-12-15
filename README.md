@@ -34,6 +34,17 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
 The vectorizer handles unswitched counted loops, private vector accumulators
 across loop branches, adjacent array-row disjointness, descending unit-stride
 accesses (x86-64, AArch64 NEON), and clamped float-to-integer lane conversions.
+For unsigned byte and halfword inputs, the widened expression
+`(a + b + 1) >> 1` can use a single rounded average on SSE2, NEON or
+AltiVec. In alpha blending, NEON can combine a right shift and add.
+SSE2 can replace both shifts and the add with `pmulhuw` when the sum fits.
+Four-byte pixel groups can stay packed for a dot product with constant
+weights on AltiVec (`vmsumubm`), AArch64 NEON (`--cpu +dotprod`, `udot`)
+and x86-64 (`--cpu +avx512vnni`, `vpdpbusd`). The x86 path can bias
+pixels to use unsigned weights above 127 and restore the offset in the sum.
+AVX-512BW combines the low halves of two vectors of 32-bit sums with
+`vpermt2w`. On AVX2, neighboring byte dot products can share one pack and
+store when the input and output ranges are disjoint.
 When deferring all stores in an unrolled vector loop would exceed the register
 budget, it can defer smaller batches so adjacent narrowing stores still pair.
 For independent fixed-width integer loops with one output, the cleanup loop
@@ -54,6 +65,11 @@ across branches even when another path needs the computed pointer.
 On x86, different conditional moves can share the same register comparison.
 On x86-64, a 32-bit operation can supply a zero-extended result even when
 other users also read the low bits.
+ARMv7 uses `rbit` for bit reversal and combines it with `clz` to count
+trailing zeros. Power ISA 3.0 uses `cnttzw` and `cnttzd`. On ARM and i386,
+one unsigned multiply supplies both halves of a 32×32-bit product.
+On x86-64 with AVX-512, `vcvtusi2ss` and `vcvtusi2sd` convert an unsigned
+64-bit integer from a register or memory directly to a float.
 For nested loops, the emitter can move alignment padding to the outer loop
 entry so the inner loop stays within a fetch line without executing that
 padding on every outer iteration.

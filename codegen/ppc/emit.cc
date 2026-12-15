@@ -166,6 +166,8 @@ static constexpr char names[] =
     "vaddubs\0"
     "vadduhs\0"
     "vadduws\0"
+    "vavgub\0"
+    "vavguh\0"
     "vminsb\0"
     "vminsh\0"
     "vminsw\0"
@@ -243,6 +245,7 @@ static constexpr char names[] =
     "vsubfp\0"
     "vmaddfp\0"
     "vmladduhm\0"
+    "vmsumubm\0"
     "vmsumuhm\0"
     "vperm\0"
     "vsel\0"
@@ -250,6 +253,8 @@ static constexpr char names[] =
     "lvsr\0"
     "cntlzw\0"
     "cntlzd\0"
+    "cnttzw\0"
+    "cnttzd\0"
     "popcntw\0"
     "popcntd\0"
     "subfc\0"
@@ -417,6 +422,8 @@ static bool ppcRecordable(u16 op) {
   case EXTSW:
   case CNTLZW:
   case CNTLZD:
+  case CNTTZW:
+  case CNTTZD:
   case SUBFC:
   case SUBFE:
   case ADDE:
@@ -483,6 +490,8 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {CLRRDI, scOp(OC_ALU)},
       {CNTLZW, scOp(OC_ALU)},
       {CNTLZD, scOp(OC_ALU)},
+      {CNTTZW, scOp(OC_ALU)},
+      {CNTTZD, scOp(OC_ALU)},
       {POPCNTW, scOp(OC_ALU)},
       {POPCNTD, scOp(OC_ALU)},
       {P_MV, scOp(OC_ALU)},
@@ -619,6 +628,7 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {VMULUWM, scOp(OC_VMUL)},
       {VMULOUH, scOp(OC_VMUL)},
       {VMULOSH, scOp(OC_VMUL)},
+      {VMSUMUBM, scOp(OC_VMUL)},
       {VMSUMUHM, scOp(OC_VMUL)},
       {VMLADDUHM, scOp(OC_VMUL)},
       {XVADDSP, scOp(OC_VFP)},
@@ -815,8 +825,8 @@ bool PPC::enableExt(std::string_view name) {
       {"ldbrx", EXT_LDBRX, 0},
       {"fsqrt", EXT_FSQRT, FT_FSQRT},
       {"fprnd", EXT_FPRND, FT_FROUND},
-      {"isa3", EXT_ISA3, FT_REM},
-      {"isa31", EXT_ISA31 | EXT_ISA3, FT_REM | FT_BSWAP},
+      {"isa3", EXT_ISA3, FT_REM | FT_CTZ},
+      {"isa31", EXT_ISA31 | EXT_ISA3, FT_REM | FT_CTZ | FT_BSWAP},
       {"prefetch", 0, FT_PREFETCH},
   };
   if (!enableExtTable(name, w32 ? exts32 : exts64, w32 ? countof(exts32) : countof(exts64)))
@@ -826,6 +836,8 @@ bool PPC::enableExt(std::string_view name) {
   features |= FT_VEC;
   vec = VecUnit();
   vec.bytes = 16;
+  vec.avg = true;
+  vec.dot4 = VecUnit::U8U8;
   // AltiVec and VSX: 28 of v2..v31 (v20..v31 saved by the callees)
   vec.regs = 28;
   if (ext & EXT_VSX) {
@@ -1109,6 +1121,8 @@ struct PpcEmitter : Emitter {
         {NEG, px(104, 5), EF_X},
         {CNTLZW, px(26, 7), EF_X},
         {CNTLZD, px(58, 7), EF_X},
+        {CNTTZW, px(538, 7), EF_X},
+        {CNTTZD, px(570, 7), EF_X},
         {POPCNTW, px(378, 6), EF_X},
         {POPCNTD, px(506, 6), EF_X},
         {SUBFC, px(8, 1), EF_X},
@@ -1241,6 +1255,8 @@ struct PpcEmitter : Emitter {
         {VADDUBS, 512, EF_VX},
         {VADDUHS, 576, EF_VX},
         {VADDUWS, 640, EF_VX},
+        {VAVGUB, 1026, EF_VX},
+        {VAVGUH, 1090, EF_VX},
         {VMINSB, 770, EF_VX},
         {VMINSH, 834, EF_VX},
         {VMINSW, 898, EF_VX},
@@ -1275,6 +1291,7 @@ struct PpcEmitter : Emitter {
         {VCMPGTUW, 646, EF_VC},
         {VCMPGTUD, 711, EF_VC},
         {VMLADDUHM, 34, EF_VA},
+        {VMSUMUBM, 36, EF_VA},
         {VMSUMUHM, 38, EF_VA},
         {VSEL, 42, EF_VA},
         {VPERM, 43, EF_VA},

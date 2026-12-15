@@ -35,6 +35,8 @@ static const VecForm vecForms[] = {
     {::Op::Add, VL_64, VS_BIN, PADDQ},
     {::Op::UAddSat, VL_8, VS_BIN, PADDUSB},
     {::Op::UAddSat, VL_16, VS_BIN, PADDUSW},
+    {::Op::UAvg, VL_8, VS_BIN, PAVGB},
+    {::Op::UAvg, VL_16, VS_BIN, PAVGW},
     {::Op::Abs, VL_8, VS_UN, PABSB},
     {::Op::Abs, VL_16, VS_UN, PABSW},
     {::Op::Abs, VL_32, VS_UN, PABSD},
@@ -64,6 +66,7 @@ static const VecForm vecForms[] = {
     {::Op::Xor, VL_INT | VL_F32 | VL_F64, VS_BIN, PXOR},
     // EVEX.W1 turns vpmulld into vpmullq, vpsrad into vpsraq
     {::Op::Mul, VL_16, VS_BIN, PMULLW},
+    {::Op::MulHU, VL_16, VS_BIN, PMULHUW},
     {::Op::Mul, VL_32 | VL_64, VS_BIN, PMULLD},
     {::Op::Shl, VL_16, VS_SHIFT, PSLLW},
     {::Op::Shl, VL_32, VS_SHIFT, PSLLD},
@@ -381,6 +384,13 @@ struct Sel : ISel {
         if (!m32 && a->zeroAbove && a->zeroAbove <= 31)
           q |= 2;
         putSse1(CVTSI2F, v(i), s, q);
+        break;
+      }
+      if (evex()) {
+        if (memLoad(a))
+          putMemLoad(VCVTUSI2FM, v(i), a, q);
+        else
+          putSse1(VCVTUSI2F, v(i), reg(a), q);
         break;
       }
       u32 s = reg(a);
@@ -994,7 +1004,8 @@ struct Sel : ISel {
       return true;
     }
     if (u->op == ::Op::IToF)
-      return u->sign && u->args.n == 1 && sseF(u->ty) && (l->size == W || (l->size == 4 && l->sign));
+      return u->args.n == 1 && sseF(u->ty) &&
+             (u->sign ? l->size == W || (l->size == 4 && l->sign) : evex() && l->size == 8);
     if (isCmp(u->op))
       return l->size == W || u->imm == 32;
     if (l->size == 4 && W == 8 && !low32(u))
@@ -1207,6 +1218,16 @@ struct Sel : ISel {
 
   static bool sameOpnd(Inst* x, Inst* y) {
     return x == y || (isC(x) && isC(y) && x->ty == y->ty && x->imm == y->imm);
+  }
+  RIVR_NOINLINE void wideMul(Inst* hi, Inst* lo) {
+    u32 ra = reg(hi->args[0]), rb = reg(hi->args[1]);
+    putMv(RAX, ra);
+    MInst& m = putP(hi->op == ::Op::MulHS ? IMULW : MULW);
+    m.nu = 1;
+    m.r[0] = rb;
+    if (lo)
+      putMv(v(lo), RAX);
+    putMv(v(hi), RDX);
   }
   RIVR_NOINLINE void divide(Inst* i, bool sign, bool rem) {
     if (blkDone[i->id])
@@ -2319,6 +2340,8 @@ struct Sel : ISel {
     switch (op) {
     case ::Op::Add:
     case ::Op::Mul:
+    case ::Op::MulHU:
+    case ::Op::UAvg:
     case ::Op::And:
     case ::Op::Or:
     case ::Op::Xor:
@@ -3479,8 +3502,16 @@ struct Sel : ISel {
     }
     case ::Op::VDotB: {
       bool st4 = i->imm == 4;
+      bool vnni = st4 && (unit & EXT_AVX512VNNI);
       u32 rc = reg(i->args[st4 ? 2 : 1]);
-      auto dot = [&](u32 d, u32 rv) { vbin(PMADDUBSW, d, i->aux ? rc : rv, i->aux ? rv : rc); };
+      auto dot = [&](u32 d, u32 rv) {
+        u32 u = i->aux ? rc : rv, s = i->aux ? rv : rc;
+        if (vnni) {
+          vm(putU(VZERO, d, 0));
+          vm(putR3(VPDPBUSD, d, d, u, s));
+        } else
+          vbin(PMADDUBSW, d, u, s);
+      };
       if (!st4) {
         dot(v(i), reg(a));
         break;
@@ -3489,13 +3520,24 @@ struct Sel : ISel {
       dot(p0, reg(a));
       dot(p1, reg(b));
       if (evex()) {
-        u32 ones = newV(RC_VEC), s0 = newV(RC_VEC), s1 = newV(RC_VEC), n0 = newV(RC_VEC), n1 = newV(RC_VEC);
-        vshift(PSRLW, ones, vconst(VONES), 15);
-        vbin(PMADDWD, s0, p0, ones);
-        vbin(PMADDWD, s1, p1, ones);
-        putVmRR(VPMOVDW, n0, s0);
-        putVmRR(VPMOVDW, n1, s1);
-        vshuf2(VSHUFI32X4, v(i), n0, n1, 0x44, X_EVEX);
+        u32 s0 = vnni ? p0 : newV(RC_VEC), s1 = vnni ? p1 : newV(RC_VEC);
+        if (!vnni) {
+          u32 ones = newV(RC_VEC);
+          vshift(PSRLW, ones, vconst(VONES), 15);
+          vbin(PMADDWD, s0, p0, ones);
+          vbin(PMADDWD, s1, p1, ones);
+        }
+        // Select the low word of each dword from both halves without saturation.
+        u8 indices[64] = {};
+        for (u32 j = 0; j < countof(indices); j += 2)
+          indices[j] = (u8)j;
+        u32 ctl = newV(RC_VEC);
+        MInst& ld = vm(putLd(MOVDQU_LD, ctl, 0, 0));
+        ld.nu = 0;
+        ld.flags = MF_DATA;
+        ld.sym = T->vecPoolEntry(M, indices, sizeof indices);
+        vcopy(v(i), s0);
+        vm(putR3(VPERMT2W, v(i), v(i), ctl, s1)).aux |= X_W;
       } else if (avx()) {
         u32 h = newV(RC_VEC);
         vbin(PHADDW, h, p0, p1);
@@ -3806,6 +3848,8 @@ struct Sel : ISel {
       }
   }
   void foldMore(Block* b) override {
+    if (m32 && M.level)
+      pairProducts(b);
     if (mmx())
       return;
     for (u32 k = b->insts.n; k-- > 0;) {
@@ -3995,6 +4039,10 @@ struct Sel : ISel {
     case ::Op::AddC: carry(ADC, ADCI, i, a, b); break;
     case ::Op::SubC: carry(SBB, SBBI, i, a, b); break;
     case ::Op::Mul:
+      if (Inst* hi = productMate(i)) {
+        wideMul(hi, i);
+        break;
+      }
       if (aluMem(IMULM, i, a, b, true))
         break;
       if (cImm(a))
@@ -4006,15 +4054,7 @@ struct Sel : ISel {
       break;
     case ::Op::DivS: divide(i, true, false); break;
     case ::Op::MulHU:
-    case ::Op::MulHS: {
-      u32 ra = reg(a), rb = reg(b);
-      putMv(RAX, ra);
-      MInst& m = putP(i->op == ::Op::MulHS ? IMULW : MULW);
-      m.nu = 1;
-      m.r[0] = rb;
-      putMv(v(i), RDX);
-      break;
-    }
+    case ::Op::MulHS: wideMul(i, productMate(i)); break;
     case ::Op::DivU: divide(i, false, false); break;
     case ::Op::RemS: divide(i, true, true); break;
     case ::Op::RemU: divide(i, false, true); break;
