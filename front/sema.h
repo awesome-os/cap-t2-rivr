@@ -37,6 +37,9 @@ struct Sema {
   };
   Vec<LoopState*> breakStack;  // enclosing loops and switches, innermost last
   Vec<u8> moved;               // per-local move state in fn: 0 live, 1 moved, 2 maybe-moved
+  Vec<u16> varDepth;           // per-local lexical scope depth in fn
+  u16 scopeDepth = 0;          // current lexical scope depth in fn
+  bool inAddrOf = false;       // inside &expr (no memory dereference)
   Vec<u32> moveLocals;         // locals declared within active loops during deferred move checks
   Vec<Stmt*> defers;           // active deferred statements in fn, checked at scope exit
   Sym symMain, symThis, symBase, symVptr, symDiscard, symF128;
@@ -184,6 +187,7 @@ struct Sema {
   bool noCopy(Type* t);
   void copied(const Loc& l, Type* t) { errorAt(l, "'%s' has a destructor and cannot be copied, use 'move' or pass a pointer", typeName(t)); }
   u8 moveState(Var* v) const { return deferDepth || !v || v->global || v->id >= moved.n ? 0 : moved[v->id]; }
+  u16 depthOf(Var* v) const { return !v || v->global || v->id >= varDepth.n ? 0 : varDepth[v->id]; }
   void setMoveState(Var* v, u8 st);
   Vec<u8> saveMoved() const;
   void restoreMoved(const Vec<u8>& s);
@@ -232,8 +236,10 @@ struct Sema {
     Func* fn;
     u32 file, base, depth;
     int deferDepth;
+    u16 scopeDepth;
     Vec<ScopeEnt> scope;
     Vec<u8> moved;
+    Vec<u16> varDepth;
     Vec<Stmt*> defers;
     explicit Outside(Sema& x);
     ~Outside();

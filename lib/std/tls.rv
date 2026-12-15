@@ -185,7 +185,7 @@ fn i64 recv_record_enc(*TlsConn c, *u8 ctype_out, *u8 out, *isize pt_len_out) {
         u8 inner_ct = 0;
         isize pt_len = tls13_open_record(&c.t13_skey[0], &c.t13_siv[0], c.server_seq, &rec[0],
             TLS_RECORD_HDR + rlen, out, &inner_ct);
-        if (pt_len < 0)
+        if (pt_len < 0 || pt_len > TLS_MAX_PLAIN)
             return -1;
         c.server_seq += 1;
         *ctype_out = inner_ct;
@@ -638,7 +638,7 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
     u8 rtype = 0;
     isize sh_len = 0;
     if recv_record_raw(fd, &rtype, &c.rbuf[0], sizeof(c.rbuf), &sh_len) != 1 ||
-            rtype != CT_HANDSHAKE {
+            rtype != CT_HANDSHAKE || sh_len < 4 || 4 + rd24(&c.rbuf[1]) != sh_len {
         c.err = "ServerHello recv failed";
         return false;
     }
@@ -685,6 +685,10 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
         }
         if plen == 0 {
             c.err = "empty TLS 1.3 handshake record";
+            return false;
+        }
+        if hs_buf.len() + plen > 262144 {
+            c.err = "TLS 1.3 handshake buffer too large";
             return false;
         }
         push_bytes(&hs_buf, &c.rbuf[0], plen);
@@ -805,6 +809,8 @@ pub fn i64 tls_read(*TlsConn c, *u8 buf, isize n) {
             c.closed = true;
             return -1;
         }
+        if (c.is_tls13 && (ctype == CT_HANDSHAKE || ctype == CT_CCS))
+            continue;
         c.err = "unexpected TLS record type";
         return -1;
     }

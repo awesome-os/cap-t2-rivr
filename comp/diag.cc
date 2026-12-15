@@ -24,6 +24,8 @@ const WarnInfo warnInfo[W_COUNT] = {
     {"null-dereference", true},
     {"array-bounds", true},
     {"self-assign", true},
+    {"sizeof-pointer", true},
+    {"duplicated-branches", true},
 };
 
 struct State {
@@ -60,6 +62,8 @@ void report(const char* kind, const char* color, const Loc& l, const char* flag,
   if (!src)
     return;
   SrcFile& f = srcFiles[l.file];
+  if (!f.len)
+    return;
   const char *p = f.text, *end = f.text + f.len;
   for (u32 line = 1; line < l.line && p < end; p++)
     if (*p == '\n')

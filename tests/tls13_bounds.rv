@@ -148,5 +148,99 @@ fn isize main() {
     if (ch_ok <= 0 || ch_ok > 512)
         return 12;
 
+    // 8. tls13_parse_server_hello validation (cipher, supported_versions, HelloRetryRequest)
+    [128]u8 sh;
+    isize sp = 0;
+    sh[sp] = 0x02;
+    sp += 1;
+    sh[sp] = 0;
+    sp += 1;
+    sh[sp] = 0;
+    sp += 1;
+    sh[sp] = 86;
+    sp += 1;
+    sh[sp] = 0x03;
+    sp += 1;
+    sh[sp] = 0x03;
+    sp += 1;
+    for (isize i = 0; i < 32; i += 1) {
+        sh[sp] = (i + 1) as u8;
+        sp += 1;
+    }
+    sh[sp] = 0;  // sid_len
+    sp += 1;
+    sh[sp] = 0x13;
+    sp += 1;
+    sh[sp] = 0x03;  // TLS13_CHACHA20_POLY1305_SHA256
+    sp += 1;
+    sh[sp] = 0x00;  // compression
+    sp += 1;
+    sh[sp] = 0x00;
+    sp += 1;
+    sh[sp] = 46;  // extensions len (6 + 40)
+    sp += 1;
+    // supported_versions (0x002b) = 0x0304
+    sh[sp] = 0x00;
+    sp += 1;
+    sh[sp] = 0x2b;
+    sp += 1;
+    sh[sp] = 0x00;
+    sp += 1;
+    sh[sp] = 0x02;
+    sp += 1;
+    sh[sp] = 0x03;
+    sp += 1;
+    sh[sp] = 0x04;
+    sp += 1;
+    // key_share (0x0033) = x25519 + 32 bytes
+    sh[sp] = 0x00;
+    sp += 1;
+    sh[sp] = 0x33;
+    sp += 1;
+    sh[sp] = 0x00;
+    sp += 1;
+    sh[sp] = 36;
+    sp += 1;
+    sh[sp] = 0x00;
+    sp += 1;
+    sh[sp] = 0x1d;
+    sp += 1;
+    sh[sp] = 0x00;
+    sp += 1;
+    sh[sp] = 32;
+    sp += 1;
+    for (isize i = 0; i < 32; i += 1) {
+        sh[sp] = (0x40 + i) as u8;
+        sp += 1;
+    }
+
+    [32]u8 peer_pub;
+    if (!tls13_parse_server_hello(&sh[0], sp, &peer_pub[0]) || peer_pub[0] != 0x40)
+        return 13;
+
+    // Reject wrong cipher suite
+    sh[40] = 0x01;
+    if (tls13_parse_server_hello(&sh[0], sp, &peer_pub[0]))
+        return 14;
+    sh[40] = 0x03;
+
+    // Reject wrong supported_versions
+    sh[49] = 0x03;
+    if (tls13_parse_server_hello(&sh[0], sp, &peer_pub[0]))
+        return 15;
+    sh[49] = 0x04;
+
+    // Reject HelloRetryRequest magic server_random
+    [32]u8 hrr = [
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+        0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+        0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+        0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+    ];
+    for (isize i = 0; i < 32; i += 1)
+        sh[6 + i] = hrr[i];
+    if (tls13_parse_server_hello(&sh[0], sp, &peer_pub[0]))
+        return 16;
+
     0
 }

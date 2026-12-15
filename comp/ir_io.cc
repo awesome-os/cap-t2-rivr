@@ -9,7 +9,7 @@
 namespace {
 
 constexpr u8 RVIR_MAGIC[4] = {'R', 'V', 'I', 'R'};
-constexpr u32 RVIR_VERSION = 1;
+constexpr u32 RVIR_VERSION = 2;
 
 enum InstFlag : u8 {
   IF_SIGN = 1u << 0,
@@ -22,176 +22,536 @@ enum InstFlag : u8 {
   IF_SIZE = 1u << 7,
 };
 
-struct Writer {
+struct Codec {
+  bool write;
   Vec<u8> buf;
   Vec<u32> symMap;
+  const char* path = nullptr;
+  const u8* p = nullptr;
+  u32 pos = 0, len = 0;
   Vec<Sym> syms;
+  Vec<u32> blkIdx, instIdx, argIds, argCounts;
+  Vec<Inst*> allInsts;
 
-  void u8b(u8 v) { buf.push(v); }
-  RIVR_NOINLINE void bytes(const void* p, u32 n) {
-    if (!n)
-      return;
-    u32 o = buf.n;
-    buf.resize(o + n);
-    memcpy(buf.p + o, p, n);
-  }
-  RIVR_NOINLINE void uvar(u64 v) {
-    do {
-      u8 b = (u8)(v & 0x7f);
-      v >>= 7;
-      if (v)
-        b |= 0x80;
-      buf.push(b);
-    } while (v);
-  }
-  RIVR_NOINLINE void svar(i64 v) { uvar(((u64)v << 1) ^ (u64)(v >> 63)); }
-  RIVR_NOINLINE void str(std::string_view s) {
-    uvar(s.size());
-    bytes(s.data(), (u32)s.size());
-  }
-  RIVR_NOINLINE u32 addSym(Sym s) {
-    if (!s)
-      return 0;
-    if (symMap.n <= s)
-      symMap.resize(s + 1);
-    if (!symMap[s]) {
-      syms.push(s);
-      symMap[s] = syms.n;
-    }
-    return symMap[s];
-  }
-  RIVR_NOINLINE void sym(Sym s) { uvar(addSym(s)); }
-  RIVR_NOINLINE void loc(const Loc& l) {
-    uvar(l.file);
-    uvar(l.line);
-    uvar(l.col);
-    uvar(l.site);
-  }
-  RIVR_NOINLINE void sig(const CallSig& s) {
-    uvar(s.argStack);
-    uvar(s.pop);
-    auto wrLocs = [&](const Vec<ArgLoc>& v) {
-      uvar(v.n);
-      for (const ArgLoc& a : v) {
-        u8 fl = (a.stack ? 1 : 0) | (a.fp ? 2 : 0) | (a.single ? 4 : 0) | (a.ptr ? 8 : 0) | (a.byte ? 16 : 0);
-        u8b(fl);
-        if (a.stack)
-          svar(a.off);
-        else
-          uvar(a.reg);
-      }
-    };
-    wrLocs(s.locs);
-    wrLocs(s.rets);
-    uvar(s.locFirst.n);
-    for (u32 x : s.locFirst)
-      uvar(x);
-    uvar(s.retTy.n);
-    for (u8 t : s.retTy)
-      u8b(t);
-  }
-};
-
-struct Reader {
-  const char* path;
-  const u8* p;
-  u32 pos = 0, len;
-  Vec<Sym> syms;
+  explicit Codec(bool w) : write(w) {}
 
   [[noreturn]] RIVR_NOINLINE void bad(const char* why = "corrupt or truncated") {
     fatal("invalid IR file '%s': %s", path, why);
   }
-  RIVR_NOINLINE u8 u8b() {
+  RIVR_NOINLINE void chk(bool ok) {
+    if (!ok)
+      bad();
+  }
+  RIVR_NOINLINE u8 u8b(u8 v = 0) {
+    if (write) {
+      buf.push(v);
+      return v;
+    }
     if (pos >= len)
       bad();
     return p[pos++];
   }
-  RIVR_NOINLINE void bytes(void* dst, u32 n) {
+  RIVR_NOINLINE bool flag(bool v = false) { return u8b(v ? 1 : 0) != 0; }
+  RIVR_NOINLINE void bytes(void* ptr, u32 n) {
+    if (write) {
+      if (!n)
+        return;
+      u32 o = buf.n;
+      buf.resize(o + n);
+      memcpy(buf.p + o, ptr, n);
+      return;
+    }
     if (n > len - pos)
       bad();
     if (n)
-      memcpy(dst, p + pos, n);
+      memcpy(ptr, p + pos, n);
     pos += n;
   }
-  RIVR_NOINLINE u64 uvar() {
-    u64 v = 0;
+  RIVR_NOINLINE u64 uvar(u64 v = 0) {
+    if (write) {
+      do {
+        u8 b = (u8)(v & 0x7f);
+        v >>= 7;
+        if (v)
+          b |= 0x80;
+        buf.push(b);
+      } while (v);
+      return 0;
+    }
+    u64 r = 0;
     u32 sh = 0;
     for (;;) {
       u8 b = u8b();
-      v |= (u64)(b & 0x7f) << sh;
+      r |= (u64)(b & 0x7f) << sh;
       if (!(b & 0x80))
-        return v;
+        return r;
       sh += 7;
       if (sh >= 64)
         bad("varint overflow");
     }
   }
-  RIVR_NOINLINE u32 u32v() {
-    u64 v = uvar();
-    if (v > 0xffffffffu)
+  RIVR_NOINLINE u32 u32v(u32 v = 0) {
+    u64 t = uvar(v);
+    if (!write && t > 0xffffffffu)
       bad("u32 overflow");
-    return (u32)v;
+    return write ? v : (u32)t;
   }
-  RIVR_NOINLINE i64 svar() {
-    u64 v = uvar();
-    return (i64)((v >> 1) ^ -(i64)(v & 1));
-  }
-  RIVR_NOINLINE std::string_view sv() {
-    u32 n = u32v();
-    if (n > len - pos)
+  RIVR_NOINLINE u32 cnt(u32 n, u32 minBytes = 1) {
+    n = u32v(n);
+    if (!write && (u64)n * minBytes > (u64)(len - pos))
       bad();
+    return n;
+  }
+  RIVR_NOINLINE i64 svar(i64 v = 0) {
+    if (write) {
+      uvar(((u64)v << 1) ^ (u64)(v >> 63));
+      return v;
+    }
+    u64 t = uvar();
+    return (i64)((t >> 1) ^ -(i64)(t & 1));
+  }
+  RIVR_NOINLINE std::string_view str(std::string_view s = {}) {
+    if (write) {
+      u32v((u32)s.size());
+      bytes(const_cast<char*>(s.data()), (u32)s.size());
+      return s;
+    }
+    u32 n = cnt(0);
     std::string_view r((const char*)(p + pos), n);
     pos += n;
     return r;
   }
-  RIVR_NOINLINE Sym sym() {
+  RIVR_NOINLINE Sym sym(Sym s = 0) {
+    if (write) {
+      u32 id = 0;
+      if (s) {
+        if (symMap.n <= s)
+          symMap.resize(s + 1);
+        if (!symMap[s]) {
+          syms.push(s);
+          symMap[s] = syms.n;
+        }
+        id = symMap[s];
+      }
+      u32v(id);
+      return s;
+    }
     u32 id = u32v();
-    if (!id)
-      return 0;
-    if (id > syms.n)
-      bad("symbol index out of range");
-    return syms[id - 1];
+    chk(id <= syms.n);
+    return id ? syms[id - 1] : 0;
   }
-  RIVR_NOINLINE Loc loc() {
-    Loc l;
-    l.file = (u16)u32v();
-    l.line = u32v();
-    l.col = u32v();
-    l.site = (u16)u32v();
-    return l;
+  RIVR_NOINLINE void loc(Loc& l) {
+    l.file = (u16)u32v(l.file);
+    l.line = u32v(l.line);
+    l.col = u32v(l.col);
+    l.site = (u16)u32v(l.site);
+  }
+  RIVR_NOINLINE void byteVec(Vec<u8>& v, bool checkTy = false) {
+    u32 n = cnt(v.n);
+    if (!write)
+      v.resize(n);
+    bytes(v.p, n);
+    if (!write && checkTy)
+      for (u8 t : v)
+        chk(t <= IT_VF16);
+  }
+  RIVR_NOINLINE void u32Vec(Vec<u32>& v) {
+    u32 n = cnt(v.n);
+    if (!write)
+      v.resize(n);
+    for (u32 k = 0; k < n; k++)
+      v[k] = u32v(v[k]);
+  }
+  RIVR_NOINLINE void argLocs(Vec<ArgLoc>& v) {
+    u32 n = cnt(v.n, 2);
+    if (!write)
+      v.resize(n);
+    for (u32 k = 0; k < n; k++) {
+      ArgLoc& a = v[k];
+      u8 fl = u8b((a.stack ? 1 : 0) | (a.fp ? 2 : 0) | (a.single ? 4 : 0) | (a.ptr ? 8 : 0) | (a.byte ? 16 : 0));
+      a.stack = (fl & 1) != 0;
+      a.fp = (fl & 2) != 0;
+      a.single = (fl & 4) != 0;
+      a.ptr = (fl & 8) != 0;
+      a.byte = (fl & 16) != 0;
+      if (a.stack)
+        a.off = (i32)svar(a.off);
+      else
+        a.reg = (u16)u32v(a.reg);
+    }
   }
   RIVR_NOINLINE void sig(CallSig& s) {
-    s.argStack = u32v();
-    s.pop = u32v();
-    auto rdLocs = [&](Vec<ArgLoc>& v) {
-      u32 n = u32v();
-      v.resize(n);
-      for (u32 k = 0; k < n; k++) {
-        u8 fl = u8b();
-        ArgLoc& a = v[k];
-        a.stack = (fl & 1) != 0;
-        a.fp = (fl & 2) != 0;
-        a.single = (fl & 4) != 0;
-        a.ptr = (fl & 8) != 0;
-        a.byte = (fl & 16) != 0;
-        if (a.stack)
-          a.off = (i32)svar();
-        else
-          a.reg = (u16)u32v();
+    s.argStack = u32v(s.argStack);
+    s.pop = u32v(s.pop);
+    argLocs(s.locs);
+    argLocs(s.rets);
+    u32Vec(s.locFirst);
+    byteVec(s.retTy, true);
+  }
+  RIVR_NOINLINE void edges(IRFunc* f, SmallVec<Block*, 2>& e, u32 nblks) {
+    u32 n = cnt(e.n);
+    for (u32 k = 0; k < n; k++) {
+      u32 idx = u32v(write ? blkIdx[e[k]->id] : 0);
+      if (!write) {
+        chk(idx < nblks);
+        e.push(f->blocks[idx]);
       }
-    };
-    rdLocs(s.locs);
-    rdLocs(s.rets);
-    u32 n = u32v();
-    s.locFirst.resize(n);
-    for (u32 k = 0; k < n; k++)
-      s.locFirst[k] = u32v();
-    n = u32v();
-    s.retTy.resize(n);
-    for (u32 k = 0; k < n; k++)
-      s.retTy[k] = u8b();
+    }
   }
 };
+
+struct Header {
+  u8 wordBits = 0, cc = 0, abiExt = 0;
+  bool bigEndian = false, pe = false, regStack = false;
+  bool ownHelpers = false, hasMain = false, debug = false, lib = false;
+  u64 features = 0;
+  u32 mainIdx = 0;
+  i32 ehFrame = -1;
+};
+
+RIVR_NOINLINE void codecHeader(Codec& c, Header& h) {
+  u8 magic[4] = {RVIR_MAGIC[0], RVIR_MAGIC[1], RVIR_MAGIC[2], RVIR_MAGIC[3]};
+  c.bytes(magic, sizeof magic);
+  if (!c.write && std::string_view((const char*)magic, sizeof magic) != "RVIR")
+    c.bad("bad magic");
+  u32 ver = c.u32v(RVIR_VERSION);
+  if (!c.write && ver != RVIR_VERSION)
+    c.bad("unsupported version");
+  h.wordBits = c.u8b(h.wordBits);
+  h.bigEndian = c.flag(h.bigEndian);
+  h.cc = c.u8b(h.cc);
+  h.abiExt = c.u8b(h.abiExt);
+  h.pe = c.flag(h.pe);
+  h.regStack = c.flag(h.regStack);
+  h.ownHelpers = c.flag(h.ownHelpers);
+  h.hasMain = c.flag(h.hasMain);
+  h.debug = c.flag(h.debug);
+  h.lib = c.flag(h.lib);
+  h.features = c.uvar(h.features);
+  h.mainIdx = c.u32v(h.mainIdx);
+  h.ehFrame = (i32)c.svar(h.ehFrame);
+}
+
+RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, bool hasDbg, bool keepDbg,
+                             const Vec<u8>* keep) {
+  IRFunc* f = c.write ? M.funcs[fi] : M.A.make<IRFunc>();
+  if (!c.write)
+    M.funcs.push(f);
+  f->name = c.sym(f->name);
+  c.loc(f->loc);
+  f->index = c.u32v(f->index);
+  f->nparams = c.u32v(f->nparams);
+  f->retTy = c.u8b(f->retTy);
+  u8 ffl = c.u8b((f->retVal ? 1 : 0) | (f->inlineHint ? 2 : 0) | (f->exported ? 4 : 0) |
+                 (f->cConv ? 8 : 0) | (f->sret ? 16 : 0));
+  if (!c.write) {
+    c.chk(f->index == fi && f->retTy <= IT_VF16);
+    f->retVal = (ffl & 1) != 0;
+    f->inlineHint = (ffl & 2) != 0;
+    f->exported = (ffl & 4) != 0;
+    f->cConv = (ffl & 8) != 0;
+    f->sret = (ffl & 16) != 0;
+  }
+  f->dbgRet = (i32)c.svar(f->dbgRet);
+  c.byteVec(f->paramTy, true);
+  c.sig(f->abi);
+  u32 nsl = c.cnt(f->slots.n, 2);
+  if (!c.write)
+    f->slots.resize(nsl);
+  for (u32 k = 0; k < nsl; k++) {
+    f->slots[k].size = c.u32v(f->slots[k].size);
+    f->slots[k].align = c.u32v(f->slots[k].align);
+  }
+  if (hasDbg) {
+    u32 nv = c.cnt(f->dbgVars.n, 9);
+    if (!c.write)
+      f->dbgVars.resize(nv);
+    for (u32 k = 0; k < nv; k++) {
+      DbgVar& v = f->dbgVars[k];
+      v.name = c.sym(v.name);
+      v.type = c.u32v(v.type);
+      c.loc(v.loc);
+      v.param = c.flag(v.param);
+      v.slot = (i32)c.svar(v.slot);
+      v.site = c.u32v(v.site);
+    }
+    u32 ns = c.cnt(f->sites.n, 6);
+    if (!c.write)
+      f->sites.resize(ns);
+    for (u32 k = 0; k < ns; k++) {
+      f->sites[k].callee = c.u32v(f->sites[k].callee);
+      c.loc(f->sites[k].call);
+      f->sites[k].parent = c.u32v(f->sites[k].parent);
+    }
+  }
+  u32 nblks = 0;
+  if (c.write && f->blocks.n && (!keep || f->index >= keep->n || (*keep)[f->index]))
+    nblks = f->blocks.n;
+  nblks = c.cnt(nblks, 4);
+  if (!nblks) {
+    if (!c.write && !keepDbg)
+      f->dbgVars.reset();
+    return;
+  }
+  u32 totalInsts = 0;
+  if (c.write) {
+    u32 maxB = 0;
+    for (const Block* b : f->blocks)
+      if (b->id >= maxB)
+        maxB = b->id + 1;
+    c.blkIdx.assign(maxB, ~0u);
+    for (u32 k = 0; k < nblks; k++)
+      c.blkIdx[f->blocks[k]->id] = k;
+    c.instIdx.assign(f->nextId, ~0u);
+    for (const Block* b : f->blocks)
+      for (const Inst* i : b->insts)
+        if (!i->dead)
+          c.instIdx[i->id] = totalInsts++;
+  }
+  totalInsts = c.cnt(totalInsts, 4);
+  if (!c.write) {
+    f->blocks.reserve(nblks);
+    for (u32 bi = 0; bi < nblks; bi++)
+      f->newBlock(true, true);
+    c.allInsts.clear();
+    c.allInsts.reserve(totalInsts);
+    c.argIds.clear();
+    c.argCounts.clear();
+    c.argCounts.reserve(totalInsts);
+  }
+
+  for (u32 bi = 0; bi < nblks; bi++) {
+    Block* b = f->blocks[bi];
+    b->rem = c.flag(b->rem);
+    c.edges(f, b->preds, nblks);
+    c.edges(f, b->succs, nblks);
+
+    u32 ninst = 0;
+    if (c.write)
+      for (const Inst* i : b->insts)
+        ninst += !i->dead;
+    ninst = c.cnt(ninst, 4);
+    if (!c.write)
+      b->insts.reserve(ninst);
+
+    u32 wi = 0;
+    for (u32 k = 0; k < ninst; k++) {
+      Inst* i = nullptr;
+      u8 fl = 0;
+      if (c.write) {
+        while (b->insts[wi]->dead)
+          wi++;
+        i = b->insts[wi++];
+        bool tgt = hasTgt(i->op), berr = i->op == Op::BuildError;
+        bool hasLoc = i->loc.line || i->loc.col || i->loc.file || i->loc.site;
+        fl = (i->sign ? IF_SIGN : 0) | (i->vol ? IF_VOL : 0) | (i->ptr ? IF_PTR : 0) |
+             (i->aux ? IF_AUX : 0) | (!tgt && !berr && i->imm ? IF_IMM : 0) |
+             (hasLoc ? IF_LOC : 0) | (i->tc != TC_ANY ? IF_TC : 0) | (i->size ? IF_SIZE : 0);
+      }
+      u8 opb = c.u8b(c.write ? (u8)i->op : 0);
+      u8 ty = c.u8b(c.write ? i->ty : 0);
+      fl = c.u8b(fl);
+      if (!c.write) {
+        c.chk(opb < (u8)Op::COUNT && ty <= IT_VF16);
+        i = f->emitEnd(b, (Op)opb, ty, Loc{});
+        i->sign = (fl & IF_SIGN) != 0;
+        i->vol = (fl & IF_VOL) != 0;
+        i->ptr = (fl & IF_PTR) != 0;
+      }
+      if (fl & IF_SIZE)
+        i->size = c.u8b(i->size);
+      if (fl & IF_TC)
+        i->tc = c.u8b(i->tc);
+      if (fl & IF_AUX)
+        i->aux = c.u32v(i->aux);
+      if (fl & IF_LOC)
+        c.loc(i->loc);
+      if (hasTgt(i->op)) {
+        u32 t0 = c.u32v(c.write && i->tgt[0] ? c.blkIdx[i->tgt[0]->id] + 1 : 0);
+        u32 t1 = c.u32v(c.write && i->tgt[1] ? c.blkIdx[i->tgt[1]->id] + 1 : 0);
+        if (!c.write) {
+          c.chk(t0 <= nblks && t1 <= nblks);
+          i->tgt[0] = t0 ? f->blocks[t0 - 1] : nullptr;
+          i->tgt[1] = t1 ? f->blocks[t1 - 1] : nullptr;
+        }
+      } else if (i->op == Op::BuildError) {
+        i->imm = (i64)c.sym((Sym)i->imm);
+      } else if (fl & IF_IMM) {
+        i->imm = c.svar(i->imm);
+      }
+      if (!c.write) {
+        i64 bound = -1;
+        switch (i->op) {
+        case Op::Call:
+        case Op::Func: bound = nfuncs; break;
+        case Op::Global: bound = M.globals.n; break;
+        case Op::Slot:
+        case Op::SlotEnd: bound = f->slots.n; break;
+        case Op::CallInd: bound = M.sigs.n; break;
+        case Op::Asm: bound = M.asms.n; break;
+        case Op::DbgValue: bound = hasDbg ? (i64)f->dbgVars.n : -1; break;
+        default: break;
+        }
+        if (bound >= 0)
+          c.chk(i->imm >= 0 && i->imm < bound);
+      }
+      u32 na = c.cnt(c.write ? i->args.n : 0);
+      if (c.write) {
+        for (const Inst* a : i->args) {
+          u32 id = a->id < c.instIdx.n ? c.instIdx[a->id] : ~0u;
+          if (id == ~0u)
+            fatal("internal: IR serializer encountered unindexed operand");
+          c.u32v(id);
+        }
+      } else {
+        c.argCounts.push(na);
+        for (u32 j = 0; j < na; j++)
+          c.argIds.push(c.u32v());
+        c.allInsts.push(i);
+      }
+    }
+  }
+
+  if (!c.write) {
+    c.chk(c.allInsts.n == totalInsts);
+    u32 ap = 0;
+    for (u32 k = 0; k < totalInsts; k++) {
+      u32 na = c.argCounts[k];
+      Inst* dst = c.allInsts[k];
+      if (!keepDbg && dst->op == Op::DbgValue) {
+        dst->dead = true;
+        ap += na;
+        continue;
+      }
+      for (u32 j = 0; j < na; j++) {
+        u32 aid = c.argIds[ap++];
+        c.chk(aid < totalInsts);
+        addArg(dst, c.allInsts[aid]);
+      }
+    }
+    if (!keepDbg) {
+      f->dbgVars.reset();
+      for (Block* b : f->blocks) {
+        u32 n = 0;
+        for (Inst* i : b->insts)
+          if (!i->dead)
+            b->insts[n++] = i;
+        b->insts.resize(n);
+      }
+    }
+  }
+}
+
+RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, const Vec<u8>* keep) {
+  u32 nimp = c.cnt(M.imports.n);
+  if (!c.write)
+    M.imports.resize(nimp);
+  for (u32 k = 0; k < nimp; k++)
+    M.imports[k] = c.sym(M.imports[k]);
+
+  u32 nsigs = c.cnt(M.sigs.n, 6);
+  if (!c.write)
+    M.sigs.resize(nsigs);
+  for (u32 k = 0; k < nsigs; k++)
+    c.sig(M.sigs[k]);
+
+  u32 nasms = c.cnt(M.asms.n, 6);
+  if (!c.write)
+    M.asms.resize(nasms);
+  for (u32 k = 0; k < nasms; k++) {
+    AsmBlob& a = M.asms[k];
+    c.byteVec(a.bytes);
+    c.u32Vec(a.outRegs);
+    c.u32Vec(a.inRegs);
+    c.u32Vec(a.clobRegs);
+    c.byteVec(a.outTys, true);
+    u8 fl = c.u8b((a.vol ? 1 : 0) | (a.clobMem ? 2 : 0) | (a.clobCC ? 4 : 0));
+    a.vol = (fl & 1) != 0;
+    a.clobMem = (fl & 2) != 0;
+    a.clobCC = (fl & 4) != 0;
+  }
+
+  u32 nglob = c.cnt(M.globals.n, 7);
+  if (!c.write)
+    M.globals.resize(nglob);
+  for (u32 k = 0; k < nglob; k++) {
+    Global& g = M.globals[k];
+    g.name = c.sym(g.name);
+    g.sect = c.u8b(g.sect);
+    g.exported = c.flag(g.exported);
+    g.align = c.u32v(g.align);
+    g.size = c.uvar(g.size);
+    c.byteVec(g.data);
+    u32 nr = c.cnt(g.refs.n, 4);
+    if (!c.write)
+      g.refs.resize(nr);
+    for (u32 j = 0; j < nr; j++) {
+      GlobalRef& r = g.refs[j];
+      r.off = c.u32v(r.off);
+      r.func = c.flag(r.func);
+      r.index = c.u32v(r.index);
+      r.addend = c.svar(r.addend);
+    }
+    if (!c.write)
+      c.chk(g.sect <= Global::NONE && g.align && !(g.align & (g.align - 1)));
+  }
+  if (!c.write)
+    c.chk(M.ehFrame >= -1 && (M.ehFrame < 0 || (u32)M.ehFrame < M.globals.n));
+
+  if (hasDbg) {
+    u32 nt = c.cnt(M.dbgTypes.n, 7);
+    if (!c.write)
+      M.dbgTypes.resize(nt);
+    for (u32 k = 0; k < nt; k++) {
+      DbgType& t = M.dbgTypes[k];
+      u8 kd = c.u8b((u8)t.kind);
+      if (!c.write) {
+        c.chk(kd <= DbgType::Function);
+        t.kind = (DbgType::Kind)kd;
+      }
+      t.encoding = c.u8b(t.encoding);
+      t.size = c.u32v(t.size);
+      t.name = c.sym(t.name);
+      t.elem = c.u32v(t.elem);
+      t.count = c.uvar(t.count);
+      u32 nm = c.cnt(t.members.n, 3);
+      if (!c.write)
+        t.members.resize(nm);
+      for (u32 j = 0; j < nm; j++) {
+        t.members[j].name = c.sym(t.members[j].name);
+        t.members[j].type = c.u32v(t.members[j].type);
+        t.members[j].off = c.uvar(t.members[j].off);
+      }
+    }
+    u32 ng = c.cnt(M.dbgGlobals.n, 8);
+    if (!c.write)
+      M.dbgGlobals.resize(ng);
+    for (u32 k = 0; k < ng; k++) {
+      DbgGlobal& g = M.dbgGlobals[k];
+      g.name = c.sym(g.name);
+      g.type = c.u32v(g.type);
+      c.loc(g.loc);
+      g.global = c.u32v(g.global);
+      g.constSize = c.u8b(g.constSize);
+      g.value = g.constSize ? c.uvar(g.value) : 0;
+    }
+    if (!c.write && !keepDbg) {
+      M.dbgTypes.reset();
+      M.dbgGlobals.reset();
+    }
+  }
+
+  u32 nfuncs = c.cnt(M.funcs.n, 16);
+  if (!c.write) {
+    c.chk(!M.hasMain || M.mainIdx < nfuncs);
+    for (const Global& g : M.globals)
+      for (const GlobalRef& r : g.refs)
+        c.chk(r.func ? r.index < nfuncs : r.index < M.globals.n);
+    M.funcs.reserve(nfuncs);
+  }
+  for (u32 fi = 0; fi < nfuncs; fi++)
+    codecFunc(c, M, fi, nfuncs, hasDbg, keepDbg, keep);
+}
 
 }  // namespace
 
@@ -205,476 +565,73 @@ bool isIRFile(const char* path) {
   return n == sizeof hdr && std::string_view((const char*)hdr, sizeof hdr) == "RVIR";
 }
 
-bool writeIR(const char* path, const IRModule& M, const Vec<u8>* keep) {
-  Writer body;
-  // Write module body first so body.syms collects every referenced Sym.
-  body.uvar(M.imports.n);
-  for (Sym s : M.imports)
-    body.sym(s);
-  body.uvar(M.sigs.n);
-  for (const CallSig& s : M.sigs)
-    body.sig(s);
-  body.uvar(M.asms.n);
-  for (const AsmBlob& a : M.asms) {
-    body.uvar(a.bytes.n);
-    body.bytes(a.bytes.p, a.bytes.n);
-    auto wrU32s = [&](const Vec<u32>& v) {
-      body.uvar(v.n);
-      for (u32 x : v)
-        body.uvar(x);
-    };
-    wrU32s(a.outRegs);
-    wrU32s(a.inRegs);
-    wrU32s(a.clobRegs);
-    body.uvar(a.outTys.n);
-    body.bytes(a.outTys.p, a.outTys.n);
-    body.u8b((a.vol ? 1 : 0) | (a.clobMem ? 2 : 0) | (a.clobCC ? 4 : 0));
-  }
-  body.uvar(M.globals.n);
-  for (const Global& g : M.globals) {
-    body.sym(g.name);
-    body.u8b(g.sect);
-    body.u8b(g.exported ? 1 : 0);
-    body.uvar(g.align);
-    body.uvar(g.size);
-    body.uvar(g.data.n);
-    body.bytes(g.data.p, g.data.n);
-    body.uvar(g.refs.n);
-    for (const GlobalRef& r : g.refs) {
-      body.uvar(r.off);
-      body.u8b(r.func ? 1 : 0);
-      body.uvar(r.index);
-      body.svar(r.addend);
-    }
-  }
-  if (M.debug) {
-    body.uvar(M.dbgTypes.n);
-    for (const DbgType& t : M.dbgTypes) {
-      body.u8b((u8)t.kind);
-      body.u8b(t.encoding);
-      body.uvar(t.size);
-      body.sym(t.name);
-      body.uvar(t.elem);
-      body.uvar(t.count);
-      body.uvar(t.members.n);
-      for (const DbgMember& m : t.members) {
-        body.sym(m.name);
-        body.uvar(m.type);
-        body.uvar(m.off);
-      }
-    }
-    body.uvar(M.dbgGlobals.n);
-    for (const DbgGlobal& g : M.dbgGlobals) {
-      body.sym(g.name);
-      body.uvar(g.type);
-      body.loc(g.loc);
-      body.uvar(g.global);
-      body.u8b(g.constSize);
-      if (g.constSize)
-        body.uvar(g.value);
-    }
-  }
+bool writeIR(const char* path, const IRModule& M, bool lib, const Vec<u8>* keep) {
+  Codec c(true);
+  codecBody(c, const_cast<IRModule&>(M), M.debug, M.debug, keep);
+  Vec<u8> body = std::move(c.buf);
+  c.buf.clear();
 
-  Vec<u32> blkIdx, instIdx;
-  body.uvar(M.funcs.n);
-  for (const IRFunc* f : M.funcs) {
-    body.sym(f->name);
-    body.loc(f->loc);
-    body.uvar(f->index);
-    body.uvar(f->nparams);
-    body.u8b(f->retTy);
-    u8 ffl = (f->retVal ? 1 : 0) | (f->inlineHint ? 2 : 0) | (f->exported ? 4 : 0) |
-             (f->cConv ? 8 : 0) | (f->sret ? 16 : 0);
-    body.u8b(ffl);
-    body.svar(f->dbgRet);
-    body.uvar(f->paramTy.n);
-    body.bytes(f->paramTy.p, f->paramTy.n);
-    body.sig(f->abi);
-    body.uvar(f->slots.n);
-    for (const Slot& s : f->slots) {
-      body.uvar(s.size);
-      body.uvar(s.align);
-    }
-    if (M.debug) {
-      body.uvar(f->dbgVars.n);
-      for (const DbgVar& v : f->dbgVars) {
-        body.sym(v.name);
-        body.uvar(v.type);
-        body.loc(v.loc);
-        body.u8b(v.param ? 1 : 0);
-        body.svar(v.slot);
-        body.uvar(v.site);
-      }
-      body.uvar(f->sites.n);
-      for (const InlineSite& s : f->sites) {
-        body.uvar(s.callee);
-        body.loc(s.call);
-        body.uvar(s.parent);
-      }
-    }
-    bool emitBody = f->blocks.n && (!keep || f->index >= keep->n || (*keep)[f->index]);
-    if (!emitBody) {
-      body.uvar(0);
-      continue;
-    }
-    u32 maxB = 0;
-    for (const Block* b : f->blocks)
-      if (b->id >= maxB)
-        maxB = b->id + 1;
-    blkIdx.assign(maxB, ~0u);
-    for (u32 k = 0; k < f->blocks.n; k++)
-      blkIdx[f->blocks[k]->id] = k;
-
-    instIdx.assign(f->nextId, ~0u);
-    u32 totalInsts = 0;
-    for (const Block* b : f->blocks)
-      for (const Inst* i : b->insts)
-        if (!i->dead)
-          instIdx[i->id] = totalInsts++;
-
-    body.uvar(f->blocks.n);
-    body.uvar(totalInsts);
-    for (const Block* b : f->blocks) {
-      body.u8b(b->rem ? 1 : 0);
-      body.uvar(b->preds.n);
-      for (const Block* p : b->preds)
-        body.uvar(blkIdx[p->id]);
-      body.uvar(b->succs.n);
-      for (const Block* s : b->succs)
-        body.uvar(blkIdx[s->id]);
-      u32 liveN = 0;
-      for (const Inst* i : b->insts)
-        liveN += !i->dead;
-      body.uvar(liveN);
-      for (const Inst* i : b->insts) {
-        if (i->dead)
-          continue;
-        bool tgt = hasTgt(i->op);
-        bool berr = i->op == Op::BuildError;
-        bool hasLoc = i->loc.line || i->loc.col || i->loc.file || i->loc.site;
-        u8 fl = (i->sign ? IF_SIGN : 0) | (i->vol ? IF_VOL : 0) | (i->ptr ? IF_PTR : 0) |
-                (i->aux ? IF_AUX : 0) | (!tgt && !berr && i->imm ? IF_IMM : 0) |
-                (hasLoc ? IF_LOC : 0) | (i->tc != TC_ANY ? IF_TC : 0) | (i->size ? IF_SIZE : 0);
-        body.u8b((u8)i->op);
-        body.u8b(i->ty);
-        body.u8b(fl);
-        if (fl & IF_SIZE)
-          body.u8b(i->size);
-        if (fl & IF_TC)
-          body.u8b(i->tc);
-        if (fl & IF_AUX)
-          body.uvar(i->aux);
-        if (fl & IF_LOC)
-          body.loc(i->loc);
-        if (tgt) {
-          body.uvar(i->tgt[0] ? blkIdx[i->tgt[0]->id] + 1 : 0);
-          body.uvar(i->tgt[1] ? blkIdx[i->tgt[1]->id] + 1 : 0);
-        } else if (berr) {
-          body.sym((Sym)i->imm);
-        } else if (fl & IF_IMM) {
-          body.svar(i->imm);
-        }
-        body.uvar(i->args.n);
-        for (const Inst* a : i->args) {
-          u32 id = a->id < instIdx.n ? instIdx[a->id] : ~0u;
-          if (id == ~0u)
-            fatal("internal: IR serializer encountered unindexed operand");
-          body.uvar(id);
-        }
-      }
-    }
-  }
-
-  // Assemble header + string table + srcFiles + body.
-  Writer hdr;
-  hdr.bytes(RVIR_MAGIC, sizeof RVIR_MAGIC);
-  hdr.uvar(RVIR_VERSION);
-  hdr.u8b((u8)M.wordBits);
-  hdr.u8b(M.bigEndian ? 1 : 0);
-  hdr.u8b(M.cc);
-  hdr.u8b(M.abiExt);
-  hdr.u8b(M.pe ? 1 : 0);
-  hdr.u8b(M.regStack ? 1 : 0);
-  hdr.u8b(M.ownHelpers ? 1 : 0);
-  hdr.u8b(M.hasMain ? 1 : 0);
-  hdr.u8b(M.debug ? 1 : 0);
-  hdr.uvar(M.mainIdx);
-  hdr.svar(M.ehFrame);
-  hdr.uvar(body.syms.n);
-  for (Sym s : body.syms)
-    hdr.str(S(s));
-  hdr.uvar(srcFiles.n);
+  Header h{(u8)M.wordBits, M.cc, M.abiExt, M.bigEndian, M.pe, M.regStack,
+           M.ownHelpers, M.hasMain, M.debug, lib, M.features, M.mainIdx, M.ehFrame};
+  codecHeader(c, h);
+  c.u32v(c.syms.n);
+  for (Sym s : c.syms)
+    c.str(S(s));
+  c.u32v(srcFiles.n);
   for (const SrcFile& sf : srcFiles)
-    hdr.str(sf.name ? std::string_view(sf.name) : std::string_view());
+    c.str(sf.name ? std::string_view(sf.name) : std::string_view());
 
   FILE* out = fopen(path, "wb");
   if (!out)
     return false;
-  bool ok = fwrite(hdr.buf.p, 1, hdr.buf.n, out) == hdr.buf.n &&
-            fwrite(body.buf.p, 1, body.buf.n, out) == body.buf.n &&
-            fclose(out) == 0;
-  return ok;
+  return fwrite(c.buf.p, 1, c.buf.n, out) == c.buf.n &&
+         fwrite(body.p, 1, body.n, out) == body.n &&
+         fclose(out) == 0;
 }
 
-void readIR(const char* path, IRModule& M, const Target& T, bool& own) {
+void readIR(const char* path, IRModule& M, const Target& T, bool lib, u64 features, bool wantDbg, bool& own,
+            bool& hasDbg) {
   u32 len = 0;
   char* raw = readFile(path, len);
-  Reader r{path, (const u8*)raw, 0, len, {}};
-  u8 magic[4];
-  r.bytes(magic, sizeof magic);
-  if (std::string_view((const char*)magic, sizeof magic) != "RVIR")
-    r.bad("bad magic");
-  if (r.u32v() != RVIR_VERSION)
-    r.bad("unsupported version");
+  Codec c(false);
+  c.path = path;
+  c.p = (const u8*)raw;
+  c.len = len;
 
-  u8 wordBits = r.u8b();
-  bool bigEndian = r.u8b() != 0;
-  u8 cc = r.u8b();
-  u8 abiExt = r.u8b();
-  bool pe = r.u8b() != 0;
-  bool regStack = r.u8b() != 0;
-  own = r.u8b() != 0;
-  M.hasMain = r.u8b() != 0;
-  bool hasDbg = r.u8b() != 0;
-  M.mainIdx = r.u32v();
-  M.ehFrame = (i32)r.svar();
+  Header h;
+  codecHeader(c, h);
+  own = h.ownHelpers;
+  M.hasMain = h.hasMain;
+  hasDbg = h.debug;
+  M.mainIdx = h.mainIdx;
+  M.ehFrame = h.ehFrame;
 
-  if (wordBits != T.wordBits() || bigEndian != T.bigEndian || cc != T.cc ||
-      abiExt != T.abiExt || pe != T.pe || regStack != T.regStack)
+  if (h.wordBits != T.wordBits() || h.bigEndian != T.bigEndian || h.cc != T.cc ||
+      h.abiExt != T.abiExt || h.pe != T.pe || h.regStack != T.regStack)
     fatal("IR file '%s' was compiled for a different target/ABI", path);
+  if (!lib && !M.hasMain)
+    fatal("IR file '%s' has no main function", path);
+  if (lib && !h.lib)
+    fatal("IR file '%s' was emitted for an executable, not an object or shared library", path);
+  constexpr u64 helperFeats = FT_MUL | FT_DIV | FT_FSQRT | FT_FMA | FT_FROUND | FT_F16 | FT_F16CVT;
+  if ((h.features & ~features) & helperFeats)
+    fatal("IR file '%s' requires target features disabled here (missing runtime helpers)", path);
+  if (T.wordBits() < 64 && ((h.features ^ features) & FT_MULDIV64))
+    fatal("IR file '%s' has incompatible 64-bit mul/div helper configuration", path);
 
-  u32 nsyms = r.u32v();
-  r.syms.resize(nsyms);
+  u32 nsyms = c.cnt(0);
+  c.syms.resize(nsyms);
   for (u32 k = 0; k < nsyms; k++)
-    r.syms[k] = strtab.intern(r.sv());
+    c.syms[k] = strtab.intern(c.str());
 
   srcFiles.clear();
-  u32 nfiles = r.u32v();
+  u32 nfiles = c.cnt(0);
   for (u32 k = 0; k < nfiles; k++) {
-    Sym nm = strtab.intern(r.sv());
+    Sym nm = strtab.intern(c.str());
     srcFiles.push(SrcFile{S(nm), "", 0, false, false});
   }
 
-  u32 nimp = r.u32v();
-  M.imports.resize(nimp);
-  for (u32 k = 0; k < nimp; k++)
-    M.imports[k] = r.sym();
-
-  u32 nsigs = r.u32v();
-  M.sigs.resize(nsigs);
-  for (u32 k = 0; k < nsigs; k++)
-    r.sig(M.sigs[k]);
-
-  u32 nasms = r.u32v();
-  M.asms.resize(nasms);
-  for (u32 k = 0; k < nasms; k++) {
-    AsmBlob& a = M.asms[k];
-    u32 nb = r.u32v();
-    a.bytes.resize(nb);
-    r.bytes(a.bytes.p, nb);
-    auto rdU32s = [&](Vec<u32>& v) {
-      u32 n = r.u32v();
-      v.resize(n);
-      for (u32 j = 0; j < n; j++)
-        v[j] = r.u32v();
-    };
-    rdU32s(a.outRegs);
-    rdU32s(a.inRegs);
-    rdU32s(a.clobRegs);
-    u32 nt = r.u32v();
-    a.outTys.resize(nt);
-    r.bytes(a.outTys.p, nt);
-    u8 fl = r.u8b();
-    a.vol = (fl & 1) != 0;
-    a.clobMem = (fl & 2) != 0;
-    a.clobCC = (fl & 4) != 0;
-  }
-
-  u32 nglob = r.u32v();
-  M.globals.resize(nglob);
-  for (u32 k = 0; k < nglob; k++) {
-    Global& g = M.globals[k];
-    g.name = r.sym();
-    g.sect = r.u8b();
-    g.exported = r.u8b() != 0;
-    g.align = r.u32v();
-    g.size = r.uvar();
-    u32 nd = r.u32v();
-    g.data.resize(nd);
-    r.bytes(g.data.p, nd);
-    u32 nr = r.u32v();
-    g.refs.resize(nr);
-    for (u32 j = 0; j < nr; j++) {
-      g.refs[j].off = r.u32v();
-      g.refs[j].func = r.u8b() != 0;
-      g.refs[j].index = r.u32v();
-      g.refs[j].addend = r.svar();
-    }
-  }
-
-  if (hasDbg) {
-    u32 nt = r.u32v();
-    M.dbgTypes.resize(nt);
-    for (u32 k = 0; k < nt; k++) {
-      DbgType& t = M.dbgTypes[k];
-      t.kind = (DbgType::Kind)r.u8b();
-      t.encoding = r.u8b();
-      t.size = r.u32v();
-      t.name = r.sym();
-      t.elem = r.u32v();
-      t.count = r.uvar();
-      u32 nm = r.u32v();
-      t.members.resize(nm);
-      for (u32 j = 0; j < nm; j++) {
-        t.members[j].name = r.sym();
-        t.members[j].type = r.u32v();
-        t.members[j].off = r.uvar();
-      }
-    }
-    u32 ng = r.u32v();
-    M.dbgGlobals.resize(ng);
-    for (u32 k = 0; k < ng; k++) {
-      DbgGlobal& g = M.dbgGlobals[k];
-      g.name = r.sym();
-      g.type = r.u32v();
-      g.loc = r.loc();
-      g.global = r.u32v();
-      g.constSize = r.u8b();
-      g.value = g.constSize ? r.uvar() : 0;
-    }
-  }
-
-  Vec<Inst*> allInsts;
-  Vec<u32> argIds, argCounts;
-  u32 nfuncs = r.u32v();
-  M.funcs.reserve(nfuncs);
-  for (u32 fi = 0; fi < nfuncs; fi++) {
-    IRFunc* f = M.A.make<IRFunc>();
-    M.funcs.push(f);
-    f->name = r.sym();
-    f->loc = r.loc();
-    f->index = r.u32v();
-    f->nparams = r.u32v();
-    f->retTy = r.u8b();
-    u8 ffl = r.u8b();
-    f->retVal = (ffl & 1) != 0;
-    f->inlineHint = (ffl & 2) != 0;
-    f->exported = (ffl & 4) != 0;
-    f->cConv = (ffl & 8) != 0;
-    f->sret = (ffl & 16) != 0;
-    f->dbgRet = (i32)r.svar();
-    u32 np = r.u32v();
-    f->paramTy.resize(np);
-    r.bytes(f->paramTy.p, np);
-    r.sig(f->abi);
-    u32 nsl = r.u32v();
-    f->slots.resize(nsl);
-    for (u32 k = 0; k < nsl; k++) {
-      f->slots[k].size = r.u32v();
-      f->slots[k].align = r.u32v();
-    }
-    if (hasDbg) {
-      u32 nv = r.u32v();
-      f->dbgVars.resize(nv);
-      for (u32 k = 0; k < nv; k++) {
-        DbgVar& v = f->dbgVars[k];
-        v.name = r.sym();
-        v.type = r.u32v();
-        v.loc = r.loc();
-        v.param = r.u8b() != 0;
-        v.slot = (i32)r.svar();
-        v.site = r.u32v();
-      }
-      u32 ns = r.u32v();
-      f->sites.resize(ns);
-      for (u32 k = 0; k < ns; k++) {
-        f->sites[k].callee = r.u32v();
-        f->sites[k].call = r.loc();
-        f->sites[k].parent = r.u32v();
-      }
-    }
-    u32 nblks = r.u32v();
-    if (!nblks)
-      continue;
-    u32 totalInsts = r.u32v();
-    f->blocks.reserve(nblks);
-    for (u32 bi = 0; bi < nblks; bi++)
-      f->newBlock(true, true);
-    allInsts.clear();
-    allInsts.reserve(totalInsts);
-    argIds.clear();
-    argCounts.clear();
-    argCounts.reserve(totalInsts);
-
-    for (u32 bi = 0; bi < nblks; bi++) {
-      Block* b = f->blocks[bi];
-      b->rem = r.u8b() != 0;
-      u32 npred = r.u32v();
-      for (u32 k = 0; k < npred; k++) {
-        u32 idx = r.u32v();
-        if (idx >= nblks)
-          r.bad("pred block index out of range");
-        b->preds.push(f->blocks[idx]);
-      }
-      u32 nsucc = r.u32v();
-      for (u32 k = 0; k < nsucc; k++) {
-        u32 idx = r.u32v();
-        if (idx >= nblks)
-          r.bad("succ block index out of range");
-        b->succs.push(f->blocks[idx]);
-      }
-      u32 ninst = r.u32v();
-      b->insts.reserve(ninst);
-      for (u32 k = 0; k < ninst; k++) {
-        u8 opb = r.u8b();
-        if (opb >= (u8)Op::COUNT)
-          r.bad("opcode out of range");
-        Op op = (Op)opb;
-        u8 ty = r.u8b();
-        u8 fl = r.u8b();
-        u8 sz = (fl & IF_SIZE) ? r.u8b() : 0;
-        u8 tc = (fl & IF_TC) ? r.u8b() : (u8)TC_ANY;
-        u32 aux = (fl & IF_AUX) ? r.u32v() : 0;
-        Loc loc = (fl & IF_LOC) ? r.loc() : Loc{};
-        Inst* i = f->emitEnd(b, op, ty, loc);
-        i->size = sz;
-        i->sign = (fl & IF_SIGN) != 0;
-        i->vol = (fl & IF_VOL) != 0;
-        i->ptr = (fl & IF_PTR) != 0;
-        i->tc = tc;
-        i->aux = aux;
-        if (hasTgt(op)) {
-          u32 t0 = r.u32v(), t1 = r.u32v();
-          if (t0 > nblks || t1 > nblks)
-            r.bad("target block index out of range");
-          i->tgt[0] = t0 ? f->blocks[t0 - 1] : nullptr;
-          i->tgt[1] = t1 ? f->blocks[t1 - 1] : nullptr;
-        } else if (op == Op::BuildError) {
-          i->imm = (i64)r.sym();
-        } else if (fl & IF_IMM) {
-          i->imm = r.svar();
-        }
-        u32 na = r.u32v();
-        argCounts.push(na);
-        for (u32 j = 0; j < na; j++)
-          argIds.push(r.u32v());
-        allInsts.push(i);
-      }
-    }
-    if (allInsts.n != totalInsts)
-      r.bad("instruction count mismatch");
-    u32 ap = 0;
-    for (u32 k = 0; k < totalInsts; k++) {
-      u32 na = argCounts[k];
-      for (u32 j = 0; j < na; j++) {
-        u32 aid = argIds[ap++];
-        if (aid >= totalInsts)
-          r.bad("operand index out of range");
-        addArg(allInsts[k], allInsts[aid]);
-      }
-    }
-  }
-  if (r.pos != len)
-    r.bad("trailing bytes");
+  codecBody(c, M, hasDbg, wantDbg && hasDbg, nullptr);
+  c.chk(c.pos == len);
   free(raw);
 }

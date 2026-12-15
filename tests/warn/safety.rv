@@ -1,23 +1,58 @@
+// warning: address of local variable 'inner' outlives its scope
+// warning: address of local variable 'inner2' outlives its scope
+// warning: sizeof on pointer expression returns pointer size
 // warning: self-comparison always evaluates to true
 // warning: self-comparison always evaluates to false
 // warning: explicitly assigning value of variable 'x' to itself
+// warning: identical 'if' and 'else' branches
 // warning: write of 1 byte at offset 8 is out of bounds for 4-byte global object
 // warning: read of 1 byte at offset -1 is out of bounds for 8-byte local object
 // warning: dereference of null pointer
+// warning: dereference of null pointer
+// warning: pointer dereferenced before null check
 [4]u8 gbuf;
+
+struct Pair {
+    isize a, b;
+}
+
+struct Holder {
+    *u8 p;
+}
+
+fn isize deref_then_check(*isize p) {
+    isize v = *p;
+    if p != null {
+        *p = v + 1;
+        return v + 1;
+    }
+    v
+}
 
 fn u8 read_oob(bool flag) {
     [8]u8 buf;
     *u8 p = &buf[0];
     *u8 gp = &gbuf[0];
     *u8 np = null;
+    *Pair np2 = null;
+    Holder h = { .p = null };
+    *u8 outer = null;
     if flag {
+        u8 inner = 1;
+        u8 inner2 = 2;
+        h.p = &inner;
+        outer = &inner2;
         gp[8] = 1;
         u8 a = p[-1];
         u8 b = *np;
-        return a + b;
+        isize f = np2.b;
+        return a + b + (f as u8) + *h.p + *outer;
     }
-    return buf[0];
+    // offsetof idiom and sizeof(*T) must not warn
+    isize off = (&np2.b) as isize;
+    isize psz = sizeof(*u8) as isize;
+    isize bad_sz = sizeof(p) as isize;
+    buf[0] + ((off + psz + bad_sz) as u8)
 }
 
 fn isize main(isize argc, **u8 argv) {
@@ -27,9 +62,14 @@ fn isize main(isize argc, **u8 argv) {
     bool b = x < x;
     bool nan = f != f;
     x = x;
+    if (argc > 1)
+        x = 1;
+    else
+        x = 1;
+    isize d = deref_then_check(argv as *isize);
     if a || b || nan || argv != null {
         u8 v = read_oob(argc > 0);
-        return v as isize;
+        return (v as isize) + d;
     }
-    return 0;
+    0
 }

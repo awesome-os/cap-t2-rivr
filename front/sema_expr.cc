@@ -125,6 +125,121 @@ static bool isNullExpr(const Expr* e) {
   return e && e->k == EK::Null;
 }
 
+static bool sameStmt(const Stmt* a, const Stmt* b);
+static bool sameExpr(const Expr* a, const Expr* b);
+
+static bool sameTypeExpr(const TypeExpr* a, const TypeExpr* b) {
+  if (a == b)
+    return true;
+  if (!a || !b || a->k != b->k || a->name != b->name || a->len != b->len || a->bound != b->bound ||
+      a->params.n != b->params.n)
+    return false;
+  if (!sameTypeExpr(a->elem, b->elem) || !sameExpr(a->lenExpr, b->lenExpr))
+    return false;
+  for (u32 k = 0; k < a->params.n; k++)
+    if (!sameTypeExpr(a->params[k], b->params[k]))
+      return false;
+  return true;
+}
+
+static bool sameExprs(Slice<Expr*> a, Slice<Expr*> b) {
+  if (a.n != b.n)
+    return false;
+  for (u32 k = 0; k < a.n; k++)
+    if (!sameExpr(a[k], b[k]))
+      return false;
+  return true;
+}
+
+static bool sameTypeExprs(Slice<TypeExpr*> a, Slice<TypeExpr*> b) {
+  if (a.n != b.n)
+    return false;
+  for (u32 k = 0; k < a.n; k++)
+    if (!sameTypeExpr(a[k], b[k]))
+      return false;
+  return true;
+}
+
+static bool sameExpr(const Expr* a, const Expr* b) {
+  if (a == b)
+    return true;
+  if (!a || !b || a->k != b->k)
+    return false;
+  switch (a->k) {
+  case EK::Int: return a->ival == b->ival && a->neg == b->neg;
+  case EK::Float: return a->sym == b->sym && a->ival == b->ival && a->neg == b->neg;
+  case EK::Bool: return a->ival == b->ival;
+  case EK::Str: return a->sym == b->sym;
+  case EK::Null: return true;
+  case EK::Name: return a->sym == b->sym && sameTypeExprs(a->targs, b->targs);
+  case EK::Unary: return a->op == b->op && sameExpr(a->a, b->a);
+  case EK::Binary: return a->op == b->op && sameExpr(a->a, b->a) && sameExpr(a->b, b->b);
+  case EK::Call:
+    return a->sym == b->sym && sameExpr(a->a, b->a) && sameExprs(a->args, b->args) &&
+           sameTypeExprs(a->targs, b->targs);
+  case EK::Index: return sameExpr(a->a, b->a) && sameExpr(a->b, b->b);
+  case EK::Deref:
+  case EK::AddrOf:
+  case EK::Move: return sameExpr(a->a, b->a);
+  case EK::Cast: return sameExpr(a->a, b->a) && sameTypeExpr(a->te, b->te);
+  case EK::Field: return a->sym == b->sym && sameExpr(a->a, b->a);
+  case EK::ArrayLit: return sameExprs(a->args, b->args);
+  case EK::StructLit:
+    if (a->names.n != b->names.n || !sameExprs(a->args, b->args))
+      return false;
+    for (u32 k = 0; k < a->names.n; k++)
+      if (a->names[k] != b->names[k])
+        return false;
+    return true;
+  case EK::SizeOf: return a->op == b->op && sameExpr(a->a, b->a) && sameTypeExpr(a->te, b->te);
+  case EK::If:
+  case EK::Block:
+  case EK::Switch: return sameStmt(a->st, b->st);
+  default: return false;
+  }
+}
+
+static const Stmt* unwrapBlock(const Stmt* s) {
+  while (s && s->k == SK::Block && s->body.n == 1 && s->body[0]->k != SK::Let)
+    s = s->body[0];
+  return s;
+}
+
+static bool sameStmt(const Stmt* a, const Stmt* b) {
+  a = unwrapBlock(a);
+  b = unwrapBlock(b);
+  if (a == b)
+    return true;
+  if (!a || !b || a->k != b->k)
+    return false;
+  switch (a->k) {
+  case SK::Expr: return sameExpr(a->e, b->e);
+  case SK::Return: return sameExpr(a->e, b->e) && sameExprs(a->list, b->list);
+  case SK::Assign:
+    return a->op == b->op && sameExpr(a->lhs, b->lhs) && sameExpr(a->e, b->e) && sameExprs(a->list, b->list);
+  case SK::Block:
+    if (a->tail != b->tail || a->body.n != b->body.n)
+      return false;
+    for (u32 k = 0; k < a->body.n; k++)
+      if (!sameStmt(a->body[k], b->body[k]))
+        return false;
+    return true;
+  case SK::If:
+    return sameExpr(a->e, b->e) && sameStmt(a->then_, b->then_) && sameStmt(a->else_, b->else_);
+  case SK::While:
+    return a->name == b->name && sameExpr(a->e, b->e) && sameStmt(a->then_, b->then_) &&
+           sameStmt(a->else_, b->else_);
+  case SK::Break:
+  case SK::Continue: return a->name == b->name;
+  case SK::Defer: return sameStmt(a->then_, b->then_);
+  case SK::Throw: return sameExpr(a->e, b->e);
+  case SK::Let:
+    return a->name == b->name && a->mut == b->mut && a->ctor == b->ctor && !a->body.n && !b->body.n &&
+           sameTypeExpr(a->te, b->te) && sameExpr(a->e, b->e) && (!a->ctor || sameExprs(a->cargs, b->cargs));
+  default: return false;
+  }
+}
+
 // unsigned x < 0 and x >= 0 (also mirrored), and non-float self-comparisons
 RIVR_NOINLINE void Sema::checkTautology(Expr* e, Type* t) {
   if (!t->isFloat() && e->a->k == EK::Name && e->b->k == EK::Name && e->a->var && e->a->var == e->b->var &&
@@ -803,13 +918,17 @@ Type* Sema::index(Expr* e, Type* bt) {
       errorAt(e->a->loc, "indexed array is not a place");
     t = bt->elem;
   } else if (bt->kind == Type::Ptr) {
-    if (isNullExpr(e->a))
-      warnAt(W_NULL_DEREFERENCE, e->loc, "dereference of null pointer");
     t = bt->elem;
   } else if (!bad(bt)) {
     errorAt(e->loc, "cannot index type '%s'", typeName(bt));
   }
+  bool savedAddr = inAddrOf;
+  inAddrOf = false;
   Type* it = value(e->b, nullptr);
+  inAddrOf = savedAddr;
+  if (bt->kind == Type::Ptr && !inAddrOf && !bt->elem->vol && types.ptrBytes >= 4 &&
+      isNullExpr(e->a) && e->b->k != EK::Int)
+    warnAt(W_NULL_DEREFERENCE, e->loc, "dereference of null pointer");
   if (!bad(it) && !it->isArith())
     errorAt(e->b->loc, "index must be an integer");
   if (bt->kind == Type::Array && e->b->k == EK::Int && (e->b->neg || e->b->ival >= bt->len))
@@ -910,17 +1029,21 @@ RIVR_NOINLINE Type* Sema::expr(Expr* e, Type* ex) {
     break;
   case EK::Index: t = index(e, expr(e->a, nullptr)); break;
   case EK::Deref: {
+    bool savedAddr = inAddrOf;
+    inAddrOf = false;
     Type* pt = value(e->a, nullptr);
-    if (pt->kind == Type::Ptr) {
-      if (isNullExpr(e->a))
-        warnAt(W_NULL_DEREFERENCE, e->loc, "dereference of null pointer");
+    inAddrOf = savedAddr;
+    if (pt->kind == Type::Ptr)
       t = pt->elem;
-    } else if (!bad(pt))
+    else if (!bad(pt))
       errorAt(e->loc, "dereference of non-pointer '%s'", typeName(pt));
     break;
   }
   case EK::AddrOf: {
+    bool savedAddr = inAddrOf;
+    inAddrOf = true;
     Type* at = expr(e->a, nullptr);
+    inAddrOf = savedAddr;
     if (!isPlace(e->a))
       errorAt(e->loc, "cannot take the address of this expression");
     else if (e->a->k == EK::Name && e->a->var)
@@ -1017,6 +1140,9 @@ RIVR_NOINLINE Type* Sema::expr(Expr* e, Type* ex) {
       errorAt(e->loc, "countof needs an array, not '%s'", typeName(st));
       break;
     }
+    if (e->op == T_SIZEOF && e->a && st->plain()->kind == Type::Ptr)
+      warnAt(W_SIZEOF_POINTER, e->loc, "sizeof on pointer expression returns pointer size (%llu), not pointee size",
+             (unsigned long long)st->size());
     e->k = EK::Int;
     e->neg = false;
     e->ival = e->op == T_SIZEOF ? st->size() : e->op == T_ALIGNOF ? st->align()
@@ -1195,6 +1321,18 @@ Var* Sema::localAddr(Expr* e) {
       return localAddr(e->b);
     }
     return nullptr;
+  case EK::Field:
+  case EK::Index:
+    if (e->a && e->a->ty &&
+        (e->a->ty->plain()->kind == Type::Struct || e->a->ty->plain()->kind == Type::Array) &&
+        e->ty && (e->ty->plain()->kind == Type::Ptr || e->ty->plain()->kind == Type::Struct || e->ty->plain()->kind == Type::Array))
+      return localAddr(e->a);
+    return nullptr;
+  case EK::Call:
+    if (e->builtin == BI_BITCAST && e->args.n == 1)
+      return localAddr(e->args[0]);
+    return nullptr;
+  case EK::ArrayLit:
   case EK::StructLit:
     for (Expr* a : e->args)
       if (Var* v = localAddr(a))
@@ -1278,6 +1416,9 @@ Var* Sema::newVar(Sym nm, const Loc& l, Type* t, bool mut, bool param) {
   v->mem = t->kind == Type::Array || t->kind == Type::Struct || t->vol;
   v->id = fn->vars.n;
   fn->vars.push(v);
+  if (v->id >= varDepth.n)
+    varDepth.resize(v->id + 1);
+  varDepth[v->id] = scopeDepth;
   pushScope(nm, v);
   return v;
 }
@@ -1402,6 +1543,7 @@ Loc Sema::tailLoc(Stmt* s) {
 // control never reaches its end
 Type* Sema::block(Stmt* s, bool val, Type* ex) {
   u32 mark = scope.n, dmark = defers.n;
+  scopeDepth++;
   bool dead = false, warned = false;
   Type* t = nullptr;
   for (u32 k = 0; k < s->body.n; k++) {
@@ -1420,6 +1562,7 @@ Type* Sema::block(Stmt* s, bool val, Type* ex) {
     runDeferMoves(dmark);
   defers.resize(dmark);
   popScope(mark);
+  scopeDepth--;
   if (val && !s->tail && !dead) {
     errorAt(s->end.line ? s->end : s->loc, "block has no value, its last statement ends with ';' or is not an expression");
     t = types.terr;
@@ -1446,6 +1589,8 @@ RIVR_NOINLINE Type* Sema::valueOf(Stmt* s, Type* ex) {
       errorAt(s->loc, "'if' used as a value needs an 'else'");
       break;
     }
+    if (warnEnabled(W_DUPLICATED_BRANCHES) && sameStmt(s->then_, s->else_))
+      warnAt(W_DUPLICATED_BRANCHES, s->loc, "identical 'if' and 'else' branches");
     // an untyped literal branch takes the type of the other one
     Expr *te = tailExpr(s->then_), *ee = tailExpr(s->else_);
     Vec<u8> before = saveMoved();
@@ -1988,10 +2133,15 @@ RIVR_NOINLINE void Sema::stmt(Stmt* s) {
             errorAt(s->e->loc, "address of local variable '%s' escapes through assignment", S(esc->name));
           else if (ek == 1 && fn->name != symMain)
             warnAt(W_DANGLING, s->e->loc, "address of local variable '%s' stored in global", S(esc->name));
+          else if (Var* dst = rootVar(s->list[k]); dst && !dst->global && depthOf(esc) > depthOf(dst))
+            warnAt(W_DANGLING, s->e->loc, "address of local variable '%s' outlives its scope", S(esc->name));
         }
         if (s->list[k]->k == EK::Name && s->list[k]->var && !s->list[k]->var->global) {
           setMoveState(s->list[k]->var, 0);
           s->list[k]->var->localTarget = esc;
+        } else if (esc) {
+          if (Var* dst = rootVar(s->list[k]); dst && !dst->global)
+            dst->localTarget = esc;
         }
       }
       break;
@@ -2046,6 +2196,8 @@ RIVR_NOINLINE void Sema::stmt(Stmt* s) {
           errorAt(s->e->loc, "address of local variable '%s' escapes through assignment", S(esc->name));
         else if (ek == 1 && fn->name != symMain)
           warnAt(W_DANGLING, s->e->loc, "address of local variable '%s' stored in global", S(esc->name));
+        else if (Var* dst = rootVar(s->lhs); dst && !dst->global && depthOf(esc) > depthOf(dst))
+          warnAt(W_DANGLING, s->e->loc, "address of local variable '%s' outlives its scope", S(esc->name));
       }
       if (s->op == T_EOF && s->lhs->k == EK::Name && s->e->k == EK::Name && s->lhs->var &&
           s->lhs->var == s->e->var && !s->lhs->var->ty->vol)
@@ -2053,6 +2205,9 @@ RIVR_NOINLINE void Sema::stmt(Stmt* s) {
       if (s->lhs->k == EK::Name && s->op == T_EOF && s->lhs->var && !s->lhs->var->global) {
         setMoveState(s->lhs->var, 0);
         s->lhs->var->localTarget = esc;
+      } else if (s->op == T_EOF && esc) {
+        if (Var* dst = rootVar(s->lhs); dst && !dst->global)
+          dst->localTarget = esc;
       }
       break;
     }
@@ -2067,6 +2222,8 @@ RIVR_NOINLINE void Sema::stmt(Stmt* s) {
     break;
   case SK::If: {
     cond(s->e);
+    if (s->else_ && warnEnabled(W_DUPLICATED_BRANCHES) && sameStmt(s->then_, s->else_))
+      warnAt(W_DUPLICATED_BRANCHES, s->loc, "identical 'if' and 'else' branches");
     Vec<u8> before = saveMoved();
     stmt(s->then_);
     bool td = terminates(s->then_);

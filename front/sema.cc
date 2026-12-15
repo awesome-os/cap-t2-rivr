@@ -1586,6 +1586,8 @@ void Sema::run() {
       u32 mark = errorCount();
       popScope(0);
       moved.clear();
+      varDepth.clear();
+      scopeDepth = 0;
       moveLocals.clear();
       defers.clear();
       for (Param& p : f->params) {
@@ -1715,14 +1717,17 @@ Sema::Sema(Module& mod) : m(mod) {
     builtinBySym[symBuiltin[k]] = (u8)k;
 }
 
-Sema::Outside::Outside(Sema& x) : s(x), fn(x.fn), file(x.curFile), base(x.scopeBase), depth(x.depth), deferDepth(x.deferDepth) {
+Sema::Outside::Outside(Sema& x)
+    : s(x), fn(x.fn), file(x.curFile), base(x.scopeBase), depth(x.depth), deferDepth(x.deferDepth), scopeDepth(x.scopeDepth) {
   for (u32 i = x.scope.n; i-- > 0;)
     x.localHead[x.scope[i].name] = x.scope[i].prev;
   scope = static_cast<Vec<ScopeEnt>&&>(x.scope);
   moved = static_cast<Vec<u8>&&>(x.moved);
+  varDepth = static_cast<Vec<u16>&&>(x.varDepth);
   defers = static_cast<Vec<Stmt*>&&>(x.defers);
   x.scopeBase = 0;
   x.deferDepth = 0;
+  x.scopeDepth = 0;
   x.depth++;
 }
 
@@ -1733,10 +1738,12 @@ Sema::Outside::~Outside() {
   s.scopeBase = base;
   s.depth = depth;
   s.deferDepth = deferDepth;
+  s.scopeDepth = scopeDepth;
   s.scope = static_cast<Vec<ScopeEnt>&&>(scope);
   for (u32 i = 0; i < s.scope.n; i++)
     s.localHead[s.scope[i].name] = (i32)i;
   s.moved = static_cast<Vec<u8>&&>(moved);
+  s.varDepth = static_cast<Vec<u16>&&>(varDepth);
   s.defers = static_cast<Vec<Stmt*>&&>(defers);
 }
 

@@ -350,19 +350,40 @@ RIVR_NOINLINE static void checkIRWarnings(IRModule& M, IRFunc* f) {
     return;
   if (f->loc.file < srcFiles.n && std::string_view(srcFiles[f->loc.file].name) == "<builtin>")
     return;
-  markReachable(f);
+  if (chkNull)
+    ensureDominators(f);
+  else
+    markReachable(f);
+  auto isReach = [&](Block* b) {
+    return chkNull ? (b->id < f->domOrder.n && f->domOrder[b->id] >= 0) : b->reachable;
+  };
   SmallVec<u64, 8> seen;
   auto uniq = [&](const Loc& l, u8 kind) {
-    u64 key = ((u64)l.file << 48) ^ ((u64)l.line << 16) ^ ((u64)l.col << 2) ^ kind;
+    u64 key = ((u64)l.file << 48) ^ ((u64)l.line << 16) ^ ((u64)l.col << 3) ^ kind;
     for (u64 k : seen)
       if (k == key)
         return false;
     seen.push(key);
     return true;
   };
-  auto checkAddr = [&](Inst* a, u64 bytes, const Loc& loc, const char* what) {
+  auto noteInline = [&](Loc l) {
+    while (l.site && l.site <= f->sites.n) {
+      const InlineSite& s = f->sites[l.site - 1];
+      if (s.callee < M.funcs.n)
+        noteAt(s.call, "inlined from call to '%s' here", S(M.funcs[s.callee]->name));
+      l = s.call;
+    }
+  };
+  struct Deref {
+    Inst* p;
+    Block* bb;
+    Loc loc;
+  };
+  SmallVec<Deref, 16> derefs;
+  auto checkAddr = [&](Inst* orig, u64 bytes, Block* bb, const Loc& loc, const char* what) {
     if (!bytes)
       return;
+    Inst* a = orig;
     i64 off = 0;
     for (u32 hop = 0; hop < 4 && (a->op == Op::Add || a->op == Op::Sub) && a->args.n == 2; hop++) {
       Op op = a->op;
@@ -378,15 +399,20 @@ RIVR_NOINLINE static void checkIRWarnings(IRModule& M, IRFunc* f) {
       if (op == Op::Sub && c->imm == INT64_MIN)
         return;
       i64 delta = op == Op::Sub ? -c->imm : c->imm;
-      if ((delta > 0 && off > INT64_MAX - delta) || (delta < 0 && off < INT64_MIN - delta))
+      if (__builtin_add_overflow(off, delta, &off))
         return;
-      off += delta;
     }
-    if (chkNull && a->op == Op::Const && a->imm == 0 && off >= 0 && off < 4096) {
-      if (uniq(loc, 1))
+    i64 addr = 0;
+    if (chkNull && a->op == Op::Const && !__builtin_add_overflow(a->imm, off, &addr) && addr >= 0 && addr < 4096) {
+      if (uniq(loc, 1)) {
         warnAt(W_NULL_DEREFERENCE, loc, "dereference of null pointer");
+        noteInline(loc);
+      }
       return;
     }
+    if (chkNull && a->op != Op::Const && a->op != Op::Slot && a->op != Op::Global && a->op != Op::Func &&
+        off >= 0 && off < 4096)
+      derefs.push(Deref{a, bb, loc});
     if (!chkBounds)
       return;
     u64 sz = 0;
@@ -398,29 +424,127 @@ RIVR_NOINLINE static void checkIRWarnings(IRModule& M, IRFunc* f) {
       sz = M.globals[(u32)a->imm].size;
       kind = "global object";
     }
-    if (sz && (off < 0 || (u64)off > sz || bytes > sz - (u64)off)) {
-      if (uniq(loc, 2))
-        warnAt(W_ARRAY_BOUNDS, loc, "%s of %llu byte%s at offset %lld is out of bounds for %llu-byte %s",
-               what, (unsigned long long)bytes, bytes == 1 ? "" : "s", (long long)off,
-               (unsigned long long)sz, kind);
+    if (sz) {
+      if (off < 0 || (u64)off > sz || bytes > sz - (u64)off) {
+        if (uniq(loc, 2)) {
+          warnAt(W_ARRAY_BOUNDS, loc, "%s of %llu byte%s at offset %lld is out of bounds for %llu-byte %s",
+                 what, (unsigned long long)bytes, bytes == 1 ? "" : "s", (long long)off,
+                 (unsigned long long)sz, kind);
+          noteInline(loc);
+        }
+      }
+      return;
+    }
+    if (bytes <= 0xffffffffu) {
+      Inst* rb = nullptr;
+      i64 lo = 0, hi = 0;
+      if (addrRange(orig, (u32)bytes, rb, lo, hi)) {
+        u64 rsz = 0;
+        const char* rkind = nullptr;
+        if (rb->op == Op::Slot && (u32)rb->imm < f->slots.n) {
+          rsz = f->slots[(u32)rb->imm].size;
+          rkind = "local object";
+        } else if (rb->op == Op::Global && (u32)rb->imm < M.globals.n) {
+          rsz = M.globals[(u32)rb->imm].size;
+          rkind = "global object";
+        }
+        if (rsz && (lo >= (i64)rsz || hi <= 0)) {
+          if (uniq(loc, 2)) {
+            warnAt(W_ARRAY_BOUNDS, loc, "%s is out of bounds for %llu-byte %s",
+                   what, (unsigned long long)rsz, rkind);
+            noteInline(loc);
+          }
+        }
+      }
     }
   };
   for (Block* b : f->blocks) {
-    if (!b->reachable)
+    if (!isReach(b))
       continue;
     for (Inst* i : b->insts) {
       if (i->dead || i->vol)
         continue;
-      if (i->op == Op::Load)
-        checkAddr(i->args[0], irAccessBytes(i), i->loc, "read");
-      else if (i->op == Op::Store)
-        checkAddr(i->args[0], irAccessBytes(i), i->loc, "write");
-      else if (i->op == Op::MemCopy && i->args[2]->op == Op::Const && i->args[2]->imm > 0) {
-        u64 n = (u64)i->args[2]->imm;
-        checkAddr(i->args[0], n, i->loc, "memory copy write");
-        checkAddr(i->args[1], n, i->loc, "memory copy read");
-      } else if (i->op == Op::MemSet && i->args[2]->op == Op::Const && i->args[2]->imm > 0) {
-        checkAddr(i->args[0], (u64)i->args[2]->imm, i->loc, "memory fill");
+      if (i->op == Op::Load || i->op == Op::VLoad)
+        checkAddr(i->args[0], irAccessBytes(i), b, i->loc, "read");
+      else if (i->op == Op::Store || i->op == Op::VStore)
+        checkAddr(i->args[0], irAccessBytes(i), b, i->loc, "write");
+      else if (i->op == Op::MemCopy && i->args[2]->op == Op::Const) {
+        if (i->args[2]->imm < 0) {
+          if (chkBounds && uniq(i->loc, 3)) {
+            warnAt(W_ARRAY_BOUNDS, i->loc, "negative memory copy length %lld", (long long)i->args[2]->imm);
+            noteInline(i->loc);
+          }
+        } else if (i->args[2]->imm > 0) {
+          u64 n = (u64)i->args[2]->imm;
+          checkAddr(i->args[0], n, b, i->loc, "memory copy write");
+          checkAddr(i->args[1], n, b, i->loc, "memory copy read");
+        }
+      } else if (i->op == Op::MemSet && i->args[2]->op == Op::Const) {
+        if (i->args[2]->imm < 0) {
+          if (chkBounds && uniq(i->loc, 3)) {
+            warnAt(W_ARRAY_BOUNDS, i->loc, "negative memory fill length %lld", (long long)i->args[2]->imm);
+            noteInline(i->loc);
+          }
+        } else if (i->args[2]->imm > 0) {
+          checkAddr(i->args[0], (u64)i->args[2]->imm, b, i->loc, "memory fill");
+        }
+      }
+    }
+  }
+  if (!chkNull || !derefs.n)
+    return;
+  for (Block* cb : f->blocks) {
+    if (!isReach(cb))
+      continue;
+    Inst* t = cb->term();
+    if (!t || t->op != Op::CondBr || !t->args.n)
+      continue;
+    Inst *c = t->args[0], *p = nullptr;
+    if ((c->op == Op::Eq || c->op == Op::Ne) && c->args.n == 2) {
+      if (c->args[1]->op == Op::Const && c->args[1]->imm == 0)
+        p = c->args[0];
+      else if (c->args[0]->op == Op::Const && c->args[0]->imm == 0)
+        p = c->args[1];
+    } else if (c->ty == IT_W) {
+      p = c;
+    }
+    if (!p)
+      continue;
+    bool loopGuard = false;
+    for (u32 k = 0; k < 2 && !loopGuard; k++) {
+      Block *from = cb, *succ = t->tgt[k];
+      if (succ && succ->preds.n == 1 && succ->succs.n == 1 && succ->term() && succ->term()->op == Op::Br) {
+        from = succ;
+        succ = succ->succs[0];
+      }
+      if (!succ || succ->preds.n < 2)
+        continue;
+      for (Inst* pi : succ->insts) {
+        if (pi->op != Op::Phi)
+          break;
+        if (pi->dead)
+          continue;
+        for (u32 j = 0; j < succ->preds.n && j < pi->args.n; j++)
+          if (succ->preds[j] == from && pi->args[j] == p) {
+            loopGuard = true;
+            break;
+          }
+        if (loopGuard)
+          break;
+      }
+    }
+    if (loopGuard)
+      continue;
+    for (const Deref& d : derefs) {
+      if (d.p != p || d.loc.site != t->loc.site || d.loc.file != t->loc.file)
+        continue;
+      if (irDominates(f->domIdom, d.bb, cb)) {
+        if (uniq(d.loc, 4)) {
+          warnAt(W_NULL_DEREFERENCE, d.loc, "pointer dereferenced before null check");
+          noteAt(t->loc, "null check is here");
+          noteInline(d.loc);
+        }
+        break;
       }
     }
   }
@@ -717,11 +841,11 @@ RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptio
   if (opt.cpu && opt.optLevel && schedule(mf, T, *opt.cpu, opt.schedStats ? est : nullptr) && opt.schedStats)
     fprintf(stderr, "%s: %llu -> %llu cycles\n", S(f->name), (unsigned long long)est[0], (unsigned long long)est[1]);
   shareTempSlots(mf);
-  if (opt.debug)
+  if (M.debug)
     markSpillWrites(mf, T);
   T.finalize(mf);
   mf.cfaFromSP = (T.stackUp ? -mf.frameSize : mf.frameSize) + T.cfaEntry;
-  if (opt.debug)
+  if (M.debug)
     debugLocations(mf, T);
   if (opt.optLevel)
     placeBlocks(mf, T);
@@ -1012,8 +1136,10 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
       fatal("cannot combine a binary IR file with other inputs");
     if (opt.emitIr)
       fatal("--emit-ir takes source files, not binary IR");
-    readIR(inputs[0], M, T, own);
+    bool hasDbg = false;
+    readIR(inputs[0], M, T, lib, features, opt.debug, own, hasDbg);
     configureIRModule(M, T, opt, features, own);
+    M.debug = opt.debug && hasDbg;
   } else {
     loadedPath.clear();
     clearGenerics();
@@ -1051,7 +1177,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
       Vec<u8> live;
       if (!opt.dumpIr)
         reach(M, lib, true, live);
-      if (!writeIR(opt.emitIr, M, opt.dumpIr ? nullptr : &live))
+      if (!writeIR(opt.emitIr, M, lib, opt.dumpIr ? nullptr : &live))
         fatal("cannot write '%s'", opt.emitIr);
       return;
     }
