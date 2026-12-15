@@ -1,4 +1,4 @@
-// flags: -Os -Wno-unused-variable
+// flags: -Os -Wno-unused-variable -Wno-tautological-compare
 // a load is not folded into an instruction behind a block set or copy that
 // writes its memory (rep stos at -Os): the array zeroed there shares the
 // slot of the structure read before it. A random program of tests/fuzz,

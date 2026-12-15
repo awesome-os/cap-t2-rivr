@@ -1,4 +1,4 @@
-// flags: -Wno-unused-variable
+// flags: -Wno-unused-variable -Wno-tautological-compare -Wno-array-bounds
 // an induction variable biased by a constant its compare had leaves an
 // address far below its array: 32-bit addresses wrap, the displacement
 // is no relocation out of range (i386); a random program of tests/fuzz,

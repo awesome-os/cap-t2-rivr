@@ -1,6 +1,6 @@
 // -g changed bfin's code at -Os: debug markers counted as positions in the
 // loop's register pressure, which chose another induction variable
-// flags: -Os -Wno-unused-variable -Wno-unused-parameter
+// flags: -Os -Wno-unused-variable -Wno-unused-parameter -Wno-tautological-compare
 // exit: 0
 import std;
 enum E1 { A0, A1, A2, A3, A4, A5, A6, A7 }

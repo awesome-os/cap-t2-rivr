@@ -1,5 +1,6 @@
 // miscompilations that random programs (tests/fuzz) found, each reduced;
 // the inputs are volatile so nothing folds. The expected values are -O0's.
+// flags: -Wno-tautological-compare -Wno-duplicated-branches
 
 // a store repeated in a later unrolled iteration is not redundant with the
 // one before the slot's scope ended: by then the slot shares its memory
