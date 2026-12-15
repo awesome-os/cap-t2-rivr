@@ -324,7 +324,7 @@ struct Sel : ISel {
       // a <= c is a < c + 1 below the largest value, else !(b < a)
       bool u = c->op == ::Op::LeU;
       if (cI(b)) {
-        i64 n = cv(b) + 1;
+        i64 n = (i64)((u64)cv(b) + 1);
         // cv() sign extends: the largest unsigned value is -1 in both widths
         bool wraps = u ? cv(b) == -1 : cv(b) == (w64 ? INT64_MAX : INT32_MAX);
         if (!w64)

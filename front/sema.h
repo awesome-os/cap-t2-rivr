@@ -153,6 +153,7 @@ struct Sema {
   static bool varPath(Expr* e);
   Type* litType(Expr* e, Type* ex);
   static bool isLit(Expr* e);
+  static bool litOp(Expr* e);
   static bool isZero(Expr* e) { return e->k == EK::Int && e->ival == 0; }
   static bool hasFloatLit(Expr* e);
   Type* value(Expr* e, Type* ex);

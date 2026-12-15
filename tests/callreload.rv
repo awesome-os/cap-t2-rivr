@@ -1,0 +1,37 @@
+// values kept in registers the callee may change are saved around a call
+// in stack slots above its stack arguments and reloaded after it: the
+// reloads leave the call's result alone (SH-4 loads from far slots
+// through r0, its result register)
+struct Big {
+    [18]u32 w;
+}
+
+Big gb;
+[10]u32 ga = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31];
+u32 gn = 7;
+
+fn u32 pick(Big b, u32 i) {
+    if (i > 100)
+        return pick(b, i - 100);
+    b.w[i & 15] + i
+}
+
+fn u32 mix(u32 a) {
+    u32 t0 = ga[0], t1 = ga[1], t2 = ga[2], t3 = ga[3], t4 = ga[4];
+    u32 t5 = ga[5], t6 = ga[6], t7 = ga[7], t8 = ga[8], t9 = ga[9];
+    u32 acc = pick(gb, a);
+    for (u32 i = 0; i < gn; i += 1) {
+        acc = (acc ^ t0) * 3 + t1;
+        acc = (acc ^ t2) * 5 + t3;
+        acc = (acc ^ t4) * 7 + t5;
+        acc = (acc ^ t6) * 9 + t7;
+        acc = (acc ^ t8) * 11 + t9;
+    }
+    acc
+}
+
+fn main() {
+    for (u32 i = 0; i < 18; i += 1)
+        gb.w[i] = i * 3;
+    printf("%u %u\n", mix(3), mix(250));
+}

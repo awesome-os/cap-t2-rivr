@@ -737,6 +737,9 @@ bool ISel::bitInsert(Inst* i, Insert& r) {
     if (!x || !inReg(x) || !inReg(b) || (!konst && !src.n))
       continue;
     u64 xz = knownZeroBits(x, W);
+    // above the bits its users read, x's register holds anything (a 32-bit form)
+    if (x->lowBits)
+      xz &= lowOnes(x->lowBits);
     for (u32 bits = W; bits >= 32; bits = bits == 64 ? 32 : 0) {
       u64 low = lowOnes(bits), up = all & ~low;
       for (u32 c = konst ? 1 : src.n; c-- > 0;) {
@@ -782,6 +785,15 @@ void ISel::absorb(Inst* n, Inst* i, const Insert& r) {
     absorb(a, i, r);
 }
 
+// takes back what absorb marked
+void ISel::release(Inst* n) {
+  if (folded[n->id] != F_INS)
+    return;
+  folded[n->id] = 0;
+  for (Inst* a : n->args)
+    release(a);
+}
+
 void ISel::insertions(Block* b) {
   if (!M.level || !hasInsert())
     return;
@@ -794,6 +806,14 @@ void ISel::insertions(Block* b) {
     insAt[i->id] = ins.n;
     for (Inst* a : i->args)
       absorb(a, i, r);
+    // a source that an instruction outside the insertion took in (the
+    // shifted operand of a mask in another block) has no register
+    if (absorbed(r.x) || (r.y && absorbed(r.y))) {
+      for (Inst* a : i->args)
+        release(a);
+      insAt[i->id] = 0;
+      ins.pop();
+    }
   }
 }
 
@@ -1420,6 +1440,10 @@ bool ISel::keeps(Inst* w, Inst* l) {
     return !mayAlias(M, w->args[0], w->op == Op::Store ? w->size : 0, l->args[0], l->op == Op::Load ? l->size : 0,
                      [&](Inst* x) { return privateObj(x); });
   }
+  // a block set or copied: bytes written at its first operand
+  case Op::MemSet:
+  case Op::MemCopy:
+    return !mayAlias(M, w->args[0], 0, l->args[0], l->op == Op::Load ? l->size : 0, [&](Inst* x) { return privateObj(x); });
   default: return true;
   }
 }
@@ -1468,6 +1492,11 @@ RIVR_NOINLINE bool ISel::unchanged(Inst* l, u32 e) {
       }
       if (mayAlias(M, w->args[0], w->op == Op::Store ? w->size : 0, l->args[0], l->op == Op::Load ? l->size : 0,
                    [&](Inst* x) { return privateObj(x); }))
+        return false;
+      break;
+    case Op::MemSet:
+    case Op::MemCopy:
+      if (mayAlias(M, w->args[0], 0, l->args[0], l->op == Op::Load ? l->size : 0, [&](Inst* x) { return privateObj(x); }))
         return false;
       break;
     default: break;
@@ -2078,6 +2107,13 @@ void ISel::run() {
   bool doUpd = M.level && (M.addr.post | M.addr.pre);
   bool doIns = M.level && hasInsert();
   bool doFu = hasFoldsUse();
+  // A value's known zero bits (zeroAbove) are its register's: the instructions
+  // of its users take them as zero, also where they read fewer bits. Only a
+  // value without them is computed for just the bits its users read (lowBits).
+  for (Block* b : f.blocks)
+    for (Inst* i : b->insts)
+      if (i->zeroAbove)
+        i->lowBits = 0;
   vr.resize(f.nextId);
   folded.resize(f.nextId);
   bool doAt = hasMemOps() || doUpd;
@@ -2112,7 +2148,39 @@ void ISel::run() {
         weightIdx[wb->id] = k;
     }
   }
-  for (Block* b : f.blocks) {
+  // The blocks are selected in reverse postorder, each after those that
+  // dominate it: what a block reads has been selected, with the form (a
+  // register, a fold into its user) its own block gave it. Their code stays
+  // in the order of the list.
+  Vec<Block*> order;
+  if (f.blocks.n) {
+    Vec<u8> seen;
+    seen.resize(f.blocks.n);
+    seen.fill(0);
+    Vec<Pair<Block*, u32>> stack;
+    stack.push(Pair<Block*, u32>{f.blocks[0], 0u});
+    seen[f.blocks[0]->id] = 1;
+    while (stack.n) {
+      Block* b = stack.back().first;
+      u32 k = stack.back().second++;
+      if (k < b->succs.n) {
+        Block* s = b->succs[k];
+        if (!seen[s->id]) {
+          seen[s->id] = 1;
+          stack.push(Pair<Block*, u32>{s, 0u});
+        }
+      } else {
+        order.push(b);
+        stack.pop();
+      }
+    }
+    for (u32 l = 0, r = order.n; l + 1 < r; l++, r--)
+      std::swap(order[l], order[r - 1]);
+    for (Block* b : f.blocks)
+      if (!seen[b->id])
+        order.push(b);
+  }
+  for (Block* b : order) {
     cb = &mf.blocks[b->id];
     flagsCond = nullptr;
     Inst* tail = sibling(b);

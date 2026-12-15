@@ -83,6 +83,8 @@ const u32 EXT_F16C = 1u << 10;
 // scalar extensions beside the vector units: BMI1, BMI2, LZCNT (ABM), POPCNT, MOVBE, ERMS, FSRM
 const u32 EXT_BMI = 1u << 11, EXT_BMI2 = 1u << 12, EXT_LZCNT = 1u << 13, EXT_POPCNT = 1u << 17, EXT_MOVBE = 1u << 19;
 const u32 EXT_ERMS = 1u << 20, EXT_FSRM = 1u << 21;
+// FMA4 (AMD Family 15h; with AVX): four operand fused multiply-adds
+const u32 EXT_FMA4 = 1u << 22;
 const u32 EXT_SCALAR = EXT_BMI | EXT_BMI2 | EXT_LZCNT | EXT_POPCNT | EXT_MOVBE | EXT_ERMS | EXT_FSRM;
 const u32 EXT_SSE42 = 1u << 16;
 const u32 EXT_PCLMUL = 1u << 18;

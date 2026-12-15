@@ -37,6 +37,11 @@ test-all: build/rivr
 test-tools: build/rivr
 	tests/tools/run.sh
 
+# random programs with the same output at every level and on every target
+# (differential tests: FIRST seed, COUNT programs, CFGS=TARGET/-ON ...)
+fuzz: build/rivr
+	tests/fuzz/run.sh $(FIRST) $(COUNT)
+
 # the math library's errors in ulps against the host's libm (TARGET=i386: x87)
 ulp: build/rivr
 	tests/libm/ulp.sh
@@ -80,6 +85,6 @@ cross:
 clean:
 	rm -rf build tmp
 
-.PHONY: all test test-all test-tools ulp bench bench-deflate cross clean
+.PHONY: all test test-all test-tools fuzz ulp bench bench-deflate cross clean
 
 -include $(OBJ:.o=.d)

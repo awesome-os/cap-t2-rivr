@@ -35,6 +35,7 @@ inline u64 symAddr(const Obj& o, const Layout& L, u8 skind, u32 sym) {
   return skind == RS_FUNC ? funcAddr(o, L, sym) : skind == RS_FDESC ? L.relroVA + (u64)o.fdesc[sym]
                                               : skind == RS_LAYOUT  ? layoutAddr(o, L, sym)
                                               : skind == RS_IMPORT  ? L.iatVA + o.iatSlot[sym]
+                                              : skind == RS_TEXT    ? L.textVA + sym
                                                                     : dataAddr(o, L, sym);
 }
 // resolves all relocations of o for the layout

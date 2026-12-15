@@ -968,13 +968,24 @@ Type* Sema::litType(Expr* e, Type* ex) {
   return t;
 }
 
-// untyped literal expression, adopts the type of its context
+// untyped literal expression, adopts the type of its context; an
+// operation keeps the answer: every level of a chain asks for its operands'
 bool Sema::isLit(Expr* e) {
+  if ((e->k == EK::Unary || e->k == EK::Binary) && !e->lit)
+    e->lit = litOp(e) ? 2 : 1;
   switch (e->k) {
   case EK::Int:
   case EK::Float:
   case EK::SizeOf:
   case EK::Null: return true;
+  case EK::Unary:
+  case EK::Binary: return e->lit == 2;
+  default: return false;
+  }
+}
+
+bool Sema::litOp(Expr* e) {
+  switch (e->k) {
   case EK::Unary: return e->op != T_BANG && isLit(e->a);
   case EK::Binary:
     switch (e->op) {

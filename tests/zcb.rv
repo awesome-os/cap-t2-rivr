@@ -1,0 +1,31 @@
+// byte and halfword loads and stores at small offsets, extensions of bytes,
+// halfwords and words, not and multiplication in place: the operations with
+// 16-bit forms in RISC-V Zcb (the ext mode and --cpu rva23 enable it)
+// modes: ext cpu
+import std;
+
+[16]u8 b;
+[16]u16 h;
+[16]i16 s;
+
+pub fn u64 mix(*u8 p, *u16 q, *i16 r, u64 x, u64 y) {
+    p[1] = (p[0] ^ p[3]) + (x as u8);
+    q[1] = q[0] + (y as u16);
+    r[0] = r[1] - (x as i16);
+    u64 a = (x as u8) as u64, c = (x as i8) as i64 as u64, d = (y as u16) as u64,
+        e = (y as i16) as i64 as u64, g = (x as u32) as u64;
+    (a * c + d * e) ^ ~g ^ (p[2] as u64) ^ (q[0] as u64) ^ (r[1] as i64 as u64)
+}
+
+fn isize main() {
+    u64 t = 0;
+    for (usize i = 0; i < countof(b); i += 1) {
+        b[i] = (i * 37 + 11) as u8;
+        h[i] = (i * 4099 + 77) as u16;
+        s[i] = (i * 2311) as i16 - 9000;
+    }
+    for (u64 i = 0; i < countof(b) - 4; i += 1)
+        t = t * 31 + mix(&b[i], &h[i], &s[i], t + i * 0x9e3779b97f4a7c15, t ^ (i << 13));
+    printf("%x\n", t);
+    0
+}

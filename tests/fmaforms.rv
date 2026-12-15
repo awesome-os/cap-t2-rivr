@@ -1,0 +1,43 @@
+// fma in its forms: the product or the addend negated, an operand in
+// memory (first, second, addend), f64 and f32; exact on every target (the
+// instruction, FMA3 or FMA4 on x86-64, or the runtime's)
+// modes: cpu ext
+// flags-i386: -mieee
+import std;
+
+const usize N = 8;
+
+[N]f64 d = [1.5, -2.25, 1e100, 3.0000000000000004, -0.0, 7.0, 1e-100, 123456789.125];
+[N]f32 s = [1.5, -2.25, 3.0e10, 3.0000002, -0.0, 7.0, 1e-10, 16777217.0];
+
+pub fn f64 dd(f64 a, f64 b, f64 c, *f64 p) {
+    fma(a, b, p[1]) - fma(-a, b, p[0]) + fma(a, b, c) + fma(a, p[0], c) - fma(-a, b, c) +
+        fma(a, b, -c) + fma(p[2], b, a)
+}
+
+pub fn f32 ss(f32 a, f32 b, f32 c, *f32 p) {
+    fma(a, b, p[1]) - fma(-a, b, p[0]) + fma(a, b, c) + fma(a, p[0], c) - fma(-a, b, c) +
+        fma(a, b, -c) + fma(p[2], b, a)
+}
+
+fn isize main() {
+    u64 h = 0, g = 0;
+    for (usize i = 0; i < N; i += 1) {
+        for (usize j = 0; j < N; j += 1) {
+            for (usize k = 0; k < N - 2; k += 1) {
+                u64 x = bitcast(dd(d[i], d[j], d[k], &d[k]));
+                h = (h ^ x) * 1099511628211;
+            }
+        }
+    }
+    for (usize i = 0; i < N; i += 1) {
+        for (usize j = 0; j < N; j += 1) {
+            for (usize k = 0; k < N - 2; k += 1) {
+                u32 y = bitcast(ss(s[i], s[j], s[k], &s[k]));
+                g = (g ^ y as u64) * 1099511628211;
+            }
+        }
+    }
+    printf("%x %x\n", h, g);
+    0
+}

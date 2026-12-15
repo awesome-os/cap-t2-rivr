@@ -1,0 +1,29 @@
+// two calls with the same f32 argument, the second time in s1: where the
+// value lives in a stack slot, its reload into s1 (the upper half of d0) was
+// dropped as dead, because the call reads d0 (32-bit ARM from -O2 on)
+import std;
+
+const usize N = 8;
+
+[N]f32 s = [1.5, -2.25, 3.0e10, 3.0000002, -0.0, 7.0, 1e-10, 16777217.0];
+[N * N * N]u32 o;
+
+pub fn f32 two(f32 a, f32 b, f32 c) {
+    fma(a, b, c) + fma(a, c, c)
+}
+
+fn isize main() {
+    for (usize i = 0; i < N; i += 1) {
+        for (usize j = 0; j < N; j += 1) {
+            for (usize k = 0; k < N - 2; k += 1) {
+                u32 y = bitcast(two(s[i], s[j], s[k]));
+                o[(i * N + j) * N + k] = y;
+            }
+        }
+    }
+    u64 h = 0;
+    for (usize i = 0; i < N * N * N; i += 1)
+        h = (h ^ o[i] as u64) * 1099511628211;
+    printf("%x\n", h);
+    0
+}

@@ -77,22 +77,22 @@ frequent uses to keep loop invariants in registers.
 
 | `--target` | Architecture & Extensions | Output |
 |------------|---------------------------|--------|
-| `x86-64` / `x86-64-krnl` | AMD64 + SSE2; optional AVX, AVX2, AVX-512, F16C, BMI1/2, LZCNT, MOVBE, ERMS/FSRM (`rep movs*`/`stos*`), MMX, 3DNow! | ELF64, `.o`, `.so`, JIT |
-| `x86-64-macos` | Intel macOS AMD64 + SSE2; optional AVX, AVX2, AVX-512, F16C, BMI1/2, LZCNT, MOVBE, ERMS/FSRM (Darwin/XNU ABI & syscalls, `LC_DYLD_INFO_ONLY` PIE, `-g` `__DWARF`) | Mach-O 64, `.o`, `.dylib`, JIT |
-| `x86-64-windows` | Windows AMD64 + SSE2; optional AVX, AVX2, AVX-512, F16C, BMI1/2, LZCNT, MOVBE, ERMS/FSRM (system calls by name import DLL functions, `kernel32.dll` runtime, `-g` DWARF) | PE32+ `.exe`, `.dll`, COFF `.obj`, JIT |
+| `x86-64` / `x86-64-krnl` | AMD64 + SSE2; optional AVX, AVX2, AVX-512, FMA4, F16C, BMI1/2, LZCNT, MOVBE, ERMS/FSRM (`rep movs*`/`stos*`), MMX, 3DNow! | ELF64, `.o`, `.so`, JIT |
+| `x86-64-macos` | Intel macOS AMD64 + SSE2; optional AVX, AVX2, AVX-512, FMA4, F16C, BMI1/2, LZCNT, MOVBE, ERMS/FSRM (Darwin/XNU ABI & syscalls, `LC_DYLD_INFO_ONLY` PIE, `-g` `__DWARF`) | Mach-O 64, `.o`, `.dylib`, JIT |
+| `x86-64-windows` | Windows AMD64 + SSE2; optional AVX, AVX2, AVX-512, FMA4, F16C, BMI1/2, LZCNT, MOVBE, ERMS/FSRM (system calls by name import DLL functions, `kernel32.dll` runtime, `-g` DWARF) | PE32+ `.exe`, `.dll`, COFF `.obj`, JIT |
 | `i386` / `i386-krnl` | 32-bit x86 (i486 + x87 stackifier); optional cmov, MOVBE, ERMS/FSRM, MMX, 3DNow!, SSE/SSE2/SSE3 | ELF32, `.o`, `.so`, JIT |
 | `i386-windows` | 32-bit Windows x86 (i486 + x87 stackifier); optional cmov, MMX, 3DNow!, SSE/SSE2/SSE3 (system calls by name import DLL functions, `kernel32.dll` runtime, `-g` DWARF) | PE32 `.exe`, `.dll`, COFF `.obj`, JIT |
-| `arm64` / `arm64-krnl` | AArch64 + NEON; optional FP16, FHM, MOPS (`cpyfp`/`setp`), SVE, SVE2 | ELF64, `.o`, `.so`, JIT |
-| `arm64-macos` | Apple Silicon AArch64 + NEON; optional FP16, FHM, MOPS (Darwin/XNU ABI & syscalls, ad-hoc SHA-256 signing, `-g` `__DWARF`) | Mach-O 64, `.o`, `.dylib`, `MAP_JIT` |
-| `arm` | ARMv7-A (A32) + VFPv3-D16 (`gnueabihf`); optional idiv, VFPv4 (FMA and native f16 ↔ f32 conversions), NEON | ELF32, `.o`, `.so`, JIT |
-| `rv64` / `rv64-krnl` | RISC-V 64 (RV64GC); optional Zba/Zbb/Zbs, Zicond, Zfa, Zfh, V, Zvbb, Zvfh | ELF64, `.o`, `.so`, JIT |
-| `ppc64` / `ppc64be` | PowerPC 64 LE/BE (POWER4 baseline); optional AltiVec, POWER8 VSX, POWER10 ISA 3.0 | ELF64 (ELFv2), `.o`, `.so`, JIT |
+| `arm64` / `arm64-krnl` | AArch64 + NEON (`ccmp` condition joining); optional FP16, FHM, MOPS (`cpyfp`/`setp`), SVE, SVE2 | ELF64, `.o`, `.so`, JIT |
+| `arm64-macos` | Apple Silicon AArch64 + NEON (`ccmp` condition joining); optional FP16, FHM, MOPS (Darwin/XNU ABI & syscalls, ad-hoc SHA-256 signing, `-g` `__DWARF`) | Mach-O 64, `.o`, `.dylib`, `MAP_JIT` |
+| `arm` | ARMv7-A (A32) + VFPv3-D16 (`gnueabihf`); optional idiv, VFPv4 (FMA and native f16 ↔ f32 conversions), FP-ARMv8 rounding (`fpv8`), NEON | ELF32, `.o`, `.so`, JIT |
+| `rv64` / `rv64-krnl` | RISC-V 64 (RV64GC); optional Zba/Zbb/Zbs, Zcb, Zicond, Zfa, Zfh, V, Zvbb, Zvfh | ELF64, `.o`, `.so`, JIT |
+| `ppc64` / `ppc64be` | PowerPC 64 LE/BE (POWER4 baseline); optional AltiVec, POWER8 VSX, POWER10 ISA 3.0/3.1 (`isa31`) | ELF64 (ELFv2), `.o`, `.so`, JIT |
 | `ppc` / `ppc-krnl` | 32-bit PowerPC BE (G3/G4 FPU); optional AltiVec | ELF32, `.o`, `.so`, JIT |
 | `mips` / `mipsel` | MIPS II o32 BE/LE + FPU; optional MIPS32 / MIPS32r2 | ELF32, `.o`, `.so`, JIT |
 | `mips64` / `mips64el` / `mips64-krnl` | MIPS IV n64 BE/LE (R5000) + FPU; optional MIPS64r2 | ELF64, `.o`, `.so`, JIT |
 | `sparc` / `sparc64` | SPARC V7/V8/V8+ (32-bit) & V9 + VIS 1/2/3, FMAF, CBcond (64-bit) | ELF32/64, `.o`, `.so` |
 | `alpha` | DEC Alpha EV56 (BWX); optional EV6 FIX/CIX/MVI | ELF64, `.o`, `.so` |
-| `hppa` / `hppa64` | PA-RISC 1.1 (32-bit, +FMA, MAX-1/2) & PA 2.0 (64-bit) | ELF32/64, `.o`, `.so` |
+| `hppa` / `hppa64` | PA-RISC 1.1 (32-bit, +FMA, MAX-1/2, long-call stubs) & PA 2.0 (64-bit) | ELF32/64, `.o`, `.so` |
 | `ia64` | Itanium 2 (explicit bundles, `br.ctop`/`br.wtop` software pipelining, predicated execution, multimedia SIMD) | ELF64, `.o`, `.so` |
 | `m68k` | Motorola 68020 + 68881/68882 FPU | ELF32, `.o`, `.so` |
 | `sh4` | SuperH SH-4 + FPU (`fipr` single-quad inner products) | ELF32, `.o`, `.so` |
@@ -154,7 +154,9 @@ make test-tools                              # test the 128 Unix tool ports agai
 make bench                                   # SHA-256, Dhrystone, and kernel suites vs gcc
 ```
 
-Reduced fuzz cases run with `make test`. The PA-RISC regression in
+Reduced fuzz cases run with `make test`, and `tests/fuzz/` provides a
+differential random program generator (`rvgen`), delta reducer (`rvreduce`),
+and compile-time scaling harness (`scale.sh`). The PA-RISC regression in
 `tests/opt/fuzz_hppa.rv` checks that delay-slot filling preserves the
 carry across both halves of a 64-bit addition.
 The RISC-V test in `tests/opt/fuzz_rvv.rv` checks that vector register

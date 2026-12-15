@@ -15,6 +15,9 @@ static constexpr char names[] =
     "divdu\0"
     "modsd\0"
     "modud\0"
+    "brh\0"
+    "brw\0"
+    "brd\0"
     "and\0"
     "or\0"
     "xor\0"
@@ -47,6 +50,7 @@ static constexpr char names[] =
     "cmpldi\0"
     "setcr\0"
     "isel\0"
+    "setbc\0"
     "lbz\0"
     "lhz\0"
     "lha\0"
@@ -495,6 +499,10 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {CMPLWI, scOp(OC_ALU, 0, 1)},
       {SETCR, scOp(OC_ALU, 1, 1)},
       {ISEL, scOp(OC_ALU, 1, 0)},
+      {SETBC, scOp(OC_ALU, 1, 0)},
+      {BRH, scOp(OC_ALU)},
+      {BRW, scOp(OC_ALU)},
+      {BRD, scOp(OC_ALU)},
       {MTCTR, scOp(OC_ALU, 0, 2)},
       {SC, scOp(OC_NONE, 0, 1)},
       {SUBFC, scOp(OC_ALU, 0, 4)},
@@ -808,6 +816,7 @@ bool PPC::enableExt(std::string_view name) {
       {"fsqrt", EXT_FSQRT, FT_FSQRT},
       {"fprnd", EXT_FPRND, FT_FROUND},
       {"isa3", EXT_ISA3, FT_REM},
+      {"isa31", EXT_ISA31 | EXT_ISA3, FT_REM | FT_BSWAP},
       {"prefetch", 0, FT_PREFETCH},
   };
   if (!enableExtTable(name, w32 ? exts32 : exts64, w32 ? countof(exts32) : countof(exts64)))
@@ -1083,6 +1092,9 @@ struct PpcEmitter : Emitter {
         {DIVDU, px(457, 0), EF_X},
         {MODSD, px(777, 0), EF_X},
         {MODUD, px(265, 0), EF_X},
+        {BRH, px(219, 6), EF_X},
+        {BRW, px(155, 6), EF_X},
+        {BRD, px(187, 6), EF_X},
         {AND, px(28, 3), EF_X},
         {OR, px(444, 3), EF_X},
         {XOR, px(316, 3), EF_X},
@@ -1422,6 +1434,7 @@ struct PpcEmitter : Emitter {
         b32(dform(26, d, d, 1));  // xori
       break;
     case ISEL: b32(31u << 26 | d << 21 | a << 16 | (m.r[2] & 31) << 11 | (u32)m.imm << 6 | 15u << 1); break;
+    case SETBC: b32(31u << 26 | d << 21 | (u32)(m.imm & 15) << 16 | (m.imm & 16 ? 416u : 384u) << 1); break;
     // frD = frA * frC + frB
     case FMADD:
       b32((m.imm ? 59u : 63u) << 26 | (d & 31) << 21 | (a & 31) << 16 | (m.r[3] & 31) << 11 | (b & 31) << 6 | (29u - m.aux) << 1);

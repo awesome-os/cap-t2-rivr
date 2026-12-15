@@ -30,6 +30,9 @@ enum Op : u16 {
   DIVDU,
   MODSD,
   MODUD,  // d, a, b (subf: d = b - a; mod*: ISA 3.0)
+  BRH,
+  BRW,
+  BRD,  // d, a: the bytes of each halfword / word / the doubleword reversed (ISA 3.1)
   AND,
   OR,
   XOR,
@@ -62,6 +65,7 @@ enum Op : u16 {
   CMPLDI,  // a, b / a, imm (cr0)
   SETCR,   // d, imm = cr0 bit | invert << 4 | (lt or eq) << 5
   ISEL,    // d, a, b, imm = cr0 bit: d = bit ? a : b (POWER7)
+  SETBC,   // d, imm = cr0 bit | invert << 4: d = the bit or its complement (ISA 3.1 setbc, setbcr)
   LBZ,
   LHZ,
   LHA,
@@ -361,6 +365,7 @@ enum Ext : u32 {
   EXT_FSQRT = 1u << 5,    // fsqrt, fsqrts (POWER4 and later servers, not the e500 family)
   EXT_FPRND = 1u << 6,    // frin, friz, frip, frim (ISA 2.02, POWER5+)
   EXT_ISA3 = 1u << 7,     // ISA 3.0 (POWER9+): lxv/stxv/lxvx/stxvx, mod*, xxspltib
+  EXT_ISA31 = 1u << 8,    // ISA 3.1 (POWER10): brh, brw, brd, setbc, setbcr
 };
 
 struct PPC : Target {

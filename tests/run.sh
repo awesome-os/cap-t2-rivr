@@ -131,8 +131,8 @@ high_base() {
 
 # qemu CPU models of the baselines and of the ext mode: the G3 for 32-bit
 # PowerPC (classic FPU without fcfid or VSX), the G4 for AltiVec; the
-# Cortex-A8 for ARM (ARMv7-A, VFPv3 without idiv and VFPv4), the Cortex-A15
-# for idiv, VFPv4 and NEON; the EV56 for Alpha (BWX without FIX, CIX and MVI), the
+# Cortex-A8 for ARM (ARMv7-A, VFPv3 without idiv and VFPv4), qemu's max CPU
+# (ARMv8-A) for idiv, VFPv4, NEON and FP-ARMv8; the EV56 for Alpha (BWX without FIX, CIX and MVI), the
 # EV67 for them; for n64 the 5Kf (MIPS64r1: qemu's MIPS IV CPU, the
 # VR5432, refuses the COP1X madd.fmt and ldxc1 in user mode, as its XX bit
 # stays clear), MIPS64r2 for its extension.
@@ -154,7 +154,7 @@ qemu_cpu() {
 	case $1 in ppc) echo g3 ;; ppc64be) echo e5500 ;; ppc64) echo power7 ;; arm) echo cortex-a8 ;; alpha) echo ev56 ;; mips|mipsel) echo 24Kf ;; mips64|mips64el) echo 5Kf ;; m68k) echo m68020 ;; hppa) echo pa-7300lc ;; sh4) echo sh7750r ;; i386) echo 486 ;; sparc) echo Fujitsu-MB86904,-mul,-div,-fsmuld ;; sparc64) echo TI-UltraSparc-II,-vis2 ;; esac
 }
 qemu_cpu_ext() {
-	case $1 in ppc) echo 7400 ;; ppc64|ppc64be) echo power10 ;; arm) echo cortex-a15 ;; alpha) echo ev67 ;; mips64|mips64el) echo MIPS64R2-generic ;; i386) echo Haswell-noTSX ;; sparc) echo Fujitsu-MB86904 ;; sparc64) echo Sun-UltraSparc-T2,+vis3,+fmaf ;; hppa) echo pa-8700 ;; *) qemu_cpu $1 ;; esac
+	case $1 in ppc) echo 7400 ;; ppc64|ppc64be) echo power10 ;; arm) echo max ;; alpha) echo ev67 ;; mips64|mips64el) echo MIPS64R2-generic ;; i386) echo Haswell-noTSX ;; sparc) echo Fujitsu-MB86904 ;; sparc64) echo Sun-UltraSparc-T2,+vis3,+fmaf ;; hppa) echo pa-8700 ;; *) qemu_cpu $1 ;; esac
 }
 # rivr built for the target (make cross) may need more: the host's 32-bit
 # libraries (glibc, libstdc++) need more than the 486
@@ -233,12 +233,20 @@ ext_all() { case $1 in sparc) echo v8 ;; sparc64) echo vis3,fmaf ;; *) echo all 
 has_ext() {
 	case $1 in rv64|arm64|ppc|ppc64|ppc64be|x86-64|i386|arm|alpha|mips|mipsel|mips64|mips64el|sparc|sparc64|hppa) return 0 ;; *) return 1 ;; esac
 }
+# a host that runs the ext mode's programs itself has what "all" enables
+# (x86-64: AVX-512 F, BW and DQ, whose CPUs have the rest); a host that does
+# not tell is taken to
+host_ext() {
+	[ -r /proc/cpuinfo ] || return 0
+	case $1 in x86-64) for x in avx512f avx512bw avx512dq; do grep -qw $x /proc/cpuinfo || return 1; done ;; esac
+	return 0
+}
 
 # more runs of the vector tests in the ext mode: extensions/qemu CPU, for
 # other vector lengths and other vector units
 vector_variants() {
 	case $1 in
-	rv64) echo "all/rv64,v=true,zvbb=true,zicond=true,zfa=true,zicbop=true,zfh=true,zvfh=true,vlen=256 all/rv64,v=true,zvbb=true,zicond=true,zfa=true,zicbop=true,zfh=true,zvfh=true,vlen=1024" ;;
+	rv64) echo "all/rv64,v=true,zvbb=true,zicond=true,zfa=true,zicbop=true,zfh=true,zvfh=true,zcb=true,vlen=256 all/rv64,v=true,zvbb=true,zicond=true,zfa=true,zicbop=true,zfh=true,zvfh=true,zcb=true,vlen=1024" ;;
 	arm64) echo "all/max,sve-default-vector-length=16 all/max,sve-default-vector-length=256" ;;
 	x86-64) echo "avx2/ mmx/ 3dnow/phenom 3dnowext/phenom ssse3/Conroe sse4.1/Penryn avx/SandyBridge" ;;
 	# AltiVec without VSX: the 970, POWER7 for little endian
@@ -659,7 +667,8 @@ part_cpu() {
 	done
 }
 
-# with all optional ISA extensions (qemu's default CPUs have them)
+# with all optional ISA extensions (qemu's default CPUs have them; a host
+# without them only compiles the programs it would run itself)
 part_ext() {
 	has_ext $TARGET || return
 	[ -n "$REMOTE_NOEXT" ] && [ "$RUN" = tests/remote.sh ] && return
@@ -667,7 +676,10 @@ part_ext() {
 	MODE=ext
 	cpu=$(qemu_cpu_ext $TARGET)
 	[ -n "$cpu" ] && export QEMU_CPU=$cpu
+	runall=$RUN exthow=
+	[ -z "$RUN" ] && [ -z "$EXTS" ] && ! host_ext $TARGET && RUN=- exthow=" (all: compile only)"
 	run_all
+	RUN=$runall
 	cpu=$(qemu_cpu $TARGET)
 	if [ -n "$cpu" ]; then export QEMU_CPU=$cpu; else unset QEMU_CPU; fi
 	k=0 exts0=$EXTS
@@ -690,7 +702,7 @@ part_ext() {
 		[ -n "$cpu" ] && unset QEMU_CPU
 		RUN=$run0 EXTS=$exts0
 	done
-	summary "$TARGET $OPT ext"
+	summary "$TARGET $OPT ext$exthow"
 }
 
 # relocatable objects: the programs through ld.lld, C calling a rivr

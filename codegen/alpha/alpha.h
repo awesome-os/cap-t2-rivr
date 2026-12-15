@@ -187,7 +187,7 @@ inline bool fitsLit(i64 v) { return v >= 0 && v <= 255; }
 // v = hi << 16 + lo with signed 16-bit halves, false beyond them
 inline bool hiLo(i64 v, i64& hi, i64& lo) {
   lo = (i64)(i16)v;
-  hi = (v - lo) >> 16;
+  hi = (i64)((u64)v - (u64)lo) >> 16;
   return fits16(hi);
 }
 // a float operation with a trap qualifier (software completion)

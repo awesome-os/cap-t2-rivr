@@ -13,7 +13,7 @@ RIVR_NOINLINE void Opt::kill(Inst* i) {
       oldArgs.push(a);
     killInst(i);
     for (Inst* a : oldArgs)
-      if (!a->dead && a->users.n <= 2)
+      if (!a->dead && irRealUsers(a) <= 2)
         for (Inst* u : a->users)
           simpPush(u);
   } else {
@@ -47,7 +47,7 @@ RIVR_NOINLINE void Opt::toConst(Inst* i, i64 v, u8 ty) {
       removeUser(a, i);
     i->args.clear();
     for (Inst* a : oldArgs)
-      if (!a->dead && a->users.n <= 2)
+      if (!a->dead && irRealUsers(a) <= 2)
         for (Inst* u : a->users)
           simpPush(u);
   } else {
@@ -1203,13 +1203,16 @@ RIVR_NOINLINE bool Opt::foldAbsMinMax(Inst* i) {
   u64 wmask = W >= 64 ? ~0ull : (1ull << W) - 1;
   auto canDec = [&](i64 k) { return sg ? k > wmin : ((u64)k & wmask) > 0; };
   auto canInc = [&](i64 k) { return sg ? k < wmax : ((u64)k & wmask) < wmask; };
-  if ((c->op == Op::LtS || c->op == Op::LtU) && isC(b) && canDec(b->imm) && t == a && isK(e, canonW(b->imm - 1, W)))
+  // through u64: an unsigned bound at the signed limit steps over it
+  auto dec = [&](i64 k) { return canonW((i64)((u64)k - 1), W); };
+  auto inc = [&](i64 k) { return canonW((i64)((u64)k + 1), W); };
+  if ((c->op == Op::LtS || c->op == Op::LtU) && isC(b) && canDec(b->imm) && t == a && isK(e, dec(b->imm)))
     return toBin(sg ? Op::SMin : Op::UMin, a, e);
-  if ((c->op == Op::LeS || c->op == Op::LeU) && isC(a) && canDec(a->imm) && e == b && isK(t, canonW(a->imm - 1, W)))
+  if ((c->op == Op::LeS || c->op == Op::LeU) && isC(a) && canDec(a->imm) && e == b && isK(t, dec(a->imm)))
     return toBin(sg ? Op::SMin : Op::UMin, b, t);
-  if ((c->op == Op::LtS || c->op == Op::LtU) && isC(a) && canInc(a->imm) && t == b && isK(e, canonW(a->imm + 1, W)))
+  if ((c->op == Op::LtS || c->op == Op::LtU) && isC(a) && canInc(a->imm) && t == b && isK(e, inc(a->imm)))
     return toBin(sg ? Op::SMax : Op::UMax, b, e);
-  if ((c->op == Op::LeS || c->op == Op::LeU) && isC(b) && canInc(b->imm) && e == a && isK(t, canonW(b->imm + 1, W)))
+  if ((c->op == Op::LeS || c->op == Op::LeU) && isC(b) && canInc(b->imm) && e == a && isK(t, inc(b->imm)))
     return toBin(sg ? Op::SMax : Op::UMax, a, t);
   return false;
 }
@@ -3260,6 +3263,211 @@ void Opt::mergeConditions() {
   trimScratchVec(tn);
 }
 
+// a compare the target computes under a condition (FT_CCMP): of words or
+// scalar floats, in b for its one user; zero: also the tests of zero and
+// of the sign, which a branch does by itself (cbz, tbz)
+bool Opt::joinLeaf(Inst* c, Block* b, bool zero) {
+  if (c->bb != b || irRealUsers(c) != 1)
+    return false;
+  if (isFCmp(c->op))
+    return !isVecTy(c->args[0]->ty);
+  if (!isCmp(c->op) || c->args[0]->ty != IT_W)
+    return false;
+  bool own = ((c->op == Op::Eq || c->op == Op::Ne) && (isK(c->args[0], 0) || isK(c->args[1], 0))) ||
+             (c->op == Op::LtS && isK(c->args[1], 0)) || (c->op == Op::LeS && isK(c->args[0], 0));
+  return zero || !own;
+}
+
+// the leaves of a condition joinConditions made in b (an And or Or of one
+// before and a leaf), 0: another value
+u32 Opt::joinChain(Inst* c, Block* b, bool zero) {
+  if (joinLeaf(c, b, zero))
+    return 1;
+  if ((c->op != Op::And && c->op != Op::Or) || c->ty != IT_W || c->bb != b || irRealUsers(c) != 1 || !joinLeaf(c->args[1], b, zero))
+    return 0;
+  u32 n = joinChain(c->args[0], b, zero);
+  return n ? n + 1 : 0;
+}
+
+// Where the target computes a compare under the condition of the one
+// before (FT_CCMP: Arm's conditional compares), two conditions become one,
+// an And or Or of the compares (LLVM's FoldBranchToCommonDest and its
+// AArch64 conjunctions): select(c1, select(c2, p, y), y) is
+// select(c1 & c2, p, y), select(c1, x, select(c2, x, q)) is
+// select(c1 | c2, x, q); two branches to a common block O, the second one
+// alone in its block B with its compare, are one to T where both hold or
+// to O where either does (the second compare then runs without need). A
+// compare is inverted where the arms or targets come the other way round.
+// Chains grow leaf by leaf up to joinMax.
+bool Opt::joinConditions() {
+  const u32 joinMax = 4;
+  if (!(M.features & FT_CCMP))
+    return false;
+  bool any = false;
+  // the debug markers of a value that goes or is inverted
+  auto noDbg = [](Inst* x) {
+    for (u32 q = x->users.n; q-- > 0;)
+      if (x->users[q]->op == Op::DbgValue)
+        clearDbg(x->users[q]);
+  };
+  for (Block* b : f->blocks)
+    for (u32 j = 0; j < b->insts.n; j++) {
+      Inst* s = b->insts[j];
+      while (!s->dead && s->op == Op::Select) {
+        Inst* c1 = s->args[0];
+        u32 n1 = c1 == s->args[1] || c1 == s->args[2] ? 0 : joinChain(c1, b, true);
+        bool joined = false;
+        for (u32 k = 1; n1 && n1 < joinMax && k <= 2; k++) {
+          Inst *in = s->args[k], *o = s->args[3 - k];
+          if (in->op != Op::Select || in->dead || in->bb != b || in->ty != s->ty || irRealUsers(in) != 1 || in->args[1] == in->args[2] ||
+              (in->args[1] != o && in->args[2] != o) || in->args[0] == in->args[1] || in->args[0] == in->args[2] ||
+              !joinLeaf(in->args[0], b, true))
+            continue;
+          // the inner select in the true arm (k == 1): both hold for its
+          // other value; in the false arm (k == 2): either holds for the shared one
+          bool isAnd = k == 1;
+          Inst* c2 = in->args[0];
+          if (in->args[isAnd ? 2 : 1] != o) {
+            if (!invert(c2))
+              continue;
+            noDbg(c2);
+          }
+          Inst* p = in->args[1] == o ? in->args[2] : in->args[1];
+          Inst* c = insertAt(b, j++, isAnd ? Op::And : Op::Or, IT_W, s->loc, c1, c2);
+          setArg(s, 0, c);
+          setArg(s, isAnd ? 1 : 2, p);
+          noDbg(in);
+          kill(in);
+          any = joined = true;
+          break;
+        }
+        if (!joined)
+          break;
+      }
+    }
+  if (f->blocks.n <= 2)
+    return any;
+  Vec<Inst*> vo, vt;
+  for (u32 ai = 0; ai < f->blocks.n; ai++) {
+    Block* A = f->blocks[ai];
+    Inst* ta = A->term();
+    if ((A != f->blocks[0] && !A->preds.n) || !ta || ta->op != Op::CondBr || ta->tgt[0] == ta->tgt[1])
+      continue;
+    Inst* c1 = ta->args[0];
+    u32 n1 = joinChain(c1, A, false);
+    if (!n1 || n1 >= joinMax)
+      continue;
+    for (u32 bi = 0; bi < 2; bi++) {
+      Block *B = ta->tgt[bi], *O = ta->tgt[1 - bi];
+      Inst* tb = B->term();
+      if (B == A || O == A || B == f->blocks[0] || B->preds.n != 1 || !tb || tb->op != Op::CondBr || tb->tgt[0] == tb->tgt[1])
+        continue;
+      // B's way to O, or through an empty block of its own to where O leads
+      auto leads = [](Block* x) -> Block* {
+        Inst* t = x->term();
+        bool empty = x->preds.n == 1 && t && t->op == Op::Br;
+        for (Inst* i : x->insts)
+          empty &= i->dead || i == t || i->op == Op::DbgValue;
+        return empty ? t->tgt[0] : nullptr;
+      };
+      Block* J = leads(O);
+      u32 oi = 2;
+      for (u32 k = 0; k < 2 && oi == 2; k++)
+        if (tb->tgt[k] == O || (J && J != B && tb->tgt[k] != A && leads(tb->tgt[k]) == J))
+          oi = k;
+      if (oi == 2)
+        continue;
+      Block* T = tb->tgt[1 - oi];
+      Block* Ob = tb->tgt[oi];
+      J = Ob == O ? O : J;
+      Inst* c2 = tb->args[0];
+      bool only = T != A && T != B && joinLeaf(c2, B, false);
+      for (Inst* i : B->insts)
+        only &= i->dead || i == tb || i == c2 || isC(i) || i->op == Op::DbgValue;
+      if (!only)
+        continue;
+      // the phis there take the same value either way
+      u32 ka = 0, kb = 0, kt = 0;
+      while (J->preds[ka] != (Ob == O ? A : O))
+        ka++;
+      while (J->preds[kb] != (Ob == O ? B : Ob))
+        kb++;
+      while (T->preds[kt] != B)
+        kt++;
+      bool same = true;
+      for (Inst* i : J->insts)
+        if (!i->dead && i->op == Op::Phi)
+          same &= i->args[ka] == i->args[kb];
+      if (!same)
+        continue;
+      // on to T where c1 is h1 and c2 is h2: both alike after an inversion
+      bool h1 = bi == 0, h2 = oi == 1;
+      if (h1 != h2) {
+        if (invert(c2)) {
+          h2 = !h2;
+          noDbg(c2);
+        } else if (n1 == 1 && invert(c1)) {
+          h1 = !h1;
+          noDbg(c1);
+        } else {
+          continue;
+        }
+      }
+      vo.clear();
+      vt.clear();
+      for (Inst* i : O->insts)
+        if (!i->dead && i->op == Op::Phi)
+          vo.push(i->args[ka]);
+      for (Inst* i : T->insts)
+        if (!i->dead && i->op == Op::Phi)
+          vt.push(i->args[kt]);
+      // per mille of tgt[0] plus one, 0 unknown
+      u32 pa = ta->aux, pb = tb->aux, pT = 0;
+      if (pa && pb)
+        pT = (bi == 0 ? pa - 1 : 1001 - pa) * (oi == 1 ? pb - 1 : 1001 - pb) / 1000;
+      // B's constants and compare move to A; B is left without a way in
+      u32 at = A->insts.n - 1;
+      for (u32 j = 0; j < B->insts.n;) {
+        Inst* i = B->insts[j];
+        if (!i->dead && i->op == Op::DbgValue)
+          kill(i);
+        if (i->dead || i == tb) {
+          j++;
+          continue;
+        }
+        B->insts.erase(j);
+        A->insts.insert(at++, i);
+        i->bb = A;
+      }
+      kill(tb);
+      removeEdge(f, B, Ob);
+      removeEdge(f, B, T);
+      removeEdge(f, A, B);
+      removeEdge(f, A, O);
+      removeUser(c1, ta);
+      ta->args.clear();
+      addArg(ta, opBeforeTerm(A, h1 ? Op::And : Op::Or, c1, c2));
+      ta->tgt[0] = h1 ? T : O;
+      ta->tgt[1] = h1 ? O : T;
+      ta->aux = pa && pb ? (h1 ? pT : 1000 - pT) + 1 : 0;
+      for (u32 k = 0; k < 2; k++) {
+        Block* to = ta->tgt[k];
+        Vec<Inst*>& vals = to == T ? vt : vo;
+        A->succs.push(to);
+        to->preds.push(A);
+        u32 j = 0;
+        for (Inst* i : to->insts)
+          if (!i->dead && i->op == Op::Phi)
+            addArg(i, vals[j++]);
+      }
+      changed = any = true;
+      ai--;
+      break;
+    }
+  }
+  return any;
+}
+
 // a block ending in a jump to its only successor, which has no other
 // predecessor, takes over that successor's instructions
 void Opt::mergeBlocks() {
@@ -4001,7 +4209,7 @@ void Opt::Repair::reset(u8 t) {
   }
 }
 
-Inst* Opt::Repair::atEntry(Block* b) {
+Inst* Opt::Repair::atEntry(Block* b, bool make) {
   u32 base = chain.n;
   Inst* v = nullptr;
   Block* at = b;
@@ -4012,6 +4220,8 @@ Inst* Opt::Repair::atEntry(Block* b) {
       break;
     }
     if (p == b || chain.n - base >= o.f->blocks.n) {
+      if (!make)
+        break;
       if (dead)
         v = dead;
       else if (!none)
@@ -4022,6 +4232,10 @@ Inst* Opt::Repair::atEntry(Block* b) {
     }
     chain.push(p);
     at = p;
+  }
+  if (!v && !make && (at->preds.n < 2 || !getPhi(at->id))) {
+    chain.n = base;
+    return nullptr;
   }
   if (!v && !at->preds.n) {
     if (dead && at != o.f->blocks[0])
@@ -4044,10 +4258,10 @@ Inst* Opt::Repair::atEntry(Block* b) {
     }
     v = ph;
   }
-  for (u32 k = base; k < chain.n; k++)
+  for (u32 k = base; make && k < chain.n; k++)
     setEnd(chain[k]->id, v);
   chain.n = base;
-  if (at != b && !isDef(b->id) && b->preds.n == 1)
+  if (make && at != b && !isDef(b->id) && b->preds.n == 1)
     setEnd(b->id, v);
   return v;
 }
@@ -4081,7 +4295,7 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
       return c;
     };
     for (Inst* u : us) {
-      if (u->dead)
+      if (u->dead || u->op == Op::DbgValue)
         continue;
       if (u->op == Op::Phi) {
         for (u32 k = 0; k < u->args.n; k++)
@@ -4091,10 +4305,18 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
         o.swapArg(u, v, entryConst());
       }
     }
+    for (Inst* u : us) {
+      if (u->dead || u->op != Op::DbgValue || isDef(u->bb->id))
+        continue;
+      if (c)
+        o.swapArg(u, v, c);
+      else
+        clearDbg(u);
+    }
     return;
   }
   for (Inst* u : us) {
-    if (u->dead || u->op == Op::Phi)
+    if (u->dead || u->op == Op::Phi || u->op == Op::DbgValue)
       continue;
     if (isDef(u->bb->id))
       continue;
@@ -4112,6 +4334,68 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
       if (r != v)
         o.setArg(u, k, r);
     }
+  }
+  // a debug marker takes the value where one reaches it; it asks for no phi
+  // (-g must not change the code)
+  for (Inst* u : us) {
+    if (u->dead || u->op != Op::DbgValue || isDef(u->bb->id))
+      continue;
+    Inst* r = atEntry(u->bb, false);
+    if (!r)
+      clearDbg(u);
+    else if (r != v)
+      o.swapArg(u, v, r);
+  }
+}
+
+void Opt::Repair::copied(Block* b, Inst* x, Block* c, Inst* nx) {
+  // a phi reads its operand at the end of a predecessor, not in its block
+  bool outside = false;
+  for (Inst* u : x->users)
+    outside |= u->op == Op::Phi || (u->op != Op::DbgValue && u->bb != b);
+  if (!outside) {
+    for (u32 q = x->users.n; q-- > 0;)
+      if (x->users[q]->op == Op::DbgValue && x->users[q]->bb != b)
+        clearDbg(x->users[q]);
+    return;
+  }
+  if (x->op == Op::Const) {
+    if (x->bb == o.f->blocks[0])
+      return;
+    Block* e = o.f->blocks[0];
+    u32 at = 0;
+    while (at < e->insts.n && (e->insts[at]->op == Op::Arg || e->insts[at]->op == Op::Slot))
+      at++;
+    Inst* ec = o.insertAt(e, at, Op::Const, x->ty, x->loc);
+    ec->imm = x->imm;
+    own.clear();
+    for (Inst* u : x->users)
+      if (u->op == Op::Phi || u->bb != b)
+        own.push(u);
+    for (Inst* u : own)
+      o.swapArg(u, x, ec);
+    return;
+  }
+  reset(x->ty);
+  dead = x;  // uses in blocks left unreachable
+  define(b, x);
+  define(c, nx);
+  own.clear();
+  for (Inst* u : x->users)
+    if (u->bb == c && u->op != Op::DbgValue)
+      own.push(u);
+  for (Inst* u : own)
+    o.swapArg(u, x, atEntry(c));
+  rewrite(x);
+  for (u32 q = x->users.n; q-- > 0;) {
+    Inst* u = x->users[q];
+    if (u->bb != c || u->op != Op::DbgValue)
+      continue;
+    Inst* r = atEntry(c, false);
+    if (!r)
+      clearDbg(u);
+    else if (r != x)
+      o.swapArg(u, x, r);
   }
 }
 
@@ -5067,24 +5351,9 @@ void Opt::threadEdge(Block* T, u32 k, Block* S) {
     cutUnreachable(f);
   // T's values now also come from Tp
   Repair r(*this);
-  for (Inst* i : T->insts) {
-    if (i->dead || i == T->term() || !has(i->id) || !map[i->id])
-      continue;
-    bool outside = false;
-    for (Inst* u : i->users)
-      outside |= u->op != Op::DbgValue && u->bb != T;
-    if (!outside) {
-      for (u32 q = i->users.n; q-- > 0;)
-        if (i->users[q]->op == Op::DbgValue && i->users[q]->bb != T)
-          clearDbg(i->users[q]);
-      continue;
-    }
-    r.reset(i->ty);
-    r.dead = i;  // uses in blocks left unreachable
-    r.define(T, i);
-    r.define(Tp, map[i->id]);
-    r.rewrite(i);
-  }
+  for (Inst* i : T->insts)
+    if (!i->dead && i != T->term() && has(i->id) && map[i->id])
+      r.copied(T, i, Tp, map[i->id]);
 }
 
 RIVR_NOINLINE bool Opt::dfaKnown(DfaPath& d, Inst* x, i64& v) {
@@ -5292,22 +5561,8 @@ void Opt::dfaClone(Block* P, DfaPath& d) {
         continue;
       Inst* mx = map[x->id];
       map[x->id] = nullptr;
-      if (x->dead || x == d.blocks[i]->term() || mx == x)
-        continue;
-      bool outside = false;
-      for (Inst* u : x->users)
-        outside |= u->op != Op::DbgValue && u->bb != d.blocks[i];
-      if (!outside) {
-        for (u32 q = x->users.n; q-- > 0;)
-          if (x->users[q]->op == Op::DbgValue && x->users[q]->bb != d.blocks[i])
-            clearDbg(x->users[q]);
-        continue;
-      }
-      r.reset(x->ty);
-      r.dead = x;
-      r.define(d.blocks[i], x);
-      r.define(cl[i], mx);
-      r.rewrite(x);
+      if (!x->dead && x != d.blocks[i]->term() && mx != x)
+        r.copied(d.blocks[i], x, cl[i], mx);
     }
 }
 
@@ -7890,7 +8145,7 @@ void Opt::trimScratch() {
   }
   if (!fedAt.n && !seenAt.n)
     stamp = 0;
-  if (!treeAt.n)
+  if (!treeAt.n && !fedMemo.n)
     tree = 0;
   if (!aoSeen.n)
     aoGen = 0;
@@ -7915,6 +8170,7 @@ static Opt& getOpt(IRModule& m, IRFunc* f) {
   }
   if (o.tree > 0x7fffffffu) {
     o.treeAt.fill(0);
+    o.fedMemo.fill(0);
     o.tree = 0;
   }
   o.extPath.clear();
@@ -7968,12 +8224,18 @@ void tidyExpanded(IRModule& m, IRFunc* f, u32 level) {
   }
   if (o.collapsePhiBlocks())
     irCleanup(f, false);
+  if (level >= 2 && o.joinConditions())
+    irCleanup(f, false);
   if (!f->cleanCyclic)
     irCleanup(f, true);
   o.layout();
   o.sinkCompares();
   o.setZeroAbove();
   o.trimScratch();
+}
+
+void knownZeros(IRModule& m, IRFunc* f) {
+  getOpt(m, f).setZeroAbove();
 }
 
 void optimize(IRModule& m, IRFunc* f, u32 level) {

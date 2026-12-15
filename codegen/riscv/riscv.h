@@ -402,7 +402,8 @@ enum Ext : u32 { EXT_ZBA = 1u << 0,
                  EXT_ZVFHMIN = 1u << 9,
                  EXT_ZVFH = 1u << 10,
                  EXT_XTHEADVECTOR = 1u << 11,
-                 EXT_ZBC = 1u << 12 };
+                 EXT_ZBC = 1u << 12,
+                 EXT_ZCB = 1u << 13 };
 
 struct OpInfo {
   u8 fmt, opc, f3, f7, rs2 = 0;

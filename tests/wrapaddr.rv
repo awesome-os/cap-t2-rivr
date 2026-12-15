@@ -1,0 +1,68 @@
+// flags: -Wno-unused-variable
+// an induction variable biased by a constant its compare had leaves an
+// address far below its array: 32-bit addresses wrap, the displacement
+// is no relocation out of range (i386); a random program of tests/fuzz,
+// reduced
+volatile u64 vseed = 101864;
+
+struct P0 {
+    f32 m0;
+    f64 m1;
+    u8 m2;
+}
+
+struct P1 {
+    u8 m0;
+    u32 m1;
+    u64 m2;
+    P0 m3;
+    P0 m4;
+}
+
+struct P2 {
+    P1 m0;
+    u8 m3;
+    P0 m5;
+}
+
+fn P2 mk_P2(u64 x) {
+    P2 r;
+    r
+}
+
+i8 g_i8_1 = 0;
+u16 g_u16_0 = 0;
+const u16 K_u16 = 52779;
+[32]u16 ga_u16_1;
+bool g_bool_0 = false;
+
+fn f9(u64 p0, u64 p1, u64 p2, i64 p3) {
+    for (isize i6 = 0; i6 < 7; i6 += 2) {
+        if ({
+            u32 t8 = 268314;
+            (t8 - 530248963)
+        }) == (i6 as u32) {
+            switch p3 & 31 {
+            case 0:
+                {
+                    p3 = (if (((g_i8_1 <= g_i8_1) != g_bool_0)) (15.0 as i64) else (p3 +
+                        35038205693));
+                }
+                ga_u16_1[i6] = (K_u16 ^ ((0xe as u16) + g_u16_0));
+            }
+            P2 s16 = mk_P2(p1);
+        }
+    }
+}
+
+fn drv0() {
+    u64 x = vseed + 0;
+    f9((popcount(x) as u64), max((0x7 as u64), x), x, 9223372036854775807);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    printf("%u\n", ga_u16_1[0] as u64 + ga_u16_1[2] as u64 + ga_u16_1[4] as u64 +
+        ga_u16_1[6] as u64);
+    0
+}

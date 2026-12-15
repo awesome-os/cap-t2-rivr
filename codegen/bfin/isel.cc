@@ -530,18 +530,18 @@ struct Sel : ISel {
       } else if (folded[a->id] == F_MAC || folded[b->id] == F_MAC) {
         mac(i);
       } else if (rc(d) == RC_ADDR) {
-        if (isC(b) && fits7(-(i32)b->imm)) {
+        if (isC(b) && fits7((i32)(0 - (u32)b->imm))) {
           putI(P_MV, d, toP(a));
           if ((i32)b->imm != 0)
-            putI(ADDI, d, d, -(i32)b->imm);
+            putI(ADDI, d, d, (i32)(0 - (u32)b->imm));
         } else {
           putI(P_MV, d, toP(a));
           put2(PSUB, d, toP(b));
         }
-      } else if (isC(b) && fits7(-(i32)b->imm)) {
+      } else if (isC(b) && fits7((i32)(0 - (u32)b->imm))) {
         putI(P_MV, d, toR(a));
         if ((i32)b->imm != 0)
-          putI(ADDI, d, d, -(i32)b->imm);
+          putI(ADDI, d, d, (i32)(0 - (u32)b->imm));
       } else {
         putR(SUB, d, toR(a), toR(b));
       }

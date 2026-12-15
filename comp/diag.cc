@@ -33,6 +33,8 @@ struct State {
   bool on[W_COUNT];
   bool none = false, werror = false, color = false;
   u32 errors = 0, warnings = 0, limit = 20;
+  // by file: the offset of each line's start, built at its first diagnostic
+  Vec<Vec<u32>> lines;
 
   void setup() {
     if (init)
@@ -64,10 +66,16 @@ void report(const char* kind, const char* color, const Loc& l, const char* flag,
   SrcFile& f = srcFiles[l.file];
   if (!f.len)
     return;
-  const char *p = f.text, *end = f.text + f.len;
-  for (u32 line = 1; line < l.line && p < end; p++)
-    if (*p == '\n')
-      line++;
+  if (st.lines.n < srcFiles.n)
+    st.lines.resize(srcFiles.n);
+  Vec<u32>& ls = st.lines[l.file];
+  if (!ls.n) {
+    ls.push(0u);
+    for (u32 k = 0; k < f.len; k++)
+      if (f.text[k] == '\n')
+        ls.push(k + 1);
+  }
+  const char *end = f.text + f.len, *p = l.line <= ls.n ? f.text + ls[l.line - 1] : end;
   const char* e = p;
   while (e < end && *e != '\n')
     e++;

@@ -1,0 +1,11 @@
+// modes: ext
+// a mask of a wrap-around run of bits is a 32-bit rotate and mask, which
+// copies the low word into the upper one on 64-bit PowerPC: not for the
+// 32-bit population count there, which counts both words (popcntw)
+volatile i32 vm = -1;
+
+fn u64 ends(i32 m) return popcount(m & (-2147483647)) as u64;
+
+fn main() {
+    printf("%u\n", ends(vm));
+}

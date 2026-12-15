@@ -40,11 +40,13 @@ enum SymKind : u8 { SYM_NONE,
 // RS_FDESC: the function descriptor of a function (IA-64 function values);
 // RS_LAYOUT: an address of the image's layout, LayoutSym (startup code);
 // RS_IMPORT: the address word of an imported function (Obj::imports)
+// RS_TEXT: an offset in the text (a call stub of compile.cc's islands)
 enum RelocSym : u8 { RS_FUNC,
                      RS_DATA,
                      RS_FDESC,
                      RS_LAYOUT,
-                     RS_IMPORT };
+                     RS_IMPORT,
+                     RS_TEXT };
 // the load address of the data image in the code memory (Harvard targets),
 // the start of the data, of the zeroed data and its end; LS_GP: the gp of
 // position-independent code (DT_PLTGOT, ppc64's TOC pointer), the start of the text
@@ -118,6 +120,10 @@ struct Obj {
   Vec<u8> text;
   Vec<u32> literalWords;  // offsets of inline data words for ELF mapping symbols
   Vec<Reloc> relocs;
+  // compile.cc's branch islands: the calls waiting for a stub (indices of
+  // relocs) and the relocations looked at
+  Vec<u32> farWait;
+  u32 farSeen = 0;
   Vec<DataReloc> dataRelocs;
   Vec<ObjFunc> funcs;
   // PE: the imported functions (IRModule::imports and the start code's),
@@ -215,6 +221,13 @@ struct ObjTarget {
 
   virtual ~ObjTarget() {}
   virtual void applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) = 0;
+  // A direct call reaches callReach bytes either way (0: any distance).
+  // nearCall: r is such a call; emitCallStub: code at the text's end that
+  // jumps to function f over any distance, without touching the call's
+  // registers (the islands of compile.cc)
+  u32 callReach = 0;
+  virtual bool nearCall(const Reloc& r) const { return false; }
+  virtual void emitCallStub(Obj& o, u32 f) {}
   // ELF relocations of r in a relocatable object, see ElfReloc
   virtual void elfRelocs(const Reloc& r, Vec<ElfReloc>& out) = 0;
   // the COFF relocation type of r in an object; its field holds the addend

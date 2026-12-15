@@ -1311,6 +1311,9 @@ struct Expander {
         cur->insts.push(i);
       }
     }
+    sweep();
+  }
+  void sweep() {
     for (Inst* i : dead) {
       for (Inst* a : i->args)
         removeUser(a, i);
@@ -1319,6 +1322,39 @@ struct Expander {
       irEpoch++;
     }
     irCleanup(f);
+  }
+  // A byte swap that stayed for its swapped load or stores (FT_BSWAP_MEM) and
+  // that the passes since took apart from them: expanded after all
+  void loneSwaps() {
+    dead.clear();
+    Vec<Inst*> orig;
+    auto lone = [](Inst* i) { return !i->dead && i->op == Op::Bswap && !swapLoad(i) && !swapStores(i); };
+    for (Block* b : f->blocks) {
+      bool any = false;
+      for (Inst* i : b->insts)
+        any |= lone(i);
+      if (!any)
+        continue;
+      cur = b;
+      out.clear();
+      orig.clear();
+      for (Inst* i : b->insts)
+        orig.push(i);
+      for (Inst* i : orig) {
+        if (!lone(i)) {
+          out.push(i);
+          continue;
+        }
+        loc = i->loc;
+        replaceAllUses(i, bswap(i->args[0], (u32)i->imm / 8));
+        dead.push(i);
+      }
+      b->insts.clear();
+      for (Inst* i : out)
+        b->insts.push(i);
+    }
+    if (dead.n)
+      sweep();
   }
 };
 
@@ -1381,6 +1417,13 @@ void expand(IRModule& m, IRFunc* f) {
   e.run();
 }
 
+void expandLoneSwaps(IRModule& m, IRFunc* f) {
+  if ((m.features & FT_BSWAP) || !(m.features & FT_BSWAP_MEM))
+    return;
+  Expander e(m, f);
+  e.loneSwaps();
+}
+
 // The constant of x & c, x | c, x ^ c and x + c, of whose bits only those
 // below b matter (the users' demanded bits; of a mask also x's known zero
 // high bits), becomes the one of the target's lowest immediate cost among
@@ -1389,6 +1432,7 @@ void expand(IRModule& m, IRFunc* f) {
 void shrinkConstants(IRModule& m, IRFunc* f) {
   u32 W = m.wordBits;
   auto cost = [&](Op op, u64 v) { return m.cost ? m.cost->immCost(op, canonW((i64)v, W)) : 1; };
+  bool any = false;
   for (Block* bb : f->blocks)
     for (u32 j = 0; j < bb->insts.n; j++) {
       Inst* i = bb->insts[j];
@@ -1414,6 +1458,7 @@ void shrinkConstants(IRModule& m, IRFunc* f) {
       // all bits that matter kept, or none changed
       if ((andOp && (best | ~care) == ~0ull) || (!andOp && !(best & care))) {
         replaceAllUses(i, x);
+        any = true;
         continue;
       }
       if (best == v)
@@ -1435,8 +1480,13 @@ void shrinkConstants(IRModule& m, IRFunc* f) {
       i->args[1] = k;
       k->users.push(i);
       irEpoch++;
+      any = true;
     }
   irCleanup(f);
+  // the results' bits above those that matter changed, and so what follows
+  // from them: the known zero bits again
+  if (any)
+    knownZeros(m, f);
 }
 
 // Add with carry and subtract with borrow (FT_CARRY) from the carry of the

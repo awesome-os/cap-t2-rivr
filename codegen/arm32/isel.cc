@@ -482,10 +482,11 @@ struct Sel : ISel {
 
   // the product of a sum or difference that mla or mls takes: a
   // multiplication only it uses, in its block, not beside an immediate
+  // (a sum selected as a bit-field insertion reads the product's register)
   RIVR_NOINLINE Inst* fusedProduct(Inst* s) {
     if ((T.ext & EXT_V6) && s->op == ::Op::Sub)
       return nullptr;
-    if (s->ty != IT_W || (s->op != ::Op::Add && s->op != ::Op::Sub) || carryUser(s))
+    if (s->ty != IT_W || (s->op != ::Op::Add && s->op != ::Op::Sub) || carryUser(s) || (s->id < insAt.n && insAt[s->id]))
       return nullptr;
     for (u32 k = s->op == ::Op::Sub ? 1 : 0; k < 2; k++) {
       Inst *m = s->args[k], *o = s->args[1 - k];
@@ -977,6 +978,7 @@ struct Sel : ISel {
     case ::Op::FNeg: putI(VNEG, v(i), reg(a), dbl); break;
     case ::Op::FAbs: putI(VABS, v(i), reg(a), dbl); break;
     case ::Op::FSqrt: putI(VSQRT, v(i), reg(a), dbl); break;
+    case ::Op::FRound: putI(VRINT, v(i), reg(a), dbl | (u32)i->imm << 1); break;
     // vfma accumulates into its destination
     case ::Op::FMA: {
       u32 ra = reg(a), rb = reg(b), rc = reg(i->args[2]);
@@ -1332,6 +1334,7 @@ struct Sel : ISel {
     case ::Op::FDiv:
     case ::Op::FNeg:
     case ::Op::FSqrt:
+    case ::Op::FRound:
     case ::Op::FAbs:
     case ::Op::FMA:
     case ::Op::FMin:

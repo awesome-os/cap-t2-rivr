@@ -1,0 +1,103 @@
+// a byte swap stays for its swapped load (PowerPC lwbrx: there is no swap of
+// a register); where a later pass takes the load away from it, the swap is
+// expanded after all. A random program of tests/fuzz, reduced: it compiles
+volatile u64 vseed = 106326;
+u64 gsum, gd;
+bool verbose;
+
+fn note(i64 id, u64 v) {
+    if (verbose)
+        printf("f%d %u\n", id, v);
+}
+
+fn T gsel<T>(T a, T b, bool c) {
+    if (c) a else b
+}
+
+struct P0 {
+    u16 m0;
+    i32 m1;
+    i16 m2;
+    f32 m4;
+    i8 m5;
+}
+
+fn P0 mk_P0(u64 x) {
+    P0 r;
+    r.m0 = (((x >> 39) + 0) as u16);
+    r.m1 = (((x >> 36) + 0) as i32);
+    r
+}
+
+P0 gs_0;
+
+struct P1 {
+    i64 m1;
+    i32 m2;
+}
+
+P1 gs_1;
+
+struct P2 {
+    fn u64 mix() {
+        u64 h = 3;
+        h
+    }
+}
+
+fn P2 mk_P2(u64 x) {
+    P2 r;
+    r
+}
+
+fn u64 hash_P2(P2 s) {
+    s.mix()
+}
+
+P2 gs_2;
+const i16 K_i16 = 23402;
+[64]i64 ga_i64_0;
+const [64]u64 kt_u64 = [0x1, 3266609096564, 375392987111, 0x3fff, 18446744073709551612,
+    1388252471159326, 0x7f, 17, 708, 262143, 0xaacda844, 9, 0xe3, 0x75b51458, 463, 68719476736,
+    0xbb7f670f, 299899847985, 0x26c0478fd, 1, 41177189571045199, 0x7fffffffffffffff,
+    8021239712377482, 0xbace2, 5, 3033, 3, 137099280064, 31, 1048576, 0xd, 287342890537223172,
+    81336585, 0x178, 226, 9220421315681677423, 814303477, 14846363, 0xc9ed4d81, 0x56059a4,
+    3320270589731, 509186, 18446744073709551612, 0x7fffffffffffffff, 912288011036, 8, 12,
+    2229164530, 78, 4096, 18446744073709551615, 9223372036854775807, 0xa1f1db60, 44, 0x3afa9,
+    0x8000000000000001, 18446744073709551612, 4797987638, 0x307ebe5411, 1651, 5871644783872767, 4,
+    3449, 0x154855a39f437a6c];
+
+fn init3() {
+    u64 x = vseed ^ 3;
+    gs_0 = mk_P0(x + 0);
+}
+
+fn reinit() {
+    init3();
+}
+
+fn u64 gstate() {
+    u64 r = gsum;
+    r
+}
+
+fn u32 f35(P0 p0, *P2 p1, u64 p2, i16 p3, P1 p4, i16 p5) {
+    u64 h = 1;
+    L7: for (isize i6 = 6 - 1; i6 >= 0; i6 -= 1)
+        h &= ((gsel<u64>(kt_u64[5], ((p0.m4 as i32) as u64), ((i6 as i16) == p5)) |
+            bswap((p4.m1 as u64))) | h);
+    (h as u32)
+}
+
+fn drv1() {
+    u64 x = vseed + 1;
+    reinit();
+    u64 r = (f35(mk_P0((ga_i64_0[48] as u64)), &gs_2, hash_P2(mk_P2(x)), K_i16, gs_1,
+        (gs_1.m2 as i16)) as u64);
+    note(35, r * 31 + gstate());
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv1();
+    0
+}

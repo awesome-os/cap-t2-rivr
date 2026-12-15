@@ -843,6 +843,9 @@ struct Sel : ISel {
   bool hasMemOps() override { return true; }
   bool rmwFlags() override { return M.size; }
   bool memSource(Inst* u, Inst* l) override {
+    // (the operations inside a bit multiplexer are not emitted)
+    if (muxFold.n && muxFold[u->id])
+      return false;
     Inst *a = u->args[0], *b = u->args.n > 1 ? u->args[1] : nullptr;
     if (l->op == ::Op::VLoad) {
       bool half = halfVLoad(l) && halfFma(u);
@@ -851,8 +854,7 @@ struct Sel : ISel {
           (!vex() && !evex() && !mmx() && !(l->aux & 2)) ||
           (avx1() && isVecFloat(l->ty) && !(l->aux & 2)) ||
           (u->op == ::Op::Mul && u->ty == IT_V32 && !sse41() && !evex() && !mmx()) ||
-          (u->op == ::Op::And && (andNot(a) || andNot(b))) || isTernlogFolded(u) || ternlogChildOf(u) ||
-          (muxFold.n && muxFold[u->id]))
+          (u->op == ::Op::And && (andNot(a) || andNot(b))) || isTernlogFolded(u) || ternlogChildOf(u))
         return false;
       if (u->op == ::Op::FMA) {
         if (!(M.features & FT_FMA) || (!vex() && !evex()) || (u->ty != IT_VF32 && u->ty != IT_VF64))
@@ -906,6 +908,11 @@ struct Sel : ISel {
         return (u->op == ::Op::FAdd || u->op == ::Op::FMul || u->op == ::Op::FSub || u->op == ::Op::FDiv || u->op == ::Op::FMA) &&
                u->ty == l->ty && n == 1;
       }
+      // a select of floats blends by the compare's mask (cmps), its operands in registers
+      if (isFCmp(u->op) && (sse41() || evex()))
+        for (Inst* c : u->users)
+          if (!c->dead && c->op == ::Op::Select && c->ty == l->ty)
+            return false;
       switch (u->op) {
       case ::Op::FAdd:
       case ::Op::FMul: return vexScalar() || dies(a == l ? b : a, u);

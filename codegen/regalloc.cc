@@ -2369,6 +2369,37 @@ void Allocator::rewriteOperands() {
     return;
   }
   Vec<i32> curDbg, splitDbg;
+  // A call's reloads follow the instructions that take its results: a
+  // register the call defines is live up to them, and a reload may need it
+  // (SH-4 loads from a far slot through r0, the result register).
+  Vec<MInst> after;
+  Vec<u32> afterRegs, callDefs, opUses, opDefs;
+  auto takesResult = [&](const MInst& m) {
+    opUses.clear();
+    opDefs.clear();
+    bool clob = false, takes = false;
+    instOperands(T, f, m, opUses, opDefs, clob);
+    if (clob || !opDefs.n)
+      return false;
+    for (u32 pass = 0; pass < 2; pass++)
+      for (u32 r : pass ? opDefs : opUses) {
+        if (isVreg(r) && assign[r - VREG0] < 0)
+          continue;
+        u32 p = isVreg(r) ? (u32)assign[r - VREG0] : r;
+        for (u32 q : afterRegs)
+          if (overlaps(p, q))
+            return false;
+        for (u32 q : callDefs)
+          takes |= !pass && !isVreg(r) && overlaps(p, q);
+      }
+    return takes;
+  };
+  auto flush = [&](Vec<MInst>& out) {
+    for (MInst& x : after)
+      out.push(x);
+    after.clear();
+    afterRegs.clear();
+  };
   u32 csIdx = 0;
   for (u32 b = 0; b < nb; b++) {
     MBlock& mb = f.blocks[b];
@@ -2386,9 +2417,11 @@ void Allocator::rewriteOperands() {
         if (nsv && m.sym < varMap.n && varMap[m.sym] >= 0)
           curDbg[(u32)varMap[m.sym]] = internDbg(dbgPool, m);
         mapDbg(m, nullptr, callSlot);
-        out.push(m);
+        (after.n ? after : out).push(m);
         continue;
       }
+      if (after.n && !takesResult(m))
+        flush(out);
       u32 curIdx = instIdx++;
       liveSplits.clear();
       if (splitVregs.n && csIdx < callSites.n && callSites[csIdx].idx == curIdx) {
@@ -2681,18 +2714,26 @@ void Allocator::rewriteOperands() {
         emitStore(out, m.r[posts[p]], (u32)spill[orig.r[posts[p]] - VREG0], f.vregClass(orig.r[posts[p]]), m);
       for (u32 q = 0; q < nb; q++)
         emitLoad(out, bsave[q], (u32)emergency[q], bcls[q], m);
+      if (liveSplits.n) {
+        bool clob;
+        callDefs.clear();
+        opUses.clear();
+        instOperands(T, f, orig, opUses, callDefs, clob);
+      }
       for (u32 x : liveSplits) {
         MInst ld = remat[x] ? rematDefs[(u32)rdefIdx[x]] : T.spillLoad((u32)assign[x], callSlot[x], f.vclass[x]);
         if (remat[x])
           ld.r[0] = (u32)assign[x];
-        emitAt(out, ld, m);
+        emitAt(after, ld, m);
+        afterRegs.push((u32)assign[x]);
       }
       for (i32 id : splitDbg) {
         MInst post = dbgPool[(u32)id];
         mapDbg(post, nullptr, callSlot);
-        emitAt(out, post, m);
+        emitAt(after, post, m);
       }
     }
+    flush(out);
     mb.insts = std::move(out);
   }
 }
@@ -3303,14 +3344,10 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         h.reset();
     }
     if (!hasSpills) {
-      bool dropped = false, seenBr = false, midBr = false;
+      bool dropped = false;
       u32 w = 0, ni = mb.insts.n;
       for (u32 idx = 0; idx < ni; idx++) {
         MInst m = mb.insts[idx];
-        if (isBranchInst(T, m))
-          seenBr = true;
-        else if (seenBr && !(m.flags & MF_DBG))
-          midBr = true;
         if (m.op == OP_ASM) {
           ct.reset();
           mb.insts[w++] = m;
@@ -3346,19 +3383,14 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       }
       if (dropped)
         mb.insts.n = w;
-      if (!midBr)
+      if (sideJump(T, mb.insts) == mb.insts.n)
         saveExit(bi);
       sweepDead(f, T, first, ct, over, uses, defs, mb.insts, false);
       continue;
     }
     out.clear();
     out.reserve(mb.insts.n);
-    bool seenBr = false, midBr = false;
     for (MInst m : mb.insts) {
-      if (isBranchInst(T, m))
-        seenBr = true;
-      else if (seenBr && !(m.flags & MF_DBG))
-        midBr = true;
       if (m.op == OP_ASM) {
         h.reset();
         ct.reset();
@@ -3438,7 +3470,7 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       }
       out.push(m);
     }
-    if (!midBr)
+    if (sideJump(T, out) == out.n)
       saveExit(bi);
     sweepDead(f, T, first, ct, over, uses, defs, out, true);
     mb.insts.clear();

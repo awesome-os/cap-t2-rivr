@@ -190,6 +190,9 @@ struct Opt : OptEpochs {
   void testsOf(const Vec<Range>& r, Vec<Test>& t);
   Inst* emitTest(Block* A, Inst* x, const Test& te);
   void mergeConditions();
+  static bool joinLeaf(Inst* c, Block* b, bool zero);
+  static u32 joinChain(Inst* c, Block* b, bool zero);
+  bool joinConditions();
   void mergeBlocks();
   void forward(const Vec<u8>* only = nullptr);
   bool collapsePhiBlocks();
@@ -259,7 +262,7 @@ struct Opt : OptEpochs {
     u8 ty = 0;
     Vec<Inst*> end, phi;  // by block id: value at the end, phi at the entry
     Vec<u32> endGen, phiGen, defGen;
-    Vec<Inst*> us;
+    Vec<Inst*> us, own;
     Vec<u32> seen;
     Vec<Block*> chain;
     u32 gen = 0, seenGen = 0;
@@ -293,9 +296,14 @@ struct Opt : OptEpochs {
       Inst* v = getEnd(b->id);
       return v ? v : atEntry(b);
     }
-    Inst* atEntry(Block* b);
+    Inst* atEntry(Block* b, bool make = true);
     // the uses of v outside the defining blocks and the blocks in skip
     void rewrite(Inst* v, const Vec<u8>* skip = nullptr);
+    // x of block b also comes as nx from its copy c: every use of x reads the
+    // definition that reaches it. Uses in b read x; those that c kept of x
+    // (it runs before b on a path through a loop's header) what c is entered
+    // with; a phi reads at the end of its predecessor.
+    void copied(Block* b, Inst* x, Block* c, Inst* nx);
   };
   void swapArg(Inst* u, Inst* v, Inst* r);
   bool edgeValue(Block* T, u32 k, Inst* x, i64& v, bool& exact, u32 depth);
@@ -534,6 +542,7 @@ struct Opt : OptEpochs {
     BM_VOL = 1 << 3,
     BM_RET = 1 << 4,
     BM_NONVOL_STORE = 1 << 5,
+    BM_SLOTEND = 1 << 6,  // a slot's scope ends: its accesses are no longer available
   };
   struct BlkMemSum {
     u8 flags;

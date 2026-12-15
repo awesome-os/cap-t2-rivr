@@ -1,0 +1,226 @@
+// miscompilations that random programs (tests/fuzz) found, each reduced;
+// the inputs are volatile so nothing folds. The expected values are -O0's.
+
+// a store repeated in a later unrolled iteration is not redundant with the
+// one before the slot's scope ended: by then the slot shares its memory
+struct Pair {
+    bool m0;
+    u32 m2;
+}
+
+fn Pair mk(u64 x) {
+    Pair r;
+    r.m0 = (x & 1) != 0;
+    r.m2 = (x >> 30) as u32;
+    r
+}
+
+fn u64 scopes() {
+    u64 h = 0;
+    for (isize i = 0; i < 4; i += 1)
+        h = h * 3 + mk(140737488355327).m2 as u64;
+    h
+}
+
+// a sum that is a bit-field insertion (only its low 5 bits are read) reads
+// the product: no multiply-add takes it (AArch64, 32-bit ARM)
+volatile i32 va = 0x1234567;
+volatile i32 vb = 0x7654321;
+volatile u32 vr = 0x80000001;
+
+fn u32 insertion(i32 a, i32 b, u32 r) {
+    i32 n = b * 0x5085 + (a & 0x1400);
+    r <<< n
+}
+
+// popcount of 8 and 16 bits counts no bits above them: of a value whose
+// constant was shrunk to the bits read, of a select of all ones (AArch64)
+u8 g0;
+u8 g1 = 0x96;
+u8 g2 = 0x3;
+volatile bool vt = true;
+
+fn narrow() {
+    g2 -= popcount(g2 ^ 251) as u8;
+}
+
+fn u64 ones(bool b) {
+    u16 v = 65535;
+    popcount(if (b) (v & 536) else v) as u64
+}
+
+// what is computed from a sum with a shrunk constant has other upper bits
+// too: the shift of a 16-bit byte swap is no bit-field insertion (PowerPC)
+volatile u16 vp = 0;
+
+fn u16 swapped(u16 p) {
+    bswap(p + 48143)
+}
+
+// a constant of the second of two compares that one conditional branch
+// tests is computed after the first branch: no value for the blocks that
+// branch reaches (PowerPC)
+struct V0 {
+    u64 k;
+
+    V0(u64 x) {
+        k = x;
+    }
+
+    virtual fn u64 vf(u64 x) {
+        k + x
+    }
+}
+
+struct V1 : V0 {
+    u32 m;
+
+    V1(u64 x) : V0(x + 1) {
+        m = x as u32;
+    }
+
+    fn u64 vf(u64 x) {
+        k + x + m as u64
+    }
+}
+
+u8 g8 = 164;
+u64 g64 = 9223372036854775808;
+
+fn u64 branches() {
+    u64 h = 0xcca82eed;
+    u8 v0 = (if (h > g64) (0x40 as u8) else (g8 ^ 1));
+    if v0 >= 127 {
+        V1 a(h);
+        [1]*V0 p = [&a];
+        for (isize i = 0; i < 1; i += 1)
+            h = p[i].vf(h);
+    }
+    h
+}
+
+// a path through a switch that is copied with a loop's header runs again in
+// the copy: the counter's step reads the copy's value, not the one before it
+volatile i32 vq = 128;
+volatile i64 vm = 4;
+
+fn isize paths(i32 q, i64 m) {
+    i8 s = clz((q & 32767) as i8) as i8;
+    isize i = 3, n = 0;
+    while i > 0 {
+        i -= 1;
+        n += 1;
+        switch ((s as u16) & 31) {
+        case 3, 0:
+            continue;
+        default:
+            s &= m as i8;
+        }
+    }
+    n
+}
+
+// a shift count's mask that takes the shift under it as its operand is the
+// count: the shift has no register of its own (arm64)
+volatile u32 vw = 0x12345678;
+volatile u32 vc = 0x12300000;
+volatile u64 vx = 0x123456789abcdef0;
+volatile u64 vy = 0x2500000;
+
+fn u32 rotated(u32 a, u32 c) {
+    a >>> (479 & (c >> 20))
+}
+
+fn u64 shifted(u64 a, u64 c) {
+    a >> (447 & (c >> 20))
+}
+
+// a value that a block listed before its own reads below a count's mask
+// keeps the register it was read as (unoptimized code lists a join first)
+const i32 K = 11;
+i64 gi = -1;
+u32 gu = 182;
+bool gb = false;
+
+fn u64 early(u64 h) {
+    u32 v = (if (K == K) ((if (gi <= gi) 4294967294 else (gb as u32)) - gu) else (gu / 7));
+    h << (v & 63)
+}
+
+// a constant zero that a select tests is not register 31 of a compare with
+// an immediate, which is sp there (arm64, unoptimized)
+const i32 KN = -1961813044;
+const bool KB = false;
+
+fn i32 least() {
+    min(0 as i32, if (KB) KN else KN)
+}
+
+// a bit-field insertion reads no shift that a mask in another block took as
+// its shifted operand (arm64)
+[128]i32 gv;
+u64 gx = 14;
+
+fn masked() {
+    u64 h = (gv[54] as u64 >> 63) & 11881993314558;
+    for (isize i = 0; i < 2; i += 1)
+        if (gv[i] == 140)
+            break;
+    gx ^= h;
+}
+
+// an insertion into a value under a mask trusts no zero bits above those
+// its users read: the product is a 32-bit one there (ppc64 mullw)
+u32 gw = 0xfffffffe;
+
+fn u64 lowbit() {
+    768 ^ (((0xc248b as u32) * gw) & 1) as u64
+}
+
+// a bit multiplexer's operand from memory: the operations inside it are not
+// emitted and take no memory operand (x86)
+[4]u32 gm = [0x9abcdef0, 2, 3, 4];
+
+fn u32 muxed(u32 e, u32 g, isize k) {
+    (e & gm[k]) | (~e & g)
+}
+
+// a constant compared with a shifted value: the operands are swapped twice,
+// and the condition with them (arm64)
+fn bool shiftcmp(u64 x) {
+    9263471106340200115 <= (x << 63)
+}
+
+// a bit-field insertion leaves the bits above those its users read as its
+// source has them: not where they count as zero, as for the count of an
+// 8-bit value's leading zeros (PowerPC)
+fn u64 leading(bool b) {
+    clz(if (b) 163 as u8 else 32) as u64
+}
+
+// x - (a < b) is a compare and a subtraction with its borrow only while the
+// compare keeps its operands' order: not with a shifted first one (arm64)
+fn u64 borrow(u64 x, u64 a, u64 b) {
+    x - ((a >> 14) < b) as u64
+}
+
+fn isize main() {
+    printf("%u\n", scopes());
+    printf("%x\n", insertion(va, vb, vr));
+    narrow();
+    printf("%u %u %u\n", g2 as u64, ((g0 - g2) + (8 & g1)) as u64, ones(vt) + 100 * ones(!vt));
+    printf("%x\n", swapped(vp) as u64);
+    printf("%x\n", branches());
+    printf("%d\n", paths(vq, vm));
+    printf("%x %x\n", rotated(vw, vc) as u64, shifted(vx, vy));
+    printf("%x\n", early(3));
+    printf("%d\n", least());
+    masked();
+    printf("%x\n", gx);
+    printf("%x\n", lowbit());
+    printf("%x\n", muxed(0xff00f0f0 ^ vc, vw, (gx & 1) as isize) as u64);
+    printf("%u\n", shiftcmp(gx | 1) as u64);
+    printf("%u %u\n", leading(vt), leading(!vt));
+    printf("%u %u\n", borrow(vx, vy >> 60, vx), borrow(vx, vx, vy >> 60));
+    0
+}

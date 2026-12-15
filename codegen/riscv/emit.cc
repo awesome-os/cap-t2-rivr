@@ -649,6 +649,7 @@ bool RISCV::enableExt(std::string_view name) {
       {"zbb", EXT_ZBB, FT_ROT32 | FT_ROT64 | FT_BSWAP | FT_CLZ | FT_CTZ | FT_POPCNT | FT_MINMAX | FT_ABS},
       {"zbc", EXT_ZBC, FT_CLMUL},
       {"zbs", EXT_ZBS, 0},
+      {"zcb", EXT_ZCB, 0},
       {"zicond", EXT_ZICOND, FT_SELECT},
       {"zicbop", EXT_ZICBOP, FT_PREFETCH},
       {"zfa", EXT_ZFA, FT_FROUND},
@@ -1189,7 +1190,7 @@ static u32 encJ(u32 rd, i64 imm) {
 }
 static void hiLo(i64 v, i64& hi, i64& lo) {
   hi = (v + 0x800) >> 12;
-  lo = v - (hi << 12);
+  lo = v - hi * 4096;
 }
 static bool fitsJ(i64 d) { return d >= -(1 << 20) && d < (1 << 20); }
 static bool fitsB(i64 d) { return d >= -4096 && d < 4096; }
@@ -1214,7 +1215,7 @@ static bool fitsCB(i64 d) { return d >= -256 && d < 256; }
 static bool fitsCJ(i64 d) { return d >= -2048 && d < 2048; }
 static u32 compress(u32 w) {
   u32 op = w & 0x7f, rd = (w >> 7) & 31, f3 = (w >> 12) & 7, rs1 = (w >> 15) & 31, rs2 = (w >> 20) & 31, f7 = w >> 25;
-  i64 immI = (i32)w >> 20, immS = (i64)((i32)w >> 25) << 5 | ((w >> 7) & 31);
+  i64 immI = (i32)w >> 20, immS = (i64)((i32)w >> 25) * 32 | ((w >> 7) & 31);
   // CA: rd' op= rs2'
   auto ca = [&](u32 hi6, u32 f2, u32 d, u32 s) { return hi6 << 10 | (d - 8) << 7 | f2 << 5 | (s - 8) << 2 | 1; };
   switch (op) {
@@ -1331,11 +1332,61 @@ static u32 compress(u32 w) {
   }
 }
 
+// Zcb: the further 16-bit forms of byte and halfword loads and stores at
+// offsets below 4, of the extensions (Zbb's and Zba's, andi 0xff), not and
+// mul (RISC-V unprivileged ISA, "Zc*" Extension for Code Size Reduction)
+static u32 compressZcb(u32 w) {
+  u32 op = w & 0x7f, rd = (w >> 7) & 31, f3 = (w >> 12) & 7, rs1 = (w >> 15) & 31, rs2 = (w >> 20) & 31, f7 = w >> 25;
+  i64 immI = (i32)w >> 20, immS = (i64)((i32)w >> 25) << 5 | ((w >> 7) & 31);
+  // the offset's bit 0 in bit 6, bit 1 in bit 5; halfwords: lh's 1 in bit 6
+  auto mem = [](u32 f6, u32 base, i64 off, u32 r, u32 b6) { return f6 << 10 | (base - 8) << 7 | b6 << 6 | bit(off, 1) << 5 | (r - 8) << 2; };
+  auto unary = [](u32 r, u32 f) { return 0x9c60u | (r - 8) << 7 | f << 2 | 1; };
+  switch (op) {
+  case 0x03:  // lbu, lhu, lh
+    if (!rvc(rd) || !rvc(rs1) || immI < 0 || immI > 3)
+      return 0;
+    if (f3 == 4)
+      return mem(0x20, rs1, immI, rd, bit(immI, 0));
+    if ((f3 == 5 || f3 == 1) && !(immI & 1))
+      return mem(0x21, rs1, immI, rd, f3 == 1);
+    return 0;
+  case 0x23:  // sb, sh
+    if (!rvc(rs2) || !rvc(rs1) || immS < 0 || immS > 3)
+      return 0;
+    if (f3 == 0)
+      return mem(0x22, rs1, immS, rs2, bit(immS, 0));
+    if (f3 == 1 && !(immS & 1))
+      return mem(0x23, rs1, immS, rs2, 0);
+    return 0;
+  case 0x13:
+    if (rd != rs1 || !rvc(rd))
+      return 0;
+    if (f3 == 7 && immI == 255)
+      return unary(rd, 0);  // c.zext.b
+    if (f3 == 1 && (immI == 0x604 || immI == 0x605))
+      return unary(rd, immI == 0x604 ? 1 : 3);  // c.sext.b, c.sext.h
+    if (f3 == 4 && immI == -1)
+      return unary(rd, 5);  // c.not
+    return 0;
+  case 0x3b:  // zext.h (pack with zero), zext.w (add.uw with zero)
+    if (rd != rs1 || !rvc(rd) || rs2 || f7 != 4)
+      return 0;
+    return f3 == 4 ? unary(rd, 2) : f3 == 0 ? unary(rd, 4)
+                                            : 0;
+  case 0x33:  // mul
+    if (f7 != 1 || f3 || !rvc(rd) || !rvc(rs1) || !rvc(rs2) || (rd != rs1 && rd != rs2))
+      return 0;
+    return 0x9c41u | (rd - 8) << 7 | ((rd == rs1 ? rs2 : rs1) - 8) << 2;
+  default: return 0;
+  }
+}
+
 namespace {
 struct RvEmitter : Emitter {
-  RvEmitter(MFunc& fn, Obj& ob, bool compressed, bool xthead_, bool pic_, bool obj_, bool smallText_)
-      : Emitter(fn, ob), c(compressed), xthead(xthead_), pic(pic_), obj(obj_), smallText(smallText_) {}
+  RvEmitter(MFunc& fn, Obj& ob, bool compressed, bool zcb_, bool xthead_, bool pic_, bool obj_, bool smallText_)
+      : Emitter(fn, ob), c(compressed), zcb(zcb_), xthead(xthead_), pic(pic_), obj(obj_), smallText(smallText_) {}
   bool c;          // C: 16-bit forms where they exist
+  bool zcb;        // Zcb: more of them
   bool xthead;     // XTheadVector (RVV 0.7.1) encodings
   bool pic;        // -fPIC / shared library: exported calls go through PLT
   bool obj;        // -c relocatable object: exported calls may exceed +-1 MiB or be interposed
@@ -1395,7 +1446,9 @@ struct RvEmitter : Emitter {
     encode32(m, st, here);
     if (!c || rel->n != nr || buf->n - at != 4 || info[m.op].fmt == F_B || m.op == P_J)
       return;
-    u32 h = compress((u32)getN(&(*buf)[at], 4, false));
+    u32 w = (u32)getN(&(*buf)[at], 4, false), h = compress(w);
+    if (!h && zcb)
+      h = compressZcb(w);
     if (!h)
       return;
     buf->resize(at);
@@ -1637,7 +1690,7 @@ void RISCV::emit(MFunc& f, Obj& o) {
         for (Inst* i : b->insts)
           if (!i->dead && i->op != ::Op::DbgValue)
             est += 16;
-  RvEmitter e(f, o, ext & EXT_C, ext & EXT_XTHEADVECTOR, pic, object, est < (1u << 19));
+  RvEmitter e(f, o, ext & EXT_C, ext & EXT_ZCB, ext & EXT_XTHEADVECTOR, pic, object, est < (1u << 19));
   e.run();
 }
 

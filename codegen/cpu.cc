@@ -1069,7 +1069,7 @@ static const OpCost i860c[OC_COUNT] = {
 // 21.9), LZCNT without BMI1 and BMI2 (AMD's Family 15h guide, 47414 rev.
 // 3.08, 2.1: BMI from models 10h, the Piledriver; 9.7: LZCNT), and software
 // prefetching at -O3 (47414 6.5); the 7400
-// AltiVec; RVA23U64 makes C, B (Zba, Zbb, Zbs), Zicbop, Zicclsm, Zfa, V and
+// AltiVec; RVA23U64 makes C, Zcb, B (Zba, Zbb, Zbs), Zicbop, Zicclsm, Zfa, V and
 // Zvbb mandatory (RVA23 Profiles 1.0).
 // x86-64-v2, v3 and v4 are the System V x86-64 psABI's microarchitecture
 // levels as far as rivr has their extensions: v2 SSE4.1 and SSSE3, v3 AVX2
@@ -1102,7 +1102,7 @@ static const CpuModel models[] = {
     {"atom", "i386 i386-krnl i386-windows", "cmov,sse2,sse3,ssse3,movbe,prefetch", false, 2, 2, true, atom, 16, 15, 16, false, false, 16, 0, 0, 0, 512, false, 0, false, 0, 0, 0, 0, false, true},
     {"atom", "x86-64 x86-64-macos x86-64-krnl x86-64-windows", "ssse3,movbe,prefetch", false, 2, 2, true, atom, 16, 15, 16, false, false, 16, 0, 0, 0, 512, false, 0, false, 0, 0, 0, 0, false, true},
     {"bulldozer", "i386 i386-krnl i386-windows", "cmov,sse2,sse3,lzcnt,prefetch", true, 4, 0, true, bd, 32, 31, 0, false, false, 0},
-    {"bulldozer", "x86-64 x86-64-macos x86-64-krnl x86-64-windows", "avx,f16c,lzcnt,prefetch", true, 4, 0, true, bd, 32, 31, 0, false, false, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, false, false, 0, 0, true},
+    {"bulldozer", "x86-64 x86-64-macos x86-64-krnl x86-64-windows", "avx,fma4,lzcnt,prefetch", true, 4, 0, true, bd, 32, 31, 0, false, false, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, false, false, 0, 0, true},
     {"x86-64-v2", "x86-64 x86-64-macos x86-64-krnl x86-64-windows", "sse4.2", true, 4, 0, true, x64g, 0, 0, 0, false, false, 0},
     {"x86-64-v3", "x86-64 x86-64-macos x86-64-krnl x86-64-windows", "avx2,f16c,bmi,bmi2,lzcnt,movbe,pclmul,erms", true, 4, 0, true, x64g, 0, 0, 0, false, false, 0},
     {"x86-64-v4", "x86-64 x86-64-macos x86-64-krnl x86-64-windows", "avx512,bmi,bmi2,lzcnt,movbe,pclmul,erms,fsrm", true, 4, 0, true, x64g, 0, 0, 0, false, false, 0},
@@ -1120,7 +1120,7 @@ static const CpuModel models[] = {
     {"e6500", "ppc64 ppc64be", "isel,altivec", true, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"cell", "ppc64 ppc64be", "fsqrt,altivec", false, 2, 3, false, cell, 8, 4, 0, true, true, 0},
     {"power8", "ppc64 ppc64be", "fsqrt,isel,fpcvt,ldbrx,vsx,fprnd", true, 8, 0, true, p8, 0, 0, 0, false, false, 0},
-    {"power10", "ppc64 ppc64be", "fsqrt,isel,fpcvt,ldbrx,vsx,fprnd,isa3", true, 8, 0, false, p10, 0, 0, 0, false, false, 0},
+    {"power10", "ppc64 ppc64be", "fsqrt,isel,fpcvt,ldbrx,vsx,fprnd,isa3,isa31", true, 8, 0, false, p10, 0, 0, 0, false, false, 0},
     {"r4000", "mips mipsel", "", false, 1, 0, false, r4k, 0, 0, 0, false, false, 0},
     {"r5000", "mips mipsel mips64 mips64el mips64-krnl", "", false, 2, 0, false, r5k, 0, 0, 0, false, false, 0},
     {"mips32", "mips mipsel", "r1,pref", false, 1, 0, false, m32, 0, 0, 0, false, false, 0},
@@ -1129,7 +1129,7 @@ static const CpuModel models[] = {
     {"r10000", "mips64 mips64el mips64-krnl", "pref", true, 4, 0, false, r10k, 0, 0, 0, false, false, 0, 16, 64},
     {"armv6", "arm", "v6", false, 1, 0, false, a11, 0, 0, 0, false, false, 0},
     {"cortex-a7", "arm", "idiv,vfpv4,neon", false, 2, 0, false, a7, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 5},
-    {"cortex-a53", "arm", "idiv,vfpv4,neon", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},
+    {"cortex-a53", "arm", "idiv,vfpv4,neon,fpv8", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},
     {"armv7", "arm", "", true, 2, 0, false, a9, 0, 0, 0, false, false, 11, 0, 0, 0, 0, false, 0, 3},
     // 32-bit sparc runs these as V8+ (their VIS implies it); the UltraSPARC
     // I takes the III's costs (no table of its own)
@@ -1140,8 +1140,8 @@ static const CpuModel models[] = {
     {"ev6", "alpha", "fix,mvi,prefetch", true, 4, 0, false, ev6, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"generic", "rv64 rv64-krnl", "", false, 2, 1, false, rvio, 8, 6, 0, false, false, 0},
     {"rva22", "rv64 rv64-krnl", "c,zba,zbb,zbs,zicbop,zicclsm,zfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
-    {"rva23", "rv64 rv64-krnl", "c,zba,zbb,zbs,zicond,zicbop,zicclsm,zfa,zfhmin,v,zvbb,zvfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
-    {"cortex-a53", "arm64 arm64-krnl", "", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},
+    {"rva23", "rv64 rv64-krnl", "c,zcb,zba,zbb,zbs,zicond,zicbop,zicclsm,zfa,zfhmin,v,zvbb,zvfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
+    {"cortex-a53", "arm64 arm64-krnl", "crc", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},
     {"cortex-a55", "arm64 arm64-krnl", "fp16,crc", false, 2, 0, false, a55, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, false, false, 8, 16},
     {"armv8.2", "arm64 arm64-macos arm64-krnl", "fp16,crc", true, 4, 0, false, a64, 0, 0, 0, false, false, 0, 16, 32, 0, 0, false, 2},
     {"armv9", "arm64 arm64-macos arm64-krnl", "fp16,crc,sve2", true, 4, 0, false, a64, 0, 0, 0, false, false, 0, 16, 32, 0, 0, false, 2},

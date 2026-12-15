@@ -627,6 +627,7 @@ struct Licm {
         for (i32 c = firstKid[s.b]; c >= 0; c = nextSib[c])
           stack.push(Scope{(u32)c, 0, 0, false});
       Vec<MInst>& is = f.blocks[s.b].insts;
+      u32 side = sideJump(T, is);
       for (u32 k = 0; k < is.n; k++) {
         if (is[k].flags & MF_DBG || is[k].nd != 1 || !isVreg(is[k].r[0]))
           continue;
@@ -671,6 +672,9 @@ struct Licm {
           drop[x] = any = true;
           continue;
         }
+        // a path into the dominated blocks branches off before it
+        if (k > side)
+          continue;
         u32 off = keys.n;
         for (u64 w : kx)
           keys.push(w);

@@ -219,18 +219,25 @@ void preludeDiv64(StrBuf& s, bool recip);
 void preludeFloat(StrBuf& s, bool sqrt, bool fma, bool round);
 
 // every virtual register an instruction reads is defined somewhere in the
-// function: a read without one would take a physical register's old value
+// function: a read without one would take a physical register's old value.
+// And not only behind the read in its block, where it has one definition:
+// the selection put an instruction before the code of its operand
 RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
   u32 nv = mf.nvregs - VREG0;
   if (!nv)
     return;
   static Vec<u8> state;
-  static Vec<u32> uses, defs, pending;
+  static Vec<u32> uses, defs, pending, readIn;
   state.assign(nv, 0);
+  readIn.assign(nv, 0);
   pending.clear();
   u8* st = state.p;
   bool clobber;
-  for (MBlock& b : mf.blocks)
+  // state: 1 defined, 2 read before any definition, 4 defined twice, 8 its
+  // first definition follows a read in the same block (readIn: block + 1)
+  u32 bi = 0;
+  for (MBlock& b : mf.blocks) {
+    bi++;
     for (MInst& m : b.insts) {
       if (m.flags & MF_DBG)
         continue;
@@ -238,8 +245,10 @@ RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
       defs.clear();
       instOperands(T, mf, m, uses, defs, clobber);
       for (u32 r : defs)
-        if (isVreg(r) && r - VREG0 < nv)
-          st[r - VREG0] |= 1;
+        if (isVreg(r) && r - VREG0 < nv) {
+          u32 x = r - VREG0;
+          st[x] |= (st[x] & 1 ? 4 : 0) | (!(st[x] & 1) && readIn[x] == bi ? 8 : 0) | 1;
+        }
       for (u32 r : uses)
         if (isVreg(r) && r - VREG0 < nv) {
           u32 x = r - VREG0;
@@ -247,7 +256,23 @@ RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
             st[x] = 2;
             pending.push(x);
           }
+          readIn[x] = bi;
         }
+    }
+  }
+  for (u32 x = 0; x < nv; x++)
+    if ((st[x] & 12) == 8) {
+      for (MInst& m : mf.blocks[readIn[x] - 1].insts) {
+        if (m.flags & MF_DBG)
+          continue;
+        uses.clear();
+        defs.clear();
+        instOperands(T, mf, m, uses, defs, clobber);
+        for (u32 r : uses)
+          if (r == x + VREG0)
+            fatal("internal: '%s' reads v%u before its definition in '%s'", T.opName(m.op), x, S(f->name));
+      }
+      fatal("internal: v%u is read before its definition in '%s'", x, S(f->name));
     }
   for (u32 x : pending)
     if (!(st[x] & 1))
@@ -270,6 +295,8 @@ RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
     defs.reset();
   if (pending.cap > 4096)
     pending.reset();
+  if (readIn.cap > 16384)
+    readIn.reset();
 }
 
 // the 64-bit helpers a backend with FT_MULDIV64 selects inline: no call
@@ -799,6 +826,47 @@ RIVR_NOINLINE static void verifyIR(IRModule& M, const CompileOptions& opt, const
       irVerify(M, f, stage);
 }
 
+// Branch islands: a direct call that reaches only T.callReach bytes (PA-RISC
+// 1.1: 256 KB) goes through a stub between two functions where its callee
+// is, or may come, farther away, as a linker's long branch stubs between
+// sections. After each function the calls of functions not emitted yet or
+// out of reach wait (o.farWait); before the first of them is half the reach
+// behind, an island takes a stub per callee and the calls go there. A
+// function and an island have to fit in the other half.
+RIVR_NOINLINE static void islands(Target& T, Obj& o, bool last) {
+  if (!T.callReach || T.object)
+    return;
+  Vec<u32>& farWait = o.farWait;
+  for (; o.farSeen < o.relocs.n; o.farSeen++)
+    if (o.relocs[o.farSeen].skind == RS_FUNC && T.nearCall(o.relocs[o.farSeen]))
+      farWait.push(o.farSeen);
+  u32 w = 0;
+  for (u32 k : farWait) {
+    const Reloc& r = o.relocs[k];
+    const ObjFunc& g = o.funcs[r.sym];
+    u32 d = g.off > r.off ? g.off - r.off : r.off - g.off;
+    if (g.emitted ? d > T.callReach : !last)
+      farWait[w++] = k;
+  }
+  farWait.n = w;
+  if (!w || (!last && o.text.n - o.relocs[farWait[0]].off <= T.callReach / 2))
+    return;
+  msort(farWait, [&](u32 a, u32 b) { return o.relocs[a].sym < o.relocs[b].sym; });
+  u32 stub = 0;
+  for (u32 j = 0; j < farWait.n; j++) {
+    Reloc r = o.relocs[farWait[j]];
+    if (!j || r.sym != o.relocs[farWait[j - 1]].sym) {
+      stub = o.text.n;
+      T.emitCallStub(o, r.sym);
+    }
+    r.skind = RS_TEXT;
+    r.sym = stub;
+    o.relocs[farWait[j]] = r;
+  }
+  o.farSeen = o.relocs.n;
+  farWait.clear();
+}
+
 RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptions& opt, Obj& o, IRFunc* f) {
   splitCriticalEdges(M, f);
   MFunc mf;
@@ -861,6 +929,7 @@ RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptio
   }
   T.emit(mf, o);
   o.funcs[f->index].local = !f->exported;
+  islands(T, o, false);
 }
 
 RIVR_NOINLINE static void compileFused(IRModule& M, Target& T, const CompileOptions& opt, Obj& o, bool lib, const Vec<u8>& done,
@@ -945,6 +1014,7 @@ RIVR_NOINLINE static void compileFused(IRModule& M, Target& T, const CompileOpti
     tidyExpanded(M, f, opt.optLevel);
     if (opt.optLevel)
       shrinkConstants(M, f);
+    expandLoneSwaps(M, f);
     formCarries(M, f);
     if (opt.verifyIr)
       irVerify(M, f, "expand");
@@ -998,6 +1068,7 @@ RIVR_NOINLINE static void compileBatch(IRModule& M, Target& T, const CompileOpti
       tidyExpanded(M, f, opt.optLevel);
       if (opt.optLevel)
         shrinkConstants(M, f);
+      expandLoneSwaps(M, f);
       formCarries(M, f);
     }
   verifyIR(M, opt, "expand", &done);
@@ -1245,6 +1316,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
     compileFused(M, T, opt, o, lib, done, live);
   else
     compileBatch(M, T, opt, o, lib, done, live);
+  islands(T, o, true);
   T.finishText(o);
   emitDataSections(M, T, opt, o, lib);
 }

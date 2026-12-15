@@ -600,6 +600,7 @@ enum Feature : u64 {
   FT_REP_MEM = 1ull << 41,  // x86 rep movs* / rep stos* / repne scasb
   FT_ERMS = 1ull << 42,     // x86 Enhanced REP MOVSB/STOSB
   FT_FSRM = 1ull << 43,     // x86 Fast Short REP MOVSB/STOSB
+  FT_CCMP = 1ull << 44,     // compares under the condition of the one before (And, Or of compares)
 };
 // a fused multiply-add instruction for float type ty
 inline bool hasFMA(u64 features, u8 ty) { return (features & FT_FMA) || (ty == IT_F32 && (features & FT_FMAF)); }
@@ -1023,6 +1024,11 @@ void splitCriticalEdges(IRModule& m, IRFunc* f);
 // constants of masks and sums replaced by cheaper ones with the bits that
 // matter (-O1: the users' demanded bits, a mask's operand's known zeros)
 void shrinkConstants(IRModule& m, IRFunc* f);
+// byte swaps left without the swapped load or stores they stayed for (FT_BSWAP_MEM)
+// expanded, after the passes that follow the expansion
+void expandLoneSwaps(IRModule& m, IRFunc* f);
+// zeroAbove of f's instructions computed again
+void knownZeros(IRModule& m, IRFunc* f);
 // add with carry and subtract with borrow from the carries of wide sums (FT_CARRY)
 void formCarries(IRModule& m, IRFunc* f);
 // slots of disjoint lifetimes share memory, SlotEnd markers go (end of -O1);

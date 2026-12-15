@@ -1,0 +1,1705 @@
+// rivr - test harness: generator of random rivr programs that print
+// checksums of what they compute, for differential tests (the output must
+// be the same at every optimization level and on every target) and for
+// scaling tests (large sources). The programs avoid what differs between
+// targets: division by zero and MIN / -1, shift counts beyond the width,
+// indices out of bounds, pointer-width arithmetic, and floats that are not
+// small integers (exact in any precision, order and contraction). Calls
+// that write memory are statements of their own, so no result depends on
+// an evaluation order. As Csmith (Yang, Chen, Eide, Regehr, "Finding and
+// Understanding Bugs in C Compilers", PLDI 2011).
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+typedef std::string Str;
+
+enum Ty { I8,
+          U8,
+          I16,
+          U16,
+          I32,
+          U32,
+          I64,
+          U64,
+          F32,
+          F64,
+          BOOL,
+          NTY,
+          NINT = F32 };
+static const char* const tyName[NTY] = {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "bool"};
+static int bitsOf(Ty t) {
+  return 8 << (t / 2);
+}
+static bool isSigned(Ty t) {
+  return t < NINT && !(t & 1);
+}
+static bool isInt(Ty t) {
+  return t < NINT;
+}
+static bool isFloat(Ty t) {
+  return t == F32 || t == F64;
+}
+
+// floats in variables, fields, elements, arguments and results are integers
+// below 2^FSTORE; expressions stay exact below 2^FEXPR32 (f32) and 2^FEXPR64
+enum { FSTORE = 10,
+       FEXPR32 = 22,
+       FEXPR64 = 50 };
+// the elements of array arguments, the items of the enums and of optab
+enum { ARGLEN = 16,
+       ENUM0 = 4,
+       ENUM1 = 8,
+       NOPS = 8,
+       NCLASS = 3,
+       NVIRT = 4 };
+
+struct Opt {
+  uint64_t seed = 1;
+  int funcs = 20;     // random functions
+  int stmts = 12;     // statements of a function's body, on average
+  int depth = 3;      // expression depth
+  int budget = 1000;  // statements a call of a function may run, its callees included
+  int structs = -1;   // plain structs (default: from funcs)
+  int globals = -1;   // global scalars and arrays per type (default: from funcs)
+  // scaling axes, each a function of its own
+  int deepExpr = 0;   // nesting depth of one expression
+  int deepNest = 0;   // nesting depth of blocks
+  int bigSwitch = 0;  // cases of one switch
+  int bigArray = 0;   // elements of one constant array
+  int isolate = -1;   // the globals set up again before each call (default: up to 100 functions)
+  int only = -1;      // main calls this function alone, the program is the same otherwise
+  int profile = 0;    // P_NARROW, P_WIDE, P_VEC: what the programs have more of
+  int dead = 0;       // percent of statements that an unreached block precedes (--dead)
+  bool floats = true, calls = true, vectors = true, classes = true, generics = true, loops = true, switches = true;
+};
+static Opt O;
+enum { P_MIX,
+       P_NARROW,
+       P_WIDE,
+       P_VEC };
+
+// splitmix64 (Steele, Lea, Flood, "Fast Splittable Pseudorandom Number
+// Generators", OOPSLA 2014)
+struct Rng {
+  uint64_t s;
+  uint64_t next() {
+    uint64_t z = (s += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+  }
+  unsigned below(unsigned n) {
+    return (unsigned)(next() % n);
+  }
+  bool chance(unsigned pct) {
+    return below(100) < pct;
+  }
+};
+static Rng R;
+// of the unreached blocks: the program around them stays the one of its seed
+static Rng E;
+static bool inDead;
+
+struct Field {
+  Str name;
+  Ty ty;
+  int len;   // > 0: an array of ty
+  int sidx;  // >= 0: a nested struct
+};
+struct SDef {
+  Str name;
+  std::vector<Field> fields;
+};
+enum VKind { Scalar,
+             Array,
+             ArrP,
+             StructV,
+             StructP,
+             Counter,
+             ClassV };
+struct Var {
+  Str name;
+  VKind kind;
+  Ty ty;     // of a scalar or the elements
+  int len;   // elements; a counter's bound
+  int sidx;  // struct or class
+  bool mut;
+};
+struct Fn {
+  Str name;
+  Ty ret;
+  int ret2;  // the second result's type, or -1
+  bool isVoid, pure;
+  std::vector<Var> params;
+  long cost;
+};
+struct GArr {
+  Str name;
+  int len;
+  bool konst;
+};
+
+static std::vector<SDef> structs;
+static std::vector<Fn> fns;
+static std::vector<int> pureByRet[NTY], pure2, impure;
+static std::vector<Str> gScalar[NTY], gInit[NTY], gConst[NTY];
+static std::vector<GArr> gArray[NTY];
+// the function being generated
+static std::vector<Var> L;
+struct Loop {
+  Str label;
+  int sw;
+};
+static std::vector<Loop> loops;
+static bool curPure;
+static long cost, mult;
+static int names, switches;
+static const Fn* cur;
+static Str out, cmdline;
+
+static Str dec(uint64_t v) {
+  return std::to_string(v);
+}
+static Str hex(uint64_t v) {
+  char b[24];
+  snprintf(b, sizeof b, "0x%llx", (unsigned long long)v);
+  return b;
+}
+static void emit(int ind, const Str& s) {
+  out.append(ind * 4, ' ');
+  out += s;
+  out += '\n';
+}
+static void flush() {
+  fwrite(out.data(), 1, out.size(), stdout);
+  out.clear();
+}
+static Str newName(const char* p) {
+  return p + dec(names++);
+}
+static Ty randInt() {
+  // narrow: 8 and 16 bits (extensions, masks, known zero bits); wide: 64
+  // bits (pairs of registers on the 32-bit targets)
+  if (O.profile == P_NARROW && R.chance(75))
+    return (Ty)R.below(U16 + 1);
+  if (O.profile == P_WIDE && R.chance(75))
+    return R.chance(50) ? I64 : U64;
+  return (Ty)R.below(NINT);
+}
+static Ty randFloat() {
+  return R.chance(50) ? F32 : F64;
+}
+static Ty randTy() {
+  unsigned r = R.below(100);
+  if (r < 12 && O.floats)
+    return randFloat();
+  return r < 20 ? BOOL : randInt();
+}
+static long room() {
+  return O.budget - cost;
+}
+
+static Str genInt(Ty t, int d, bool bare);
+static Str genFloat(Ty t, int b, int d);
+static Str genBool(int d);
+
+static Str typed(const Str& lit, Ty t) {
+  return "(" + lit + " as " + tyName[t] + ")";
+}
+
+// an integer literal of t: small values, powers of two, the type's limits,
+// random bits; with its type (an untyped literal is an i64 first, so a u64
+// beyond that is written as a complement) or bare where the context types it
+static Str litInt(Ty t, bool bare = true) {
+  int w = bitsOf(t);
+  uint64_t mask = w == 64 ? ~0ull : (1ull << w) - 1, v;
+  switch (R.below(10)) {
+  case 0:
+    v = R.below(17);
+    break;
+  case 1:
+    v = (1ull << R.below(w)) - R.below(2);
+    break;
+  case 2:
+    v = mask - R.below(4);
+    break;
+  case 3:
+    v = (mask >> 1) + R.below(3);
+    break;
+  default:
+    v = R.next() >> R.below(64);
+  }
+  v &= mask;
+  Str s;
+  if (!bare && t == U64 && v >> 63)
+    return "(~(" + dec(~v) + " as u64))";
+  if (!isSigned(t))
+    s = R.chance(30) ? hex(v) : dec(v);
+  else if (v >> (w - 1))
+    s = "(-" + dec((~v & mask) + 1) + ")";
+  else
+    s = dec(v);
+  return bare ? s : typed(s, t);
+}
+static Str litFloat(int b) {
+  Str s = dec(R.below(1u << (b < 9 ? b : 9))) + ".0";
+  return R.chance(30) ? "(-" + s + ")" : s;
+}
+
+static const Var* pickCounter(int bound) {
+  std::vector<const Var*> c;
+  for (const Var& v : L)
+    if (v.kind == Counter && v.len <= bound)
+      c.push_back(&v);
+  return c.empty() ? nullptr : c[R.below((unsigned)c.size())];
+}
+
+// an index below len (a power of two): a loop counter or a masked value
+static Str genIndex(int len, int d) {
+  const Var* c = R.chance(40) ? pickCounter(len) : nullptr;
+  if (c)
+    return c->name;
+  if (d <= 0)
+    return dec(R.below(len));
+  Ty t;
+  do
+    t = randInt();
+  while (len > 128 && t == I8);
+  return "(" + genInt(t, d - 1 < 2 ? d - 1 : 2, false) + " & " + dec(len - 1) + ")";
+}
+
+// the places of type t in a struct at base: their count, the pick-th in *s
+static int structPlaces(const Str& base, int sidx, Ty t, int pick, Str* s, int d) {
+  int n = 0;
+  for (const Field& f : structs[sidx].fields) {
+    if (f.sidx >= 0)
+      n += structPlaces(pick < 0 ? base : base + "." + f.name, f.sidx, t, pick < 0 ? -1 : pick - n, s, d);
+    else if (f.ty == t) {
+      if (pick == n)
+        *s = f.len ? base + "." + f.name + "[" + genIndex(f.len, d) + "]" : base + "." + f.name;
+      n++;
+    }
+  }
+  return n;
+}
+static int varPlaces(const Var& v, Ty t, bool wr, int pick, Str* s, int d) {
+  if (wr && !v.mut)
+    return 0;
+  switch (v.kind) {
+  case Scalar:
+    if (v.ty != t)
+      return 0;
+    if (pick == 0)
+      *s = v.name;
+    return 1;
+  case Array:
+  case ArrP:
+    if (v.ty != t)
+      return 0;
+    if (pick == 0)
+      *s = v.name + "[" + genIndex(v.len, d) + "]";
+    return 1;
+  case StructV:
+  case StructP:
+    return structPlaces(v.name, v.sidx, t, pick, s, d);
+  default:
+    return 0;
+  }
+}
+static bool globalPlace(Ty t, bool wr, int d, Str* s) {
+  unsigned k = R.below(4);
+  if (k == 0 && !wr && !gConst[t].empty()) {
+    *s = gConst[t][R.below((unsigned)gConst[t].size())];
+    return true;
+  }
+  if (k == 1 && !gArray[t].empty()) {
+    const GArr& a = gArray[t][R.below((unsigned)gArray[t].size())];
+    if (!(wr && a.konst)) {
+      *s = a.name + "[" + genIndex(a.len, d) + "]";
+      return true;
+    }
+  }
+  if (k == 2 && !structs.empty()) {
+    int si = (int)R.below((unsigned)structs.size());
+    Str base = "gs_" + dec(si);
+    int n = structPlaces(base, si, t, -1, nullptr, d);
+    if (n) {
+      structPlaces(base, si, t, (int)R.below(n), s, d);
+      return true;
+    }
+  }
+  if (gScalar[t].empty())
+    return false;
+  *s = gScalar[t][R.below((unsigned)gScalar[t].size())];
+  return true;
+}
+// a place of type t to read or (wr) to write; pure functions write no globals
+static bool pickPlace(Ty t, bool wr, int d, Str* s) {
+  bool glob = !wr || !curPure;
+  if (glob && R.chance(25) && globalPlace(t, wr, d, s))
+    return true;
+  int n = 0;
+  for (size_t i = 0; i < L.size(); i++)
+    n += varPlaces(L[i], t, wr, -1, nullptr, d);
+  if (n == 0)
+    return glob && globalPlace(t, wr, d, s);
+  int k = (int)R.below(n);
+  for (size_t i = 0; i < L.size(); i++) {
+    int c = varPlaces(L[i], t, wr, k, s, d);
+    if (k < c)
+      return true;
+    k -= c;
+  }
+  return false;
+}
+
+static const Var* pickVar(VKind k, int sidx) {
+  std::vector<const Var*> c;
+  for (const Var& v : L)
+    if (v.kind == k && (sidx < 0 || v.sidx == sidx))
+      c.push_back(&v);
+  return c.empty() ? nullptr : c[R.below((unsigned)c.size())];
+}
+
+static Str genExpr(Ty t, int d, bool bare) {
+  if (isInt(t))
+    return genInt(t, d, bare);
+  return t == BOOL ? genBool(d) : genFloat(t, FSTORE, d);
+}
+
+static Str argFor(const Var& p, int d, bool calleePure) {
+  switch (p.kind) {
+  case StructV: {
+    const Var* v = pickVar(StructV, p.sidx);
+    if (v && R.chance(60))
+      return v->name;
+    return R.chance(50) ? "gs_" + dec(p.sidx) : "mk_" + structs[p.sidx].name + "(" + genInt(U64, d - 1, true) + ")";
+  }
+  case StructP: {
+    const Var* v = pickVar(R.chance(50) ? StructV : StructP, p.sidx);
+    if (v && (calleePure || v->mut))
+      return v->kind == StructV ? "&" + v->name : v->name;
+    return "&gs_" + dec(p.sidx);
+  }
+  case ArrP: {
+    std::vector<const Var*> c;
+    for (const Var& v : L)
+      if ((v.kind == Array || v.kind == ArrP) && v.ty == p.ty && v.len >= ARGLEN && (calleePure || v.mut))
+        c.push_back(&v);
+    if (!c.empty() && R.chance(70)) {
+      const Var* v = c[R.below((unsigned)c.size())];
+      return v->kind == ArrP ? v->name : "&" + v->name + "[" + dec(R.below(v->len - ARGLEN + 1)) + "]";
+    }
+    return "&" + gArray[p.ty][0].name + "[0]";
+  }
+  default:
+    return genExpr(p.ty, d - 1 < 2 ? d - 1 : 2, true);
+  }
+}
+static bool affordable(const Fn& f) {
+  return O.calls && mult * (f.cost + 1) <= room();
+}
+static Str callExpr(const Fn& f, int d) {
+  Str s = f.name + "(";
+  for (size_t i = 0; i < f.params.size(); i++)
+    s += (i ? ", " : "") + argFor(f.params[i], d, f.pure);
+  cost += mult * (f.cost + 1);
+  return s + ")";
+}
+// a pure function of result type t that the budget allows, recent ones first
+static const Fn* pickPure(Ty t) {
+  const std::vector<int>& c = pureByRet[t];
+  for (int k = 0; k < 4 && !c.empty(); k++) {
+    size_t n = c.size(), i = R.chance(70) && n > 16 ? n - 1 - R.below(16) : R.below((unsigned)n);
+    if (affordable(fns[c[i]]))
+      return &fns[c[i]];
+  }
+  return nullptr;
+}
+
+static Str leafInt(Ty t, int d, bool bare) {
+  unsigned r = R.below(100);
+  Str s;
+  if (r >= 22 && r < 30) {
+    const Var* c = pickCounter(1 << 30);
+    if (c)
+      return typed(c->name, t);
+  }
+  if (r >= 22 && pickPlace(t, false, d - 1, &s))
+    return s;
+  return litInt(t, bare);
+}
+
+// a u64 from the helpers and overlays: function values, strings, packs,
+// member functions, generics over structs, objects
+static Str genSpecial(int d) {
+  switch (R.below(10)) {
+  case 0:
+    return "optab[" + genIndex(NOPS, d) + "](" + genInt(U64, d - 1, true) + ", " + genInt(U64, d - 1, true) + ")";
+  case 1: {
+    Str s = "shash(\"";
+    for (unsigned n = R.below(24); n; n--)
+      s += (char)('a' + R.below(26));
+    return s + "\")";
+  }
+  case 2: {
+    Str s = "vsum(";
+    for (unsigned i = 0, n = 1 + R.below(5); i < n; i++)
+      s += (i ? ", " : "") + genInt(randInt(), d - 1, false);
+    return s + ")";
+  }
+  case 3: {
+    const Var* v = pickVar(R.chance(50) ? StructV : StructP, -1);
+    if (v)
+      return v->name + ".mix()";
+    int si = (int)R.below((unsigned)structs.size());
+    return "hash_" + structs[si].name + "(mk_" + structs[si].name + "(" + genInt(U64, d - 1, true) + "))";
+  }
+  case 4: {
+    if (!O.generics)
+      break;
+    const Var* v = pickVar(StructV, -1);
+    if (v)
+      return "ghash<" + structs[v->sidx].name + ">(&" + v->name + ")";
+    int si = (int)R.below((unsigned)structs.size());
+    return "ghash<" + structs[si].name + ">(&gs_" + dec(si) + ")";
+  }
+  case 5: {
+    const Var* v = pickVar(ClassV, -1);
+    if (v)
+      return v->name + ".get(" + genInt(U64, d - 1, true) + ")";
+    break;
+  }
+  // recursion: a call whose result is used, tail calls (also with arguments
+  // on the stack), two functions calling each other
+  case 6:
+    return Str(R.chance(50) ? "rsum(" : "reven(") + genInt(U64, d - 1, true) + ", (" + genInt(I32, d - 1, false) + " & 15))";
+  case 7:
+    return "rtail(" + genInt(U64, d - 1, true) + ", " + genInt(U64, d - 1, true) + ", (" + genInt(I32, d - 1, false) + " & 15))";
+  case 8:
+    return "rwide(" + genInt(U64, d - 1, true) + ", 1, 2, 3, 4, 5, 6, 7, " + genInt(U64, d - 1, true) + ", (" + genInt(I32, d - 1, false) + " & 7))";
+  // a float's bits (never of a zero: its sign is another matter)
+  default:
+    if (!O.floats)
+      break;
+    if (R.chance(50))
+      return "fbits(abs(" + genFloat(F64, FSTORE, d - 1) + ") + 1.0)";
+    return "fbits32(abs(" + genFloat(F32, FSTORE, d - 1) + ") + 1.0)";
+  }
+  return "op" + dec(R.below(NOPS)) + "(" + genInt(U64, d - 1, true) + ", " + genInt(U64, d - 1, true) + ")";
+}
+
+static Str genInt(Ty t, int d, bool bare) {
+  if (d <= 0 || R.chance(18))
+    return leafInt(t, d, bare);
+  const char* T = tyName[t];
+  int w = bitsOf(t);
+  static const char* const arith[] = {" + ", " - ", " * ", " & ", " | ", " ^ "};
+  unsigned r = R.below(26);
+  // narrow: counts, swaps, selects and casts; wide: division, rotates, shifts
+  if (O.profile == P_NARROW && R.chance(30))
+    r = R.chance(60) ? 18 : R.chance(50) ? 17
+                                         : 13;
+  if (O.profile == P_WIDE && R.chance(30))
+    r = 8 + R.below(4);
+  if (r < 8)
+    return "(" + genInt(t, d - 1, false) + arith[R.below(6)] + genInt(t, d - 1, true) + ")";
+  switch (r) {
+  case 8:
+  case 9: {
+    Str c = R.chance(40) ? dec(R.below(w)) : "(" + genInt(randInt(), d - 1, false) + " & " + dec(w - 1) + ")";
+    return "(" + genInt(t, d - 1, false) + (R.chance(50) ? " << " : " >> ") + c + ")";
+  }
+  case 10:
+    return "(" + genInt(t, d - 1, false) + (R.chance(50) ? " <<< " : " >>> ") +
+           (R.chance(40) ? dec(R.below(w)) : genInt(randInt(), d - 1, false)) + ")";
+  case 11: {
+    // a divisor that is neither 0 nor -1
+    Str l = genInt(t, d - 1, false), op = R.chance(50) ? " / " : " % ", v;
+    uint64_t pos = (w == 64 ? ~0ull : (1ull << w) - 1) >> isSigned(t);
+    if (R.chance(50)) {
+      uint64_t c = R.chance(50) ? 2 + R.below(15) : R.chance(50) ? 1ull << R.below(w - 1)
+                                                                 : R.next();
+      c = c & pos ? c & pos : 3;
+      v = isSigned(t) && c > 1 && R.chance(30) ? "(-" + dec(c) + ")" : dec(c);
+    } else if (isSigned(t))
+      v = "((" + genInt(t, d - 1, false) + " & " + dec((1ull << (1 + R.below(w - 2))) - 1) + ") + 1)";
+    else
+      v = "(" + genInt(t, d - 1, false) + " | 1)";
+    return "(" + l + op + v + ")";
+  }
+  case 12:
+    if (isSigned(t) && R.chance(50))
+      return "(-" + genInt(t, d - 1, false) + ")";
+    return R.chance(70) ? "(~" + genInt(t, d - 1, false) + ")" : "(0 - " + genInt(t, d - 1, false) + ")";
+  case 13:
+  case 14: {
+    Ty u;
+    do
+      u = randInt();
+    while (u == t);
+    return "(" + genInt(u, d - 1, false) + " as " + T + ")";
+  }
+  case 15:
+    return "(" + genBool(d - 1) + " as " + T + ")";
+  case 16: {
+    if (!O.floats)
+      break;
+    // floats convert in range: to i64 and i32, their magnitudes to u64 and u32
+    Str s;
+    Ty u;
+    switch (R.below(4)) {
+    case 0:
+      s = "(" + genFloat(F64, FEXPR64, d - 1) + " as i64)", u = I64;
+      break;
+    case 1:
+      s = "(" + genFloat(F32, FEXPR32, d - 1) + " as i32)", u = I32;
+      break;
+    case 2:
+      s = "(abs(" + genFloat(F64, 31, d - 1) + ") as u32)", u = U32;
+      break;
+    default:
+      s = "(abs(" + genFloat(R.chance(50) ? F64 : F32, FEXPR32, d - 1) + ") as u64)", u = U64;
+    }
+    return u == t ? s : "(" + s + " as " + T + ")";
+  }
+  case 17:
+    return "(if (" + genBool(d - 1) + ") " + genInt(t, d - 1, false) + " else " + genInt(t, d - 1, false) + ")";
+  case 18:
+  case 19: {
+    Str a = genInt(t, d - 1, false);
+    switch (R.below(isSigned(t) ? 8 : 7)) {
+    case 0:
+      return "(clz(" + a + ") as " + T + ")";
+    case 1:
+      return "(ctz((" + a + " | 1)) as " + T + ")";
+    case 2:
+      return "(popcount(" + a + ") as " + T + ")";
+    case 3:
+      return w > 8 ? "bswap(" + a + ")" : "bitrev(" + a + ")";
+    case 4:
+      return "bitrev(" + a + ")";
+    case 5:
+      return "min(" + a + ", " + genInt(t, d - 1, true) + ")";
+    case 6:
+      return "max(" + a + ", " + genInt(t, d - 1, true) + ")";
+    default:
+      return "abs(" + a + ")";
+    }
+  }
+  case 20:
+  case 21: {
+    const Fn* f = pickPure(t);
+    if (f)
+      return callExpr(*f, d);
+    break;
+  }
+  case 22:
+    if (!O.generics)
+      break;
+    if (R.chance(50))
+      return Str("gmix<") + T + ">(" + genInt(t, d - 1, true) + ", " + genInt(t, d - 1, true) + ")";
+    return Str("gsel<") + T + ">(" + genInt(t, d - 1, true) + ", " + genInt(t, d - 1, true) + ", " + genBool(d - 1) + ")";
+  case 23: {
+    Str s = genSpecial(d);
+    return t == U64 ? s : "(" + s + " as " + T + ")";
+  }
+  case 24: {
+    Str n = newName("t");
+    return "({ " + Str(T) + " " + n + " = " + genInt(t, d - 1, true) + "; (" + n + arith[R.below(6)] + genInt(t, d - 1, true) + ") })";
+  }
+  }
+  return leafInt(t, d, bare);
+}
+
+// a float of type t, an integer of magnitude below 2^b
+static Str genFloat(Ty t, int b, int d) {
+  const char* T = tyName[t];
+  if (b < 3)
+    return typed(R.chance(50) ? "1.0" : "0.0", t);
+  unsigned r = d <= 0 ? 11 : R.below(14);
+  switch (r) {
+  case 0:
+  case 1:
+  case 2:
+    return "(" + genFloat(t, b - 1, d - 1) + (r ? " + " : " - ") + genFloat(t, b - 1, d - 1) + ")";
+  case 3:
+  case 4:
+    return "(" + genFloat(t, b / 2, d - 1) + " * " + genFloat(t, b / 2, d - 1) + ")";
+  case 5:
+    return "(-" + genFloat(t, b, d - 1) + ")";
+  case 6:
+    return "(if (" + genBool(d - 1) + ") " + genFloat(t, b, d - 1) + " else " + genFloat(t, b, d - 1) + ")";
+  case 7:
+    if (R.chance(30))
+      return "abs(" + genFloat(t, b, d - 1) + ")";
+    return (R.chance(50) ? "min(" : "max(") + genFloat(t, b, d - 1) + ", " + genFloat(t, b, d - 1) + ")";
+  case 8: {
+    int c = b < FEXPR32 ? b : FEXPR32;
+    return "(" + genFloat(t == F32 ? F64 : F32, c, d - 1) + " as " + T + ")";
+  }
+  case 9:
+    return "fma(" + genFloat(t, (b - 1) / 2, d - 1) + ", " + genFloat(t, (b - 1) / 2, d - 1) + ", " + genFloat(t, b - 1, d - 1) + ")";
+  case 10: {
+    const Fn* f = b >= FSTORE ? pickPure(t) : nullptr;
+    if (f)
+      return callExpr(*f, d);
+    break;
+  }
+  }
+  Str s;
+  r = R.below(10);
+  if (r < 4 && b >= FSTORE && pickPlace(t, false, d - 1, &s))
+    return s;
+  if (r < 8) {
+    // from an integer of up to b bits, of any width and sign
+    Ty u = randInt();
+    int k = bitsOf(u) - isSigned(u);
+    k = 1 + (int)R.below(k < b ? k : b);
+    return "((" + genInt(u, d - 1, false) + " & " + dec((1ull << k) - 1) + ") as " + T + ")";
+  }
+  s = litFloat(b);
+  return t == F64 ? s : typed(s, t);
+}
+
+static Str genBool(int d) {
+  static const char* const cmp[] = {" == ", " != ", " < ", " <= ", " > ", " >= "};
+  Str s;
+  unsigned r = d <= 0 ? 9 : R.below(10);
+  if (r < 5) {
+    Ty t = randInt();
+    return "(" + genInt(t, d - 1, false) + cmp[R.below(6)] + genInt(t, d - 1, true) + ")";
+  }
+  switch (r) {
+  case 5:
+    if (O.floats) {
+      Ty t = randFloat();
+      int b = t == F32 ? FEXPR32 : FEXPR64;
+      return "(" + genFloat(t, b, d - 1) + cmp[R.below(6)] + genFloat(t, b, d - 1) + ")";
+    }
+    break;
+  case 6:
+    return "(" + genBool(d - 1) + (R.chance(50) ? " && " : " || ") + genBool(d - 1) + ")";
+  case 7:
+    return "(!" + genBool(d - 1) + ")";
+  case 8:
+    return "(" + genBool(d - 1) + (R.chance(50) ? " == " : " != ") + genBool(d - 1) + ")";
+  }
+  if (R.chance(70) && pickPlace(BOOL, false, d - 1, &s))
+    return s;
+  if (R.chance(15))
+    return R.chance(50) ? "true" : "false";
+  Ty t = randInt();
+  return "(" + leafInt(t, d, false) + cmp[R.below(6)] + leafInt(t, d, true) + ")";
+}
+
+// x as a u64 for the checksums
+static Str asU64(const Str& x, Ty t) {
+  if (t == U64)
+    return x;
+  if (isFloat(t))
+    return "((" + x + " as i64) as u64)";
+  return "(" + x + " as u64)";
+}
+static Str hashOf(int d) {
+  Ty t = randTy();
+  if (isFloat(t) && R.chance(50))
+    return asU64(genFloat(t, t == F32 ? FEXPR32 : FEXPR64, d), t);
+  return asU64(genExpr(t, d, false), t);
+}
+static void hmix(int ind, const Str& x) {
+  switch (R.below(3)) {
+  case 0:
+    emit(ind, "h = ((h ^ " + x + ") * 1099511628211);");
+    break;
+  case 1:
+    emit(ind, "h = ((h <<< " + dec(1 + R.below(63)) + ") + " + x + ");");
+    break;
+  default:
+    emit(ind, "h ^= " + x + ";");
+  }
+}
+
+// h as the function's results
+static Str retOf(Ty t) {
+  Str h = R.chance(50) ? "h" : "(h ^ (h >> " + dec(1 + R.below(40)) + "))";
+  if (t == U64)
+    return h;
+  if (t == BOOL)
+    return "((" + h + " & 1) == 1)";
+  if (isFloat(t))
+    return "((" + h + " & " + dec((1 << (FSTORE - 1)) - 1) + ") as " + tyName[t] + ")";
+  return "(" + h + " as " + tyName[t] + ")";
+}
+static Str retStmt() {
+  if (cur->isVoid)
+    return "return;";
+  if (cur->ret2 >= 0)
+    return "return " + retOf(cur->ret) + ", " + retOf((Ty)cur->ret2) + ";";
+  return "return " + retOf(cur->ret) + ";";
+}
+
+static void genStmt(int ind, int d);
+static void genBlock(int ind, int n, int d);
+// A block that no run reaches (vdead is false) but the compiler cannot know:
+// the program with such blocks prints what the one without them prints
+// (Le, Afshari, Su, "Compiler Validation via Equivalence Modulo Inputs",
+// PLDI 2014). Its statements come from a generator of their own.
+static void deadBlock(int ind, int d) {
+  if (!O.dead || inDead || !E.chance((unsigned)O.dead))
+    return;
+  Rng keep = R;
+  long keepCost = cost;
+  int keepNames = names, keepSwitches = switches;
+  R = E;
+  names += 1 << 20;
+  inDead = true;
+  emit(ind, "if (vdead) {");
+  genBlock(ind + 1, 1 + (int)R.below(3), d > 0 ? d - 1 : 0);
+  emit(ind, "}");
+  inDead = false;
+  E = R;
+  R = keep;
+  cost = keepCost;
+  names = keepNames;
+  switches = keepSwitches;
+}
+
+static void genBlock(int ind, int n, int d) {
+  size_t mark = L.size();
+  while (n-- > 0) {
+    deadBlock(ind, d);
+    genStmt(ind, d);
+  }
+  L.resize(mark);
+}
+
+static void declVar(const Str& n, VKind k, Ty t, int len, int sidx, bool mut) {
+  L.push_back({n, k, t, len, sidx, mut});
+}
+
+struct ArrRef {
+  Str name;
+  int len;
+};
+static bool pickArr(Ty t, int minLen, bool wr, ArrRef* a) {
+  std::vector<ArrRef> c;
+  for (const Var& v : L)
+    if ((v.kind == Array || v.kind == ArrP) && v.ty == t && v.len >= minLen && (!wr || v.mut))
+      c.push_back({v.name, v.len});
+  if (!wr || !curPure)
+    for (int k = 0; k < 2; k++) {
+      const GArr& g = gArray[t][R.below((unsigned)gArray[t].size())];
+      if (g.len >= minLen && !(wr && g.konst))
+        c.push_back({g.name, g.len});
+    }
+  if (c.empty())
+    return false;
+  *a = c[R.below((unsigned)c.size())];
+  return true;
+}
+
+// loops over whole arrays, as the vectorizer, the unroller and the idiom
+// passes look for them
+static bool genVecLoop(int ind) {
+  static const char* const iop[] = {" + ", " - ", " * ", " & ", " | ", " ^ "};
+  Ty t = O.floats && R.chance(20) ? randFloat() : randInt();
+  const char* T = tyName[t];
+  bool fl = isFloat(t);
+  int n = 8 << R.below(4);
+  while (n >= 8 && mult * n > room())
+    n /= 2;
+  if (n < 8)
+    return false;
+  ArrRef dst, a, b;
+  Str i = newName("i"), N = dec(n), at = "[" + i + "]";
+  Str head = "for (isize " + i + " = 0; " + i + " < " + N + "; " + i + " += 1)";
+  Str c = fl ? (t == F64 ? litFloat(FSTORE - 1) : typed(litFloat(FSTORE - 1), t)) : litInt(t);
+  cost += mult * n;
+  switch (R.below(8)) {
+  case 0:
+    if (!pickArr(t, n, true, &dst) || !pickArr(t, n, false, &a) || !pickArr(t, n, false, &b))
+      return false;
+    emit(ind, head);
+    if (fl)
+      emit(ind + 1, dst.name + at + " = " + (R.chance(50) ? "min(" : "max(") + a.name + at + ", " + b.name + at + ");");
+    else
+      emit(ind + 1, dst.name + at + " = (" + a.name + at + iop[R.below(6)] + b.name + at + ");");
+    return true;
+  case 1:
+    if (!pickArr(t, n, true, &dst) || !pickArr(t, n, false, &a))
+      return false;
+    emit(ind, head);
+    if (fl)
+      emit(ind + 1, dst.name + at + " = " + (R.chance(50) ? "(-" : "abs(") + a.name + at + ");");
+    else if (R.chance(25))
+      emit(ind + 1, dst.name + at + " = (" + a.name + at + (R.chance(50) ? " >> " : " << ") + dec(R.below(bitsOf(t))) + ");");
+    else
+      emit(ind + 1, dst.name + at + " = (" + a.name + at + iop[R.below(6)] + c + ");");
+    return true;
+  case 2: {
+    if (!pickArr(t, n, false, &a) || (t == F64 && !pickArr(t, n, false, &b)))
+      return false;
+    Str s = newName("s");
+    emit(ind, "{");
+    emit(ind + 1, Str(fl ? "f64" : T) + " " + s + " = " + (fl ? "0.0" : c) + ";");
+    emit(ind + 1, head);
+    if (t == F64)
+      emit(ind + 2, s + " += " + a.name + at + (R.chance(50) ? " * " + b.name + at : Str()) + ";");
+    else if (fl)
+      emit(ind + 2, s + " += (" + a.name + at + " as f64);");
+    else if (R.chance(30))
+      emit(ind + 2, s + " = " + (R.chance(50) ? "min(" : "max(") + s + ", " + a.name + at + ");");
+    else
+      emit(ind + 2, s + " = (" + s + iop[R.below(6)] + a.name + at + ");");
+    hmix(ind + 1, asU64(s, fl ? F64 : t));
+    emit(ind, "}");
+    return true;
+  }
+  case 3: {
+    if (fl || !pickArr(t, n, false, &a))
+      return false;
+    Ty u = R.chance(50) ? U64 : R.chance(50) ? I64
+                                             : U32;
+    Str s = newName("s");
+    emit(ind, "{");
+    emit(ind + 1, Str(tyName[u]) + " " + s + " = 0;");
+    emit(ind + 1, head);
+    emit(ind + 2, s + " += (" + a.name + at + " as " + tyName[u] + ");");
+    hmix(ind + 1, asU64(s, u));
+    emit(ind, "}");
+    return true;
+  }
+  case 4:
+    if (!pickArr(t, n, true, &dst) || !pickArr(t, n, false, &a) || !pickArr(t, n, false, &b))
+      return false;
+    emit(ind, head + " {");
+    emit(ind + 1, "if (" + a.name + at + (R.chance(50) ? " > " : " <= ") + c + ")");
+    emit(ind + 2, dst.name + at + " = " + (fl ? "(-" + b.name + at + ")" : "(" + b.name + at + iop[R.below(6)] + litInt(t) + ")") + ";");
+    emit(ind, "}");
+    return true;
+  case 5: {
+    Ty u = randInt();
+    if (fl || u == t || !pickArr(t, n, true, &dst) || !pickArr(u, n, false, &a))
+      return false;
+    emit(ind, head);
+    emit(ind + 1, dst.name + at + " = (" + a.name + at + " as " + T + ");");
+    return true;
+  }
+  case 6: {
+    // one array at two offsets: a dependence the vectorizer must respect
+    int k = 1 + (int)R.below(n / 2);
+    if (!pickArr(t, n + k, true, &dst))
+      return false;
+    Str lo = dst.name + at, hi = dst.name + "[" + i + " + " + dec(k) + "]";
+    if (R.chance(50))
+      std::swap(lo, hi);
+    emit(ind, head);
+    emit(ind + 1, lo + " = " + (fl ? "(-" + hi + ")" : "(" + hi + iop[R.below(6)] + c + ")") + ";");
+    return true;
+  }
+  default: {
+    if (!pickArr(t, n, false, &a))
+      return false;
+    Str s = newName("n");
+    emit(ind, "{");
+    emit(ind + 1, "u64 " + s + " = 0;");
+    emit(ind + 1, head + " {");
+    emit(ind + 2, "if (" + a.name + at + " == " + c + ")");
+    emit(ind + 3, "break;");
+    emit(ind + 2, s + " += 1;");
+    emit(ind + 1, "}");
+    hmix(ind + 1, s);
+    emit(ind, "}");
+    return true;
+  }
+  }
+}
+
+// a call as a statement: the only place of functions that write memory
+static bool genCall(int ind) {
+  const Fn* f = nullptr;
+  for (int k = 0; k < 4 && !f; k++) {
+    const Fn* c;
+    if (curPure || impure.empty() || R.chance(25)) {
+      const std::vector<int>& v = R.chance(15) ? pure2 : pureByRet[randTy()];
+      if (v.empty())
+        continue;
+      c = &fns[v[R.below((unsigned)v.size())]];
+    } else {
+      size_t n = impure.size();
+      c = &fns[impure[R.chance(70) && n > 16 ? n - 1 - R.below(16) : R.below((unsigned)n)]];
+    }
+    if (affordable(*c))
+      f = c;
+  }
+  if (!f)
+    return false;
+  Str call = callExpr(*f, O.depth);
+  if (f->isVoid) {
+    emit(ind, call + ";");
+    return true;
+  }
+  Str r = newName("r");
+  if (f->ret2 >= 0) {
+    Str r2 = newName("r");
+    emit(ind, "auto " + r + ", " + r2 + " = " + call + ";");
+    declVar(r2, Scalar, (Ty)f->ret2, 0, -1, true);
+  } else
+    emit(ind, Str(tyName[f->ret]) + " " + r + " = " + call + ";");
+  declVar(r, Scalar, f->ret, 0, -1, true);
+  return true;
+}
+
+static void genAssign(int ind) {
+  Ty t = randTy();
+  Str p;
+  if (!pickPlace(t, true, O.depth, &p)) {
+    hmix(ind, hashOf(O.depth));
+    return;
+  }
+  if (!isInt(t)) {
+    emit(ind, p + " = " + genExpr(t, O.depth, true) + ";");
+    return;
+  }
+  static const char* const ops[] = {" = ", " = ", " = ", " += ", " -= ", " *= ", " ^= ", " |= ", " &= "};
+  unsigned r = R.below(12);
+  if (r < 9)
+    emit(ind, p + ops[r] + genInt(t, O.depth, true) + ";");
+  else if (r == 9)
+    emit(ind, p + (R.chance(50) ? " <<= " : " >>= ") + "(" + genInt(randInt(), O.depth - 1, false) + " & " + dec(bitsOf(t) - 1) + ");");
+  else
+    emit(ind, p + (R.chance(50) ? " <<<= " : " >>>= ") + genInt(randInt(), O.depth - 1, false) + ";");
+}
+
+static void genLoop(int ind, int d) {
+  int k = 1 + (int)R.below(8);
+  while (k > 1 && mult * k * 2 > room())
+    k--;
+  Str i = newName("i"), K = dec(k), label = R.chance(30) ? newName("L") : Str();
+  Str pre = label.empty() ? Str() : label + ": ";
+  size_t mark = L.size();
+  bool isWhile = R.chance(25);
+  if (isWhile) {
+    emit(ind, "isize " + i + " = " + K + ";");
+    emit(ind, pre + "while " + i + " > 0 {");
+    emit(ind + 1, i + " -= 1;");
+  } else
+    switch (R.below(4)) {
+    case 0:
+      emit(ind, pre + "for (isize " + i + " = " + K + " - 1; " + i + " >= 0; " + i + " -= 1) {");
+      break;
+    case 1:
+      emit(ind, pre + "for (isize " + i + " = 0; " + i + " < " + K + "; " + i + " += 2) {");
+      break;
+    case 2:
+      // a trip count the compiler does not know, at most k
+      emit(ind, pre + "for (isize " + i + " = 0; " + i + " < ((" + genInt(randInt(), 2, false) + " & 7) as isize) && " + i + " < " + K +
+                    "; " + i + " += 1) {");
+      break;
+    default:
+      emit(ind, pre + "for (isize " + i + " = 0; " + i + " < " + K + "; " + i + " += 1) {");
+    }
+  declVar(i, Counter, I64, k, -1, false);
+  loops.push_back({label, switches});
+  long m = mult;
+  mult *= k;
+  genBlock(ind + 1, 1 + (int)R.below(4), d - 1);
+  mult = m;
+  loops.pop_back();
+  emit(ind, "}");
+  // a while loop's counter stays declared, a for loop's ends with the loop
+  if (!isWhile)
+    L.resize(mark);
+}
+
+static void genSwitch(int ind, int d) {
+  bool en = R.chance(25);
+  int range = en ? (R.chance(50) ? ENUM0 : ENUM1) : 4 << R.below(4);
+  Ty t = randInt();
+  Str v = "(" + genInt(t, 2, false) + " & " + dec(range - 1) + ")";
+  const char* E = range == ENUM0 ? "E0" : "E1";
+  emit(ind, en ? Str("switch (") + v + " as " + E + ") {" : "switch " + v + " {");
+  std::vector<bool> used(range);
+  switches++;
+  for (int n = 1 + (int)R.below(range < 6 ? range : 6); n > 0; n--) {
+    Str s;
+    for (int k = 1 + (int)R.below(3); k > 0; k--) {
+      unsigned c = R.below(range);
+      if (used[c])
+        continue;
+      used[c] = true;
+      s += (s.empty() ? "" : ", ") + (en ? Str(E) + ".A" + dec(c) : dec(c));
+    }
+    if (s.empty())
+      continue;
+    emit(ind, "case " + s + ": {");
+    genBlock(ind + 1, 1 + (int)R.below(2), d - 1);
+    emit(ind, "}");
+  }
+  if (R.chance(70)) {
+    emit(ind, "default: {");
+    genBlock(ind + 1, 1 + (int)R.below(2), d - 1);
+    emit(ind, "}");
+  }
+  switches--;
+  emit(ind, "}");
+}
+
+static void genStmt(int ind, int d) {
+  cost += mult;
+  unsigned r = R.below(100);
+  bool nest = d > 0 && room() > 4 * mult;
+  // vec: more of the loops over arrays that the vectorizer takes
+  if (O.profile == P_VEC && O.vectors && O.loops && R.chance(30))
+    r = 89;
+  if (r < 14) {
+    Ty t = randTy();
+    Str n = newName("v");
+    emit(ind, Str(tyName[t]) + " " + n + " = " + genExpr(t, O.depth, true) + ";");
+    declVar(n, Scalar, t, 0, -1, true);
+  } else if (r < 36)
+    genAssign(ind);
+  else if (r < 46)
+    hmix(ind, hashOf(O.depth));
+  else if (r < 55 && nest) {
+    emit(ind, "if " + genBool(O.depth) + " {");
+    genBlock(ind + 1, 1 + (int)R.below(3), d - 1);
+    if (R.chance(30)) {
+      emit(ind, "} else if " + genBool(O.depth) + " {");
+      genBlock(ind + 1, 1 + (int)R.below(3), d - 1);
+    }
+    if (R.chance(50)) {
+      emit(ind, "} else {");
+      genBlock(ind + 1, 1 + (int)R.below(3), d - 1);
+    }
+    emit(ind, "}");
+  } else if (r < 64 && nest && O.loops)
+    genLoop(ind, d);
+  else if (r < 68 && nest && O.switches)
+    genSwitch(ind, d);
+  else if (r < 72) {
+    // an array: zeroed, from a list, or filled by a loop
+    Ty t = O.floats && R.chance(15) ? randFloat() : randInt();
+    int n = 4 << R.below(5);
+    Str a = newName("a"), decl = "[" + dec(n) + "]" + tyName[t] + " " + a;
+    unsigned k = R.below(3);
+    if (k == 1 && n <= 16) {
+      decl += " = [";
+      for (int i = 0, m = 1 + (int)R.below(n); i < m; i++)
+        decl += (i ? ", " : "") + genExpr(t, 1, true);
+      decl += "]";
+    }
+    emit(ind, decl + ";");
+    if (k == 2 && mult * n <= room()) {
+      Str i = newName("i");
+      emit(ind, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+      if (isFloat(t))
+        emit(ind + 1, a + "[" + i + "] = ((" + i + " & " + dec((1 << (FSTORE - 1)) - 1) + ") as " + tyName[t] + ");");
+      else
+        emit(ind + 1, a + "[" + i + "] = ((" + i + " as " + tyName[t] + ") * " + litInt(t) + ");");
+      cost += mult * n;
+    }
+    declVar(a, Array, t, n, -1, true);
+  } else if (r < 76) {
+    int si = (int)R.below((unsigned)structs.size());
+    Str s = newName("s"), init;
+    const Var* v = pickVar(StructV, si);
+    switch (R.below(4)) {
+    case 0:
+      break;
+    case 1:
+      init = " = gs_" + dec(si);
+      break;
+    case 2:
+      if (v) {
+        init = " = " + v->name;
+        break;
+      }
+      [[fallthrough]];
+    default:
+      init = " = mk_" + structs[si].name + "(" + genInt(U64, O.depth, true) + ")";
+    }
+    emit(ind, structs[si].name + " " + s + init + ";");
+    declVar(s, StructV, I64, 0, si, true);
+  } else if (r < 84) {
+    if (!genCall(ind))
+      genAssign(ind);
+  } else if (r < 90 && O.vectors && O.loops) {
+    if (!genVecLoop(ind))
+      genAssign(ind);
+  } else if (r < 92 && nest && O.classes && !curPure) {
+    // an object with a destructor, which writes a global
+    Str o = newName("o");
+    size_t mark = L.size();
+    emit(ind, "{");
+    emit(ind + 1, "C" + dec(R.below(NCLASS)) + " " + o + "(" + genInt(U64, O.depth, true) + ");");
+    declVar(o, ClassV, I64, 0, -1, true);
+    for (int n = 1 + (int)R.below(3); n > 0; n--)
+      if (R.chance(30))
+        emit(ind + 1, o + ".upd(" + genInt(U64, O.depth, true) + ");");
+      else
+        genStmt(ind + 1, d - 1);
+    L.resize(mark);
+    emit(ind, "}");
+  } else if (r < 94 && nest && O.classes) {
+    // virtual calls through base pointers
+    Str a = newName("o") + "_", all = newName("p"), i = newName("i");
+    emit(ind, "{");
+    Str list;
+    for (int k = 0; k < 3; k++) {
+      emit(ind + 1, "V" + dec(R.below(NVIRT)) + " " + a + dec(k) + "(" + genInt(U64, O.depth, true) + ");");
+      list += (k ? ", &" : "&") + a + dec(R.below(k + 1));
+    }
+    emit(ind + 1, "[3]*V0 " + all + " = [" + list + "];");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < 3; " + i + " += 1)");
+    emit(ind + 2, "h = ((h * 31) ^ " + all + "[" + i + "].vf(h));");
+    emit(ind + 1, "h ^= vcall(&" + a + dec(R.below(3)) + ", " + genInt(U64, O.depth, true) + ");");
+    emit(ind, "}");
+    cost += mult * 8;
+  } else if (r < 96 && nest) {
+    emit(ind, "{");
+    emit(ind + 1, "defer h = ((h <<< " + dec(1 + R.below(63)) + ") ^ " + hashOf(2) + ");");
+    genBlock(ind + 1, 1 + (int)R.below(3), d - 1);
+    emit(ind, "}");
+  } else if (r < 98 && !loops.empty()) {
+    // leave or continue a loop: the innermost one, or a labeled one
+    const Loop& l = loops[R.below((unsigned)loops.size())];
+    bool inner = &l == &loops.back() && l.sw == switches;
+    if (!inner && l.label.empty()) {
+      genAssign(ind);
+      return;
+    }
+    emit(ind, "if " + genBool(O.depth) + " {");
+    emit(ind + 1, Str(R.chance(50) ? "break" : "continue") + (inner && R.chance(50) ? Str() : " " + l.label) + ";");
+    emit(ind, "}");
+  } else if (r < 99) {
+    emit(ind, "if " + genBool(O.depth) + " {");
+    emit(ind + 1, retStmt());
+    emit(ind, "}");
+  } else {
+    // a struct copy
+    const Var* a = pickVar(StructV, -1);
+    const Var* b = a ? pickVar(StructV, a->sidx) : nullptr;
+    if (a)
+      emit(ind, a->name + " = " + (b != a ? b->name : "mk_" + structs[a->sidx].name + "(" + genInt(U64, O.depth, true) + ")") + ";");
+    else
+      genAssign(ind);
+  }
+}
+
+static Str paramDecl(const Var& p) {
+  switch (p.kind) {
+  case StructV:
+    return structs[p.sidx].name + " " + p.name;
+  case StructP:
+    return "*" + structs[p.sidx].name + " " + p.name;
+  case ArrP:
+    return Str("*") + tyName[p.ty] + " " + p.name;
+  default:
+    return Str(tyName[p.ty]) + " " + p.name;
+  }
+}
+
+static void genFn(int idx, int stmts) {
+  Fn f;
+  f.name = "f" + dec(idx);
+  f.pure = R.chance(50);
+  f.ret = randTy();
+  f.ret2 = R.chance(10) ? (int)randTy() : -1;
+  f.isVoid = !f.pure && R.chance(10);
+  if (f.isVoid)
+    f.ret2 = -1;
+  names = 0;
+  for (int n = R.chance(10) ? 7 + (int)R.below(8) : (int)R.below(7); n > 0; n--) {
+    unsigned r = R.below(100);
+    Str p = newName("p");
+    if (r < 70)
+      f.params.push_back({p, Scalar, randTy(), 0, -1, true});
+    else if (r < 78)
+      f.params.push_back({p, StructV, I64, 0, (int)R.below((unsigned)structs.size()), true});
+    else if (r < 88)
+      f.params.push_back({p, StructP, I64, 0, (int)R.below((unsigned)structs.size()), !f.pure});
+    else
+      f.params.push_back({p, ArrP, O.floats && R.chance(15) ? randFloat() : randInt(), ARGLEN, -1, !f.pure});
+  }
+  Str head = R.chance(15) ? "pub fn " : "fn ";
+  if (!f.isVoid)
+    head += Str(tyName[f.ret]) + (f.ret2 >= 0 ? Str(", ") + tyName[f.ret2] : Str()) + " ";
+  head += f.name + "(";
+  for (size_t i = 0; i < f.params.size(); i++)
+    head += (i ? ", " : "") + paramDecl(f.params[i]);
+  emit(0, head + ") {");
+  L = f.params;
+  curPure = f.pure;
+  cur = &f;
+  cost = 0;
+  mult = 1;
+  emit(1, "u64 h = " + litInt(U64) + ";");
+  declVar("h", Scalar, U64, 0, -1, true);
+  for (int n = stmts / 2 + (int)R.below(stmts + 1); n > 0; n--) {
+    deadBlock(1, 3);
+    genStmt(1, 3);
+  }
+  if (f.isVoid)
+    emit(1, gScalar[U64][R.below((unsigned)gScalar[U64].size())] + " ^= h;");
+  else if (f.ret2 >= 0)
+    emit(1, retStmt());
+  else
+    emit(1, retOf(f.ret));
+  emit(0, "}\n");
+  f.cost = cost;
+  if (f.pure)
+    (f.ret2 < 0 ? pureByRet[f.ret] : pure2).push_back(idx);
+  if (!f.pure)
+    impure.push_back(idx);
+  fns.push_back(f);
+  flush();
+}
+
+// plain structs with their hash (a member function), a constructor
+// function and a hash that takes them by value
+static void genStructs() {
+  for (int si = 0; si < O.structs; si++) {
+    SDef s;
+    s.name = "P" + dec(si);
+    emit(0, "struct " + s.name + " {");
+    Str mix, mk;
+    for (int n = 2 + (int)R.below(6), i = 0; i < n; i++) {
+      Field f = {"m" + dec(i), randTy(), 0, -1};
+      Str x = "(x >> " + dec(R.below(48)) + ")";
+      if (si > 0 && R.chance(15)) {
+        f.sidx = (int)R.below(si);
+        emit(1, structs[f.sidx].name + " " + f.name + ";");
+        mix += "        h = ((h * 31) + " + f.name + ".mix());\n";
+        mk += "    r." + f.name + " = mk_" + structs[f.sidx].name + "((x * " + dec(3 + 2 * i) + ") + 1);\n";
+        s.fields.push_back(f);
+        continue;
+      }
+      if (R.chance(20))
+        f.len = 2 << R.below(3);
+      emit(1, (f.len ? "[" + dec(f.len) + "]" : Str()) + tyName[f.ty] + " " + f.name + ";");
+      for (int k = 0; k < (f.len ? f.len : 1); k++) {
+        Str at = f.len ? "[" + dec(k) + "]" : Str(), v;
+        if (f.ty == BOOL)
+          v = "((" + x + " & " + dec(1 << k) + ") != 0)";
+        else if (isFloat(f.ty))
+          v = "(((" + x + " + " + dec(k) + ") & " + dec((1 << (FSTORE - 1)) - 1) + ") as " + tyName[f.ty] + ")";
+        else
+          v = "((" + x + " + " + dec(k) + ") as " + tyName[f.ty] + ")";
+        mix += "        h = ((h * 31) + " + asU64(f.name + at, f.ty) + ");\n";
+        mk += "    r." + f.name + at + " = " + v + ";\n";
+      }
+      s.fields.push_back(f);
+    }
+    emit(1, "fn u64 mix() {");
+    emit(2, "u64 h = " + dec(si + 1) + ";");
+    out += mix;
+    emit(2, "h");
+    emit(1, "}");
+    emit(0, "}\n");
+    emit(0, "fn " + s.name + " mk_" + s.name + "(u64 x) {");
+    emit(1, s.name + " r;");
+    out += mk;
+    emit(1, "r");
+    emit(0, "}\n");
+    emit(0, "fn u64 hash_" + s.name + "(" + s.name + " s) {");
+    emit(1, "s.mix()");
+    emit(0, "}\n");
+    emit(0, s.name + " gs_" + dec(si) + ";\n");
+    structs.push_back(s);
+  }
+  flush();
+}
+
+static void genGlobals() {
+  for (int t = 0; t < NTY; t++) {
+    if (isFloat((Ty)t) && !O.floats)
+      continue;
+    const char* T = tyName[t];
+    auto lit = [&]() {
+      if (t == BOOL)
+        return Str(R.chance(50) ? "true" : "false");
+      return isFloat((Ty)t) ? litFloat(FSTORE - 1) : litInt((Ty)t);
+    };
+    for (int i = 0; i < O.globals; i++) {
+      Str n = Str("g_") + T + "_" + dec(i);
+      Str v = R.chance(50) ? lit() : t == BOOL    ? "false"
+                                 : isFloat((Ty)t) ? "0.0"
+                                                  : "0";
+      emit(0, Str(T) + " " + n + " = " + v + ";");
+      gScalar[t].push_back(n);
+      gInit[t].push_back(v);
+    }
+    Str n = Str("K_") + T;
+    emit(0, Str("const ") + T + " " + n + " = " + lit() + ";");
+    gConst[t].push_back(n);
+    if (t == BOOL)
+      continue;
+    // the first array of a type is what array arguments fall back to
+    for (int i = 0; i < 1 + O.globals / 2; i++) {
+      int len = i ? 16 << R.below(5) : 64;
+      n = Str("ga_") + T + "_" + dec(i);
+      emit(0, "[" + dec(len) + "]" + T + " " + n + ";");
+      gArray[t].push_back({n, len, false});
+    }
+    int len = 16 << R.below(3);
+    n = Str("kt_") + T;
+    Str s = "const [" + dec(len) + "]" + T + " " + n + " = [";
+    for (int i = 0; i < len; i++)
+      s += (i ? ", " : "") + lit();
+    emit(0, s + "];");
+    gArray[t].push_back({n, len, true});
+  }
+  emit(0, "");
+  flush();
+}
+
+static void genPrelude() {
+  emit(0, "// generated by tests/fuzz/rvgen.cc" + cmdline);
+  emit(0, "import std;\n");
+  for (int e = 0; e < 2; e++) {
+    Str s = "enum E" + dec(e) + " { ";
+    for (int i = 0, n = e ? ENUM1 : ENUM0; i < n; i++)
+      s += (i ? ", A" : "A") + dec(i);
+    emit(0, s + " }\n");
+  }
+  out += "volatile u64 vseed = " + dec(O.seed) + ";\nu64 gsum, gd;\nbool verbose;\n" + Str(O.dead ? "volatile bool vdead;\n" : "") + "\n"
+                                                                                                                                     "fn note(i64 id, u64 v) {\n    gsum = ((gsum ^ v) * 1099511628211);\n    if (verbose)\n"
+                                                                                                                                     "        printf(\"f%d %u\\n\", id, v);\n}\n\n";
+  static const char* const ops[NOPS] = {"a + b", "a ^ b", "a * (b | 1)", "(a <<< 7) - b", "a & ~b", "(a >> 3) | (b << 5)", "max(a, b)", "a - (b * 31)"};
+  Str tab;
+  for (int i = 0; i < NOPS; i++) {
+    out += "fn u64 op" + dec(i) + "(u64 a, u64 b) return " + ops[i] + ";\n\n";
+    tab += (i ? ", op" : "op") + dec(i);
+  }
+  out += "const [" + dec(NOPS) + "]fn u64(u64, u64) optab = [" + tab + "];\n\n"
+                                                                       "fn u64 shash(*u8 s) {\n    u64 h = 5381;\n    for (isize i = 0; s[i] != 0; i += 1)\n"
+                                                                       "        h = h * 33 + s[i] as u64;\n    h\n}\n\n"
+                                                                       "fn u64 vsum<>(...args) {\n    u64 s = 0;\n    inline for (auto a : args)\n"
+                                                                       "        s = s * 31 + a as u64;\n    s\n}\n\n"
+                                                                       "fn T gmix<T>(T a, T b) {\n    a * b + a\n}\n\n"
+                                                                       "fn T gsel<T>(T a, T b, bool c) {\n    if (c) a else b\n}\n\n"
+                                                                       "fn u64 ghash<T>(*T p) {\n    p.mix()\n}\n\n"
+                                                                       "fn u64 rsum(u64 x, i32 d) {\n    if (d <= 0)\n        return x ^ 0x9e3779b9;\n    rsum(x * 31 + d as u64, d - 1) + (x >> 3)\n}\n\n"
+                                                                       "fn u64 rtail(u64 x, u64 acc, i32 d) {\n    if (d <= 0)\n        return acc ^ x;\n    rtail(x <<< 5, acc * 33 + x, d - 1)\n}\n\n"
+                                                                       "fn u64 rwide(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h, u64 i, i32 n) {\n    if (n <= 0)\n"
+                                                                       "        return a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i;\n    rwide(b, c, d, e, f, g, h, i, a + n as u64, n - 1)\n}\n\n"
+                                                                       "fn u64 reven(u64 x, i32 d) {\n    if (d <= 0)\n        return x;\n    rodd(x + d as u64, d - 1)\n}\n\n"
+                                                                       "fn u64 rodd(u64 x, i32 d) {\n    if (d <= 0)\n        return ~x;\n    reven(x * 3, d - 1)\n}\n\n"
+                                                                       "fn u64 fbits(f64 x) {\n    u64 b = bitcast(x);\n    b\n}\n\n"
+                                                                       "fn u64 fbits32(f32 x) {\n    u32 b = bitcast(x);\n    b as u64\n}\n\n";
+  for (int i = 0; i < NCLASS; i++) {
+    Ty t = randInt();
+    Str c = "C" + dec(i), T = tyName[t];
+    out += "struct " + c + " {\n    u64 a;\n    " + T + " b;\n    " + c + "(u64 x) {\n        a = x;\n        b = (x >> " +
+           dec(R.below(32)) + ") as " + T + ";\n    }\n    ~" + c + "() {\n        gd = gd * 31 + a + b as u64;\n    }\n"
+                                                                    "    fn u64 get(u64 x) {\n        (a ^ x) + b as u64\n    }\n    fn upd(u64 x) {\n        a += x;\n        b ^= x as " +
+           T +
+           ";\n    }\n}\n\n";
+  }
+  static const char* const vf[NVIRT] = {"k + x", "k * x + m as u64", "(k ^ x) <<< 9", "k - x * n as u64"};
+  out += "struct V0 {\n    u64 k;\n    V0(u64 x) {\n        k = x;\n    }\n    virtual fn u64 vf(u64 x) {\n        k + x\n    }\n}\n\n"
+         "struct V1 : V0 {\n    u32 m;\n    V1(u64 x) : V0(x + 1) {\n        m = x as u32;\n    }\n    fn u64 vf(u64 x) {\n        " +
+         Str(vf[1]) + "\n    }\n}\n\nstruct V2 : V0 {\n    V2(u64 x) : V0(x * 3) {}\n    fn u64 vf(u64 x) {\n        " + vf[2] +
+         "\n    }\n}\n\nstruct V3 : V1 {\n    i16 n;\n    V3(u64 x) : V1(x ^ 5) {\n        n = x as i16;\n    }\n    fn u64 vf(u64 x) {\n        " +
+         vf[3] + "\n    }\n}\n\nfn u64 vcall(*V0 p, u64 x) {\n    p.vf(x)\n}\n\n";
+  flush();
+}
+
+// the scaling axes: one function per axis, each returning a u64
+static std::vector<Str> axes;
+static void genAxes() {
+  if (O.deepExpr) {
+    // parentheses nested to the left and to the right, and a flat chain
+    Str l, r = "x";
+    for (int i = 0; i < O.deepExpr; i++)
+      l += '(';
+    l += 'x';
+    for (int i = 0; i < O.deepExpr; i++) {
+      l += (i & 1 ? " ^ " : " + ") + dec(i * 7 + 1) + ")";
+      r = "(" + dec(i * 5 + 3) + (i & 1 ? " + " : " ^ ") + r + ")";
+    }
+    emit(0, "fn u64 deep_left(u64 x) {\n    " + l + "\n}\n");
+    emit(0, "fn u64 deep_right(u64 x) {\n    " + r + "\n}\n");
+    Str c = "x";
+    for (int i = 0; i < O.deepExpr; i++)
+      c += " + x * " + dec(i + 3);
+    emit(0, "fn u64 deep_chain(u64 x) {\n    " + c + "\n}\n");
+    axes.push_back("deep_left");
+    axes.push_back("deep_right");
+    axes.push_back("deep_chain");
+  }
+  if (O.deepNest) {
+    emit(0, "fn u64 deep_nest(u64 x) {\n    u64 h = x;");
+    for (int i = 0; i < O.deepNest; i++)
+      emit(1, "if h != " + dec(i) + " {\n    h = h * 31 + " + dec(i) + ";");
+    for (int i = 0; i < O.deepNest; i++)
+      emit(1, "}");
+    emit(0, "    h\n}\n");
+    axes.push_back("deep_nest");
+  }
+  if (O.bigSwitch) {
+    // dense and sparse case values
+    for (int sparse = 0; sparse < 2; sparse++) {
+      Str n = sparse ? "big_sparse" : "big_dense";
+      emit(0, "fn u64 " + n + "(u64 x) {\n    u64 h = 0;\n    for (u64 i = 0; i < 64; i += 1) {");
+      emit(2, "switch (x + i * " + dec(O.bigSwitch / 64 + 1) + ") % " + dec((uint64_t)O.bigSwitch * (sparse ? 37 : 1)) + " {");
+      for (int i = 0; i < O.bigSwitch; i++)
+        emit(2, "case " + dec((uint64_t)i * (sparse ? 37 : 1)) + ":\n            h = h * 31 + " + dec(R.below(1000)) + ";");
+      emit(2, "default:\n            h += 1;\n        }\n    }\n    h\n}\n");
+      axes.push_back(n);
+    }
+  }
+  if (O.bigArray) {
+    Str s = "const [" + dec(O.bigArray) + "]u32 big_tab = [";
+    for (int i = 0; i < O.bigArray; i++) {
+      s += (i ? ", " : "") + dec(R.below(1u << 31));
+      if (s.size() > 1 << 16) {
+        out += s;
+        s.clear();
+        flush();
+      }
+    }
+    emit(0, s + "];\n");
+    emit(0, "fn u64 big_array(u64 x) {\n    u64 h = x;\n    for (isize i = 0; i < countof(big_tab); i += 1)\n"
+            "        h = h * 31 + big_tab[i] as u64;\n    h\n}\n");
+    axes.push_back("big_array");
+  }
+  flush();
+}
+
+// the calls of name0 to name(n-1) in order; beyond FAN of them through
+// group functions, so no function is a list of all calls
+static Str callTree(Str name, int n) {
+  enum { FAN = 64 };
+  while (n > FAN) {
+    Str grp = name + "g";
+    int groups = (n + FAN - 1) / FAN;
+    for (int g = 0; g < groups; g++) {
+      emit(0, "fn " + grp + dec(g) + "() {");
+      for (int i = g * FAN; i < n && i < (g + 1) * FAN; i++)
+        emit(1, name + dec(i) + "();");
+      emit(0, "}\n");
+    }
+    name = grp;
+    n = groups;
+  }
+  Str calls;
+  for (int i = 0; i < n; i++)
+    calls += "    " + name + dec(i) + "();\n";
+  flush();
+  return calls;
+}
+
+// the globals: arrays filled from a generator (again before each call with
+// --isolate, so a function's result depends on nothing before it),
+// everything hashed at the end
+static Str initCalls, hashCalls;
+static void genInits() {
+  enum { CHUNK = 16 };
+  std::vector<Str> fill, hash;
+  for (int t = 0; t < NTY; t++) {
+    const char* T = tyName[t];
+    for (const GArr& a : gArray[t]) {
+      Str idx = "[i]", loop = "    for (isize i = 0; i < " + dec(a.len) + "; i += 1)";
+      if (!a.konst)
+        fill.push_back(loop + " {\n        x = x * 6364136223846793005 + 1442695040888963407;\n        " + a.name + idx + " = " +
+                       (isFloat((Ty)t) ? "((x >> 33) & " + dec((1 << (FSTORE - 1)) - 1) + ") as " + T : "(x >> 33) as " + Str(T)) + ";\n    }");
+      hash.push_back(loop + "\n        h = h * 31 + " + asU64(a.name + idx, (Ty)t) + ";");
+    }
+    for (size_t i = 0; i < gScalar[t].size(); i++)
+      fill.push_back("    " + gScalar[t][i] + " = " + gInit[t][i] + ";");
+    for (const Str& g : gScalar[t])
+      hash.push_back("    h = h * 31 + " + asU64(g, (Ty)t) + ";");
+  }
+  for (size_t i = 0; i < structs.size(); i++) {
+    fill.push_back("    gs_" + dec(i) + " = mk_" + structs[i].name + "(x + " + dec(i) + ");");
+    hash.push_back("    h = h * 31 + gs_" + dec(i) + ".mix();");
+  }
+  int inits = 0, hashes = 0;
+  for (size_t at = 0; at < fill.size(); at += CHUNK, inits++) {
+    emit(0, "fn init" + dec(inits) + "() {\n    u64 x = vseed ^ " + dec(inits) + ";");
+    for (size_t i = at; i < fill.size() && i < at + CHUNK; i++)
+      emit(0, fill[i]);
+    emit(0, "}\n");
+  }
+  for (size_t at = 0; at < hash.size(); at += CHUNK, hashes++) {
+    emit(0, "fn gh" + dec(hashes) + "() {\n    u64 h = gsum;");
+    for (size_t i = at; i < hash.size() && i < at + CHUNK; i++)
+      emit(0, hash[i]);
+    emit(0, "    gsum = h;\n}\n");
+  }
+  initCalls = callTree("init", inits);
+  emit(0, "fn reinit() {");
+  out += initCalls;
+  emit(0, "}\n");
+  hashCalls = callTree("gh", hashes);
+  if (O.isolate)
+    out += "fn u64 gstate() {\n    u64 keep = gsum;\n    gsum = 0;\n" + hashCalls + "    u64 r = gsum;\n    gsum = keep;\n    r\n}\n\n";
+  flush();
+}
+
+static void genDrivers() {
+  enum { PER = 32 };
+  curPure = false;
+  mult = 0;
+  cost = 0;
+  int drivers = 0;
+  for (size_t at = 0; at < fns.size(); at += PER, drivers++) {
+    emit(0, "fn drv" + dec(drivers) + "() {");
+    emit(1, "u64 x = vseed + " + dec(drivers) + ";");
+    for (size_t i = at; i < fns.size() && i < at + PER; i++) {
+      const Fn& f = fns[i];
+      L.clear();
+      declVar("x", Scalar, U64, 0, -1, false);
+      names = 0;
+      // (the arguments are generated also for calls --only leaves out: the
+      // same random numbers, so the same program otherwise)
+      Str call = callExpr(f, 2), id = dec(i);
+      if (O.only >= 0 && (int)i != O.only)
+        continue;
+      emit(1, "{");
+      if (O.isolate)
+        emit(2, "reinit();");
+      if (f.isVoid) {
+        emit(2, call + ";");
+        emit(2, "u64 r = 0;");
+      } else if (f.ret2 >= 0) {
+        emit(2, "auto a, b = " + call + ";");
+        emit(2, "u64 r = " + asU64("a", f.ret) + " ^ " + asU64("b", (Ty)f.ret2) + ";");
+      } else
+        emit(2, "u64 r = " + asU64(call, f.ret) + ";");
+      // isolated, a call's result includes what it left in the globals
+      emit(2, O.isolate ? "note(" + id + ", r * 31 + gstate());" : "note(" + id + ", r);");
+      emit(1, "}");
+    }
+    emit(1, "printf(\"d" + dec(drivers) + " %u\\n\", gsum);");
+    emit(0, "}\n");
+    flush();
+  }
+  if (!axes.empty()) {
+    emit(0, "fn drv" + dec(drivers) + "() {");
+    for (size_t i = 0; i < axes.size(); i++)
+      emit(1, "printf(\"" + axes[i] + " %u\\n\", " + axes[i] + "(vseed + " + dec(i) + "));");
+    emit(0, "}\n");
+    drivers++;
+  }
+  Str calls = initCalls + callTree("drv", drivers) + hashCalls;
+  emit(0, "fn isize main(isize argc, **u8 argv) {");
+  // arguments: v prints each function's result, a number is another input
+  emit(1, "for (isize a = 1; a < argc; a += 1) {");
+  emit(2, "*u8 s = argv[a];");
+  emit(2, "if (s[0] == 'v')");
+  emit(3, "verbose = true;");
+  emit(2, "else {");
+  emit(3, "u64 n = 0;");
+  emit(3, "for (isize k = 0; s[k] != 0; k += 1)");
+  emit(4, "n = n * 10 + ((s[k] - '0') as u64);");
+  emit(3, "vseed = vseed + n * 0x9e3779b97f4a7c15;");
+  emit(2, "}");
+  emit(1, "}");
+  out += calls;
+  emit(1, "printf(\"%u %u\\n\", gsum, gd);");
+  emit(1, "0");
+  emit(0, "}");
+  flush();
+}
+
+static void usage() {
+  fprintf(stderr, "usage: rvgen [--seed N] [--funcs N] [--stmts N] [--depth N] [--budget N] [--structs N]\n"
+                  "             [--globals N] [--deep-expr N] [--deep-nest N] [--big-switch N] [--big-array N]\n"
+                  "             [--isolate 0|1] [--only FUNCTION] [--profile narrow|wide|vec] [--dead PERCENT]\n"
+                  "             [--without floats,calls,vectors,classes,generics,loops,switches]\n"
+                  "writes a random rivr program to stdout; --dead: the same program with blocks\n"
+                  "that are never reached before PERCENT of its statements\n");
+  exit(2);
+}
+
+int main(int argc, char** argv) {
+  for (int i = 1; i < argc; i++) {
+    Str a = argv[i];
+    if (i + 1 >= argc)
+      usage();
+    Str v = argv[++i];
+    cmdline += " " + a + " " + v;
+    uint64_t n = strtoull(v.c_str(), nullptr, 0);
+    if (a == "--seed")
+      O.seed = n;
+    else if (a == "--funcs")
+      O.funcs = (int)n;
+    else if (a == "--stmts")
+      O.stmts = (int)n;
+    else if (a == "--depth")
+      O.depth = (int)n;
+    else if (a == "--budget")
+      O.budget = (int)n;
+    else if (a == "--structs")
+      O.structs = (int)n;
+    else if (a == "--globals")
+      O.globals = (int)n;
+    else if (a == "--deep-expr")
+      O.deepExpr = (int)n;
+    else if (a == "--deep-nest")
+      O.deepNest = (int)n;
+    else if (a == "--big-switch")
+      O.bigSwitch = (int)n;
+    else if (a == "--big-array")
+      O.bigArray = (int)n;
+    else if (a == "--isolate")
+      O.isolate = (int)n;
+    else if (a == "--only")
+      O.only = (int)n;
+    else if (a == "--dead")
+      O.dead = (int)n;
+    else if (a == "--profile") {
+      O.profile = v == "narrow" ? P_NARROW : v == "wide" ? P_WIDE
+                                         : v == "vec"    ? P_VEC
+                                                         : -1;
+      if (O.profile < 0)
+        usage();
+    } else if (a == "--without") {
+      struct {
+        const char* name;
+        bool* flag;
+      } const f[] = {{"floats", &O.floats}, {"calls", &O.calls}, {"vectors", &O.vectors}, {"classes", &O.classes}, {"generics", &O.generics}, {"loops", &O.loops}, {"switches", &O.switches}};
+      for (size_t at = 0; at < v.size();) {
+        size_t e = v.find(',', at);
+        e = e == Str::npos ? v.size() : e;
+        bool found = false;
+        for (const auto& k : f)
+          if (v.substr(at, e - at) == k.name)
+            *k.flag = false, found = true;
+        if (!found)
+          usage();
+        at = e + 1;
+      }
+    } else
+      usage();
+  }
+  if (O.structs < 1)
+    O.structs = 3 + O.funcs / 40;
+  if (O.isolate < 0)
+    O.isolate = O.funcs <= 100;
+  if (O.globals < 1)
+    O.globals = 2 + O.funcs / 32;
+  // a body of many statements needs their budget
+  if (O.budget < 4 * O.stmts)
+    O.budget = 4 * O.stmts;
+  R.s = O.seed * 0x2545f4914f6cdd1dull + 1;
+  E.s = O.seed * 0x9e3779b97f4a7c15ull + 7;
+  genPrelude();
+  genStructs();
+  genGlobals();
+  genInits();
+  for (int i = 0; i < O.funcs; i++)
+    genFn(i, O.stmts);
+  genAxes();
+  genDrivers();
+  return 0;
+}

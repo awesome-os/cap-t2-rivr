@@ -1,0 +1,45 @@
+// a value killed with only a debug marker as user left the marker its operand:
+// --verify-ir refused the function with -g
+// flags: -g --verify-ir -Wno-unused-variable -Wno-unused-parameter
+// exit: 0
+fn u64 vsum<>(...args) {
+    u64 s = 0;
+    inline for (auto a : args)
+        s = s * 31 + a as u64;
+    s
+}
+
+struct P3 {}
+
+P3 gs_3;
+[64]i32 ga_i32_0;
+[64]u64 ga_u64_0;
+const [64]u64 kt_u64 = [0xa, 0x7fffffffffffffff, 0x7fffffffffffffff, 0x8000000000000000,
+    0xffffffffffffffff, 0x12d2ea7d0f0, 0x6d5d, 100307151389091353, 12204935219563479, 1059, 13,
+    0x3900aeb2, 0x886f5c8ceb, 11751, 0x972409f771fb35, 0xfffffffffffffffd, 18446744073709551615,
+    0x133, 13299, 8192, 121, 15, 0x20000000000000, 26, 9223372036854775809, 0x0, 0x8000000000000000,
+    0xfffffffffffffffd, 9223372036854775807, 0xbaaba0a5eb21, 0x10000000, 18446744073709551614,
+    289593, 56, 3, 12641, 0x17af1f6, 0x8, 2113245168144, 9223372036854775808, 9223372036854775807,
+    1094490027783227924, 9223372036854775808, 237880401, 778748501944744, 64, 5030432858195939,
+    49437957, 16, 0x246dbad86e6456, 17317642585708826, 0, 30908927, 430072332669631906, 0x50,
+    0xc3a164964, 30608897186, 9223372036854775808, 0x40a1afd, 0x5c375c83c77e9b6, 2179527373627, 24,
+    0, 9223372036854775807];
+
+pub fn bool f17(*P3 p0, *i32 p1, u64 p2) {
+    u64 h = 855;
+    {
+        defer h = ((h <<< 15) ^ (((p1[5] << 25) * (ctz(((32160 as i32) | 1)) as i32)) as u64));
+    }
+    if (h % 8) != vsum((((ga_u64_0[40] ^ kt_u64[39]) << 44) %
+            ((((-9223372036854775808) as i64) as u64) | 1))) {}
+    ((h & 1) == 1)
+}
+
+fn drv0() {
+    u64 r = (f17(&gs_3, &ga_i32_0[0], 18446744073709551613) as u64);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    0
+}

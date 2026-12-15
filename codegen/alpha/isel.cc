@@ -697,7 +697,7 @@ struct Sel : ISel {
         break;
       }
       if (isC(b) && !fitsLit(b->imm)) {
-        if (fitsLit(-b->imm)) {
+        if (fitsLit((i64)(0 - (u64)b->imm))) {
           putI(SUBQ, v(i), reg(a), -b->imm);
           break;
         }
