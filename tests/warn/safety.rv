@@ -1,16 +1,23 @@
 // warning: address of local variable 'inner' outlives its scope
 // warning: address of local variable 'inner2' outlives its scope
+// warning: address of local variable 'fx' outlives its scope
+// warning: mem_set with zero length and non-zero fill byte (transposed arguments?)
 // warning: sizeof on pointer expression returns pointer size
 // warning: self-comparison always evaluates to true
 // warning: self-comparison always evaluates to false
+// warning: identical operands on both sides of '&&'
+// warning: identical operands on both sides of '||'
 // warning: explicitly assigning value of variable 'x' to itself
 // warning: identical 'if' and 'else' branches
 // warning: write of 1 byte at offset 8 is out of bounds for 4-byte global object
 // warning: read of 1 byte at offset -1 is out of bounds for 8-byte local object
 // warning: dereference of null pointer
 // warning: dereference of null pointer
+// warning: use of pointer after 'free'
+// warning: double free of pointer
 // warning: pointer dereferenced before null check
 [4]u8 gbuf;
+volatile isize gfree = 0;
 
 struct Pair {
     isize a, b;
@@ -18,6 +25,62 @@ struct Pair {
 
 struct Holder {
     *u8 p;
+}
+
+fn free(*u8 p) {
+    if (p == null)
+        return;
+    switch gfree & 7 {
+    case 0:
+        gfree += (p as isize) + 1;
+    case 1:
+        gfree += (p as isize) + 2;
+    case 2:
+        gfree += (p as isize) + 3;
+    case 3:
+        gfree += (p as isize) + 4;
+    case 4:
+        gfree += (p as isize) + 5;
+    case 5:
+        gfree += (p as isize) + 6;
+    case 6:
+        gfree += (p as isize) + 7;
+    default:
+        gfree += (p as isize) + 8;
+    }
+    isize k = (gfree >> 3) & 7;
+    switch k {
+    case 0:
+        gfree ^= (p as isize) + 9;
+    case 1:
+        gfree ^= (p as isize) + 10;
+    case 2:
+        gfree ^= (p as isize) + 11;
+    case 3:
+        gfree ^= (p as isize) + 12;
+    case 4:
+        gfree ^= (p as isize) + 13;
+    case 5:
+        gfree ^= (p as isize) + 14;
+    case 6:
+        gfree ^= (p as isize) + 15;
+    default:
+        gfree ^= (p as isize) + 16;
+    }
+    if gfree > 100 {
+        free(p);
+        free(&gbuf[0]);
+    }
+}
+
+fn mem_set(*u8 d, u8 c, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = c;
+}
+
+fn bool side_eff() {
+    gfree += 1;
+    gfree > 0
 }
 
 fn isize deref_then_check(*isize p) {
@@ -29,6 +92,13 @@ fn isize deref_then_check(*isize p) {
     v
 }
 
+fn u8 use_after_free(*u8 p) {
+    free(p);
+    u8 v = *p;
+    free(p);
+    v
+}
+
 fn u8 read_oob(bool flag) {
     [8]u8 buf;
     *u8 p = &buf[0];
@@ -37,16 +107,21 @@ fn u8 read_oob(bool flag) {
     *Pair np2 = null;
     Holder h = { .p = null };
     *u8 outer = null;
+    *isize outer_i = null;
     if flag {
         u8 inner = 1;
         u8 inner2 = 2;
         h.p = &inner;
         outer = &inner2;
+        for (isize fx = 0; fx < 1; fx += 1)
+            outer_i = &fx;
+        mem_set(&buf[0], 8, 0);
+        mem_set(&buf[0], 0, 8);
         gp[8] = 1;
         u8 a = p[-1];
         u8 b = *np;
         isize f = np2.b;
-        return a + b + (f as u8) + *h.p + *outer;
+        return a + b + (f as u8) + *h.p + *outer + (*outer_i as u8);
     }
     // offsetof idiom and sizeof(*T) must not warn
     isize off = (&np2.b) as isize;
@@ -61,15 +136,19 @@ fn isize main(isize argc, **u8 argv) {
     bool a = x == x;
     bool b = x < x;
     bool nan = f != f;
+    bool dup1 = a && a;
+    bool dup2 = (argc > 1) || (argc > 1);
+    bool pure_call = side_eff() && side_eff();
     x = x;
     if (argc > 1)
         x = 1;
     else
         x = 1;
     isize d = deref_then_check(argv as *isize);
-    if a || b || nan || argv != null {
+    u8 u = use_after_free(argv as *u8);
+    if a || b || nan || dup1 || dup2 || pure_call || argv != null {
         u8 v = read_oob(argc > 0);
-        return (v as isize) + d;
+        return (v as isize) + (u as isize) + d;
     }
     0
 }

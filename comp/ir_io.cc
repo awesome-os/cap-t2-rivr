@@ -141,10 +141,16 @@ struct Codec {
     return id ? syms[id - 1] : 0;
   }
   RIVR_NOINLINE void loc(Loc& l) {
-    l.file = (u16)u32v(l.file);
+    u32 f = u32v(l.file);
     l.line = u32v(l.line);
     l.col = u32v(l.col);
-    l.site = (u16)u32v(l.site);
+    u32 s = u32v(l.site);
+    if (!write) {
+      chk(f == (u16)~0u || f < srcFiles.n);
+      chk(s <= 0xffffu);
+      l.file = (u16)f;
+      l.site = (u16)s;
+    }
   }
   RIVR_NOINLINE void byteVec(Vec<u8>& v, bool checkTy = false) {
     u32 n = cnt(v.n);
@@ -232,8 +238,8 @@ RIVR_NOINLINE void codecHeader(Codec& c, Header& h) {
   h.ehFrame = (i32)c.svar(h.ehFrame);
 }
 
-RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, bool hasDbg, bool keepDbg,
-                             const Vec<u8>* keep) {
+RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbgTypes, bool hasDbg,
+                             bool keepDbg, const Vec<u8>* keep) {
   IRFunc* f = c.write ? M.funcs[fi] : M.A.make<IRFunc>();
   if (!c.write)
     M.funcs.push(f);
@@ -253,6 +259,8 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, bool has
     f->sret = (ffl & 16) != 0;
   }
   f->dbgRet = (i32)c.svar(f->dbgRet);
+  if (!c.write && hasDbg)
+    c.chk(f->dbgRet >= -1 && (f->dbgRet < 0 || (u32)f->dbgRet < ndbgTypes));
   c.byteVec(f->paramTy, true);
   c.sig(f->abi);
   u32 nsl = c.cnt(f->slots.n, 2);
@@ -274,6 +282,8 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, bool has
       v.param = c.flag(v.param);
       v.slot = (i32)c.svar(v.slot);
       v.site = c.u32v(v.site);
+      if (!c.write)
+        c.chk(v.type < ndbgTypes && v.slot >= -1 && (v.slot < 0 || (u32)v.slot < f->slots.n));
     }
     u32 ns = c.cnt(f->sites.n, 6);
     if (!c.write)
@@ -282,7 +292,16 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, bool has
       f->sites[k].callee = c.u32v(f->sites[k].callee);
       c.loc(f->sites[k].call);
       f->sites[k].parent = c.u32v(f->sites[k].parent);
+      if (!c.write)
+        c.chk(f->sites[k].callee < nfuncs && f->sites[k].parent <= k && f->sites[k].call.site <= k);
     }
+    if (!c.write) {
+      c.chk(f->loc.site <= ns);
+      for (const DbgVar& v : f->dbgVars)
+        c.chk(v.site <= ns && v.loc.site <= ns);
+    }
+  } else if (!c.write) {
+    c.chk(f->loc.site == 0);
   }
   u32 nblks = 0;
   if (c.write && f->blocks.n && (!keep || f->index >= keep->n || (*keep)[f->index]))
@@ -364,8 +383,11 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, bool has
         i->tc = c.u8b(i->tc);
       if (fl & IF_AUX)
         i->aux = c.u32v(i->aux);
-      if (fl & IF_LOC)
+      if (fl & IF_LOC) {
         c.loc(i->loc);
+        if (!c.write)
+          c.chk(i->loc.site <= f->sites.n);
+      }
       if (hasTgt(i->op)) {
         u32 t0 = c.u32v(c.write && i->tgt[0] ? c.blkIdx[i->tgt[0]->id] + 1 : 0);
         u32 t1 = c.u32v(c.write && i->tgt[1] ? c.blkIdx[i->tgt[1]->id] + 1 : 0);
@@ -498,8 +520,10 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, c
   if (!c.write)
     c.chk(M.ehFrame >= -1 && (M.ehFrame < 0 || (u32)M.ehFrame < M.globals.n));
 
+  u32 ndbgTypes = 0;
   if (hasDbg) {
     u32 nt = c.cnt(M.dbgTypes.n, 7);
+    ndbgTypes = nt;
     if (!c.write)
       M.dbgTypes.resize(nt);
     for (u32 k = 0; k < nt; k++) {
@@ -514,6 +538,9 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, c
       t.name = c.sym(t.name);
       t.elem = c.u32v(t.elem);
       t.count = c.uvar(t.count);
+      if (!c.write && (t.kind == DbgType::Pointer || t.kind == DbgType::Volatile || t.kind == DbgType::Array ||
+                       (t.kind == DbgType::Function && t.count)))
+        c.chk(t.elem < nt);
       u32 nm = c.cnt(t.members.n, 3);
       if (!c.write)
         t.members.resize(nm);
@@ -521,6 +548,8 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, c
         t.members[j].name = c.sym(t.members[j].name);
         t.members[j].type = c.u32v(t.members[j].type);
         t.members[j].off = c.uvar(t.members[j].off);
+        if (!c.write && (t.kind == DbgType::Struct || t.kind == DbgType::Union || t.kind == DbgType::Function))
+          c.chk(t.members[j].type < nt);
       }
     }
     u32 ng = c.cnt(M.dbgGlobals.n, 8);
@@ -534,6 +563,8 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, c
       g.global = c.u32v(g.global);
       g.constSize = c.u8b(g.constSize);
       g.value = g.constSize ? c.uvar(g.value) : 0;
+      if (!c.write)
+        c.chk(g.type < nt && g.global < M.globals.n && g.loc.site == 0);
     }
     if (!c.write && !keepDbg) {
       M.dbgTypes.reset();
@@ -550,7 +581,7 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, c
     M.funcs.reserve(nfuncs);
   }
   for (u32 fi = 0; fi < nfuncs; fi++)
-    codecFunc(c, M, fi, nfuncs, hasDbg, keepDbg, keep);
+    codecFunc(c, M, fi, nfuncs, ndbgTypes, hasDbg, keepDbg, keep);
 }
 
 }  // namespace
@@ -584,9 +615,9 @@ bool writeIR(const char* path, const IRModule& M, bool lib, const Vec<u8>* keep)
   FILE* out = fopen(path, "wb");
   if (!out)
     return false;
-  return fwrite(c.buf.p, 1, c.buf.n, out) == c.buf.n &&
-         fwrite(body.p, 1, body.n, out) == body.n &&
-         fclose(out) == 0;
+  bool ok = fwrite(c.buf.p, 1, c.buf.n, out) == c.buf.n &&
+            fwrite(body.p, 1, body.n, out) == body.n;
+  return fclose(out) == 0 && ok;
 }
 
 void readIR(const char* path, IRModule& M, const Target& T, bool lib, u64 features, bool wantDbg, bool& own,

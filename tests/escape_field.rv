@@ -1,0 +1,39 @@
+struct PairPtr {
+    *u8 p, q;
+}
+
+u8 gval = 42;
+
+fn *u8 ret_sibling(*u8 heap) {
+    u8 x = 1;
+    PairPtr s = { .p = null, .q = null };
+    s.p = &x;
+    s.q = heap;
+    return s.q;
+}
+
+fn *u8 ret_overwritten(*u8 heap) {
+    u8 x = 2;
+    PairPtr s = { .p = null, .q = null };
+    s.p = &x;
+    s.p = heap;
+    return s.p;
+}
+
+fn *u8 ret_array_elem(*u8 heap) {
+    u8 x = 3;
+    [2]*u8 a = [null, null];
+    a[0] = &x;
+    a[1] = heap;
+    return a[1];
+}
+
+fn isize main() {
+    if (*ret_sibling(&gval) != 42)
+        return 1;
+    if (*ret_overwritten(&gval) != 42)
+        return 2;
+    if (*ret_array_elem(&gval) != 42)
+        return 3;
+    0
+}

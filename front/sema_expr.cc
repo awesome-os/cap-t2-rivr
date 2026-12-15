@@ -128,7 +128,7 @@ static bool isNullExpr(const Expr* e) {
 static bool sameStmt(const Stmt* a, const Stmt* b);
 static bool sameExpr(const Expr* a, const Expr* b);
 
-static bool sameTypeExpr(const TypeExpr* a, const TypeExpr* b) {
+RIVR_NOINLINE static bool sameTypeExpr(const TypeExpr* a, const TypeExpr* b) {
   if (a == b)
     return true;
   if (!a || !b || a->k != b->k || a->name != b->name || a->len != b->len || a->bound != b->bound ||
@@ -142,7 +142,7 @@ static bool sameTypeExpr(const TypeExpr* a, const TypeExpr* b) {
   return true;
 }
 
-static bool sameExprs(Slice<Expr*> a, Slice<Expr*> b) {
+RIVR_NOINLINE static bool sameExprs(Slice<Expr*> a, Slice<Expr*> b) {
   if (a.n != b.n)
     return false;
   for (u32 k = 0; k < a.n; k++)
@@ -151,7 +151,7 @@ static bool sameExprs(Slice<Expr*> a, Slice<Expr*> b) {
   return true;
 }
 
-static bool sameTypeExprs(Slice<TypeExpr*> a, Slice<TypeExpr*> b) {
+RIVR_NOINLINE static bool sameTypeExprs(Slice<TypeExpr*> a, Slice<TypeExpr*> b) {
   if (a.n != b.n)
     return false;
   for (u32 k = 0; k < a.n; k++)
@@ -160,7 +160,7 @@ static bool sameTypeExprs(Slice<TypeExpr*> a, Slice<TypeExpr*> b) {
   return true;
 }
 
-static bool sameExpr(const Expr* a, const Expr* b) {
+RIVR_NOINLINE static bool sameExpr(const Expr* a, const Expr* b) {
   if (a == b)
     return true;
   if (!a || !b || a->k != b->k)
@@ -205,7 +205,7 @@ static const Stmt* unwrapBlock(const Stmt* s) {
   return s;
 }
 
-static bool sameStmt(const Stmt* a, const Stmt* b) {
+RIVR_NOINLINE static bool sameStmt(const Stmt* a, const Stmt* b) {
   a = unwrapBlock(a);
   b = unwrapBlock(b);
   if (a == b)
@@ -264,13 +264,39 @@ RIVR_NOINLINE void Sema::checkTautology(Expr* e, Type* t) {
            res);
 }
 
+RIVR_NOINLINE static bool isPureExpr(const Expr* e) {
+  if (!e)
+    return true;
+  switch (e->k) {
+  case EK::Int:
+  case EK::Float:
+  case EK::Bool:
+  case EK::Str:
+  case EK::Null:
+  case EK::SizeOf:
+  case EK::Addr: return true;
+  case EK::Name: return !e->var || !e->var->ty || !e->var->ty->vol;
+  case EK::Unary:
+  case EK::AddrOf:
+  case EK::Cast: return isPureExpr(e->a);
+  case EK::Deref:
+  case EK::Field: return (!e->ty || !e->ty->vol) && isPureExpr(e->a);
+  case EK::Binary:
+  case EK::Index: return (!e->ty || !e->ty->vol) && isPureExpr(e->a) && isPureExpr(e->b);
+  default: return false;
+  }
+}
+
 Type* Sema::binary(Expr* e, Type* ex) {
   Tok op = e->op;
   if (op == T_ANDAND || op == T_OROR) {
+    bool same = warnEnabled(W_TAUTOLOGICAL_COMPARE) && sameExpr(e->a, e->b);
     cond(e->a);
     Vec<u8> before = saveMoved();
     cond(e->b);
     joinMoved(before);
+    if (same && isPureExpr(e->a))
+      warnAt(W_TAUTOLOGICAL_COMPARE, e->loc, "identical operands on both sides of '%s'", tokName(op));
     return types.tbool;
   }
   // rotates take their count modulo the width, any count is valid
@@ -687,6 +713,9 @@ Type* Sema::call(Expr* e, Type* ex) {
     f->used = true;
   checkArity(e->loc, S(f->name), f, e->args.n, 0);
   checkCallArgs(f, e->args);
+  if (std::string_view(S(f->name)) == "mem_set" && e->args.n == 3 && isZero(e->args[2]) &&
+      e->args[1]->k == EK::Int && e->args[1]->ival != 0)
+    warnAt(W_ARRAY_BOUNDS, e->loc, "mem_set with zero length and non-zero fill byte (transposed arguments?)");
   e->fn = f;
   return f->ret;
 }
@@ -1321,13 +1350,6 @@ Var* Sema::localAddr(Expr* e) {
       return localAddr(e->b);
     }
     return nullptr;
-  case EK::Field:
-  case EK::Index:
-    if (e->a && e->a->ty &&
-        (e->a->ty->plain()->kind == Type::Struct || e->a->ty->plain()->kind == Type::Array) &&
-        e->ty && (e->ty->plain()->kind == Type::Ptr || e->ty->plain()->kind == Type::Struct || e->ty->plain()->kind == Type::Array))
-      return localAddr(e->a);
-    return nullptr;
   case EK::Call:
     if (e->builtin == BI_BITCAST && e->args.n == 1)
       return localAddr(e->args[0]);
@@ -1453,7 +1475,7 @@ RIVR_NOINLINE bool Sema::terminates(Stmt* s) {
   }
 }
 
-static bool breaksOutExpr(Expr* e) {
+RIVR_NOINLINE static bool breaksOutExpr(Expr* e) {
   if (!e)
     return false;
   switch (e->k) {
@@ -1487,7 +1509,7 @@ static bool breaksOutExpr(Expr* e) {
 }
 
 // a break in s leaves the switch s is in (not one of a nested loop or switch)
-bool Sema::breaksOut(Stmt* s) {
+RIVR_NOINLINE bool Sema::breaksOut(Stmt* s) {
   switch (s->k) {
   case SK::Break: return !s->name;
   case SK::Block:

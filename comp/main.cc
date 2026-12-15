@@ -119,7 +119,7 @@ static void usage() {
           "warnings: unused-variable, unused-parameter, unused-function, unused-value,\n"
           "  unreachable-code, tautological-compare, shift-count-overflow,\n"
           "  division-by-zero, shadow, dangling, null-dereference, array-bounds,\n"
-          "  self-assign, sizeof-pointer, duplicated-branches\n");
+          "  self-assign, sizeof-pointer, duplicated-branches, use-after-free\n");
   exit(1);
 }
 
