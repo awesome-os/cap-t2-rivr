@@ -105,9 +105,13 @@ when every incoming edge proves the same result. At `-O2` and `-O3`, a
 loop can inline a larger helper with loops of its own when the call is
 its only use and the body fits the inlining budget.
 At `-O2` and above, loop-only integer setup can move past the entry guard
-into the preheader. A left shift cancels a preceding logical right shift
-when the discarded bits are known zero and the left shift is at least as
-large, letting indexed loads and stores use the reduced scale.
+into the preheader. A left shift can cancel a smaller right shift, signed
+or unsigned. If the discarded bits are not known zero, the optimizer masks
+them when the reduced scale folds into an add. A shared address can stay
+in one register across branches when its scale needs a separate shift.
+After eliminating redundant loads, jump threading can bypass repeated
+tests. Duplicating a short return on the only path with a call lets the
+other paths avoid saving and restoring registers.
 Under register pressure, linear scan compares saving a value around calls with
 spilling or evicting other live values, reuses stack slots for saves around
 separate calls, and at `-O2`+ can rematerialize indexed addresses at less

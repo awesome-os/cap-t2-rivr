@@ -1,0 +1,34 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 42
+// ir-target: x86-64
+// asm-count: 1 add	rdi <- rdi, rsi
+// Materialize the shared field address once when its scale needs a separate shift.
+
+struct Pair {
+    isize x, y;
+}
+
+pub fn isize update(*Pair base, isize i, isize n) {
+    *Pair p = &base[i];
+    p.y = n;
+    if n < 0 {
+        p.x = -n;
+        return 0;
+    }
+    p.x + n
+}
+
+// Adjacent fields in one block still share the indexed addressing mode.
+pub fn isize sum(*Pair base, isize i) {
+    base[i].x + base[i].y
+}
+
+fn isize main() {
+    [2]Pair a;
+    auto f = update;
+    f(&a[0], 1, -40);
+    f(&a[0], 1, 2);
+    auto g = sum;
+    g(&a[0], 1)
+}
