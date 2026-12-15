@@ -310,7 +310,7 @@ struct Lexer {
       t.loc = loc(i);
       u32 errs = errorCount();
       if (i >= n) {
-        out.push(t);
+        out.pushFast(t);
         return;
       }
       char c = s[i];
@@ -336,7 +336,7 @@ struct Lexer {
         if (base == 10 && floatLit(t)) {
           t.bad = t.bad || afterBad;
           afterBad = false;
-          out.push(t);
+          out.pushFast(t);
           continue;
         }
         u64 v = 0;
@@ -531,7 +531,7 @@ struct Lexer {
       t.len = i - tokStart;
       t.bad = afterBad || errorCount() != errs;
       afterBad = false;
-      out.push(t);
+      out.pushFast(t);
     }
   }
 };

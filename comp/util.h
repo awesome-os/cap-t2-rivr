@@ -269,6 +269,12 @@ struct Vec {
       }
     }
   }
+  void pushFast(const T& v) {
+    static_assert(std::is_trivially_copyable<T>::value, "Vec::pushFast requires trivially copyable T");
+    if (__builtin_expect(n == cap, 0))
+      grow(n + 1);
+    p[n++] = v;
+  }
   RIVR_NOINLINE T& addObj() {
     if (n == cap)
       grow(n + 1);

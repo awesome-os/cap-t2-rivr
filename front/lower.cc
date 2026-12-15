@@ -195,7 +195,7 @@ struct Lower {
     i->size = size;
     i->sign = sign;
     i->aux = aux;
-    vnEnts.push(VnEnt{h, i, vnHeads[h & mask]});
+    vnEnts.pushFast(VnEnt{h, i, vnHeads[h & mask]});
     vnHeads[h & mask] = (i32)vnEnts.n - 1;
     if (vnEnts.n > 2 * vnHeads.n)
       vnGrow();

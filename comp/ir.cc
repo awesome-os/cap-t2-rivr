@@ -578,6 +578,20 @@ void clearDbg(Inst* u) {
   u->args.clear();
 }
 
+bool hasRealUser(const Inst* i) {
+  for (const Inst* u : i->users)
+    if (!u->dead && u->op != Op::DbgValue)
+      return true;
+  return false;
+}
+
+Inst* Block::term() {
+  if (!insts.n)
+    return nullptr;
+  Op o = insts.back()->op;
+  return o == Op::Br || o == Op::CondBr || o == Op::Ret || o == Op::Switch || o == Op::JumpTable || o == Op::CountBr ? insts.back() : nullptr;
+}
+
 Inst* irSoleUser(const Inst* i) {
   Inst* x = nullptr;
   for (Inst* u : i->users) {
@@ -590,10 +604,13 @@ Inst* irSoleUser(const Inst* i) {
   return x;
 }
 
-u32 irRealUsers(const Inst* i) {
+u32 irRealUsers(const Inst* i, u32 limit) {
   u32 n = 0;
-  for (const Inst* u : i->users)
+  for (const Inst* u : i->users) {
     n += !u->dead && u->op != Op::DbgValue;
+    if (n >= limit)
+      return n;
+  }
   return n;
 }
 

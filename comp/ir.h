@@ -293,14 +293,9 @@ struct Inst {
 };
 static_assert(offsetof(Inst, args) + sizeof(Inst::args) <= 64, "Inst hot fields exceed 1 cache line");
 static_assert(sizeof(Inst) <= 112, "Inst size");
-inline bool hasRealUser(const Inst* i) {
-  for (const Inst* u : i->users)
-    if (!u->dead && u->op != Op::DbgValue)
-      return true;
-  return false;
-}
+bool hasRealUser(const Inst* i);
 Inst* irSoleUser(const Inst* i);
-u32 irRealUsers(const Inst* i);
+u32 irRealUsers(const Inst* i, u32 limit = ~0u);
 void irCopyMeta(Inst* dst, const Inst* src);
 u32 irAccessBytes(const Inst* i);
 // a block's phis come first; ids are below IRFunc::nextId
@@ -314,12 +309,7 @@ struct Block {
   bool sealed = false;
   bool reachable = false;
   bool rem = false;  // a remainder loop's block (vector, unrolled loops): not unrolled
-  Inst* term() {
-    if (!insts.n)
-      return nullptr;
-    Op o = insts.back()->op;
-    return o == Op::Br || o == Op::CondBr || o == Op::Ret || o == Op::Switch || o == Op::JumpTable || o == Op::CountBr ? insts.back() : nullptr;
-  }
+  Inst* term();
 };
 static_assert(sizeof(Block) <= 96, "Block size");
 

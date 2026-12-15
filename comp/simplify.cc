@@ -40,6 +40,15 @@ RIVR_NOINLINE u64 knownZeroBits(Inst* i, u32 wordBits, u32 depth) {
     u64 hi = (u64)i->imm < wordBits ? (~0ull << (u32)i->imm) & wmask : 0;
     return (knownZeroBits(i->args[0], wordBits, depth + 1) | hi) & wmask;
   }
+  case Op::Load:
+    return i->ty == IT_W && !i->sign && i->size && i->size * 8u < wordBits ? (~0ull << (i->size * 8u)) & wmask : 0;
+  case Op::Eq:
+  case Op::Ne:
+  case Op::LtS:
+  case Op::LeS:
+  case Op::LtU:
+  case Op::LeU:
+    return ~1ull & wmask;
   case Op::Mul: {
     u32 z = trailingOnes(knownZeroBits(i->args[0], wordBits, depth + 1)) +
             trailingOnes(knownZeroBits(i->args[1], wordBits, depth + 1));
@@ -244,6 +253,16 @@ bool simplifyBinary(Op op, Inst* a, Inst* b, u32 wordBits, Simplified& s, u32 im
     s.known = true;
     s.k = 0;
     return true;
+  }
+  if ((op == Op::Shl || op == Op::ShrL) && isC(b) && (u64)b->imm > 0 && (u64)b->imm < wordBits) {
+    u32 c = (u32)b->imm;
+    u64 wmask = wordBits >= 64 ? ~0ull : (1ull << wordBits) - 1;
+    u64 m = op == Op::Shl ? (1ull << (wordBits - c)) - 1 : (~0ull << c) & wmask;
+    if ((knownZeroBits(a, wordBits) & m) == m) {
+      s.known = true;
+      s.k = 0;
+      return true;
+    }
   }
   if (isCmp(op) && a == b) {
     s.known = true;

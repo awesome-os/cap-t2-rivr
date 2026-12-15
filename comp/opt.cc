@@ -13,7 +13,7 @@ RIVR_NOINLINE void Opt::kill(Inst* i) {
       oldArgs.push(a);
     killInst(i);
     for (Inst* a : oldArgs)
-      if (!a->dead && irRealUsers(a) <= 2)
+      if (!a->dead && irRealUsers(a, 3) <= 2)
         for (Inst* u : a->users)
           simpPush(u);
   } else {
@@ -47,7 +47,7 @@ RIVR_NOINLINE void Opt::toConst(Inst* i, i64 v, u8 ty) {
       removeUser(a, i);
     i->args.clear();
     for (Inst* a : oldArgs)
-      if (!a->dead && irRealUsers(a) <= 2)
+      if (!a->dead && irRealUsers(a, 3) <= 2)
         for (Inst* u : a->users)
           simpPush(u);
   } else {
@@ -796,7 +796,7 @@ RIVR_NOINLINE bool Opt::foldMaskedCmp(Inst* i) {
         bool nat = bw == 8 || bw == 16 || bw == 32;
         u64 sbit = 1ull << (bw - 1), step = 1ull << shift;
         bool load = x->op == Op::Load && !x->sign && x->size * 8u == bw &&
-                    (irRealUsers(x) == 1 || (x->lowBits && x->lowBits <= bw));
+                    (irRealUsers(x, 2) == 1 || (x->lowBits && x->lowBits <= bw));
         // single-bit MSB tests only sign-extend a matching load (which
         // narrowLoads flips to signed); other values stay unsigned
         if (nat && (c == sbit || c == sbit - step) && (shift < bw - 1 || load)) {
@@ -839,7 +839,7 @@ RIVR_NOINLINE bool Opt::foldRemZero(Inst* i) {
     return false;
   }
   if (!rem || (rem->op != Op::RemU && rem->op != Op::RemS) || rem->ty != IT_W || !isC(rem->args[1]) ||
-      irRealUsers(rem) != 1)
+      irRealUsers(rem, 2) != 1)
     return false;
   if (i->op != Op::CondBr && i->imm && rem->imm != 32 && M.wordBits != 32)
     return false;
@@ -1280,10 +1280,10 @@ bool Opt::foldSelectArms(Inst* i) {
       changed = true;
       return true;
     }
-    if ((v->op != Op::Shl && v->op != Op::ShrL && v->op != Op::ShrA) || v->bb != i->bb || irRealUsers(v) != 1)
+    if ((v->op != Op::Shl && v->op != Op::ShrL && v->op != Op::ShrA) || v->bb != i->bb || irRealUsers(v, 2) != 1)
       continue;
     Inst *x = selectArm(c, which, v->args[0]), *n = v->args[1], *count = selectArm(c, which, n);
-    if (x == v->args[0] && x->bb == i->bb && (x->op == Op::And || x->op == Op::Or || x->op == Op::Xor) && irRealUsers(x) == 1) {
+    if (x == v->args[0] && x->bb == i->bb && (x->op == Op::And || x->op == Op::Or || x->op == Op::Xor) && irRealUsers(x, 2) == 1) {
       Inst *a = selectArm(c, which, x->args[0]), *b = selectArm(c, which, x->args[1]);
       if (a != x->args[0] || b != x->args[1])
         x = insertAt(i->bb, indexOf(i->bb, i), x->op, x->ty, x->loc, a, b);
@@ -1365,7 +1365,7 @@ RIVR_NOINLINE bool Opt::simplifySelect(Inst* i) {
       replace(i, c);
       return true;
     }
-    if (isK(i->args[1], 0) && isK(i->args[2], 1) && (isCmp(c->op) || isFCmp(c->op)) && irRealUsers(c) == 1 && invert(c)) {
+    if (isK(i->args[1], 0) && isK(i->args[2], 1) && (isCmp(c->op) || isFCmp(c->op)) && irRealUsers(c, 2) == 1 && invert(c)) {
       for (u32 k = c->users.n; k-- > 0;)
         if (c->users[k]->op == Op::DbgValue)
           clearDbg(c->users[k]);
@@ -1388,7 +1388,7 @@ RIVR_NOINLINE bool Opt::simplifySelect(Inst* i) {
              (isC(v) && extConst(v->imm, (u32)eb, eop == Op::SExt) == v->imm);
     };
     if (eop != Op::Const && fitsExt(x) && fitsExt(y) &&
-        ((isExt(x) && irRealUsers(x) == 1) || (isExt(y) && irRealUsers(y) == 1))) {
+        ((isExt(x) && irRealUsers(x, 2) == 1) || (isExt(y) && irRealUsers(y, 2) == 1))) {
       Inst *ux = isExt(x) ? x->args[0] : x, *uy = isExt(y) ? y->args[0] : y;
       if (ux->ty == IT_W && uy->ty == IT_W) {
         u32 pos = 0;
@@ -1609,7 +1609,7 @@ bool Opt::simplifyInst(Inst* i) {
     u64 wmask = lowMask(W);
     bool intScalar = !isFloatTy(a->ty) && !isWideTy(i->ty);
     auto invertCmp = [&]() -> bool {
-      if (intScalar && (isCmp(a->op) || isFCmp(a->op)) && irRealUsers(a) == 1 && invert(a)) {
+      if (intScalar && (isCmp(a->op) || isFCmp(a->op)) && irRealUsers(a, 2) == 1 && invert(a)) {
         for (u32 k = a->users.n; k-- > 0;)
           if (a->users[k]->op == Op::DbgValue)
             clearDbg(a->users[k]);
@@ -1858,7 +1858,7 @@ bool Opt::simplifyInst(Inst* i) {
         return mutate2K(i, Op::Shl, a->args[0], a->args[1]->imm + b->imm);
       // Cancel an exact right shift against a left shift, leaving the address scale.
       if (a->op == Op::ShrL && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm <= (u64)b->imm &&
-          irRealUsers(a) == 1) {
+          irRealUsers(a, 2) == 1) {
         u32 n = (u32)a->args[1]->imm;
         if (n && (knownZeroBits(a->args[0], W) & lowMask(n)) == lowMask(n))
           return mutate2K(i, Op::Shl, a->args[0], b->imm - n);
@@ -1873,7 +1873,7 @@ bool Opt::simplifyInst(Inst* i) {
         return mutate2K(i, i->op, a->args[0], a->args[1]->imm + b->imm);
       // (x << c) >>u c -> ZExt/And, (x << c) >>s c -> SExt
       if (a->op == Op::Shl && a->ty == IT_W && isC(a->args[1]) && a->args[1]->imm == b->imm &&
-          (u64)b->imm > 0 && irRealUsers(a) == 1) {
+          (u64)b->imm > 0 && irRealUsers(a, 2) == 1) {
         u32 rem = W - (u32)b->imm;
         if (rem == 8 || rem == 16 || rem == 32) {
           i->imm = rem;
@@ -1885,7 +1885,7 @@ bool Opt::simplifyInst(Inst* i) {
       // (x ^ c) >>u k -> (x >>u k) ^ (c >>u k) when xor has one user: smaller
       // constant and exposes (x >>u k) for CSE
       if (i->op == Op::ShrL && a->op == Op::Xor && a->ty == IT_W && isC(a->args[1]) &&
-          irRealUsers(a) == 1 && b->imm > 0) {
+          irRealUsers(a, 2) == 1 && b->imm > 0) {
         Inst* sh = insertAt(i->bb, indexOf(i->bb, i), Op::ShrL, IT_W, i->loc, a->args[0], b);
         return mutate2K(i, Op::Xor, sh, canonW((i64)(((u64)a->args[1]->imm & wmask) >> (u32)b->imm), W));
       }
@@ -1898,7 +1898,7 @@ bool Opt::simplifyInst(Inst* i) {
         bool rev = isK(a, 0) && b->op == Op::Sub;
         Inst* d = rev ? b : isK(b, 0) && a->op == Op::Sub ? a
                                                           : nullptr;
-        if (d && irRealUsers(d) == 1 && signWidth(d->args[0]) < w && signWidth(d->args[1]) < w)
+        if (d && irRealUsers(d, 2) == 1 && signWidth(d->args[0]) < w && signWidth(d->args[1]) < w)
           return mutate2(i, i->op, d->args[rev], d->args[!rev]);
       }
       break;
@@ -2182,7 +2182,7 @@ RIVR_NOINLINE bool Opt::factor(Op out, Vec<Inst*>& ls, Block* b, u32& j, const L
   for (u32 p = 0; p < ls.n; p++)
     for (u32 q = p + 1; q < ls.n; q++) {
       Inst *x = ls[p], *y = ls[q];
-      if (x->op != y->op || x->ty != IT_W || y->ty != IT_W || !distributes(x->op, out) || irRealUsers(x) != 1 || irRealUsers(y) != 1)
+      if (x->op != y->op || x->ty != IT_W || y->ty != IT_W || !distributes(x->op, out) || irRealUsers(x, 2) != 1 || irRealUsers(y, 2) != 1)
         continue;
       for (u32 s = 0; s < 4; s++) {
         Inst* c = x->args[s >> 1];
@@ -2275,7 +2275,7 @@ bool Opt::reassociateByRank() {
       if (!innerOf(r->args[0], r) && !innerOf(r->args[1], r)) {
         Inst *a = r->args[0], *c = r->args[1];
         if (a->op != c->op || a->ty != IT_W || c->ty != IT_W || !distributes(a->op, r->op) ||
-            irRealUsers(a) != 1 || irRealUsers(c) != 1)
+            irRealUsers(a, 2) != 1 || irRealUsers(c, 2) != 1)
           continue;
       }
       // the leaves, in chain order when the tree is a chain
@@ -3267,7 +3267,7 @@ void Opt::mergeConditions() {
 // scalar floats, in b for its one user; zero: also the tests of zero and
 // of the sign, which a branch does by itself (cbz, tbz)
 bool Opt::joinLeaf(Inst* c, Block* b, bool zero) {
-  if (c->bb != b || irRealUsers(c) != 1)
+  if (c->bb != b || irRealUsers(c, 2) != 1)
     return false;
   if (isFCmp(c->op))
     return !isVecTy(c->args[0]->ty);
@@ -3283,7 +3283,7 @@ bool Opt::joinLeaf(Inst* c, Block* b, bool zero) {
 u32 Opt::joinChain(Inst* c, Block* b, bool zero) {
   if (joinLeaf(c, b, zero))
     return 1;
-  if ((c->op != Op::And && c->op != Op::Or) || c->ty != IT_W || c->bb != b || irRealUsers(c) != 1 || !joinLeaf(c->args[1], b, zero))
+  if ((c->op != Op::And && c->op != Op::Or) || c->ty != IT_W || c->bb != b || irRealUsers(c, 2) != 1 || !joinLeaf(c->args[1], b, zero))
     return 0;
   u32 n = joinChain(c->args[0], b, zero);
   return n ? n + 1 : 0;
@@ -3319,7 +3319,7 @@ bool Opt::joinConditions() {
         bool joined = false;
         for (u32 k = 1; n1 && n1 < joinMax && k <= 2; k++) {
           Inst *in = s->args[k], *o = s->args[3 - k];
-          if (in->op != Op::Select || in->dead || in->bb != b || in->ty != s->ty || irRealUsers(in) != 1 || in->args[1] == in->args[2] ||
+          if (in->op != Op::Select || in->dead || in->bb != b || in->ty != s->ty || irRealUsers(in, 2) != 1 || in->args[1] == in->args[2] ||
               (in->args[1] != o && in->args[2] != o) || in->args[0] == in->args[1] || in->args[0] == in->args[2] ||
               !joinLeaf(in->args[0], b, true))
             continue;
@@ -3734,22 +3734,24 @@ RIVR_NOINLINE void Opt::dominators() {
   domOut.fill(0);
   if (rpo.n) {
     static Vec<Pair<u32, i32>> stk;
-    stk.clear();
+    stk.reserve(nb);
+    Pair<u32, i32>* stkP = stk.p;
+    u32 stkN = 0;
     u32 t = 1;
     u32 root = rpo[0]->id;
     domIn[root] = t++;
-    stk.push(makePair(root, firstKid[root]));
-    while (stk.n) {
-      auto& top = stk.back();
+    stkP[stkN++] = makePair(root, firstKid[root]);
+    while (stkN) {
+      auto& top = stkP[stkN - 1];
       u32 u = top.first;
       i32 v = top.second;
       if (v >= 0) {
         top.second = nextSib[v];
         domIn[v] = t++;
-        stk.push(makePair((u32)v, firstKid[v]));
+        stkP[stkN++] = makePair((u32)v, firstKid[v]);
       } else {
         domOut[u] = t;
-        stk.pop();
+        stkN--;
       }
     }
     trimScratchVec(stk);
@@ -5895,6 +5897,8 @@ RIVR_NOINLINE void Opt::narrow(bool setZero) {
           hasExt = true;
         hasNarrow = true;
         cands.push(i);
+      } else if (op == Op::Or || op == Op::Xor) {
+        cands.push(i);
       } else if (!hasNarrow &&
                  ((op == Op::Shl && isC(i->args[1]) && (u64)i->args[1]->imm > 0 && (u64)i->args[1]->imm < W) ||
                   op == Op::RotL || op == Op::RotR || op == Op::Crc32 ||
@@ -5920,7 +5924,7 @@ RIVR_NOINLINE void Opt::narrow(bool setZero) {
     propagate();
   // a user that reads only bits an extension or a mask keeps takes its
   // operand (per use; markers keep the extended value)
-  if (cands.n) {
+  if (hasNarrow && cands.n) {
     static Vec<Inst*> us;
     for (Inst* a : cands) {
       if (a->dead || !a->users.n)
@@ -5946,6 +5950,12 @@ RIVR_NOINLINE void Opt::narrow(bool setZero) {
               if (isC(m) && ((u64)m->imm & lowMask(n)) == lowMask(n))
                 x = a->args[j];
             }
+          else if (a->op == Op::Or || a->op == Op::Xor) {
+            u64 lm = lowMask(n);
+            for (u32 j = 0; j < 2 && !x; j++)
+              if ((knownZeroBits(a->args[1 - j], W) & lm) == lm)
+                x = a->args[j];
+          }
           if (x && x->ty == IT_W) {
             setArg(u, k, x);
             changed = true;
@@ -6161,7 +6171,7 @@ void Opt::splitPhis(const Vec<u8>& dem) {
         replace(x, x->args[0]);
       else if (x->op == Op::Select)
         for (u32 k = 1; k <= 2; k++)
-          if (irRealUsers(x->args[k]) == 1)
+          if (irRealUsers(x->args[k], 2) == 1)
             self(x->args[k], self);
     };
     for (Inst* w : web)
