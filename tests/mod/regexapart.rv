@@ -1,4 +1,4 @@
-// the check of tests/regex.rv and tests/regexhalves.rv for the searches
+// the check of tests/regex.rv for the searches
 // ahead of a match's first bytes: against whole matches of parts of a text
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only

@@ -912,44 +912,6 @@ fn isize find_byte2(*u8 p, isize n, u8 a, u8 b) {
     -1
 }
 
-// the first i < n where p[i] is one of the four bytes at a and q[i] one of
-// the next four, -1 if none (vectorizes)
-fn isize find_sets(*u8 p, *u8 q, isize n, *u8 a) {
-    u8 a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], b0 = a[4], b1 = a[5], b2 = a[6], b3 = a[7];
-    for (isize i = 0; i < n; i += 1) {
-        u8 c = p[i], d = q[i];
-        u8 x = (c == a0) as u8 | (c == a1) as u8 | (c == a2) as u8 | (c == a3) as u8;
-        u8 y = (d == b0) as u8 | (d == b1) as u8 | (d == b2) as u8 | (d == b3) as u8;
-        if ((x & y) != 0)
-            return i;
-    }
-    -1
-}
-
-// the first i < n where one alternative has the bytes at i, i + 1 and i + 2
-// at its first three places, -1 if none: by the bytes' halves in six tables
-// of 16 at tabs, a place's two giving the alternatives that have a byte of
-// that lower half, of that upper half there (some that have not the byte: a
-// lookup a table, as the vector units have them; G. Langdale's Teddy of
-// Hyperscan, X. Wang et al., NSDI 2019). Vectorizes where __vec_table
-fn isize find_halves(*u8 p, isize n, *u8 tabs) {
-    [HALF]u8 l0, h0, l1, h1, l2, h2;
-    for (isize k = 0; k < HALF; k += 1) {
-        l0[k] = tabs[k];
-        h0[k] = tabs[HALF + k];
-        l1[k] = tabs[2 * HALF + k];
-        h1[k] = tabs[3 * HALF + k];
-        l2[k] = tabs[4 * HALF + k];
-        h2[k] = tabs[5 * HALF + k];
-    }
-    for (isize i = 0; i < n; i += 1) {
-        u8 c = p[i], d = p[i + 1], e = p[i + 2];
-        if ((l0[c & 15] & h0[c >> 4] & l1[d & 15] & h1[d >> 4] & l2[e & 15] & h2[e >> 4]) != 0)
-            return i;
-    }
-    -1
-}
-
 // the symbols of the DFAs: the bytes in the classes no instruction tells
 // apart (cls; rep a byte of each, nl the newline's), then the text's end (n)
 const isize NBYTE = 256;
@@ -1002,31 +964,14 @@ const isize LEAD_SHARE = 30 * SHARE_ALL * SHARE_ALL;
 fn isize share(isize b) return if (b == ' ') SHARE_ALL else if (b >= 'a' &&
     b <= 'z') SHARE_LETTER else SHARE_OTHER;
 
-// the most bytes of a place that vectors search for (find_sets), and the
-// bytes of text such a search is worth (measured: its start costs about that
-// much of the table's way): after one that passed fewer the table goes on
-// alone that far, as within fewer bytes
-const isize LEAD_BYTES = 4;
-const isize VEC_RUN = 64;
-
-// the values of half a byte: the entries of a table find_halves looks up
-const isize HALF = 16;
-
-// the registers of byte lanes find_sets takes: its bytes, the text's vectors
-// and what the vectorizer keeps for a loop
-const isize VEC_SETS = 16;
-
 // how a scan passes the text no match starts in (ahead): not at all; by the
 // set of a match's first bytes (the VM alone: a DFA's state stays there), by
-// its one or two first bytes, by its literal prefix, by the lead's table, and
-// with that by vectors of the bytes of two places or of all places' halves
+// its one or two first bytes, by its literal prefix, by the lead's table
 const isize SKIP_NONE = 0;
 const isize SKIP_SET = 1;
 const isize SKIP_BYTE2 = 2;
 const isize SKIP_PREFIX = 3;
 const isize SKIP_LEAD = 4;
-const isize SKIP_SETS = 5;
-const isize SKIP_HALVES = 6;
 
 // the most slots of groups a one-pass table's entry tells of, and where
 // its row is in the entry
@@ -1160,11 +1105,7 @@ pub struct Regex {
     private *i32 lead;         // by byte and place: the alternatives that have it there (Pattern.lead)
     private Buf<i32> leadbuf;  // made here: the lead's and the symbols' memory
     private Buf<u8> symbuf;
-    private bool longest;              // the POSIX syntaxes: of the leftmost start the longest match
-    private [2 * LEAD_BYTES]u8 vbyte;  // the bytes of the places vat[0] and vat[1], for find_sets
-    private [2]isize vat;
-    private [2 * LEAD * HALF]u8 halves;  // by place: the alternatives by a byte's lower half, by its upper (find_halves)
-    private isize vwait, vback;          // the bytes the table goes on alone, of how many
+    private bool longest;  // the POSIX syntaxes: of the leftmost start the longest match
     private isize lstart, lend, room;
     private Symbols sy;
     private Dfa fwd, rev;
@@ -1216,7 +1157,6 @@ pub struct Regex {
         if pattern.lead != null {
             lead = pattern.lead;
             skip = SKIP_LEAD;
-            narrow();
         } else if pattern.npre > 0 {
             Str l(pattern.pre, pattern.npre);
             pref = finder(l);
@@ -1457,58 +1397,7 @@ pub struct Regex {
         if share <= LEAD_SHARE && lit.n <= 1 {
             lead = tab;
             skip = SKIP_LEAD;
-            narrow();
         }
-    }
-
-    // The places of the lead that have a few bytes, none a space: vectors
-    // search for the two of the least share (one alone: twice) before the
-    // table tells of all places
-    private fn narrow() {
-        *i32 l = lead;
-        [2]isize part = [SHARE_ALL, SHARE_ALL];
-        vat[0] = vat[1] = -1;
-        for (isize lv = 0; lv < LEAD; lv += 1) {
-            [LEAD_BYTES]u8 bytes;
-            isize n = 0, sum = 0;
-            for (isize b = 0; b < NBYTE; b += 1) {
-                if ((l[b] >> (8 * lv) as i32 & 255) == 0)
-                    continue;
-                sum += share(b);
-                if (n < LEAD_BYTES)
-                    bytes[n] = b as u8;
-                n += 1;
-            }
-            // in place of the larger share so far
-            isize k = if (part[0] > part[1]) 0 else 1;
-            if (n == 0 || n > LEAD_BYTES || sum >= part[k])
-                continue;
-            vat[k] = lv;
-            part[k] = sum;
-            for (isize i = 0; i < LEAD_BYTES; i += 1)
-                vbyte[k * LEAD_BYTES + i] = bytes[if (i < n) i else 0];
-        }
-        if vat[1] >= 0 && __vec_regs >= VEC_SETS {
-            if vat[0] < 0 {
-                vat[0] = vat[1];
-                for (isize i = 0; i < LEAD_BYTES; i += 1)
-                    vbyte[i] = vbyte[LEAD_BYTES + i];
-            }
-            skip = SKIP_SETS;
-            return;
-        }
-        // places of more bytes: by the bytes' halves, where vectors look
-        // those up
-        if (!__vec_table)
-            return;
-        for (isize b = 0; b < NBYTE; b += 1) {
-            for (isize lv = 0; lv < LEAD; lv += 1) {
-                u8 alts = (l[b] >> (8 * lv) as i32) as u8;
-                halves[2 * HALF * lv + (b & 15)] |= alts;
-                halves[2 * HALF * lv + HALF + (b >> 4)] |= alts;
-            }
-        }
-        skip = SKIP_HALVES;
     }
 
     // What the program tells of where its matches are, for the scans to
@@ -1690,50 +1579,28 @@ pub struct Regex {
 
     // the first position from pos on where a match may start, -1: none
     private fn isize ahead(Str t, isize pos) {
-        if skip >= SKIP_LEAD {
+        if skip == SKIP_LEAD {
             // each of the next bytes among those a match has there; the
             // text's last two are left to the matcher
             *i32 l = lead;
             isize end = t.n - (LEAD - 1);
-            for (;;) {
-                if skip > SKIP_LEAD && vwait == 0 && end - pos >= VEC_RUN {
-                    isize i = if (skip == SKIP_SETS) find_sets(&t.p[pos + vat[0]],
-                        &t.p[pos + vat[1]], end - pos, &vbyte[0]) else find_halves(&t.p[pos],
-                        end - pos, &halves[0]);
-                    if (i < 0)
-                        return end;
-                    pos += i;
-                    // passed too little: the table alone, twice as far each
-                    // time in a row
-                    vback = if (i >= VEC_RUN) 0 else if (vback == 0) VEC_RUN else min(2 * vback,
-                        VEC_RUN * VEC_RUN);
-                    vwait = vback;
-                    if ((l[t.p[pos]] & l[t.p[pos + 1]] >> 8 & l[t.p[pos + 2]] >> 16 & 255) != 0)
-                        return pos;
-                    pos += 1;
-                    continue;
+            // a lookup a byte, shared by the positions it is part of:
+            // LEAD_STEP of them a step, then the one
+            for (; pos + LEAD_STEP <= end; pos += LEAD_STEP) {
+                i32 some = 0, a = l[t.p[pos]], b = l[t.p[pos + 1]];
+                for (isize k = 0; k < LEAD_STEP; k += 1) {
+                    i32 c = l[t.p[pos + k + 2]];
+                    some |= a & b >> 8 & c >> 16;
+                    a = b;
+                    b = c;
                 }
-                isize at = pos, stop = if (vwait > 0) min(end, pos + vwait) else end;
-                // a lookup a byte, shared by the positions it is part of:
-                // LEAD_STEP of them a step, then the one
-                for (; pos + LEAD_STEP <= stop; pos += LEAD_STEP) {
-                    i32 some = 0, a = l[t.p[pos]], b = l[t.p[pos + 1]];
-                    for (isize k = 0; k < LEAD_STEP; k += 1) {
-                        i32 c = l[t.p[pos + k + 2]];
-                        some |= a & b >> 8 & c >> 16;
-                        a = b;
-                        b = c;
-                    }
-                    if ((some & 255) != 0)
-                        break;
-                }
-                for (; pos < stop; pos += 1)
-                    if ((l[t.p[pos]] & l[t.p[pos + 1]] >> 8 & l[t.p[pos + 2]] >> 16 & 255) != 0)
-                        break;
-                vwait -= min(vwait, pos - at);
-                if (pos < stop || pos >= end)
-                    return pos;
+                if ((some & 255) != 0)
+                    break;
             }
+            for (; pos < end; pos += 1)
+                if ((l[t.p[pos]] & l[t.p[pos + 1]] >> 8 & l[t.p[pos + 2]] >> 16 & 255) != 0)
+                    break;
+            return pos;
         }
         if (skip == SKIP_PREFIX)
             return pref.find(t, pos);
