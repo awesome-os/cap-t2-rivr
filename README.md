@@ -53,6 +53,8 @@ with no displacement byte when the offset is zero.
 SLP discounts shared loads when costing a vector copy. When scalar uses
 are conditional, it can extract words from the vector on the paths that
 need them.
+On x86, an unsigned comparison against the midpoint of the word range
+can test the sign flag directly.
 On AVX-512, packed floating-point arithmetic uses 128 or 256 bits when
 all consumers need only those low lanes. Folded loads keep their exact
 width.

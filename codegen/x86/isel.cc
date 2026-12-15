@@ -587,6 +587,11 @@ struct Sel : ISel {
     Inst *a = c->args[0], *b = c->args[1];
     u32 cw = c->imm == 32 || m32 ? 32 : 64;
     u8 cc = cond(c->op);
+    // Comparing with the unsigned midpoint tests only the sign bit.
+    if (cc == CB && isC(b) && (cw == 32 ? (u32)b->imm == 0x80000000u : (u64)b->imm == (1ull << 63)) && !memLoad(a)) {
+      cmpOps(a, nullptr, 0, cw == 32);
+      return CNS;
+    }
     // signed compares of non-negative operands are unsigned (single-flag CF)
     if ((c->op == ::Op::LtS || c->op == ::Op::LeS) && nonNeg(a, cw) && nonNeg(b, cw))
       cc = c->op == ::Op::LtS ? (u8)CB : (u8)CBE;
