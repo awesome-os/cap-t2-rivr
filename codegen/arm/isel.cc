@@ -1854,14 +1854,14 @@ struct Sel : ISel {
   }
   // VLoaded only taken by a VLen of the same lanes: p0 from FFR there
   static bool loadedLen(Inst* x) {
-    return x->op == ::Op::VLoaded && x->users.n == 1 && x->users[0]->op == ::Op::VLen && x->users[0]->imm == x->imm &&
-           x->users[0]->bb == x->bb;
+    Inst* u = realUser(x);
+    return x->op == ::Op::VLoaded && realUsers(x) == 1 && u->op == ::Op::VLen && u->imm == x->imm && u->bb == x->bb;
   }
   // an SVE2 vector xor whose only user rotates it: one xar
   RIVR_NOINLINE bool xarOf(Inst* x) {
-    if (!sve2 || x->op != ::Op::Xor || !isVecTy(x->ty) || x->users.n != 1)
+    if (!sve2 || x->op != ::Op::Xor || !isVecTy(x->ty) || realUsers(x) != 1)
       return false;
-    Inst* u = x->users[0];
+    Inst* u = realUser(x);
     return (u->op == ::Op::RotL || u->op == ::Op::RotR) && u->args[0] == x && u->bb == x->bb;
   }
   // a vector register copy: orr of the source with itself

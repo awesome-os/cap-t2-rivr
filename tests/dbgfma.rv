@@ -1,0 +1,67 @@
+// -g changed x86-64 FMA code: the operand that became vfmadd213's destination
+// was chosen by its users, debug markers counted
+// flags-x86-64: --cpu x86-64-v3
+// exit: 0
+import std;
+volatile u64 vseed = 905122;
+u64 gsum, gd;
+bool verbose;
+
+fn note(i64 id, u64 v) {
+    if (verbose)
+        printf("f%d %u\n", id, v);
+}
+
+fn T gmix<T>(T a, T b) {
+    a * b + a
+}
+
+fn T gsel<T>(T a, T b, bool c) {
+    if (c) a else b
+}
+
+const u8 K_u8 = 252;
+const u32 K_u32 = 0x0;
+[256]u32 ga_u32_1;
+i64 g_i64_1 = (-2755155478726371367);
+const i64 K_i64 = 20512525835;
+const [32]i64 kt_i64 = [0, 32701913718, (-1), (-9223372036854775807), 15, 5651863,
+    (-9223372036854775808), 121204919837, 1584063, (-4), (-3), 551962311643981, 638617288740852598,
+    412579025, 204830, 8759650497458333278, 33554431, 888561076, (-9223372036854775807),
+    966648640006, (-3), 5347199468448178925, 375, 177079043, (-4), 6116098, 14158513272,
+    2251799813685248, 5454, 14331871810533, (-9223372036854775807), 686];
+f64 g_f64_0 = 470.0;
+const [16]f64 kt_f64 = [384.0, 124.0, 153.0, 388.0, 172.0, 350.0, 331.0, (-250.0), 346.0, (-214.0),
+    213.0, 100.0, 99.0, 463.0, 196.0, 101.0];
+bool g_bool_0 = true;
+bool g_bool_1 = true;
+
+fn u64 gstate() {
+    u64 r = gsum;
+    r
+}
+
+fn f32 f13(u64 p0, u32 p1, bool p2, u64 p3, u32 p4, u32 p5) {
+    u64 h = 0x395f11809cf;
+    for (isize i6 = 0; i6 < ((((g_f64_0 != kt_f64[10]) as u8) & 7) as isize) && i6 < 5; i6 += 1) {
+        L11: for (isize i10 = 5 - 1; i10 >= 0; i10 -= 1) {
+            [32]i8 a12;
+            f32 v13 = ((min(K_u8, ((K_u8 >> 3) >>> (kt_i64[i10] | g_i64_1))) & 15) as f32);
+            h ^= (abs(fma((((K_i64 & 15) as f32) * ((a12[i6] & 31) as f32)), ((a12[15] & 3) as f32),
+                v13)) as u64);
+        }
+    }
+    ((h & 511) as f32)
+}
+
+fn drv0() {
+    u64 x = vseed + 0;
+    u64 r = ((f13(gsel<u64>(x, 15325086156, g_bool_0), 0x90d69e5a, (g_bool_1 || (x > 15)),
+        (abs((-166.0)) as u64), gmix<u32>(K_u32, ga_u32_1[194]), 4294967295) as i64) as u64);
+    note(13, r * 31 + gstate());
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    0
+}

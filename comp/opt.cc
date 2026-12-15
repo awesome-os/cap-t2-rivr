@@ -4917,9 +4917,14 @@ void Opt::dominatingConditions() {
   i32* eqSlotP = eqSlot.p;
   u32* factCntP = factCnt.p;
   auto pushEq = [&](Block* b, Inst* x, i64 v) {
-    if (x->id >= maxId || x->users.n <= 1)
+    // by the users that are no debug markers (-g must not change the code)
+    u32 nu = 0;
+    for (Inst* u : x->users)
+      if (u->op != Op::DbgValue && ++nu > 16)
+        break;
+    if (x->id >= maxId || nu <= 1)
       return;
-    if (x->users.n <= 16) {
+    if (nu <= 16) {
       bool any = false;
       for (Inst* u : x->users)
         if (!u->dead && u->op != Op::Phi && u->op != Op::DbgValue && u->op != Op::BuildError && dominates(b, u->bb)) {

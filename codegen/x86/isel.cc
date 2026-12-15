@@ -2303,7 +2303,7 @@ struct Sel : ISel {
               if (arg == x)
                 return 2;
           }
-        return x->bb == i->bb && x->users.n == 1 ? 1 : 0;
+        return x->bb == i->bb && realUsers(x) == 1 ? 1 : 0;
       };
       int sa = preferDst(a), sb = preferDst(b), sc = preferDst(c);
       if (std::max(sa, sb) > sc) {
