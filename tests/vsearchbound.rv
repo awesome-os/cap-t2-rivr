@@ -1,0 +1,48 @@
+// bounded search loops entered by a vector without a scalar first step: a
+// bound past the mapping, starts right after a page without access and
+// stops at the last byte before one, which no vector load may touch
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// modes: ext
+
+pub fn isize ascii(*u8 p, isize n) {
+    isize i = 0;
+    while (i < n && (p[i] & 0x80) == 0)
+        i += 1;
+    i
+}
+
+pub fn isize upto(*u8 p, isize from, isize n, u8 c) {
+    isize i = from;
+    while (i < n && p[i] != c)
+        i += 1;
+    i
+}
+
+// a 64 KiB region (a multiple of every target's page size) between two without access
+const isize REGION = 65536, FAR = 1 << 30;
+
+fn isize main() {
+    // through values: compiled as they are, not inlined
+    fn isize(*u8, isize) prefix = ascii;
+    fn isize(*u8, isize, isize, u8) find = upto;
+    *u8 m = map((3 * REGION) as i64, 3);
+    protect(m, REGION as i64, 0);
+    protect(&m[2 * REGION], REGION as i64, 0);
+    *u8 r = &m[REGION];
+    for (isize i = 0; i < REGION; i += 1)
+        r[i] = 'a';
+    r[REGION - 1] = 0x80;
+    for (isize k = 0; k <= 200; k += 1) {
+        // from the region's start, the stop k bytes in
+        r[k] = 0x80;
+        if (prefix(r, FAR) != k || find(r, 0, FAR, 0x80) != k)
+            return 1;
+        r[k] = 'a';
+        // up to the region's last byte from k before it
+        *u8 s = &r[REGION - 1 - k];
+        if (prefix(s, FAR) != k || find(r, REGION - 1 - k, FAR, 0x80) != REGION - 1)
+            return 2;
+    }
+    0
+}
