@@ -958,7 +958,7 @@ RIVR_NOINLINE bool Opt::mayAlias(Inst* s, u32 n, Inst* l, u32 m, Block* at, u8 c
           u32 ns = s + (u32)p->args[1]->imm;
           Inst* q = p->args[0];
           if (q->op == Op::Add && isC(q->args[1])) {
-            __int128 sc = (__int128)q->args[1]->imm << ns;
+            __int128 sc = (__int128)((unsigned __int128)(__int128)q->args[1]->imm << ns);
             __int128 lo = -((__int128)1 << (M.wordBits - 2)), hi = ((__int128)1 << (M.wordBits - 2)) - 1;
             if (sc < lo || sc > hi)
               break;

@@ -847,8 +847,7 @@ struct Sel : ISel {
           (!vex() && !evex() && !mmx() && !(l->aux & 2)) ||
           (avx1() && isVecFloat(l->ty) && !(l->aux & 2)) ||
           (u->op == ::Op::Mul && u->ty == IT_V32 && !sse41() && !evex() && !mmx()) ||
-          (u->op == ::Op::And && (andNot(a) || andNot(b))) || isTernlogFolded(u) || ternlogChildOf(u) ||
-          (muxFold.n && muxFold[u->id]))
+          (u->op == ::Op::And && (andNot(a) || andNot(b))) || isTernlogFolded(u) || ternlogChildOf(u))
         return false;
       if (u->op == ::Op::FMA) {
         if (!(M.features & FT_FMA) || (!vex() && !evex()) || (u->ty != IT_VF32 && u->ty != IT_VF64))

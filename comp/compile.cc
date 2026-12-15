@@ -247,10 +247,7 @@ RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
       for (u32 r : defs)
         if (isVreg(r) && r - VREG0 < nv) {
           u32 x = r - VREG0;
-          bool own = false;
-          for (u32 q : uses)
-            own |= q == r;
-          st[x] |= (st[x] & 1 ? 4 : 0) | (!(st[x] & 1) && readIn[x] == bi && !own ? 8 : 0) | 1;
+          st[x] |= (st[x] & 1 ? 4 : 0) | (!(st[x] & 1) && readIn[x] == bi ? 8 : 0) | 1;
         }
       for (u32 r : uses)
         if (isVreg(r) && r - VREG0 < nv) {
@@ -264,8 +261,19 @@ RIVR_NOINLINE static void checkDefined(MFunc& mf, Target& T, IRFunc* f) {
     }
   }
   for (u32 x = 0; x < nv; x++)
-    if ((st[x] & 12) == 8)
+    if ((st[x] & 12) == 8) {
+      for (MInst& m : mf.blocks[readIn[x] - 1].insts) {
+        if (m.flags & MF_DBG)
+          continue;
+        uses.clear();
+        defs.clear();
+        instOperands(T, mf, m, uses, defs, clobber);
+        for (u32 r : uses)
+          if (r == x + VREG0)
+            fatal("internal: '%s' reads v%u before its definition in '%s'", T.opName(m.op), x, S(f->name));
+      }
       fatal("internal: v%u is read before its definition in '%s'", x, S(f->name));
+    }
   for (u32 x : pending)
     if (!(st[x] & 1))
       for (MBlock& b : mf.blocks)

@@ -117,6 +117,8 @@ int main(int argc, char** argv) {
       lines.push_back(l), l.clear();
     else if (c != '\r')
       l += (char)c;
+  if (!l.empty())
+    lines.push_back(l);
   fclose(f);
   gone.assign(lines.size(), false);
   if (system(cmd.c_str()) != 0) {

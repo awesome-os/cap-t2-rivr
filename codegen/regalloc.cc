@@ -3314,10 +3314,6 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
   for (u32 bi : order) {
     MBlock& mb = f.blocks[bi];
     u32 pred = bi > 0 && preds.n && preds[bi].n == 1 && preds[bi][0] != bi ? preds[bi][0] : NONE;
-    // not from a predecessor that branches before its end: what follows that
-    // jump has not run where it goes
-    if (pred != NONE && sideJump(T, f.blocks[pred].insts) < f.blocks[pred].insts.n)
-      pred = NONE;
     if (pred != NONE && exitAt[pred].saved) {
       const ExitSpan& es = exitAt[pred];
       if (hasSpills) {
@@ -3345,14 +3341,10 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         h.reset();
     }
     if (!hasSpills) {
-      bool dropped = false, seenBr = false, midBr = false;
+      bool dropped = false;
       u32 w = 0, ni = mb.insts.n;
       for (u32 idx = 0; idx < ni; idx++) {
         MInst m = mb.insts[idx];
-        if (isBranchInst(T, m))
-          seenBr = true;
-        else if (seenBr && !(m.flags & MF_DBG))
-          midBr = true;
         if (m.op == OP_ASM) {
           ct.reset();
           mb.insts[w++] = m;
@@ -3388,19 +3380,14 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       }
       if (dropped)
         mb.insts.n = w;
-      if (!midBr)
+      if (sideJump(T, mb.insts) == mb.insts.n)
         saveExit(bi);
       sweepDead(f, T, first, ct, over, uses, defs, mb.insts, false);
       continue;
     }
     out.clear();
     out.reserve(mb.insts.n);
-    bool seenBr = false, midBr = false;
     for (MInst m : mb.insts) {
-      if (isBranchInst(T, m))
-        seenBr = true;
-      else if (seenBr && !(m.flags & MF_DBG))
-        midBr = true;
       if (m.op == OP_ASM) {
         h.reset();
         ct.reset();
@@ -3480,7 +3467,7 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       }
       out.push(m);
     }
-    if (!midBr)
+    if (sideJump(T, out) == out.n)
       saveExit(bi);
     sweepDead(f, T, first, ct, over, uses, defs, out, true);
     mb.insts.clear();

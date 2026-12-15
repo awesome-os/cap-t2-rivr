@@ -394,8 +394,13 @@ int main(int argc, char** argv) {
   // a DLL's addresses are moved by the loader (base relocations)
   T->pic = (shared && !T->pe) || pic;
   T->object = object;
-  if (callReach && T->callReach)
+  if (callReach > 0xffffffffu)
+    fatal("--call-reach %llu is too large", (unsigned long long)callReach);
+  if (callReach && T->callReach) {
+    if (callReach > T->callReach)
+      fatal("--call-reach %llu exceeds target limit %u", (unsigned long long)callReach, T->callReach);
     T->callReach = (u32)callReach;
+  }
   if (!haveBase)
     base = T->baseAddr;
   if (base % T->pageSize)

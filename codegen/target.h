@@ -267,7 +267,7 @@ inline u32 sideJump(Target& T, const Vec<MInst>& is) {
     const MInst& m = is[k];
     if (m.flags & MF_DBG)
       continue;
-    bool jump = m.op != OP_TABLE && m.op != OP_ASM && T.symKind(m.op) == SYM_BLOCK;
+    bool jump = m.op != OP_TABLE && m.op != OP_ASM && T.symKind(m.op) == SYM_BLOCK && (!m.nd || T.branchDef(m));
     if (jump && other)
       at = k;
     other |= !jump;

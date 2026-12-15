@@ -6319,7 +6319,8 @@ struct SLP {
       u32 end = k;
       for (Inst* u : x->users)
         if (!u->dead && u->op != Op::DbgValue)
-          end = u->bb != B ? B->insts.n : pos[u->id] > end ? pos[u->id] : end;
+          end = u->bb != B || u->op == Op::Phi ? B->insts.n : pos[u->id] > end ? pos[u->id]
+                                                                               : end;
       d[k]++;
       d[end]--;
     }
@@ -6375,9 +6376,8 @@ struct SLP {
         // values that wait for their stores before this one's (emit puts a value
         // behind its operands, as early as the block's start), it and two operands
         u32 to = 0;
-        for (u32 k = 0; k < w; k++) {
+        for (u32 k = 0; k < w; k++)
           to = pos[grp[k]->id] > to ? pos[grp[k]->id] : to;
-        }
         if (M.vec.regs && liveVecs(to) + 3 > M.vec.regs)
           continue;
         curSeg = seg[grp[0]->id];

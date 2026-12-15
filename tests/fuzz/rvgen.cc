@@ -438,7 +438,7 @@ static Str leafInt(Ty t, int d, bool bare) {
 // a u64 from the helpers and overlays: function values, strings, packs,
 // member functions, generics over structs, objects
 static Str genSpecial(int d) {
-  switch (R.below(6)) {
+  switch (R.below(10)) {
   case 0:
     return "optab[" + genIndex(NOPS, d) + "](" + genInt(U64, d - 1, true) + ", " + genInt(U64, d - 1, true) + ")";
   case 1: {

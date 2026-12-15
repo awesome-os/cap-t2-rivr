@@ -36,7 +36,7 @@ while [ $steps -gt 0 ]; do
 	build/rvgen --seed 1 $gen $n > $f.rv
 	build/rvtime $f.time timeout ${RIVR_TIMEOUT:-600} $RIVR_BIN --target $t "$@" -w $f.rv -o $f.bin 2> $f.err; rc=$?
 	if [ $rc = 0 ]; then
-		timeout ${RUN_TIMEOUT:-600} $(runner $t) $f.bin > $f.out 2>&1 && res=ran || res="RUN FAILED"
+		timeout ${RUN_TIMEOUT:-600} $(runner $t "$*") $f.bin > $f.out 2>&1 && res=ran || res="RUN FAILED"
 	else
 		res="COMPILE FAILED ($rc): $(head -n 1 $f.err)"
 	fi

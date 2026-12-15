@@ -19,12 +19,12 @@ pub fn u64 mix(*u8 p, *u16 q, *i16 r, u64 x, u64 y) {
 
 fn isize main() {
     u64 t = 0;
-    for (usize i = 0; i < 16; i += 1) {
+    for (usize i = 0; i < countof(b); i += 1) {
         b[i] = (i * 37 + 11) as u8;
         h[i] = (i * 4099 + 77) as u16;
         s[i] = (i * 2311) as i16 - 9000;
     }
-    for (u64 i = 0; i < 12; i += 1)
+    for (u64 i = 0; i < countof(b) - 4; i += 1)
         t = t * 31 + mix(&b[i], &h[i], &s[i], t + i * 0x9e3779b97f4a7c15, t ^ (i << 13));
     printf("%x\n", t);
     0

@@ -1483,9 +1483,7 @@ struct Sel : ISel {
       return;
     }
     u32 t = newV();
-    MInst m = mR(CSINC, t, XZR, XZR);
-    m.imm = cc ^ 1;
-    put(m);
+    putRI(CSINC, t, XZR, XZR, cc ^ 1);
     putR(SUB, v(d), rx, t);
   }
   // SVE: an integer lane compare that only VAll and VFirst take (also

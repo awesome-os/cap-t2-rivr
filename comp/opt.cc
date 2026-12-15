@@ -6,15 +6,6 @@
 Opt::Opt(IRModule& m, IRFunc* fn) : M(m), f(fn) {}
 Opt::~Opt() = default;
 
-// the users of a that are code: a debug marker must not change what the
-// simplifier looks at again (-g must not change the code)
-static u32 codeUsers(Inst* a) {
-  u32 n = 0;
-  for (Inst* u : a->users)
-    n += u->op != Op::DbgValue;
-  return n;
-}
-
 RIVR_NOINLINE void Opt::kill(Inst* i) {
   if (simpActive) {
     SmallVec<Inst*, 2> oldArgs;
@@ -22,7 +13,7 @@ RIVR_NOINLINE void Opt::kill(Inst* i) {
       oldArgs.push(a);
     killInst(i);
     for (Inst* a : oldArgs)
-      if (!a->dead && codeUsers(a) <= 2)
+      if (!a->dead && irRealUsers(a) <= 2)
         for (Inst* u : a->users)
           simpPush(u);
   } else {
@@ -56,7 +47,7 @@ RIVR_NOINLINE void Opt::toConst(Inst* i, i64 v, u8 ty) {
       removeUser(a, i);
     i->args.clear();
     for (Inst* a : oldArgs)
-      if (!a->dead && codeUsers(a) <= 2)
+      if (!a->dead && irRealUsers(a) <= 2)
         for (Inst* u : a->users)
           simpPush(u);
   } else {
@@ -3328,33 +3319,34 @@ bool Opt::joinConditions() {
       Inst* s = b->insts[j];
       while (!s->dead && s->op == Op::Select) {
         Inst* c1 = s->args[0];
-        u32 n1 = c1 == s->args[1] || c1 == s->args[2] ? 0 : joinChain(c1, b, true), k = 1;
-        Inst* in = nullptr;
-        for (; n1 && n1 < joinMax && k <= 2 && !in; k++) {
-          Inst *t = s->args[k], *o = s->args[3 - k];
-          if (t->op == Op::Select && !t->dead && t->bb == b && t->ty == s->ty && irRealUsers(t) == 1 && t->args[1] != t->args[2] &&
-              (t->args[1] == o || t->args[2] == o) && t->args[0] != t->args[1] && t->args[0] != t->args[2] &&
-              joinLeaf(t->args[0], b, true))
-            in = t;
-        }
-        if (!in)
+        u32 n1 = c1 == s->args[1] || c1 == s->args[2] ? 0 : joinChain(c1, b, true);
+        bool joined = false;
+        for (u32 k = 1; n1 && n1 < joinMax && k <= 2; k++) {
+          Inst *in = s->args[k], *o = s->args[3 - k];
+          if (in->op != Op::Select || in->dead || in->bb != b || in->ty != s->ty || irRealUsers(in) != 1 || in->args[1] == in->args[2] ||
+              (in->args[1] != o && in->args[2] != o) || in->args[0] == in->args[1] || in->args[0] == in->args[2] ||
+              !joinLeaf(in->args[0], b, true))
+            continue;
+          // the inner select in the true arm (k == 1): both hold for its
+          // other value; in the false arm (k == 2): either holds for the shared one
+          bool isAnd = k == 1;
+          Inst* c2 = in->args[0];
+          if (in->args[isAnd ? 2 : 1] != o) {
+            if (!invert(c2))
+              continue;
+            noDbg(c2);
+          }
+          Inst* p = in->args[1] == o ? in->args[2] : in->args[1];
+          Inst* c = insertAt(b, j++, isAnd ? Op::And : Op::Or, IT_W, s->loc, c1, c2);
+          setArg(s, 0, c);
+          setArg(s, isAnd ? 1 : 2, p);
+          noDbg(in);
+          kill(in);
+          any = joined = true;
           break;
-        // the inner select in the true arm (k == 2 now): both hold for its
-        // other value; in the false arm: either holds for the shared one
-        bool isAnd = k == 2;
-        Inst *c2 = in->args[0], *o = s->args[isAnd ? 2 : 1];
-        if (in->args[isAnd ? 2 : 1] != o) {
-          if (!invert(c2))
-            break;
-          noDbg(c2);
         }
-        Inst* p = in->args[1] == o ? in->args[2] : in->args[1];
-        Inst* c = insertAt(b, j++, isAnd ? Op::And : Op::Or, IT_W, s->loc, c1, c2);
-        setArg(s, 0, c);
-        setArg(s, isAnd ? 1 : 2, p);
-        noDbg(in);
-        kill(in);
-        any = true;
+        if (!joined)
+          break;
       }
     }
   if (f->blocks.n <= 2)
@@ -3451,6 +3443,7 @@ bool Opt::joinConditions() {
         A->insts.insert(at++, i);
         i->bb = A;
       }
+      kill(tb);
       removeEdge(f, B, Ob);
       removeEdge(f, B, T);
       removeEdge(f, A, B);
@@ -4306,7 +4299,7 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
       return c;
     };
     for (Inst* u : us) {
-      if (u->dead)
+      if (u->dead || u->op == Op::DbgValue)
         continue;
       if (u->op == Op::Phi) {
         for (u32 k = 0; k < u->args.n; k++)
@@ -4315,6 +4308,14 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
       } else if (!isDef(u->bb->id)) {
         o.swapArg(u, v, entryConst());
       }
+    }
+    for (Inst* u : us) {
+      if (u->dead || u->op != Op::DbgValue || isDef(u->bb->id))
+        continue;
+      if (c)
+        o.swapArg(u, v, c);
+      else
+        clearDbg(u);
     }
     return;
   }
@@ -4362,17 +4363,44 @@ void Opt::Repair::copied(Block* b, Inst* x, Block* c, Inst* nx) {
         clearDbg(x->users[q]);
     return;
   }
+  if (x->op == Op::Const) {
+    if (x->bb == o.f->blocks[0])
+      return;
+    Block* e = o.f->blocks[0];
+    u32 at = 0;
+    while (at < e->insts.n && (e->insts[at]->op == Op::Arg || e->insts[at]->op == Op::Slot))
+      at++;
+    Inst* ec = o.insertAt(e, at, Op::Const, x->ty, x->loc);
+    ec->imm = x->imm;
+    own.clear();
+    for (Inst* u : x->users)
+      if (u->op == Op::Phi || u->bb != b)
+        own.push(u);
+    for (Inst* u : own)
+      o.swapArg(u, x, ec);
+    return;
+  }
   reset(x->ty);
   dead = x;  // uses in blocks left unreachable
   define(b, x);
   define(c, nx);
   own.clear();
   for (Inst* u : x->users)
-    if (u->bb == c)
+    if (u->bb == c && u->op != Op::DbgValue)
       own.push(u);
   for (Inst* u : own)
     o.swapArg(u, x, atEntry(c));
   rewrite(x);
+  for (u32 q = x->users.n; q-- > 0;) {
+    Inst* u = x->users[q];
+    if (u->bb != c || u->op != Op::DbgValue)
+      continue;
+    Inst* r = atEntry(c, false);
+    if (!r)
+      clearDbg(u);
+    else if (r != x)
+      o.swapArg(u, x, r);
+  }
 }
 
 // every operand v of u becomes r

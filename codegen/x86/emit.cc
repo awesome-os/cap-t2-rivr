@@ -1414,6 +1414,8 @@ bool X86::enableExt64(std::string_view name) {
     if (!(features & FT_FMA)) {
       ext |= EXT_FMA4;
       features |= FT_FMA;
+      vec.caps[4] |= VC_FMA;
+      vec.caps[5] |= VC_FMA;
     }
     return true;
   }
@@ -1460,7 +1462,7 @@ bool X86::enableExt64(std::string_view name) {
   vec.permMem = p->permPart;
   features |= p->featAdd;
   if (!p->bytes) {
-    ext = (ext & (EXT_SCALAR | EXT_PCLMUL | EXT_SSSE3 | EXT_SSE41 | EXT_SSE42 | EXT_AVX)) | p->extAdd;
+    ext = (ext & (EXT_SCALAR | EXT_PCLMUL | EXT_SSSE3 | EXT_SSE41 | EXT_SSE42 | EXT_AVX | EXT_FMA4)) | p->extAdd;
     for (u32 k = 0; k < 3; k++)
       vec.caps[k] |= VC_ABS;
     vec.caps[1] |= VC_DOTB;
