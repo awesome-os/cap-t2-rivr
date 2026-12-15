@@ -812,6 +812,8 @@ void Emitter::run() {
   Vec<Reloc> dummy;
   buf = &tmp;
   rel = &dummy;
+  constexpr u32 placementRounds = 8;
+  bool moved = false;
   for (u32 round = 0, changed = 1; changed; round++) {
     u32 pos = 0, k = 0;
     base = base0 + carry[nb];
@@ -827,7 +829,7 @@ void Emitter::run() {
       }
       pad[b] += carry[b];
       // the line placement settles in a few rounds, then stays
-      if (inner[b] && round >= 8)
+      if (inner[b] && round >= placementRounds)
         pad[b] = old;
       else if (inner[b] && span[b] && (fw || ll)) {
         u32 q = 0;
@@ -856,7 +858,7 @@ void Emitter::run() {
       // a head the code before falls into moves along by padding at its host
       if (u32 g = host[b]; head[b] && g != b && g != ~0u && !((fw || ll) && inner[b])) {
         u32 m = ll > la ? ll : la;
-        if (round < 8 && pad[b] % m) {
+        if (round < placementRounds && pad[b] % m) {
           carry[g] = (carry[g] + pad[b]) % m;
           changed = 1;
         }
@@ -911,6 +913,32 @@ void Emitter::run() {
       if (need > state[i]) {
         state[i] = need;
         changed = 1;
+      }
+    }
+    // Move whole alignment units from a fall-through inner loop to the outer entry.
+    // Keep intervening short loops within their lines and relax branches again.
+    if (!changed && !moved && round + 1 < placementRounds && !fw && la && ll > la) {
+      moved = true;
+      u32 outer = 0;
+      for (u32 h = 1; h < nb; h++) {
+        if (!head[h] || f.blocks[h].rem)
+          continue;
+        if (!inner[h]) {
+          outer = h;
+          continue;
+        }
+        if (!outer || last[outer] < last[h] || host[h] != ~0u || pad[h] < la)
+          continue;
+        u32 shift = pad[h] / la * la;
+        for (u32 j = outer + 1; shift && j < h; j++)
+          if (inner[j] && span[j] <= ll && (base + boff[j] + shift) % ll + span[j] > ll)
+            shift = 0;
+        if (shift) {
+          u32 g = host[outer] == ~0u ? outer : host[outer];
+          carry[g] += shift;
+          changed = 1;
+        }
+        outer = 0;
       }
     }
   }

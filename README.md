@@ -54,6 +54,9 @@ across branches even when another path needs the computed pointer.
 On x86, different conditional moves can share the same register comparison.
 On x86-64, a 32-bit operation can supply a zero-extended result even when
 other users also read the low bits.
+For nested loops, the emitter can move alignment padding to the outer loop
+entry so the inner loop stays within a fetch line without executing that
+padding on every outer iteration.
 SLP discounts shared loads when costing a vector copy. When scalar uses
 are conditional, it can extract words from the vector on the paths that
 need them.
