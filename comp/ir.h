@@ -63,7 +63,7 @@ enum class Op : u8 {
   // multi-way branches, their targets are the block's successors in order:
   // Switch(v, c1, ..., cn) goes to succs[k] for v == ck, else succs[0]
   // (constants ck, until the generic expansion); JumpTable(i) to succs[i]
-  // for 0 <= i < succs.n (bounds checked before)
+  // for 0 <= i < succs.n, with imm extra copies of the last entry
   Switch,
   JumpTable,
   // counted loops (FT_CLOOP): CountSet(n) sets the loop count register,

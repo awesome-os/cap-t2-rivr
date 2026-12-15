@@ -11,6 +11,7 @@
 // the bounds its compares establish, so leaves test only what is unknown.
 #include "ir.h"
 #include "fold.h"
+#include "simplify.h"
 
 namespace {
 
@@ -32,6 +33,7 @@ struct Lower {
   Block *def = nullptr, *miss = nullptr;  // the default; where a cluster's test goes when it fails
   Loc loc;
   Vec<Cluster> ranges, cls;
+  u32 padding = 0;  // extra copies of the final default entry
   Vec<Block*> made;
   // phi values of the switch block's targets, given again on new edges
   Vec<Pair<Inst*, Inst*>> phiVals;
@@ -380,13 +382,13 @@ struct Lower {
     if (valueTable(to, c, idx))
       return;
     // the table's index is v - lo, every entry a case's target or the default
-    make(to, Op::JumpTable, IT_VOID, idx);
+    make(to, Op::JumpTable, IT_VOID, idx)->imm = padding;
     u32 r = c.first;
     for (i64 x = c.lo;; x++) {
       while (ranges[r].hi < x)
         r++;
       edge(to, ranges[r].lo <= x ? ranges[r].to : def);
-      if (x == c.hi)
+      if (x == c.hi - padding)
         break;
     }
   }
@@ -423,6 +425,7 @@ struct Lower {
     def = miss = b->succs[0];
     loc = t->loc;
     ranges.clear();
+    padding = 0;
     cls.clear();
     made.clear();
     phiVals.clear();
@@ -432,6 +435,7 @@ struct Lower {
       if (b->succs[x] != def)
         ranges.push(Cluster{t->args[x]->imm, t->args[x]->imm, b->succs[x], 0, 0});
     }
+    u32 cases = ranges.n;
     msort(ranges, [](const Cluster& a, const Cluster& c) { return a.lo < c.lo; });
     u32 n = 0;
     for (Cluster& c : ranges)
@@ -476,6 +480,22 @@ struct Lower {
       br(b, def);
     else {
       cluster();
+      // Cover a bounded index with a dense table instead of a range check.
+      if (M.level >= 2 && !M.size && cls.n == 1 && !cls[0].to && cls[0].lo == 0 && v->ty == IT_W) {
+        Cluster& c = cls[0];
+        u64 top = ~knownZeroBits(v, M.wordBits) & (~0ull >> (64 - M.wordBits));
+        if (top <= (u64)hi && top < MAX_VALTAB && top >= (u64)c.hi && top + 1 <= 2ull * cases &&
+            !bitTest(ranges, c.first, c.last, cases)) {
+          lo = 0;
+          hi = (i64)top;
+          if (hi > c.hi) {
+            padding = (u32)(hi - c.hi - 1);
+            ranges.push(Cluster{c.hi + 1, hi, def, 0, 0});
+            c.hi = hi;
+            c.last++;
+          }
+        }
+      }
       tree(b, 0, cls.n - 1, lo, hi);
     }
     // the new blocks follow b

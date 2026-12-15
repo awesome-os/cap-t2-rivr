@@ -1,0 +1,29 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 42
+// ir-target: x86-64
+// ir-count: 1 jumptable
+// ir-not: condbr
+// Fill the high entries with the default, including a hole below the last case.
+
+pub fn usize pick(usize x, usize y) {
+    switch x & 7 {
+    case 0:
+        return y;
+    case 1:
+        return y + 1;
+    case 3:
+        return y + 3;
+    case 4:
+        return y + 4;
+    default:
+        return y + 9;
+    }
+}
+
+fn isize main() {
+    auto f = pick;
+    usize total = f(0, 0) + f(1, 0) + f(2, 0) + f(3, 0) + f(4, 0) + f(5, 0) + f(6, 0) + f(7, 0) +
+        f(8, 0);
+    total as isize - 2
+}
