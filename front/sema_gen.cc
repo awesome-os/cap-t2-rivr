@@ -1065,7 +1065,7 @@ void Sema::desugarRaii(Func* f) {
               out->push(x);
           } else {
             Loc l = s->loc;
-            *s = Stmt{};
+            *s = Stmt();
             s->k = SK::Block;
             s->loc = l;
             s->body = S.m.A.slice(seq);
@@ -1080,7 +1080,7 @@ void Sema::desugarRaii(Func* f) {
           if (s->lhs->k == EK::Name && s->e && s->e->k == EK::Move && s->lhs->var == s->e->a->var) {
             if (!out) {
               Loc l = s->loc;
-              *s = Stmt{};
+              *s = Stmt();
               s->k = SK::Block;
               s->loc = l;
             }
@@ -1135,7 +1135,7 @@ void Sema::desugarRaii(Func* f) {
               as->e = mkVarRef(tmp, l);
               seq.push(as);
             }
-            *s = Stmt{};
+            *s = Stmt();
             s->k = SK::Block;
             s->loc = l;
             s->body = S.m.A.slice(seq);

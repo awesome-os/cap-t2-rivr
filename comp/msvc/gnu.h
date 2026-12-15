@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #define __attribute__(x)
+#define __builtin_expect(x, v) (x)
 typedef intptr_t ssize_t;
 typedef int mode_t;
 
@@ -67,6 +68,8 @@ struct Int128 {
   template <class T>
   Int128(T v) : lo((uint64_t)v), hi(v < 0 ? -1 : 0) {}
   Int128(uint64_t l, int64_t h) : lo(l), hi(h) {}
+  explicit operator int64_t() const { return (int64_t)lo; }
+  explicit operator uint64_t() const { return lo; }
 };
 inline Int128 operator+(Int128 a, Int128 b) {
   uint64_t lo = a.lo + b.lo;
@@ -85,5 +88,9 @@ inline Int128 operator<<(Int128 a, unsigned n) {
     return Int128(0, (int64_t)(a.lo << (n - 64)));
   return n ? Int128(a.lo << n, (int64_t)((uint64_t)a.hi << n | a.lo >> (64 - n))) : a;
 }
+inline Int128 operator-(Int128 a) { return Int128(0) - a; }
 inline bool operator<=(Int128 a, Int128 b) { return a.hi != b.hi ? a.hi < b.hi : a.lo <= b.lo; }
+inline bool operator<(Int128 a, Int128 b) { return a.hi != b.hi ? a.hi < b.hi : a.lo < b.lo; }
+inline bool operator>(Int128 a, Int128 b) { return b < a; }
+inline bool operator>=(Int128 a, Int128 b) { return b <= a; }
 #define __int128 Int128

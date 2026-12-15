@@ -897,7 +897,7 @@ void ARM::afterAlloc(MFunc& f) {
   foldCmpZero(*this, f, FLAGS, cf);
   if (ext & EXT_SVE) {
     // Forward dataflow on p0 (known ptrue lane size 0..3) and self-movprfx elision
-    const int TOP = -2, UNK = -1;
+    static const int TOP = -2, UNK = -1;
     Vec<int> pin;
     pin.resize(f.blocks.n);
     for (int& x : pin)
