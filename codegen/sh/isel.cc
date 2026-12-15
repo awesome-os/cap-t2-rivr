@@ -209,6 +209,9 @@ struct Sel : ISel {
     s.nd = 1;
     s.r[0] = v(i);
     s.imm = !sense;
+    // the inverse of T is computed through it (negc): T holds the compare no more
+    if (s.imm)
+      flagsCond = nullptr;
   }
 
   // --- memory: @Rn, @(disp,Rn) of words, @(r0,Rn) with an index or
