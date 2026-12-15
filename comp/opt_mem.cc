@@ -637,6 +637,37 @@ RIVR_NOINLINE Inst* Opt::addrObjSlow(Inst* a) {
   return aoVal[a->id];
 }
 
+// a call that only uses slot s's address while it runs (no capture)
+bool Opt::transientUse(Inst* u, u32 s) {
+  if (u->op != Op::Call)
+    return false;
+  IRFunc* g = M.funcs[(u32)u->imm];
+  // Legalization can expand an argument into several words.
+  if (g->exported || (!g->blocks.n && !g->noCapture.n) || g->nparams != u->args.n)
+    return false;
+  auto& nc = g->noCapture;
+  if (!nc.n)
+    nc.resize(g->nparams);
+  bool found = false;
+  for (u32 j = 0; j < u->args.n; j++) {
+    Inst* o = addrObj(u->args[j]);
+    if (o && o->op == Op::Slot && (u32)o->imm == s) {
+      if (!nc[j]) {
+        if (g->blocks.n)
+          for (Inst* a : g->blocks[0]->insts)
+            if (!a->dead && a->op == Op::Arg && a->imm == j)
+              nc[j] = !nc[j] && !a->aux && a->ty == IT_W && !addressEscapes(a) ? 1 : 2;
+        if (!nc[j])
+          nc[j] = 2;
+      }
+      if (nc[j] != 1)
+        return false;
+      found = true;
+    }
+  }
+  return found;
+}
+
 void Opt::slotEscapeAnalysis() {
   if (escEpoch == memEpoch && escCfgEpoch == f->cfgEpoch)
     return;
@@ -682,35 +713,6 @@ void Opt::slotEscapeAnalysis() {
     };
     static Vec<LocalUse> local;
     local.clear();
-    auto transient = [&](Inst* u, u32 s) {
-      if (u->op != Op::Call)
-        return false;
-      IRFunc* g = M.funcs[(u32)u->imm];
-      // Legalization can expand an argument into several words.
-      if (g->exported || (!g->blocks.n && !g->noCapture.n) || g->nparams != u->args.n)
-        return false;
-      auto& nc = g->noCapture;
-      if (!nc.n)
-        nc.resize(g->nparams);
-      bool found = false;
-      for (u32 j = 0; j < u->args.n; j++) {
-        Inst* o = addrObj(u->args[j]);
-        if (o && o->op == Op::Slot && (u32)o->imm == s) {
-          if (!nc[j]) {
-            if (g->blocks.n)
-              for (Inst* a : g->blocks[0]->insts)
-                if (!a->dead && a->op == Op::Arg && a->imm == j)
-                  nc[j] = !nc[j] && !a->aux && a->ty == IT_W && !addressEscapes(a) ? 1 : 2;
-            if (!nc[j])
-              nc[j] = 2;
-          }
-          if (nc[j] != 1)
-            return false;
-          found = true;
-        }
-      }
-      return found;
-    };
     Block* entry = f->blocks[0];
     for (u32 s = 0; s < ns; s++) {
       if (!slotEscapes[s])
@@ -718,7 +720,7 @@ void Opt::slotEscapeAnalysis() {
       bool fromEntry = false;
       u32 n = 0;
       for (Inst* u : esc[s])
-        if (transient(u, s))
+        if (transientUse(u, s))
           local.push(LocalUse{s, u->bb->id});
         else {
           fromEntry |= u->bb == entry;

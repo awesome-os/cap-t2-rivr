@@ -8249,6 +8249,7 @@ void Opt::trimScratch() {
       TRIM_SLOT(Opt, slotEscapes),
       TRIM_SLOT(Opt, slotReachBits),
       TRIM_SLOT(Opt, slotBit),
+      TRIM_SLOT(Opt, objMark),
       TRIM_SLOT(Opt, aoVal),
       TRIM_SLOT(Opt, blkMem),
       TRIM_SLOT(Opt, scrMemOps),

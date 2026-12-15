@@ -467,6 +467,14 @@ struct Opt : OptEpochs {
   bool known(const EVal& a, u32 n, u64& v);
   bool writes(Inst* i, bool slot, u32 obj, i64& off);
   bool privateAtLoop(u32 slot);
+  bool objectPrivateAtLoop(bool slot, u32 obj);
+  // where objectPrivateAtLoop's slot is private: by slotPrivateAt, everywhere,
+  // nowhere, where objMark is 0
+  enum { OBJ_ANALYSIS,
+         OBJ_ALL,
+         OBJ_NONE,
+         OBJ_MARK } objAt = OBJ_ANALYSIS;
+  Vec<u8> objMark;
   bool memoryAt(KnownMem& km);
   bool unroll(Block* H);
   bool unrollLoops();
@@ -515,6 +523,7 @@ struct Opt : OptEpochs {
     return addrObjSlow(a);
   }
   void slotEscapeAnalysis();
+  bool transientUse(Inst* u, u32 s);
   bool slotPrivateAt(u32 s, Block* b);
   bool privateObject(Inst* obj);
   bool globalPrivate(u32 g) {
