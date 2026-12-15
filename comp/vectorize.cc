@@ -1425,7 +1425,7 @@ struct Vectorizer : VecBase {
       inTree.clear();
       inTree.resize(f->nextId);
       nodes.clear();
-      i16 coeff[sizeof(g.dotC)] = {};
+      i64 coeff[countof(g.dotC)] = {};
       u64 constOff = 0;
       u32 seenLoads = 0, steps = 0;
       auto parse = [&](auto& self, Inst* x, u64 scale) -> bool {
@@ -1445,7 +1445,7 @@ struct Vectorizer : VecBase {
             seenLoads++;
           }
           u32 pos = (u32)(mem[mi].disp - g.start);
-          coeff[pos] = (i16)(coeff[pos] + scale);
+          coeff[pos] = (i64)((u64)coeff[pos] + scale);
           return true;
         }
         if (!isLin(x))
@@ -3005,7 +3005,7 @@ struct Vectorizer : VecBase {
       u32 k = 16 - (u32)x->args[1]->imm;
       for (u32 j = 0; j < 2; j++) {
         Inst *v = a->args[j], *r = a->args[1 - j];
-        if (r->op == Op::ShrL && r->args[0] == v && r->args[1]->imm == k)
+        if (r->op == Op::ShrL && r->args[0] == v && isC(r->args[1]) && r->args[1]->imm == k)
           return make(b, Op::MulHU, t, v, splatK(splats[x->id], (1u << k) + 1));
       }
     }
