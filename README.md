@@ -137,9 +137,20 @@ and 80 columns if the terminal does not answer.
 `install` rejects ownership and timestamp options before copying because
 the filesystem services cannot apply them.
 
-The krnl overlay supplies smaller initial stream buffers, stack scratch
-space and DEFLATE buffers to fit the guest stack and heap mapping limits.
-Linux retains its original buffer sizes.
+The krnl overlay supplies smaller stack scratch space and DEFLATE buffers
+to fit the guest stack and heap mapping limits. Linux retains its original
+sizes for them.
+
+## I/O Buffers
+
+`std.iobuf` sizes the read and write buffers of `std.bufio` and the tools
+for every target: 64 KiB on 64-bit and 16 KiB on 32-bit targets, on the
+heap. A short read followed by more data (a pipe, terminal or socket)
+halves the read size of that stream, down to 4 KiB, so slow streams touch
+less memory and cache. Halving instead of taking the last count needs
+several short reads, since a fast pipe also returns some. The short read
+before the end of a file keeps the size. The size does not grow again;
+`IoSize.reset` starts over for another stream.
 
 ## Building and Testing
 

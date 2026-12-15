@@ -1,3 +1,4 @@
 // rivr - krnl microkernel target (ppc-krnl)
 import krnl;
 pub const *u8 KRNL_ARCH = "ppc";
+pub const u64 KRNL_USER_BASE = 0x10000000;

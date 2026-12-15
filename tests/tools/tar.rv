@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.vector;
 import std.errno;
 import std.fs;
@@ -61,10 +62,10 @@ fn i64 read_exact(i64 fd, *u8 buf, isize n) {
 }
 
 fn bool skip_bytes(i64 fd, u64 n) {
-    [IO_BUF]u8 buf;
+    IoBuf iob;
     while n > 0 {
-        isize want = if (n > sizeof(buf) as u64) sizeof(buf) as isize else n as isize;
-        i64 r = read_exact(fd, &buf[0], want);
+        isize want = if (n > iob.size.n as u64) iob.size.n else n as isize;
+        i64 r = read_exact(fd, iob.get(), want);
         if (r != want as i64)
             return false;
         n -= want as u64;
@@ -159,16 +160,18 @@ fn bool add_entry(i64 out_fd, *u8 path, bool verbose) {
             return false;
         }
         defer close(fd);
-        [IO_BUF]u8 buf;
+        IoBuf iob;
+        *u8 buf = iob.get();
+        isize cap = iob.size.n;
         u64 left = size;
         while left > 0 {
-            isize want = if (left > sizeof(buf) as u64) sizeof(buf) as isize else left as isize;
-            i64 r = read_exact(fd, &buf[0], want);
+            isize want = if (left > cap as u64) cap else left as isize;
+            i64 r = read_exact(fd, buf, want);
             if r != want as i64 {
                 fprintf(stderr, "tar: %s: short read\n", path);
                 return false;
             }
-            if !write_all(out_fd, &buf[0], want) {
+            if !write_all(out_fd, buf, want) {
                 fprintf(stderr, "tar: write error\n");
                 return false;
             }
@@ -439,17 +442,18 @@ fn bool read_archive(i64 in_fd, bool extract, bool verbose, i64 strip_components
                 return false;
             }
             defer close(fd);
-            [IO_BUF]u8 buf;
+            IoBuf iob;
+            *u8 buf = iob.get();
+            isize cap = iob.size.n;
             u64 left = size;
             while left > 0 {
-                isize want_b = if (left >
-                    sizeof(buf) as u64) sizeof(buf) as isize else left as isize;
-                i64 n = read_exact(in_fd, &buf[0], want_b);
+                isize want_b = if (left > cap as u64) cap else left as isize;
+                i64 n = read_exact(in_fd, buf, want_b);
                 if n != want_b as i64 {
                     fprintf(stderr, "tar: unexpected EOF in archive\n");
                     return false;
                 }
-                if !write_all(fd, &buf[0], want_b) {
+                if !write_all(fd, buf, want_b) {
                     fprintf(stderr, "tar: %s: write error\n", path.c());
                     return false;
                 }

@@ -1,0 +1,71 @@
+// rivr - std.iobuf: the size of the I/O buffers of the library and the
+// tools, adapted to the target and to the stream read
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std.io;
+import std.sys;
+
+// 64 KiB at most, the start on 64-bit targets; 16 KiB at the start on
+// 32-bit ones; 4 KiB at least (256, 256 and 16 bytes on 16-bit AVR)
+pub const isize IO_BUF_MAX = 256 << (8 * (sizeof(usize) > 2) as isize);
+pub const isize IO_BUF_START = IO_BUF_MAX >> (2 * (sizeof(usize) == 4) as isize);
+pub const isize IO_BUF_MIN = IO_BUF_MAX >> 4;
+
+const i64 EINTR = 4;
+
+// bytes per read from a stream: IO_BUF_START, halved down to IO_BUF_MIN after a
+// short read that more data follows (pipes, ttys, sockets), doubled back by full reads
+pub struct IoSize {
+    isize n;
+    private bool short;
+
+    IoSize() {
+        reset();
+    }
+
+    // the start size again, for another stream
+    fn reset() {
+        n = IO_BUF_START;
+        short = false;
+    }
+
+    // up to want bytes from fd at p, interrupted reads repeated: the count,
+    // 0 at the end, -errno on an error
+    fn i64 input(i64 fd, *u8 p, isize want) {
+        i64 r = -EINTR;
+        while (r == -EINTR)
+            r = read(fd, p, want as i64);
+        if r > 0 {
+            if (short && n > IO_BUF_MIN)
+                n /= 2;
+            else if (r == n as i64 && n < IO_BUF_START)
+                n *= 2;
+            short = r < want as i64;
+        }
+        r
+    }
+}
+
+// a read buffer of IoSize bytes, allocated at the first read
+pub struct IoBuf {
+    *u8 p;
+    IoSize size;
+
+    ~IoBuf() {
+        free(p);
+    }
+
+    // the buffer of IO_BUF_START bytes
+    fn *u8 get() {
+        if p == null {
+            p = alloc(IO_BUF_START as i64);
+            if (p == null)
+                throw "std.iobuf: out of memory";
+        }
+        p
+    }
+
+    // the next bytes of fd at p: the count, 0 at the end, -errno on an error
+    fn i64 input(i64 fd) return size.input(fd, get(), size.n);
+}

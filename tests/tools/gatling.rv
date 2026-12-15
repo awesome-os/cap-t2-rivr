@@ -14,9 +14,10 @@ import std.io;
 import std.net;
 import std.signal;
 import std.string;
+import std.iobuf;
 import std.vector;
 
-const isize CHUNK_SIZE = 64 * 1024;
+const isize CHUNK_SIZE = IO_BUF_START;
 const isize MAX_REQ_HDR = 64 * 1024;
 const isize MAX_FTP_LINE = 4 * 1024;
 

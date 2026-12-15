@@ -4,12 +4,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 import std.io;
+import std.iobuf;
 import std.sys;
 import std.string;
-
-// the size of reads and of the buffers at their start
-const isize BLOCK = IO_BUFFER_BYTES;
-const i64 EINTR = 4;
 
 // whether s is "-" (standard input or output)
 pub fn bool is_dash(*u8 s) return s != null && s[0] == '-' && s[1] == 0;
@@ -20,6 +17,7 @@ pub struct Reader {
     private *u8 buf;
     private isize cap, pos, end;
     private bool eof;
+    private IoSize size;
     i64 fd, err;  // err: the read error (-errno), 0 if none
 
     Reader(i64 f) {
@@ -36,6 +34,7 @@ pub struct Reader {
         err = 0;
         pos = end = 0;
         eof = false;
+        size.reset();
     }
 
     // the next record up to and including the byte term (the last one may
@@ -123,7 +122,7 @@ pub struct Reader {
             pos = 0;
         }
         if end == cap {
-            isize c = max(cap * 2, BLOCK);
+            isize c = max(cap * 2, size.n);
             *u8 q = alloc(c as i64);
             if (q == null)
                 throw "std.bufio: out of memory";
@@ -132,9 +131,7 @@ pub struct Reader {
             buf = q;
             cap = c;
         }
-        i64 r = -EINTR;
-        while (r == -EINTR)
-            r = read(fd, &buf[end], (cap - end) as i64);
+        i64 r = size.input(fd, &buf[end], min(cap - end, size.n));
         if (r < 0)
             err = r;
         else if (r == 0)
@@ -237,10 +234,10 @@ pub struct Writer {
     // the buffer allocated (first use) or else written
     private fn room() {
         if cap == 0 {
-            buf = alloc(BLOCK as i64);
+            buf = alloc(IO_BUF_START as i64);
             if (buf == null)
                 throw "std.bufio: out of memory";
-            cap = BLOCK;
+            cap = IO_BUF_START;
         } else {
             flush();
         }

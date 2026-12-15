@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.vector;
 import std.bufio;
 import std.args;
@@ -48,12 +49,10 @@ fn bool copy_file(*u8 src, *u8 dst, *Stat st) {
     }
     defer close(dfd);
 
-    const isize BUF = 64 * 1024;
-    *u8 buf = alloc(BUF as i64);
-    defer free(buf);
+    IoBuf buf;
     bool ok = true;
     while true {
-        i64 n = read(sfd, buf, BUF as i64);
+        i64 n = buf.input(sfd);
         if n < 0 {
             fprintf(stderr, "mv: error reading '%s': %s\n", src, strerror(n));
             ok = false;
@@ -62,7 +61,7 @@ fn bool copy_file(*u8 src, *u8 dst, *Stat st) {
         if (n == 0)
             break;
         i64 werr = 0;
-        if !write_all(dfd, buf, n as isize, &werr) {
+        if !write_all(dfd, buf.p, n as isize, &werr) {
             fprintf(stderr, "mv: error writing '%s': %s\n", dst, strerror(werr));
             ok = false;
             break;

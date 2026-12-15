@@ -1,3 +1,4 @@
 // rivr - krnl microkernel target (x86-64-krnl)
 import krnl;
 pub const *u8 KRNL_ARCH = "x86_64";
+pub const u64 KRNL_USER_BASE = 0x1000000000;

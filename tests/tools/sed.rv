@@ -7,6 +7,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.vector;
 import std.bufio;
 import std.args;
@@ -1239,11 +1240,11 @@ fn flush_apps() {
             o.w.byte('\n');
             o.missing = false;
         }
-        [4096]u8 buf;
-        i64 k = read(fd, &buf[0], sizeof(buf));
+        IoBuf b;
+        i64 k = b.input(fd);
         while k > 0 {
-            o.w.put(&buf[0], k as isize);
-            k = read(fd, &buf[0], sizeof(buf));
+            o.w.put(b.p, k as isize);
+            k = b.input(fd);
         }
         close(fd);
     }

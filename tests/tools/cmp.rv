@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.vector;
 import std.bufio;
 import std.args;
@@ -110,7 +111,7 @@ fn isize main(isize argc, **u8 argv) {
         }
     }
 
-    const isize CHUNK = 32 * 1024;
+    const isize CHUNK = IO_BUF_START;
     *u8 b1 = alloc(CHUNK as i64), b2 = alloc(CHUNK as i64);
     defer {
         free(b1);

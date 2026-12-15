@@ -8,10 +8,9 @@ import std;
 import std.string;
 import std.vector;
 import std.bufio;
+import std.iobuf;
 import std.args;
 import std.errno;
-
-const isize BUF_SIZE = 16 * 1024;
 
 struct Opts {
     *u8 delims;
@@ -94,8 +93,16 @@ fn bool paste_serial(*Writer w, *Args a, *Vec<i32> delims) {
 struct Stream {
     *u8 name, buf;
     isize pos, end;
+    IoSize size;
     i64 fd, err;
     bool is_stdin, eof;
+
+    Stream(*u8 n, i64 f, bool in) {
+        name = n;
+        buf = alloc(IO_BUF_START as i64);
+        fd = f;
+        is_stdin = in;
+    }
 }
 
 fn bool stream_line(*Stream st, *String dst) {
@@ -115,9 +122,7 @@ fn bool stream_line(*Stream st, *String dst) {
             st.pos = st.end;
             got = true;
         }
-        i64 r = -EINTR;
-        while (r == -EINTR)
-            r = read(st.fd, st.buf, BUF_SIZE as i64);
+        i64 r = st.size.input(st.fd, st.buf, st.size.n);
         if r < 0 {
             st.err = r;
             return false;
@@ -142,8 +147,7 @@ fn bool paste_parallel(*Writer w, *Args a, *Vec<i32> delims) {
         *u8 name = if (a.operands == 0) "-" else a.operand(i);
         if is_dash(name) {
             if stdin_idx < 0 {
-                Stream st = { .name = "-", .buf = alloc(BUF_SIZE as i64), .fd = stdin,
-                    .is_stdin = true };
+                Stream st("-", stdin, true);
                 stdin_idx = streams.len();
                 streams.push(st);
             }
@@ -155,7 +159,7 @@ fn bool paste_parallel(*Writer w, *Args a, *Vec<i32> delims) {
                 ok = false;
                 break;
             }
-            Stream st = { .name = name, .buf = alloc(BUF_SIZE as i64), .fd = fd };
+            Stream st(name, fd, false);
             slot_idx.push(streams.len());
             streams.push(st);
         }

@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.bufio;
 import std.args;
 import std.errno;
@@ -83,10 +84,10 @@ fn i64 read_exact(i64 fd, *u8 buf, isize n) {
 }
 
 fn bool skip_bytes(i64 fd, u64 n) {
-    [IO_BUF]u8 buf;
+    IoBuf iob;
     while n > 0 {
-        isize want = if (n > sizeof(buf) as u64) sizeof(buf) as isize else n as isize;
-        if (read_exact(fd, &buf[0], want) != want as i64)
+        isize want = if (n > iob.size.n as u64) iob.size.n else n as isize;
+        if (read_exact(fd, iob.get(), want) != want as i64)
             return false;
         n -= want as u64;
     }
@@ -201,16 +202,18 @@ fn bool archive_file(i64 out_fd, Format fmt, *u8 path, bool verbose, *u64 writte
             return false;
         }
         defer close(fd);
-        [IO_BUF]u8 buf;
+        IoBuf iob;
+        *u8 buf = iob.get();
+        isize cap = iob.size.n;
         u64 left = fsize;
         while left > 0 {
-            isize want = if (left > sizeof(buf) as u64) sizeof(buf) as isize else left as isize;
-            i64 r = read_exact(fd, &buf[0], want);
+            isize want = if (left > cap as u64) cap else left as isize;
+            i64 r = read_exact(fd, buf, want);
             if r != want as i64 {
                 fprintf(stderr, "cpio: %s: short read\n", path);
                 return false;
             }
-            if !write_counted(out_fd, &buf[0], want, written) {
+            if !write_counted(out_fd, buf, want, written) {
                 fprintf(stderr, "cpio: write error\n");
                 return false;
             }
@@ -545,15 +548,17 @@ fn bool do_read(i64 in_fd, bool extract, bool make_dirs, bool verbose, bool unco
                 return false;
             }
             defer close(fd);
-            [IO_BUF]u8 buf;
+            IoBuf iob;
+            *u8 buf = iob.get();
+            isize cap = iob.size.n;
             u64 left = e.fsize;
             while left > 0 {
-                isize want = if (left > sizeof(buf) as u64) sizeof(buf) as isize else left as isize;
-                if read_exact(in_fd, &buf[0], want) != want as i64 {
+                isize want = if (left > cap as u64) cap else left as isize;
+                if read_exact(in_fd, buf, want) != want as i64 {
                     fprintf(stderr, "cpio: unexpected EOF\n");
                     return false;
                 }
-                if !write_all(fd, &buf[0], want) {
+                if !write_all(fd, buf, want) {
                     fprintf(stderr, "cpio: %s: write error\n", path.c());
                     return false;
                 }
