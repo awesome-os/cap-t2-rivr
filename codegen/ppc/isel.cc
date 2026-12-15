@@ -2100,8 +2100,13 @@ struct Sel : ISel {
     // vperm of a and zero by indexes into memory order; little endian (bytes
     // reversed) of zero and a by the complemented control; or'ed with the third
     case ::Op::VPerm: {
-      u32 z = vsplti(2, 0), d = i->args.n > 2 ? newV(RC_VEC) : v(i), ra = reg(a);
-      putR3(VPERM, d, be ? ra : z, be ? z : ra, reg(b));
+      u32 z = vsplti(2, 0), d = i->args.n > 2 ? newV(RC_VEC) : v(i), ra = reg(a), c = reg(b);
+      // little endian: a control that is no load of one is complemented here
+      if (!be && !(b->op == ::Op::VLoad && !narrow(b) && permCtl(b))) {
+        c = newV(RC_VEC);
+        putR(VNOR, c, reg(b), reg(b));
+      }
+      putR3(VPERM, d, be ? ra : z, be ? z : ra, c);
       if (i->args.n > 2)
         putR(VOR, v(i), d, reg(i->args[2]));
       break;
