@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.bufio;
 import std.args;
 import std.errno;
@@ -217,11 +218,9 @@ fn bool install_file(*u8 src, *u8 dst, u32 mode, u32 uid, u32 gid) {
     }
     defer close(dfd);
 
-    const isize BUF = 64 * 1024;
-    *u8 buf = alloc(BUF as i64);
-    defer free(buf);
+    IoBuf buf;
     while true {
-        i64 n = read(sfd, buf, BUF as i64);
+        i64 n = buf.input(sfd);
         if n < 0 {
             fprintf(stderr, "install: error reading '%s': %s\n", src, strerror(n));
             return false;
@@ -229,7 +228,7 @@ fn bool install_file(*u8 src, *u8 dst, u32 mode, u32 uid, u32 gid) {
         if (n == 0)
             break;
         i64 werr = 0;
-        if !write_all(dfd, buf, n as isize, &werr) {
+        if !write_all(dfd, buf.p, n as isize, &werr) {
             fprintf(stderr, "install: error writing '%s': %s\n", dst, strerror(werr));
             return false;
         }

@@ -108,15 +108,8 @@ fn i64 run_cmd(*Vec<*u8> args) {
 }
 
 fn read_all_stdin(*String out) {
-    const isize BUF = 64 * 1024;
-    *u8 buf = alloc(BUF as i64);
-    defer free(buf);
-    while true {
-        i64 n = read(stdin, buf, BUF as i64);
-        if (n <= 0)
-            break;
-        out.append(buf, n as isize);
-    }
+    Reader r(stdin);
+    r.read_all(out);
 }
 
 fn bool is_space(u8 c) return c == ' ' || c == '\t' || c == '\n' || c == '\r';

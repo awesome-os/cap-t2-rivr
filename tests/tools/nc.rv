@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.io;
 import std.net;
 import std.signal;
@@ -53,7 +54,7 @@ fn bool parse_timeout_ms(*u8 s, *i64 out_ms) {
 
 fn isize tcp_pump(i64 sfd, i64 timeout_ms) {
     bool sock_open = true, stdin_open = true;
-    [4096]u8 buf;
+    IoBuf inb, sockb;
     while sock_open || stdin_open {
         [2]PollFd pfds;
         isize nfds = 0, sock_idx = -1, in_idx = -1;
@@ -78,19 +79,20 @@ fn isize tcp_pump(i64 sfd, i64 timeout_ms) {
             return 0;
 
         if in_idx >= 0 && (pfds[in_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
-            i64 r = read(stdin, &buf[0], sizeof(buf) as i64);
+            i64 r = inb.input(stdin);
             if r <= 0 {
                 stdin_open = false;
                 sock_shutdown(sfd, SHUT_WR);
-            } else if !write_all(sfd, &buf[0], r as isize) {
+            } else if !write_all(sfd, inb.p, r as isize) {
                 return 1;
             }
         }
-        if sock_idx >= 0 && (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
-            i64 r = read(sfd, &buf[0], sizeof(buf) as i64);
+        if sock_idx >= 0 && (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) !=
+                0 {
+            i64 r = sockb.input(sfd);
             if (r <= 0)
                 sock_open = false;
-            else if (!write_all(stdout, &buf[0], r as isize))
+            else if (!write_all(stdout, sockb.p, r as isize))
                 return 1;
         }
     }

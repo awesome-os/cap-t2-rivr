@@ -15,9 +15,8 @@ pub fn *u8 map(i64 n, i64 prot) return krnl_map(n, prot);
 pub fn i64 protect(*u8 p, i64 n, i64 prot) return krnl_protect(p, n, prot);
 pub fn i64 unmap(*u8 p, i64 n) return krnl_unmap(p, n);
 
-// Keep initial buffers in the slab allocator and large transfers below the mapping limit.
+// Keep stack scratch small and large transfers below the mapping limit.
 pub const isize IO_STACK_BYTES = 8192;
-pub const isize IO_BUFFER_BYTES = MAX_SMALL as isize;
 pub const isize IO_BULK_BYTES = 64 * 1024;
 
 pub fn abort() {

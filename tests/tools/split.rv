@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.bufio;
 import std.args;
 import std.errno;
@@ -69,13 +70,10 @@ fn i64 open_piece(*u8 prefix, *i64 idx) {
 }
 
 fn bool split_bytes(i64 infd, *u8 prefix, i64 limit) {
-    const isize BUF = 64 * 1024;
-    *u8 buf = alloc(BUF as i64);
-    defer free(buf);
-
+    IoBuf buf;
     i64 idx = 0, outfd = -1, written = 0;
     while true {
-        i64 n = read(infd, buf, BUF as i64);
+        i64 n = buf.input(infd);
         if n < 0 {
             if (outfd >= 0)
                 close(outfd);
@@ -98,7 +96,7 @@ fn bool split_bytes(i64 infd, *u8 prefix, i64 limit) {
             i64 avail = (n as isize - off) as i64;
             i64 chunk = if (avail < rem) avail else rem;
             i64 werr = 0;
-            if !write_all(outfd, &buf[off], chunk as isize, &werr) {
+            if !write_all(outfd, &buf.p[off], chunk as isize, &werr) {
                 close(outfd);
                 fprintf(stderr, "split: write error: %s\n", strerror(werr));
                 return false;

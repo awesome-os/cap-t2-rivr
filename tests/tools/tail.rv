@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.vector;
 import std.bufio;
 import std.args;
@@ -163,12 +164,12 @@ fn isize main(isize argc, **u8 argv) {
         }
         if fvec.len() > 0 {
             isize last = fvec.len() - 1;
-            [4096]u8 buf;
+            IoBuf buf;
             while true {
                 bool got = false;
                 for (isize k = 0; k < fvec.len(); k += 1) {
                     *FollowFile ff = fvec.at(k);
-                    i64 n = read(ff.fd, &buf[0], sizeof(buf));
+                    i64 n = buf.input(ff.fd);
                     while n > 0 {
                         if headers && last != k {
                             w.put("\n==> ");
@@ -176,9 +177,9 @@ fn isize main(isize argc, **u8 argv) {
                             w.put(" <==\n");
                             last = k;
                         }
-                        w.put(&buf[0], n as isize);
+                        w.put(buf.p, n as isize);
                         got = true;
-                        n = read(ff.fd, &buf[0], sizeof(buf));
+                        n = buf.input(ff.fd);
                     }
                 }
                 if got {

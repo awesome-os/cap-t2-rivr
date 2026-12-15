@@ -8,6 +8,7 @@
 import std;
 import std.int;
 import std.string;
+import std.bufio;
 import std.vector;
 import std.args;
 import std.errno;
@@ -22,7 +23,6 @@ const u16 METHOD_DEFLATE = 8;
 const isize LOCAL_HDR = 30;
 const isize CENTRAL_HDR = 46;
 const isize EOCD_HDR = 22;
-const isize IO_BUF = 16 * 1024;
 const i64 MODE_DIR = 0x1ed;   // 0755
 const i64 MODE_FILE = 0x1a4;  // 0644
 
@@ -33,20 +33,11 @@ fn bool read_file_all(*u8 path, *String out) {
         return false;
     }
     defer close(fd);
-    [IO_BUF]u8 buf;
-    while true {
-        i64 r = read(fd, &buf[0], sizeof(buf) as i64);
-        if (r == -EINTR)
-            continue;
-        if r < 0 {
-            fprintf(stderr, "unzip: %s: %s\n", path, strerror(-r));
-            return false;
-        }
-        if (r == 0)
-            break;
-        out.append(&buf[0], r as isize);
-    }
-    true
+    Reader r(fd);
+    if (r.read_all(out))
+        return true;
+    fprintf(stderr, "unzip: %s: %s\n", path, strerror(-r.err));
+    false
 }
 
 fn mkdir_p(*u8 path, i64 mode) {

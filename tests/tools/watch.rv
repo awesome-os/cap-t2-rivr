@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.bufio;
 import std.io;
 import std.proc;
 import std.termios;
@@ -65,15 +66,8 @@ fn i64 capture_cmd(*u8 cmd, **u8 envp, *String out) {
         return 1;
     }
     close(pfd[1] as i64);
-    [4096]u8 buf;
-    while true {
-        i64 r = read(pfd[0] as i64, &buf[0], sizeof(buf) as i64);
-        if (r == -EINTR)
-            continue;
-        if (r <= 0)
-            break;
-        out.append(&buf[0], r as isize);
-    }
+    Reader r(pfd[0] as i64);
+    r.read_all(out);
     close(pfd[0] as i64);
     i32 status = 0;
     while true {

@@ -7,6 +7,7 @@
 import std;
 import std.io;
 import std.string;
+import std.iobuf;
 import std.bufio;
 import std.args;
 import std.errno;
@@ -138,11 +139,11 @@ fn bool skip_input(i64 fd, i64 off, *u64 cur_off) {
         return true;
     }
     // non-seekable input: read and discard
-    [4096]u8 tmp;
+    IoBuf tmp;
     i64 rem = off;
     while rem > 0 {
-        i64 want = if (rem > sizeof(tmp) as i64) sizeof(tmp) as i64 else rem;
-        i64 n = read(fd, &tmp[0], want);
+        isize want = if (rem > tmp.size.n as i64) tmp.size.n else rem as isize;
+        i64 n = tmp.size.input(fd, tmp.get(), want);
         if (n < 0)
             return false;
         if (n == 0)

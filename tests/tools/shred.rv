@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.args;
 import std.errno;
 import std.fs;
@@ -72,7 +73,7 @@ fn bool shred_one(*u8 path, i64 opt_size) {
     i64 size = if (opt_size >= 0) opt_size else st.size as i64;
     i64 total_passes = o.iterations + (if (o.zero) 1 else 0);
 
-    const isize BUF = 64 * 1024;
+    const isize BUF = IO_BUF_START;
     *u8 buf = alloc(BUF as i64);
     defer free(buf);
 

@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.vector;
 import std.bufio;
 import std.args;
@@ -18,7 +19,6 @@ import std.crypto.sha;
 const isize DEFAULT_BLOCK_SIZE = 2 * 1024;
 const isize MIN_BLOCK_SIZE = 64;
 const isize MAX_BLOCK_SIZE = 1024 * 1024;
-const isize IO_BUF_SIZE = 64 * 1024;
 const u32 HASH_MULT = 0x9e3779b1;
 
 struct Opts {
@@ -127,23 +127,16 @@ fn bool file_sha256(*u8 path, *u8 digest) {
         return false;
     defer close(fd);
 
-    *u8 buf = alloc(IO_BUF_SIZE as i64);
-    if (buf == null)
-        throw "rsync: out of memory";
-    defer free(buf);
-
+    IoBuf buf;
     Sha256 h;
     h.init();
     while true {
-        i64 n = read(fd, buf, IO_BUF_SIZE as i64);
-        if n < 0 {
-            if (n == -EINTR)
-                continue;
+        i64 n = buf.input(fd);
+        if (n < 0)
             return false;
-        }
         if (n == 0)
             break;
-        h.update(buf, n as isize);
+        h.update(buf.p, n as isize);
     }
     h.finish(digest);
     true
@@ -288,21 +281,12 @@ fn bool sync_file_whole(*u8 src, *u8 dst, *Stat src_st) {
         return false;
     }
 
-    *u8 buf = alloc(IO_BUF_SIZE as i64);
-    if buf == null {
-        close(tfd);
-        unlink(tmp.c());
-        throw "rsync: out of memory";
-    }
-    defer free(buf);
-
+    IoBuf buf;
     bool ok = true;
     u64 copied = 0;
     while true {
-        i64 n = read(sfd, buf, IO_BUF_SIZE as i64);
+        i64 n = buf.input(sfd);
         if n < 0 {
-            if (n == -EINTR)
-                continue;
             fprintf(stderr, "rsync: error reading '%s': %s\n", src, strerror(n));
             ok = false;
             break;
@@ -310,7 +294,7 @@ fn bool sync_file_whole(*u8 src, *u8 dst, *Stat src_st) {
         if (n == 0)
             break;
         i64 werr = 0;
-        if !write_all(tfd, buf, n as isize, &werr) {
+        if !write_all(tfd, buf.p, n as isize, &werr) {
             fprintf(stderr, "rsync: error writing '%s': %s\n", tmp.c(), strerror(werr));
             ok = false;
             break;
@@ -401,7 +385,7 @@ fn bool sync_file_delta(*u8 src, *u8 dst, *Stat src_st, *Stat dst_st) {
         return false;
     }
 
-    isize win_cap = max(bsize * 2, IO_BUF_SIZE);
+    isize win_cap = max(bsize * 2, IO_BUF_START);
     *u8 win = alloc(win_cap as i64);
     if win == null {
         close(tfd);

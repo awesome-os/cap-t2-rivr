@@ -6,6 +6,7 @@
 
 import std;
 import std.string;
+import std.iobuf;
 import std.bufio;
 import std.errno;
 
@@ -374,8 +375,8 @@ fn isize main(isize argc, **u8 argv) {
         return 1;
     }
 
-    [4096]u8 buf;
-    Sink out = { .buf = &buf[0], .cap = sizeof(buf), .fd = stdout };
+    IoBuf ob;
+    Sink out = { .buf = ob.get(), .cap = ob.size.n, .fd = stdout };
     isize sep_len = strlen(sep) as isize;
     bool printed = false;
 
