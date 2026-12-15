@@ -39,6 +39,27 @@ namespace {
 
 constexpr u32 ELEM_SIZES = 4;  // element sizes of 1, 2, 4 and 8 bytes, by log2
 
+RIVR_NOINLINE u32 rodataGlobal(IRModule& M, Vec<u8>&& data, u32 align, std::string_view pfx) {
+  u32 gi = 0;
+  for (; gi < M.globals.n; gi++) {
+    const Global& o = M.globals[gi];
+    bool eq = o.sect == Global::RODATA && o.align >= align && o.data.n == data.n &&
+              svSub(::S(o.name), 0, pfx.size()) == pfx;
+    for (u32 k = 0; k < data.n && eq; k++)
+      eq = o.data[k] == data[k];
+    if (eq)
+      return gi;
+  }
+  Global& o = M.globals.add();
+  o.name = strtab.internf("%.*s%u", (int)pfx.size(), pfx.data(), gi);
+  o.align = align;
+  o.size = data.n;
+  o.data = std::move(data);
+  if (M.escapes.n)
+    M.escapes.push((u8)0);
+  return gi;
+}
+
 // A scalar cast truncates to a machine word before narrowing. On a wider
 // machine prove a clamp (and optional bias) fits the packed conversion.
 bool fitsI32(Inst* x) {
@@ -592,14 +613,112 @@ struct Vectorizer : VecBase {
   Vec<u8> ranged;
   RIVR_NOINLINE Range range(Inst* x, u32 depth = 6) {
     bool memo = inLoop(x) && x->id < ranged.n;
-    if (memo && ranged[x->id])
-      return ranges[x->id];
+    if (memo && ranged[x->id]) {
+      if (ranged[x->id] == 0xff)
+        return Range();
+      if (ranges[x->id].ok || ranged[x->id] > depth)
+        return ranges[x->id];
+    }
+    if (memo)
+      ranged[x->id] = 0xff;
     Range r = rangeOf(x, depth);
     if (memo) {
-      ranged[x->id] = 1;
+      ranged[x->id] = (u8)(depth + 1);
       ranges[x->id] = r;
     }
     return r;
+  }
+  RIVR_NOINLINE Range mkRange(i64 lo, i64 hi) const {
+    u32 W = M.wordBits;
+    i64 wmin = W >= 64 ? INT64_MIN : -(1ll << (W - 1)), wmax = W >= 64 ? INT64_MAX : (1ll << (W - 1)) - 1;
+    Range r;
+    r.lo = lo;
+    r.hi = hi;
+    r.ok = lo <= hi && lo >= wmin && hi <= wmax;
+    return r;
+  }
+  RIVR_NOINLINE Range bitsRange(u32 b, bool sign) const {
+    if (b >= M.wordBits || b >= 63)
+      return Range();
+    return sign ? mkRange(-(1ll << (b - 1)), (1ll << (b - 1)) - 1) : mkRange(0, (1ll << b) - 1);
+  }
+  RIVR_NOINLINE Range joinRange(const Range& a, const Range& b) const {
+    return a.ok && b.ok ? mkRange(a.lo < b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi) : Range();
+  }
+  RIVR_NOINLINE Range minMaxRange(Op op, const Range& a, const Range& b) const {
+    if (op == Op::SMin)
+      return a.ok && b.ok ? mkRange(a.lo < b.lo ? a.lo : b.lo, a.hi < b.hi ? a.hi : b.hi) : Range();
+    if (op == Op::SMax)
+      return a.ok && b.ok ? mkRange(a.lo > b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi) : Range();
+    if (op == Op::UMax)
+      return a.ok && b.ok && a.lo >= 0 && b.lo >= 0 ? mkRange(a.lo > b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi) : Range();
+    if (a.ok && b.ok && a.lo >= 0 && b.lo >= 0)
+      return mkRange(op == Op::And ? 0 : (a.lo < b.lo ? a.lo : b.lo), a.hi < b.hi ? a.hi : b.hi);
+    if (a.ok && a.lo >= 0)
+      return mkRange(0, a.hi);
+    return b.ok && b.lo >= 0 ? mkRange(0, b.hi) : Range();
+  }
+  RIVR_NOINLINE Range arithRange(Op op, const Range& a, const Range& b) const {
+    if (!a.ok || !b.ok)
+      return Range();
+    i64 v[4];
+    bool of = false;
+    if (op == Op::Mul) {
+      of |= __builtin_mul_overflow(a.lo, b.lo, &v[0]) | __builtin_mul_overflow(a.lo, b.hi, &v[1]);
+      of |= __builtin_mul_overflow(a.hi, b.lo, &v[2]) | __builtin_mul_overflow(a.hi, b.hi, &v[3]);
+    } else if (op == Op::Add) {
+      of |= __builtin_add_overflow(a.lo, b.lo, &v[0]) | __builtin_add_overflow(a.hi, b.hi, &v[1]);
+      v[2] = v[0], v[3] = v[1];
+    } else {
+      of |= __builtin_sub_overflow(a.lo, b.hi, &v[0]) | __builtin_sub_overflow(a.hi, b.lo, &v[1]);
+      v[2] = v[0], v[3] = v[1];
+    }
+    if (of)
+      return Range();
+    i64 lo = v[0], hi = v[0];
+    for (i64 t : v) {
+      lo = t < lo ? t : lo;
+      hi = t > hi ? t : hi;
+    }
+    return mkRange(lo, hi);
+  }
+  RIVR_NOINLINE Range lerpRange(Inst* x, u32 depth) {
+    Inst *p0 = x->args[0], *p1 = x->args[1];
+    for (u32 s = 0; s < 2; s++) {
+      Inst *ma = s ? p1 : p0, *mc = s ? p0 : p1;
+      for (u32 j = 0; j < 2; j++) {
+        Inst* sub = mc->args[j];
+        i64 C = 0;
+        Inst* a = nullptr;
+        if (sub->op == Op::Sub && sub->args[0]->op == Op::Const && sub->args[0]->imm > 0) {
+          C = sub->args[0]->imm;
+          a = sub->args[1];
+        } else if (sub->op == Op::Xor && sub->args[1]->op == Op::Const && sub->args[1]->imm > 0 &&
+                   ((u64)sub->args[1]->imm & ((u64)sub->args[1]->imm + 1)) == 0) {
+          C = sub->args[1]->imm;
+          a = sub->args[0];
+        } else {
+          continue;
+        }
+        Inst* y = mc->args[1 - j];
+        if (ma->args[0] != a && ma->args[1] != a)
+          continue;
+        Inst* xv = ma->args[ma->args[0] == a ? 1 : 0];
+        Range ra = range(a, depth - 1), rx = range(xv, depth - 1), ry = range(y, depth - 1);
+        if (!ra.ok || !rx.ok || !ry.ok || ra.lo < 0 || ra.hi > C)
+          continue;
+        auto eval = [&](i64 av, i64 x0, i64 y0, i64& out) {
+          i64 t0, t1;
+          return !__builtin_mul_overflow(av, x0, &t0) && !__builtin_mul_overflow(C - av, y0, &t1) &&
+                 !__builtin_add_overflow(t0, t1, &out);
+        };
+        i64 l0, l1, h0, h1;
+        if (eval(ra.lo, rx.lo, ry.lo, l0) && eval(ra.hi, rx.lo, ry.lo, l1) &&
+            eval(ra.lo, rx.hi, ry.hi, h0) && eval(ra.hi, rx.hi, ry.hi, h1))
+          return mkRange(l0 < l1 ? l0 : l1, h0 > h1 ? h0 : h1);
+      }
+    }
+    return Range();
   }
   RIVR_NOINLINE Range initRange(u32 depth) {
     if (i0)
@@ -610,15 +729,10 @@ struct Vectorizer : VecBase {
       if (k == pb)
         continue;
       Range a = range(iv->args[k], depth);
-      if (!a.ok)
+      r = first ? a : joinRange(r, a);
+      first = false;
+      if (!r.ok)
         return Range();
-      if (first) {
-        r = a;
-        first = false;
-      } else {
-        r.lo = a.lo < r.lo ? a.lo : r.lo;
-        r.hi = a.hi > r.hi ? a.hi : r.hi;
-      }
     }
     return r;
   }
@@ -655,13 +769,6 @@ struct Vectorizer : VecBase {
   RIVR_NOINLINE Range rangeOf(Inst* x, u32 depth) {
     u32 W = M.wordBits;
     i64 wmin = W >= 64 ? INT64_MIN : -(1ll << (W - 1)), wmax = W >= 64 ? INT64_MAX : (1ll << (W - 1)) - 1;
-    // an empty interval (a loop that never runs: i0 >= n) is unknown, as the rules below take lo <= hi
-    auto mk = [&](i64 lo, i64 hi) { Range r; r.lo = lo; r.hi = hi; r.ok = lo <= hi && lo >= wmin && hi <= wmax; return r; };
-    auto bitsR = [&](u32 b, bool sign) {
-      if (b >= W || b >= 63)
-        return Range();
-      return sign ? mk(-(1ll << (b - 1)), (1ll << (b - 1)) - 1) : mk(0, (1ll << b) - 1);
-    };
     if (x->ty != IT_W || !depth)
       return Range();
     auto arg = [&](u32 k) { return range(x->args[k], depth - 1); };
@@ -673,16 +780,16 @@ struct Vectorizer : VecBase {
       if (cmp->imm || (b.ok && b.hi <= wmin))
         return Range();
       if (cmp->op == Op::LtS)
-        return mk(a.ok ? a.lo : wmin, b.ok ? b.hi - 1 : wmax - 1);
-      return b.ok && b.lo >= 0 ? mk(a.ok && a.lo >= 0 ? a.lo : 0, b.hi - 1) : Range();
+        return mkRange(a.ok ? a.lo : wmin, b.ok ? b.hi - 1 : wmax - 1);
+      return b.ok && b.lo >= 0 ? mkRange(a.ok && a.lo >= 0 ? a.lo : 0, b.hi - 1) : Range();
     }
     switch (x->op) {
-    case Op::Const: return mk(x->imm, x->imm);
+    case Op::Const: return mkRange(x->imm, x->imm);
     case Op::Load:
-    case Op::Arg: return x->size ? bitsR(x->size * 8u, x->sign) : Range();
+    case Op::Arg: return x->size ? bitsRange(x->size * 8u, x->sign) : Range();
     case Op::ZExt:
     case Op::SExt: {
-      Range a = arg(0), e = bitsR((u32)x->imm, x->op == Op::SExt);
+      Range a = arg(0), e = bitsRange((u32)x->imm, x->op == Op::SExt);
       return a.ok && e.ok && a.lo >= e.lo && a.hi <= e.hi ? a : e;
     }
     case Op::Add:
@@ -693,80 +800,26 @@ struct Vectorizer : VecBase {
         Range a = initRange(depth - 1);
         i64 hi = 0;
         if (a.ok && a.lo >= 0 && upperBound(n, depth - 1, hi) && hi >= a.lo + 1)
-          return mk(1, hi - a.lo);
+          return mkRange(1, hi - a.lo);
       }
       // a - ((a + t) & -2^k), a remainder's expansion: ((a + t) mod 2^k) - t
       Inst* m = x->args[1];
       if (x->op == Op::Sub && m->op == Op::And && m->args[1]->op == Op::Const) {
         u64 low = ~(u64)m->args[1]->imm & (W >= 64 ? ~0ull : (1ull << W) - 1);
         Inst *a = x->args[0], *b = m->args[0];
-        Range t = b == a ? mk(0, 0) : Range();
+        Range t = b == a ? mkRange(0, 0) : Range();
         if (b->op == Op::Add && (b->args[0] == a || b->args[1] == a))
           t = range(b->args[b->args[0] == a ? 1 : 0], depth - 1);
         if (!(low & (low + 1)) && low < (1ull << 62) && t.ok && t.lo >= 0)
-          return mk(-t.hi, (i64)low - t.lo);
+          return mkRange(-t.hi, (i64)low - t.lo);
       }
       // a * x + (C - a) * y with 0 <= a <= C: linear in a, monotone in x and y
       if (x->op == Op::Add && x->args[0]->op == Op::Mul && x->args[1]->op == Op::Mul) {
-        Inst *p0 = x->args[0], *p1 = x->args[1];
-        for (u32 s = 0; s < 2; s++) {
-          Inst *ma = s ? p1 : p0, *mc = s ? p0 : p1;
-          for (u32 j = 0; j < 2; j++) {
-            Inst* sub = mc->args[j];
-            i64 C = 0;
-            Inst* a = nullptr;
-            if (sub->op == Op::Sub && sub->args[0]->op == Op::Const && sub->args[0]->imm > 0) {
-              C = sub->args[0]->imm;
-              a = sub->args[1];
-            } else if (sub->op == Op::Xor && sub->args[1]->op == Op::Const && sub->args[1]->imm > 0 &&
-                       ((u64)sub->args[1]->imm & ((u64)sub->args[1]->imm + 1)) == 0) {
-              C = sub->args[1]->imm;
-              a = sub->args[0];
-            } else {
-              continue;
-            }
-            Inst* y = mc->args[1 - j];
-            if (ma->args[0] != a && ma->args[1] != a)
-              continue;
-            Inst* xv = ma->args[ma->args[0] == a ? 1 : 0];
-            Range ra = range(a, depth - 1), rx = range(xv, depth - 1), ry = range(y, depth - 1);
-            if (!ra.ok || !rx.ok || !ry.ok || ra.lo < 0 || ra.hi > C)
-              continue;
-            auto eval = [&](i64 av, i64 x0, i64 y0, i64& out) {
-              i64 t0, t1;
-              return !__builtin_mul_overflow(av, x0, &t0) && !__builtin_mul_overflow(C - av, y0, &t1) &&
-                     !__builtin_add_overflow(t0, t1, &out);
-            };
-            i64 l0, l1, h0, h1;
-            if (eval(ra.lo, rx.lo, ry.lo, l0) && eval(ra.hi, rx.lo, ry.lo, l1) &&
-                eval(ra.lo, rx.hi, ry.hi, h0) && eval(ra.hi, rx.hi, ry.hi, h1))
-              return mk(l0 < l1 ? l0 : l1, h0 > h1 ? h0 : h1);
-          }
-        }
+        Range lr = lerpRange(x, depth);
+        if (lr.ok)
+          return lr;
       }
-      Range a = arg(0), b = arg(1);
-      if (!a.ok || !b.ok)
-        return Range();
-      i64 v[4];
-      bool of = false;
-      if (x->op == Op::Mul) {
-        of |= __builtin_mul_overflow(a.lo, b.lo, &v[0]) | __builtin_mul_overflow(a.lo, b.hi, &v[1]);
-        of |= __builtin_mul_overflow(a.hi, b.lo, &v[2]) | __builtin_mul_overflow(a.hi, b.hi, &v[3]);
-      } else if (x->op == Op::Add) {
-        of |= __builtin_add_overflow(a.lo, b.lo, &v[0]) | __builtin_add_overflow(a.hi, b.hi, &v[1]);
-        v[2] = v[0], v[3] = v[1];
-      } else {
-        of |= __builtin_sub_overflow(a.lo, b.hi, &v[0]) | __builtin_sub_overflow(a.hi, b.lo, &v[1]);
-        v[2] = v[0], v[3] = v[1];
-      }
-      if (of)
-        return Range();
-      i64 lo = v[0], hi = v[0];
-      for (i64 t : v) {
-        lo = t < lo ? t : lo;
-        hi = t > hi ? t : hi;
-      }
-      return mk(lo, hi);
+      return arithRange(x->op, arg(0), arg(1));
     }
     // remainders by constants: below the divisor's magnitude, signed by a's
     case Op::RemS:
@@ -776,29 +829,26 @@ struct Vectorizer : VecBase {
         return Range();
       i64 r = (d->imm < 0 ? -d->imm : d->imm) - 1;
       if (x->op == Op::RemU)
-        return d->imm > 0 ? mk(0, r) : Range();
+        return d->imm > 0 ? mkRange(0, r) : Range();
       Range a = arg(0);
       if (!a.ok)
-        return mk(-r, r);
+        return mkRange(-r, r);
       i64 lo = a.lo < 0 ? a.lo : 0, hi = a.hi > 0 ? a.hi : 0;
-      return mk(lo > -r ? lo : -r, hi < r ? hi : r);
+      return mkRange(lo > -r ? lo : -r, hi < r ? hi : r);
     }
     case Op::Neg: {
       Range a = arg(0);
-      return a.ok && a.lo > INT64_MIN ? mk(-a.hi, -a.lo) : Range();
+      return a.ok && a.lo > INT64_MIN ? mkRange(-a.hi, -a.lo) : Range();
     }
     case Op::Not: {
       Range a = arg(0);
-      return a.ok ? mk(-a.hi - 1, -a.lo - 1) : Range();
+      return a.ok ? mkRange(-a.hi - 1, -a.lo - 1) : Range();
     }
-    case Op::And: {
-      Range a = arg(0), b = arg(1);
-      if (a.ok && b.ok && a.lo >= 0 && b.lo >= 0)
-        return mk(0, a.hi < b.hi ? a.hi : b.hi);
-      if (a.ok && a.lo >= 0)
-        return mk(0, a.hi);
-      return b.ok && b.lo >= 0 ? mk(0, b.hi) : Range();
-    }
+    case Op::And:
+    case Op::SMin:
+    case Op::SMax:
+    case Op::UMin:
+    case Op::UMax: return minMaxRange(x->op, arg(0), arg(1));
     case Op::Or:
     case Op::Xor: {
       Range a = arg(0), b = arg(1);
@@ -807,7 +857,7 @@ struct Vectorizer : VecBase {
       u64 m = (u64)(a.hi > b.hi ? a.hi : b.hi), p = 1;
       while (p <= m)
         p <<= 1;
-      return mk(0, (i64)(p - 1));
+      return mkRange(0, (i64)(p - 1));
     }
     case Op::Shl: {
       Range a = arg(0);
@@ -817,7 +867,7 @@ struct Vectorizer : VecBase {
       i64 lo, hi;
       if (__builtin_mul_overflow(a.lo, 1ll << c, &lo) || __builtin_mul_overflow(a.hi, 1ll << c, &hi))
         return Range();
-      return mk(lo, hi);
+      return mkRange(lo, hi);
     }
     case Op::ShrL: {
       Range a = arg(0);
@@ -825,16 +875,16 @@ struct Vectorizer : VecBase {
       if (c < 0)
         return Range();
       if (a.ok && a.lo >= 0)
-        return mk(a.lo >> c, a.hi >> c);
-      return c ? bitsR(W - (u32)c, false) : Range();
+        return mkRange(a.lo >> c, a.hi >> c);
+      return c ? bitsRange(W - (u32)c, false) : Range();
     }
     case Op::ShrA: {
       Range a = arg(0);
       i32 c = cnt();
       if (c < 0)
         return Range();
-      return a.ok ? mk(a.lo >> c, a.hi >> c) : c ? bitsR(W - (u32)c, true)
-                                                 : Range();
+      return a.ok ? mkRange(a.lo >> c, a.hi >> c) : c ? bitsRange(W - (u32)c, true)
+                                                      : Range();
     }
     case Op::UAddSat: {
       u32 b = (u32)x->imm;
@@ -844,9 +894,9 @@ struct Vectorizer : VecBase {
       Range a = arg(0), c = arg(1);
       if (a.ok && c.ok && a.lo >= 0 && c.lo >= 0 && a.hi <= m && c.hi <= m) {
         i64 lo = a.lo + c.lo, hi = a.hi + c.hi;
-        return mk(lo > m ? m : lo, hi > m ? m : hi);
+        return mkRange(lo > m ? m : lo, hi > m ? m : hi);
       }
-      return mk(0, m);
+      return mkRange(0, m);
     }
     case Op::Abs: {
       Range a = arg(0);
@@ -857,45 +907,20 @@ struct Vectorizer : VecBase {
       if (a.lo <= wmin)
         return Range();
       if (a.hi <= 0)
-        return mk(-a.hi, -a.lo);
-      return mk(0, -a.lo > a.hi ? -a.lo : a.hi);
+        return mkRange(-a.hi, -a.lo);
+      return mkRange(0, -a.lo > a.hi ? -a.lo : a.hi);
     }
-    case Op::SMin: {
-      Range a = arg(0), c = arg(1);
-      return a.ok && c.ok ? mk(a.lo < c.lo ? a.lo : c.lo, a.hi < c.hi ? a.hi : c.hi) : Range();
-    }
-    case Op::SMax: {
-      Range a = arg(0), c = arg(1);
-      return a.ok && c.ok ? mk(a.lo > c.lo ? a.lo : c.lo, a.hi > c.hi ? a.hi : c.hi) : Range();
-    }
-    case Op::UMin: {
-      Range a = arg(0), c = arg(1);
-      if (a.ok && c.ok && a.lo >= 0 && c.lo >= 0)
-        return mk(a.lo < c.lo ? a.lo : c.lo, a.hi < c.hi ? a.hi : c.hi);
-      if (a.ok && a.lo >= 0)
-        return mk(0, a.hi);
-      return c.ok && c.lo >= 0 ? mk(0, c.hi) : Range();
-    }
-    case Op::UMax: {
-      Range a = arg(0), c = arg(1);
-      return a.ok && c.ok && a.lo >= 0 && c.lo >= 0 ? mk(a.lo > c.lo ? a.lo : c.lo, a.hi > c.hi ? a.hi : c.hi) : Range();
-    }
-    case Op::Select: {
-      Range a = arg(1), b = arg(2);
-      return a.ok && b.ok ? mk(a.lo < b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi) : Range();
-    }
+    case Op::Select: return joinRange(arg(1), arg(2));
     // a join's phi: its operands' union (header phis are reductions)
     case Op::Phi: {
       if (x->bb == H)
         return Range();
       Range u = arg(0);
-      for (u32 k = 1; k < x->args.n && u.ok; k++) {
-        Range a = arg(k);
-        u = a.ok ? mk(a.lo < u.lo ? a.lo : u.lo, a.hi > u.hi ? a.hi : u.hi) : Range();
-      }
+      for (u32 k = 1; k < x->args.n && u.ok; k++)
+        u = joinRange(u, arg(k));
       return u;
     }
-    default: return anyCmp(x->op) ? mk(0, 1) : Range();
+    default: return anyCmp(x->op) ? mkRange(0, 1) : Range();
     }
   }
   RIVR_NOINLINE static bool fits(const Range& r, u32 bits, bool sign) {
@@ -1632,27 +1657,9 @@ struct Vectorizer : VecBase {
   RIVR_NOINLINE Inst* rodataVec(Vec<u8>&& data, u8 ty, u32 sz, u32 lanes, std::string_view pfx, Block* at = nullptr) {
     if (!at)
       at = G;
-    u32 gi = 0, align = U.align > U.bytes ? U.align : U.bytes;
-    for (; gi < M.globals.n; gi++) {
-      const Global& o = M.globals[gi];
-      bool eq = o.sect == Global::RODATA && o.align >= align && o.data.n == data.n &&
-                svSub(::S(o.name), 0, pfx.size()) == pfx;
-      for (u32 k = 0; k < data.n && eq; k++)
-        eq = o.data[k] == data[k];
-      if (eq)
-        break;
-    }
-    if (gi == M.globals.n) {
-      Global& o = M.globals.add();
-      o.name = strtab.internf("%.*s%u", (int)pfx.size(), pfx.data(), gi);
-      o.align = align;
-      o.size = data.n;
-      o.data = std::move(data);
-      if (M.escapes.n)
-        M.escapes.push((u8)0);
-    }
+    u32 align = U.align > U.bytes ? U.align : U.bytes;
     Inst* a = mkW(at, Op::Global);
-    a->imm = gi;
+    a->imm = rodataGlobal(M, std::move(data), align, pfx);
     Inst* v = make(at, Op::VLoad, ty, a, k(at, lanes));
     v->size = (u8)sz;
     v->aux = 2;
@@ -3960,15 +3967,129 @@ struct Vectorizer : VecBase {
     }
     br(lxit, exit);
   }
+  RIVR_NOINLINE bool canDeferLoopStores(u32 copies, u32& batch) {
+    batch = copies;
+    if (copies <= 1 || hasDep() || groups.n || ralOk)
+      return false;
+    u32 nstores = 0;
+    for (u32 j = 0; j < mem.n; j++) {
+      if (mem[j].op->op == Op::Store) {
+        if (slast[j] == ~0u || slast[j] == j)
+          nstores++;
+        for (u32 q = 0; q < mem.n; q++)
+          if (mem[q].op->op == Op::Load && same(mem[j], mem[q]) && mem[j].disp != mem[q].disp)
+            return false;
+      } else if (loadAfterStore(j)) {
+        return false;
+      }
+    }
+    while (batch > 1 && regNeed + nstores * batch + 2 > U.regs)
+      batch /= 2;
+    return nstores && batch > 1;
+  }
+  struct LoopCtx {
+    Block *pre, *outer, *b, *exit;
+    bool counted, whole, fl, flCombine, wred;
+    u32 c, step, steps;
+    Inst *i, *vi, *ovi, *vi1, *ki, *oki, *zero, *ki1;
+    Inst *stepV, *trips, *end, *wend, *ktrips, *chunkK, *chunkEnd, *lv, *vl;
+    Vec<Inst*> owph, osphi, odph, in, ph, acc, din, dph, wout;
+  };
+  RIVR_NOINLINE void setupFlushChunk(LoopCtx& x) {
+    Inst* chunkSpan = nullptr;
+    if (x.end)
+      chunkSpan = k(x.pre, (i64)((u64)x.steps * x.step));
+    else if (x.wend)
+      chunkSpan = mkW(x.pre, Op::Mul, x.whole ? x.stepV : k(x.pre, x.step), k(x.pre, x.steps));
+    br(x.pre, x.outer);
+    if (x.counted) {
+      Inst* krem = mkW(x.outer, Op::Sub, x.trips, x.oki);
+      x.ktrips = make(x.outer, Op::Select, IT_W, mkW(x.outer, Op::LtU, krem, k(x.outer, x.steps)), krem, k(x.outer, x.steps));
+      x.chunkK = mkW(x.outer, Op::Add, x.oki, x.ktrips);
+    } else {
+      Inst* lim = x.end ? x.end : x.wend;
+      Inst* remE = mkW(x.outer, Op::Sub, lim, x.ovi);
+      Inst* take = make(x.outer, Op::Select, IT_W, mkW(x.outer, Op::LtU, remE, chunkSpan), remE, chunkSpan);
+      x.chunkEnd = mkW(x.outer, Op::Add, x.ovi, take);
+    }
+    br(x.outer, x.b);
+  }
+  RIVR_NOINLINE void emitFlushEpilogue(LoopCtx& x) {
+    Block* F = block();
+    latchBr(x.b, x.b, F, x.counted, x.end != nullptr, x.ki, x.zero, x.ki1, x.ktrips, x.vi1, x.chunkEnd, x.step);
+    Inst* flv = x.whole ? x.lv : x.vl;
+    for (u32 q = 0; q < reds.n; q++) {
+      Inst* red;
+      if (x.flCombine) {
+        Inst* t0 = pairTree(F, Op::Add, &x.acc[q * x.c], x.c);
+        red = x.whole ? sum(F, t0, flv) : this->lanes(F, t0, Op::Add);
+      } else {
+        Vec<Inst*> rs;
+        for (u32 j = 0; j < x.c; j++)
+          rs.push(x.whole ? sum(F, x.acc[q * x.c + j], flv) : this->lanes(F, x.acc[q * x.c + j], Op::Add));
+        red = pairTree(F, Op::Add, rs.p, x.c);
+      }
+      Inst* wf = mkW(F, Op::Add, x.owph[q], red);
+      x.wout.push(wf);
+      addArg(x.owph[q], reds[q].wide);
+      addArg(x.owph[q], wf);
+    }
+    latchBr(F, x.outer, x.exit, x.counted, x.end != nullptr, x.oki, x.zero, x.chunkK, x.trips, x.vi1, x.end ? x.end : x.wend, x.step);
+    addArg(x.ovi, x.i);
+    addArg(x.ovi, x.vi1);
+    addArg(x.vi, x.ovi);
+    addArg(x.vi, x.vi1);
+    u32 si = 0;
+    for (Stream& s : streams)
+      if (s.live && s.carry) {
+        addArg(x.osphi[si], s.init);
+        addArg(x.osphi[si], s.prev);
+        addArg(s.phi, x.osphi[si]);
+        addArg(s.phi, s.prev);
+        si++;
+      }
+  }
+  RIVR_NOINLINE void wireLoopExitPhis(LoopCtx& x) {
+    for (u32 j = 0; j < inds.n; j++) {
+      if (x.fl) {
+        addArg(x.odph[j], x.din[j]);
+        addArg(x.odph[j], inds[j].cur);
+        addArg(x.dph[j], x.odph[j]);
+        addArg(x.dph[j], inds[j].cur);
+      } else {
+        addArg(x.dph[j], x.din[j]);
+        addArg(x.dph[j], inds[j].cur);
+      }
+      inds[j].cur = mkV(x.exit, Op::Phi, x.din[j], inds[j].cur);
+    }
+    Vec<Inst*> xs;
+    for (u32 q = 0; q < reds.n; q++)
+      for (u32 j = 0; j < x.c; j++) {
+        Inst* o = x.acc[q * x.c + j];
+        addArg(x.ph[q * x.c + j], x.in[q * x.c + j]);
+        addArg(x.ph[q * x.c + j], o);
+        if (!x.fl && !x.wred)
+          xs.push(make(x.exit, Op::Phi, x.ph[q * x.c + j]->ty, x.in[q * x.c + j], o));
+      }
+    for (u32 q = 0; (x.fl || x.wred) && q < reds.n; q++) {
+      u8 ty = isFloat(reds[q]) ? reds[q].phi->ty : (u8)IT_W;
+      reds[q].wide = make(x.exit, Op::Phi, ty, reds[q].wide, x.wout[q]);
+      reds[q].acc = x.whole ? reds[q].wide : splatK(zeroSplat, 0);
+    }
+    for (u32 q = 0; !x.fl && !x.wred && q < reds.n; q++)
+      reds[q].acc = pairTree(x.exit, comb(reds[q]), &xs[q * x.c], x.c);
+  }
   RIVR_NOINLINE void loop(Block*& cur, Inst*& i, u32 copies, Inst* start) {
+    LoopCtx x{};
     u32 lanes = vbytes() / S;
-    bool whole = copies && !U.bytes;
-    u32 step = copies * lanes;
-    bool fixed = copies && U.bytes && !(step & (step - 1)) && step >= 2;
-    bool counted = fixed && (M.features & FT_CLOOP);
-    bool fl = flushAt && copies;
-    Inst* lv = whole ? vlen(cur) : nullptr;
-    Inst* stepV = whole && copies > 1 ? (copies == 2 ? mkW(cur, Op::Add, lv, lv) : mkW(cur, Op::Shl, lv, k(cur, lg(copies)))) : lv;
+    x.whole = copies && !U.bytes;
+    x.step = copies * lanes;
+    bool fixed = copies && U.bytes && !(x.step & (x.step - 1)) && x.step >= 2;
+    x.counted = fixed && (M.features & FT_CLOOP);
+    x.fl = flushAt && copies;
+    x.i = i;
+    x.lv = x.whole ? vlen(cur) : nullptr;
+    x.stepV = x.whole && copies > 1 ? (copies == 2 ? mkW(cur, Op::Add, x.lv, x.lv) : mkW(cur, Op::Shl, x.lv, k(cur, lg(copies)))) : x.lv;
     // A scalar tail or live-out counter needs the actual number of active lanes.
     Inst* adv = nullptr;
     if (!copies && U.exact && !tail && !ivOut) {
@@ -3976,60 +4097,59 @@ struct Vectorizer : VecBase {
       adv->imm = S;
     }
     // realigned loads: the first aligned vector before the loop, only where it runs
-    Block *b = block(), *exit = block(), *pre = streams.n || fixed || whole || fl ? block() : b;
-    Block* outer = fl ? block() : nullptr;
+    x.b = block();
+    x.exit = block();
+    x.pre = streams.n || fixed || x.whole || x.fl ? block() : x.b;
+    x.outer = x.fl ? block() : nullptr;
 
     // With no lookahead the rounded end holds even for zero trips. Round
     // both full-vector loops from the same start so their bounds are invariant.
-    bool exactEnd = fixed && !tail && !counted;
-    Block* limit = exactEnd ? cur : pre;
+    bool exactEnd = fixed && !tail && !x.counted;
+    Block* limit = exactEnd ? cur : x.pre;
     Inst* base = exactEnd ? start : i;
-    Inst *trips = nullptr, *zero = nullptr, *ki = nullptr, *ki1 = nullptr, *end = nullptr;
     if (fixed) {
       Inst* rem = mkW(limit, Op::Sub, use(n, limit), base);
       if (tail)
-        rem = mkW(pre, Op::Sub, rem, k(pre, tail));
-      if (counted) {
-        trips = mkW(pre, Op::ShrL, rem, k(pre, __builtin_ctz(step)));
-        zero = k(pre, 0);
-        ki = mkW(b, Op::Phi);
+        rem = mkW(x.pre, Op::Sub, rem, k(x.pre, tail));
+      if (x.counted) {
+        x.trips = mkW(x.pre, Op::ShrL, rem, k(x.pre, __builtin_ctz(x.step)));
+        x.zero = k(x.pre, 0);
+        x.ki = mkW(x.b, Op::Phi);
       } else {
-        end = mkW(limit, Op::Add, base, make(limit, Op::And, IT_W, rem, k(limit, -(i64)step)));
+        x.end = mkW(limit, Op::Add, base, make(limit, Op::And, IT_W, rem, k(limit, -(i64)x.step)));
       }
     }
     // Share the single-vector cleanup loop. Clamp its last start to end - step.
     Inst* last = nullptr;
     if (repeatTail && exactEnd && copies == 1) {
-      end = make(cur, Op::Select, IT_W, repeatTail, use(n, cur), end);
-      last = mkW(cur, Op::Sub, end, k(cur, step));
+      x.end = make(cur, Op::Select, IT_W, repeatTail, use(n, cur), x.end);
+      last = mkW(cur, Op::Sub, x.end, k(cur, x.step));
     }
-    Inst* run = exactEnd ? mkW(cur, Op::Ne, i, end) : whole ? fitsV(cur, i, stepV, true)
-                                                            : fits(cur, i, step, true);
-    condbr(cur, run, pre, exit);
-    Inst* wend = nullptr;
-    if (whole) {
-      Inst* cl = tail ? mkW(pre, Op::Add, stepV, k(pre, tail)) : stepV;
-      wend = mkW(pre, Op::Sub, use(n, pre), mkW(pre, Op::Sub, cl, k(pre, 1)));
-    } else if (fl && !counted && !end) {
-      wend = mkW(pre, Op::Sub, use(n, pre), k(pre, step + tail - 1));
+    Inst* run = exactEnd ? mkW(cur, Op::Ne, i, x.end) : x.whole ? fitsV(cur, i, x.stepV, true)
+                                                                : fits(cur, i, x.step, true);
+    condbr(cur, run, x.pre, x.exit);
+    if (x.whole) {
+      Inst* cl = tail ? mkW(x.pre, Op::Add, x.stepV, k(x.pre, tail)) : x.stepV;
+      x.wend = mkW(x.pre, Op::Sub, use(n, x.pre), mkW(x.pre, Op::Sub, cl, k(x.pre, 1)));
+    } else if (x.fl && !x.counted && !x.end) {
+      x.wend = mkW(x.pre, Op::Sub, use(n, x.pre), k(x.pre, x.step + tail - 1));
     }
-    u32 c = copies >= inter ? inter : 1;
-    u32 flPer = fl ? (copies + c - 1) / c : 0;
-    bool flCombine = fl && c > 1 && flushAt >= 1024 && flushAt >= c * flPer * 16;
-    u32 steps = fl ? flushAt / (flCombine ? c * flPer : flPer) : 0;
-    if (fl && !steps)
-      steps = 1;
-    Inst* ovi = fl ? mkW(outer, Op::Phi) : nullptr;
-    Inst* oki = (fl && counted) ? mkW(outer, Op::Phi) : nullptr;
-    Vec<Inst*> owph, osphi, odph;
-    if (fl) {
+    x.c = copies >= inter ? inter : 1;
+    u32 flPer = x.fl ? (copies + x.c - 1) / x.c : 0;
+    x.flCombine = x.fl && x.c > 1 && flushAt >= 1024 && flushAt >= x.c * flPer * 16;
+    x.steps = x.fl ? flushAt / (x.flCombine ? x.c * flPer : flPer) : 0;
+    if (x.fl && !x.steps)
+      x.steps = 1;
+    x.ovi = x.fl ? mkW(x.outer, Op::Phi) : nullptr;
+    x.oki = (x.fl && x.counted) ? mkW(x.outer, Op::Phi) : nullptr;
+    if (x.fl) {
       for (u32 q = 0; q < reds.n; q++)
-        owph.push(mkW(outer, Op::Phi));
+        x.owph.push(mkW(x.outer, Op::Phi));
       for (u32 q = 0; q < inds.n; q++)
-        odph.push(mkV(outer, Op::Phi));
+        x.odph.push(mkV(x.outer, Op::Phi));
     }
-    Inst* vi = mkW(b, Op::Phi);
-    Inst* idx = last ? make(b, Op::Select, IT_W, mkW(b, cmp->op, vi, last), vi, last) : vi;
+    x.vi = mkW(x.b, Op::Phi);
+    Inst* idx = last ? make(x.b, Op::Select, IT_W, mkW(x.b, cmp->op, x.vi, last), x.vi, last) : x.vi;
     curCopies = copies;
     inVecLoop = true;
     for (Stream& s : streams) {
@@ -4037,206 +4157,107 @@ struct Vectorizer : VecBase {
       s.at = nullptr;
       if (!s.live || !s.carry)
         continue;
-      if (fl)
-        osphi.push(make(outer, Op::Phi, s.ty));
-      s.prev = s.phi = make(b, Op::Phi, s.ty);
-      s.init = make(pre, Op::VLoad, s.ty, addr(pre, s.m, i), k(pre, vbytes() / laneBytes(s.ty)));
+      if (x.fl)
+        x.osphi.push(make(x.outer, Op::Phi, s.ty));
+      s.prev = s.phi = make(x.b, Op::Phi, s.ty);
+      s.init = make(x.pre, Op::VLoad, s.ty, addr(x.pre, s.m, i), k(x.pre, vbytes() / laneBytes(s.ty)));
       s.init->size = (u8)laneBytes(s.ty);
       s.init->aux = 3;
       if (s.m.op)
         s.init->tc = s.m.op->tc;
     }
-    Inst *ktrips = nullptr, *chunkK = nullptr, *chunkEnd = nullptr;
-    if (fl) {
-      Inst* chunkSpan = nullptr;
-      if (end)
-        chunkSpan = k(pre, (i64)((u64)steps * step));
-      else if (wend)
-        chunkSpan = mkW(pre, Op::Mul, whole ? stepV : k(pre, step), k(pre, steps));
-      br(pre, outer);
-      if (counted) {
-        Inst* krem = mkW(outer, Op::Sub, trips, oki);
-        ktrips = make(outer, Op::Select, IT_W, mkW(outer, Op::LtU, krem, k(outer, steps)), krem, k(outer, steps));
-        chunkK = mkW(outer, Op::Add, oki, ktrips);
-      } else {
-        Inst* lim = end ? end : wend;
-        Inst* remE = mkW(outer, Op::Sub, lim, ovi);
-        Inst* take = make(outer, Op::Select, IT_W, mkW(outer, Op::LtU, remE, chunkSpan), remE, chunkSpan);
-        chunkEnd = mkW(outer, Op::Add, ovi, take);
-      }
-      br(outer, b);
-    } else if (pre != b) {
-      br(pre, b);
-    }
-    Inst* vl;
+    if (x.fl)
+      setupFlushChunk(x);
+    else if (x.pre != x.b)
+      br(x.pre, x.b);
     // the accumulators through the loop and its exit, c per reduction:
     // copy j adds to accumulator j % c, those after the first start from
     // the identity
-    Inst* zeroVec = fl ? splatK(zeroSplat, 0) : nullptr;
-    Vec<Inst*> in, ph, acc;
+    Inst* zeroVec = x.fl ? splatK(zeroSplat, 0) : nullptr;
     for (Red& r : reds) {
-      for (u32 j = 0; j < c; j++) {
-        in.push(fl ? zeroVec : j ? ident(r)
-                                 : r.acc);
-        ph.push(make(b, Op::Phi, isVecTy(r.acc->ty) ? lane : r.acc->ty));
-        acc.push(ph.back());
+      for (u32 j = 0; j < x.c; j++) {
+        x.in.push(x.fl ? zeroVec : j ? ident(r)
+                                     : r.acc);
+        x.ph.push(make(x.b, Op::Phi, isVecTy(r.acc->ty) ? lane : r.acc->ty));
+        x.acc.push(x.ph.back());
       }
     }
     // fixed width: the induction variables for each copy, copy j < c at j
     // steps from the start, the others c steps after copy j - c
-    Vec<Inst*> din, dph, mul, val;
+    Vec<Inst*> mul, val;
     for (Ind& d : inds) {
-      din.push(d.cur);
-      dph.push(mkV(b, Op::Phi));
+      x.din.push(d.cur);
+      x.dph.push(mkV(x.b, Op::Phi));
       mul.push(nullptr);
       mul.push(d.step);
-      for (u32 j = 2; j <= c; j++)
+      for (u32 j = 2; j <= x.c; j++)
         mul.push(mkV(G, Op::VSplat, k(G, (i64)((u64)coef[d.x->id] * (lanes * j)))));
     }
     if (copies) {
-      vl = whole ? vlen(b) : k(b, lanes);
-      u32 nstores = 0, batch = copies;
-      bool canDefer = copies > 1 && !hasDep() && !groups.n && !ralOk;
-      if (canDefer) {
-        for (u32 j = 0; j < mem.n && canDefer; j++) {
-          if (mem[j].op->op == Op::Store) {
-            if (slast[j] == ~0u || slast[j] == j)
-              nstores++;
-            for (u32 q = 0; q < mem.n && canDefer; q++)
-              if (mem[q].op->op == Op::Load && same(mem[j], mem[q]) && mem[j].disp != mem[q].disp)
-                canDefer = false;
-          } else if (loadAfterStore(j)) {
-            canDefer = false;
-          }
-        }
-        // Keep adjacent stores together even if holding every copy would spill.
-        while (batch > 1 && regNeed + nstores * batch + 2 > U.regs)
-          batch /= 2;
-        canDefer = canDefer && nstores && batch > 1;
-      }
-      deferStores = canDefer;
+      x.vl = x.whole ? vlen(x.b) : k(x.b, lanes);
+      u32 batch = copies;
+      deferStores = canDeferLoopStores(copies, batch);
       deferredStores.clear();
       for (u32 j = 0; j < copies; j++) {
         for (u32 q = 0; q < inds.n; q++) {
-          Inst* v = !j ? dph[q] : j < c ? mkV(b, Op::Add, dph[q], mul[q * (c + 1) + j])
-                                        : mkV(b, Op::Add, val[(j - c) * inds.n + q], mul[q * (c + 1) + c]);
+          Inst* v = !j ? x.dph[q] : j < x.c ? mkV(x.b, Op::Add, x.dph[q], mul[q * (x.c + 1) + j])
+                                            : mkV(x.b, Op::Add, val[(j - x.c) * inds.n + q], mul[q * (x.c + 1) + x.c]);
           val.push(v);
           vmap[inds[q].x->id] = v;
         }
         for (u32 q = 0; q < reds.n; q++)
-          reds[q].acc = acc[q * c + j % c];
-        Inst* cidx = whole && j ? mkW(b, Op::Add, idx, j == 1 ? lv : mkW(b, Op::Mul, lv, k(b, j))) : idx;
-        body(b, cidx, whole ? 0 : (i64)j * lanes, vl);
+          reds[q].acc = x.acc[q * x.c + j % x.c];
+        Inst* cidx = x.whole && j ? mkW(x.b, Op::Add, idx, j == 1 ? x.lv : mkW(x.b, Op::Mul, x.lv, k(x.b, j))) : idx;
+        body(x.b, cidx, x.whole ? 0 : (i64)j * lanes, x.vl);
         if (deferStores && (j + 1) % batch == 0) {
           for (Inst* st : deferredStores)
-            b->insts.push(st);
+            x.b->insts.push(st);
           deferredStores.clear();
         }
         for (u32 q = 0; q < reds.n; q++)
-          acc[q * c + j % c] = reds[q].acc;
+          x.acc[q * x.c + j % x.c] = reds[q].acc;
       }
       deferStores = false;
       for (u32 q = 0; q < inds.n; q++)
-        inds[q].cur = mkV(b, Op::Add, val[(copies - c) * inds.n + q], mul[q * (c + 1) + c]);
+        inds[q].cur = mkV(x.b, Op::Add, val[(copies - x.c) * inds.n + q], mul[q * (x.c + 1) + x.c]);
     } else {
       for (u32 q = 0; q < reds.n; q++)
-        reds[q].acc = acc[q];
+        reds[q].acc = x.acc[q];
       for (u32 q = 0; q < inds.n; q++)
-        inds[q].cur = dph[q];
-      Inst* end = tail ? mkW(b, Op::Sub, use(n, b), k(b, tail)) : use(n, b);
-      vl = mkW(b, Op::VLen, make(b, Op::Sub, IT_W, end, vi));
-      vl->imm = S;
-      body(b, vi, 0, vl);
+        inds[q].cur = x.dph[q];
+      Inst* end = tail ? mkW(x.b, Op::Sub, use(n, x.b), k(x.b, tail)) : use(n, x.b);
+      x.vl = mkW(x.b, Op::VLen, make(x.b, Op::Sub, IT_W, end, x.vi));
+      x.vl->imm = S;
+      body(x.b, x.vi, 0, x.vl);
       for (u32 q = 0; q < reds.n; q++)
-        acc[q] = reds[q].acc;
+        x.acc[q] = reds[q].acc;
     }
-    Inst* vi1 = mkW(b, Op::Add, idx, whole ? stepV : copies ? k(b, step)
-                                                 : adv      ? adv
-                                                            : vl);
-    if (counted)
-      ki1 = mkW(b, Op::Add, ki, k(b, 1));
+    x.vi1 = mkW(x.b, Op::Add, idx, x.whole ? x.stepV : copies ? k(x.b, x.step)
+                                                   : adv      ? adv
+                                                              : x.vl);
+    if (x.counted)
+      x.ki1 = mkW(x.b, Op::Add, x.ki, k(x.b, 1));
     // Strip-mined narrow sums: single-branch inner loop, flush once per outer chunk.
-    Vec<Inst*> wout;
-    bool wred = whole && !fl && reds.n;
-    if (fl) {
-      Block* F = block();
-      latchBr(b, b, F, counted, end != nullptr, ki, zero, ki1, ktrips, vi1, chunkEnd, step);
-      auto flushAcc = [&](Block* fb, Inst* w, u32 q, Inst* vlen) {
-        if (flCombine) {
-          Inst* t0 = pairTree(fb, Op::Add, &acc[q * c], c);
-          return mkW(fb, Op::Add, w, whole ? sum(fb, t0, vlen) : this->lanes(fb, t0, Op::Add));
-        }
-        Vec<Inst*> rs;
-        for (u32 j = 0; j < c; j++)
-          rs.push(whole ? sum(fb, acc[q * c + j], vlen) : this->lanes(fb, acc[q * c + j], Op::Add));
-        return mkW(fb, Op::Add, w, pairTree(fb, Op::Add, rs.p, c));
-      };
-      for (u32 q = 0; q < reds.n; q++) {
-        Inst* wf = flushAcc(F, owph[q], q, whole ? lv : vl);
-        wout.push(wf);
-        addArg(owph[q], reds[q].wide);
-        addArg(owph[q], wf);
-      }
-      latchBr(F, outer, exit, counted, end != nullptr, oki, zero, chunkK, trips, vi1, end ? end : wend, step);
-      addArg(ovi, i);
-      addArg(ovi, vi1);
-      addArg(vi, ovi);
-      addArg(vi, vi1);
-      u32 si = 0;
-      for (Stream& s : streams)
-        if (s.live && s.carry) {
-          addArg(osphi[si], s.init);
-          addArg(osphi[si], s.prev);
-          addArg(s.phi, osphi[si]);
-          addArg(s.phi, s.prev);
-          si++;
-        }
+    x.wred = x.whole && !x.fl && reds.n;
+    if (x.fl) {
+      emitFlushEpilogue(x);
     } else {
-      Block* lxit = wred ? block() : exit;
-      latchBr(b, b, lxit, counted, end != nullptr, ki, zero, ki1, trips, vi1, end ? end : wend, step);
-      addArg(vi, i);
-      addArg(vi, vi1);
+      Block* lxit = x.wred ? block() : x.exit;
+      latchBr(x.b, x.b, lxit, x.counted, x.end != nullptr, x.ki, x.zero, x.ki1, x.trips, x.vi1, x.end ? x.end : x.wend, x.step);
+      addArg(x.vi, i);
+      addArg(x.vi, x.vi1);
       for (Stream& s : streams)
         if (s.live && s.carry) {
           addArg(s.phi, s.init);
           addArg(s.phi, s.prev);
         }
-      if (wred)
-        emitWredEpilogue(lxit, exit, acc, c, lv, vi1, i, wout);
+      if (x.wred)
+        emitWredEpilogue(lxit, x.exit, x.acc, x.c, x.lv, x.vi1, i, x.wout);
     }
-    Inst* e = exactEnd ? end : mkW(exit, Op::Phi, i, vi1);
-    for (u32 j = 0; j < inds.n; j++) {
-      if (fl) {
-        addArg(odph[j], din[j]);
-        addArg(odph[j], inds[j].cur);
-        addArg(dph[j], odph[j]);
-        addArg(dph[j], inds[j].cur);
-      } else {
-        addArg(dph[j], din[j]);
-        addArg(dph[j], inds[j].cur);
-      }
-      inds[j].cur = mkV(exit, Op::Phi, din[j], inds[j].cur);
-    }
-    // interleaved accumulators combined after the loop (its phis first), pairwise
-    Vec<Inst*> xs;
-    for (u32 q = 0; q < reds.n; q++)
-      for (u32 j = 0; j < c; j++) {
-        Inst* o = acc[q * c + j];
-        addArg(ph[q * c + j], in[q * c + j]);
-        addArg(ph[q * c + j], o);
-        if (!fl && !wred)
-          xs.push(make(exit, Op::Phi, ph[q * c + j]->ty, in[q * c + j], o));
-      }
-    for (u32 q = 0; (fl || wred) && q < reds.n; q++) {
-      u8 ty = isFloat(reds[q]) ? reds[q].phi->ty : (u8)IT_W;
-      reds[q].wide = make(exit, Op::Phi, ty, reds[q].wide, wout[q]);
-      // the partial vectors after it reduce per vector onto the word
-      reds[q].acc = whole ? reds[q].wide : splatK(zeroSplat, 0);
-    }
-    for (u32 q = 0; !fl && !wred && q < reds.n; q++)
-      reds[q].acc = pairTree(exit, comb(reds[q]), &xs[q * c], c);
+    Inst* e = exactEnd ? x.end : mkW(x.exit, Op::Phi, i, x.vi1);
+    wireLoopExitPhis(x);
     inVecLoop = false;
-    cur = exit;
+    cur = x.exit;
     i = e;
   }
 
@@ -5614,10 +5635,17 @@ struct SLP {
     Inst* vec;
   };
   Vec<Bundle> bundleMap;
+  struct PermCache {
+    u32 key;
+    Inst* v;
+  };
+  Vec<PermCache> permCache;
+  Block* curPre = nullptr;
   u8 curScalarTy = IT_F64, curVecTy = IT_VF64, curElemBytes = 8, curW = 2;
 
   enum NKind : u8 { N_REUSE,
                     N_REUSE_SWAP,
+                    N_PERM,
                     N_SPLAT,
                     N_LOAD,
                     N_LOAD_SWAP,
@@ -5633,6 +5661,7 @@ struct SLP {
     Inst* reused = nullptr;
     Inst* negSrc = nullptr;
     bool sub0 = false;
+    u8 perm[4] = {};
     Inst* emitted = nullptr;
   };
   Vec<Node> nodes;
@@ -5750,6 +5779,71 @@ struct SLP {
     return nullptr;
   }
 
+  RIVR_NOINLINE bool findPermBundle(Inst* const* vs, u32 w, u8 perm[4], Inst*& vec, i32& nodeIdx) const {
+    if (w != 4 || curElemBytes != 4 || M.vec.perm < 16)
+      return false;
+    auto match = [&](Inst* const* src) {
+      for (u32 k = 0; k < 4; k++) {
+        u32 j = 0;
+        while (j < 4 && src[j] != vs[k])
+          j++;
+        if (j == 4)
+          return false;
+        perm[k] = (u8)j;
+      }
+      return true;
+    };
+    for (const Bundle& p : bundleMap)
+      if (p.w == 4 && p.vecTy == curVecTy && p.vec->id < seg.n && seg[p.vec->id] == curSeg && match(p.v)) {
+        vec = p.vec;
+        nodeIdx = -1;
+        return true;
+      }
+    for (u32 i = 0; i < nodes.n; i++)
+      if (nodes[i].w == 4 && match(nodes[i].v)) {
+        vec = nullptr;
+        nodeIdx = (i32)i;
+        return true;
+      }
+    return false;
+  }
+
+  RIVR_NOINLINE Inst* permCtl(const u8 perm[4], const Loc& loc) {
+    u32 key = (u32)perm[0] | ((u32)perm[1] << 8) | ((u32)perm[2] << 16) | ((u32)perm[3] << 24);
+    for (const PermCache& pc : permCache)
+      if (pc.key == key)
+        return pc.v;
+    u32 bytes = M.vec.bytes ? M.vec.bytes : M.vec.perm;
+    u32 align = M.vec.align > bytes ? M.vec.align : bytes;
+    Vec<u8> data;
+    data.reserve(bytes);
+    for (u32 rep = 0; rep < bytes / 16; rep++)
+      for (u32 k = 0; k < 4; k++)
+        for (u32 b = 0; b < 4; b++)
+          data.push((u8)(perm[k] * 4 + b));
+    u32 gi = rodataGlobal(M, std::move(data), align, ".Lvperm");
+    Block* at = curPre ? curPre : B;
+    Inst* g = f->newInst(Op::Global, IT_W, at, loc);
+    g->imm = gi;
+    Inst* cb = f->newInst(Op::Const, IT_W, at, loc);
+    cb->imm = bytes;
+    Inst* ld = f->newInst(Op::VLoad, IT_V8, at, loc, g, cb);
+    ld->size = 1;
+    ld->aux = 2;
+    if (curPre) {
+      u32 p = curPre->insts.n - 1;
+      curPre->insts.insert(p++, g);
+      curPre->insts.insert(p++, cb);
+      curPre->insts.insert(p, ld);
+    } else {
+      insertAfter(segStart[curSeg], g);
+      insertAfter(g, cb);
+      insertAfter(cb, ld);
+    }
+    permCache.push(PermCache{key, ld});
+    return ld;
+  }
+
   RIVR_NOINLINE bool pairableOp(Op o) const {
     u32 cap = M.vec.caps[curVecTy - IT_V8];
     if (isVecFloat(curVecTy)) {
@@ -5777,6 +5871,10 @@ struct SLP {
     case Op::Shl: return (cap & VC_SHL) != 0;
     case Op::ShrL: return curElemBytes == M.wordBits / 8 && (cap & VC_SHRL) != 0;
     case Op::ShrA: return curElemBytes == M.wordBits / 8 && (cap & VC_SHRA) != 0;
+    case Op::RotL:
+    case Op::RotR:
+      return curVecTy == IT_V32 &&
+             ((cap & VC_ROT) || (cap & (VC_SHL | VC_SHRL | VC_LOGIC)) == (VC_SHL | VC_SHRL | VC_LOGIC));
     default: return false;
     }
   }
@@ -5785,7 +5883,7 @@ struct SLP {
     return o == Op::FNeg || o == Op::FAbs || o == Op::FSqrt || o == Op::Not;
   }
   static bool isShiftOp(Op o) {
-    return o == Op::Shl || o == Op::ShrL || o == Op::ShrA;
+    return o == Op::Shl || o == Op::ShrL || o == Op::ShrA || o == Op::RotL || o == Op::RotR;
   }
   static bool isCommutOp(Op o) {
     return o == Op::FAdd || o == Op::FMul || o == Op::FMin || o == Op::FMax ||
@@ -5832,6 +5930,18 @@ struct SLP {
       nodes.push(makeNode(N_SPLAT, vs, w));
       return (i32)nodes.n - 1;
     }
+    u8 perm[4];
+    Inst* pVec = nullptr;
+    i32 pNode = -1;
+    if (findPermBundle(vs, w, perm, pVec, pNode)) {
+      Node n = makeNode(N_PERM, vs, 4, Op::Const, pNode, -1);
+      n.reused = pVec;
+      for (u32 k = 0; k < 4; k++)
+        n.perm[k] = perm[k];
+      vc += 1;
+      nodes.push(n);
+      return (i32)nodes.n - 1;
+    }
     if (canGroupLoads(vs, w)) {
       // A shared load can survive alongside the vector load for its scalar users.
       for (u32 k = 0; k < w; k++)
@@ -5872,10 +5982,11 @@ struct SLP {
         }
         if (isShiftOp(op)) {
           Inst* sh = vs[0]->args[1];
-          bool ok = isC(sh) && (u64)sh->imm < curElemBytes * 8;
+          bool isRot = op == Op::RotL || op == Op::RotR;
+          bool ok = isC(sh) && (u64)sh->imm < curElemBytes * 8 && (!isRot || vs[0]->imm == (i64)(curElemBytes * 8));
           for (u32 k = 1; k < w && ok; k++) {
             Inst* sk = vs[k]->args[1];
-            ok &= isC(sk) && sk->imm == sh->imm;
+            ok &= isC(sk) && sk->imm == sh->imm && (!isRot || vs[k]->imm == (i64)(curElemBytes * 8));
           }
           if (ok) {
             Inst* a[4];
@@ -5883,7 +5994,7 @@ struct SLP {
               a[k] = vs[k]->args[0];
             i32 l = build(a, w, depth - 1, sc, vc);
             sc += (i32)w;
-            vc += 1;
+            vc += isRot && !(M.vec.caps[curVecTy - IT_V8] & VC_ROT) ? 3 : 1;
             Node n = makeNode(N_OP, vs, w, op, l, -1);
             n.negSrc = sh;
             nodes.push(n);
@@ -6050,6 +6161,13 @@ struct SLP {
       res = newInst(Op::VSwap, curVecTy, loc, n.reused);
       insertAfter(n.reused, res);
       break;
+    case N_PERM: {
+      Inst* src = n.reused ? n.reused : emit(n.left);
+      Inst* ctl = permCtl(n.perm, loc);
+      res = newInst(Op::VPerm, curVecTy, loc, src, ctl);
+      insertAfter(latest(src, ctl), res);
+      break;
+    }
     case N_SPLAT:
       res = newInst(Op::VSplat, curVecTy, loc, n.v[0]);
       insertAfter(afterInSeg(n.v[0]), res);
@@ -6084,8 +6202,33 @@ struct SLP {
     }
     case N_OP: {
       Inst* l = emit(n.left);
+      if ((n.op == Op::RotL || n.op == Op::RotR) && !(M.vec.caps[curVecTy - IT_V8] & VC_ROT)) {
+        u32 bits = curElemBytes * 8u;
+        u32 amt = (u32)n.negSrc->imm & (bits - 1);
+        if (n.op == Op::RotR)
+          amt = (bits - amt) & (bits - 1);
+        if (!amt) {
+          res = l;
+          break;
+        }
+        Inst* k1 = newInst(Op::Const, IT_W, loc);
+        k1->imm = amt;
+        Inst* k2 = newInst(Op::Const, IT_W, loc);
+        k2->imm = bits - amt;
+        Inst* hi = newInst(Op::Shl, curVecTy, loc, l, k1);
+        Inst* lo = newInst(Op::ShrL, curVecTy, loc, l, k2);
+        res = newInst(Op::Or, curVecTy, loc, hi, lo);
+        insertAfter(l, k1);
+        insertAfter(k1, k2);
+        insertAfter(k2, hi);
+        insertAfter(hi, lo);
+        insertAfter(lo, res);
+        break;
+      }
       Inst* r = isShiftOp(n.op) ? n.negSrc : (n.right >= 0 ? emit(n.right) : nullptr);
       res = newInst(n.op, curVecTy, loc, l, r);
+      if (n.op == Op::RotL || n.op == Op::RotR)
+        res->imm = curElemBytes * 8u;
       insertAfter(latest(l, r), res);
       break;
     }
@@ -6457,6 +6600,323 @@ struct SLP {
     return any;
   }
 
+  RIVR_NOINLINE bool runLoopPhis(Block* b) {
+    if (b->preds.n != 2 || !(M.vec.caps[IT_V32 - IT_V8] & VC_ADD))
+      return false;
+    if (b->id >= f->domOrder.n || f->domOrder[b->id] < 0)
+      return false;
+    u32 preIdx = 2;
+    for (u32 k = 0; k < 2; k++) {
+      Block* p = b->preds[k];
+      Block* q = b->preds[1 - k];
+      if (q->id < f->domOrder.n && f->domOrder[q->id] >= 0 && irDominates(f->domIdom, b, q) &&
+          !(p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f->domIdom, b, p)))
+        preIdx = k;
+    }
+    if (preIdx > 1)
+      return false;
+    u32 backIdx = 1 - preIdx;
+    Block *pre = b->preds[preIdx], *back = b->preds[backIdx];
+    if (back != b && !(back->preds.n == 1 && back->preds[0] == b && back->insts.n == 1 && back->term()->op == Op::Br))
+      return false;
+
+    Vec<Inst*> phis;
+    for (Inst* p : b->insts) {
+      if (p->op != Op::Phi)
+        break;
+      if (p->dead || p->ty != IT_W || p->args.n != 2)
+        continue;
+      Inst *init = p->args[preIdx], *next = p->args[backIdx];
+      if (init->dead || init->op != Op::Load || init->vol || init->size != 4 || init->ty != IT_W || init->bb != pre)
+        continue;
+      if (next->dead || next->bb != b || next->op == Op::Phi)
+        continue;
+      bool outUse = false;
+      for (Inst* u : p->users)
+        if (!u->dead && u->op != Op::DbgValue && u->bb != b)
+          outUse = true;
+      if (!outUse)
+        phis.push(p);
+    }
+    if (phis.n < 4)
+      return false;
+
+    struct Grp {
+      Inst *phi[4], *init[4], *next[4], *exitStore[4];
+      Block* exitB = nullptr;
+      Inst* vphi = nullptr;
+    };
+    Vec<Grp> grps;
+    Vec<Addr> laddrs;
+    for (Inst* p : phis)
+      laddrs.push(decomposeScaledAddr(p->args[preIdx]->args[0]));
+    Vec<u32> order;
+    for (u32 i = 0; i < phis.n; i++)
+      order.push(i);
+    for (u32 i = 1; i < order.n; i++) {
+      u32 x = order[i], j = i;
+      while (j && laddrs[order[j - 1]].off > laddrs[x].off) {
+        order[j] = order[j - 1];
+        j--;
+      }
+      order[j] = x;
+    }
+    Vec<u8> used;
+    used.assign(phis.n, 0);
+    B = pre;
+    curScalarTy = IT_W;
+    curVecTy = IT_V32;
+    curElemBytes = 4;
+    curW = 4;
+    reindex();
+    for (u32 oi = 0; oi < order.n; oi++) {
+      u32 i = order[oi];
+      if (used[i])
+        continue;
+      const Addr& a0 = laddrs[i];
+      u32 idx[4] = {i, ~0u, ~0u, ~0u};
+      for (u32 oj = oi + 1; oj < order.n; oj++) {
+        u32 j = order[oj];
+        if (used[j])
+          continue;
+        const Addr& aj = laddrs[j];
+        if (!sameObject(a0.base, aj.base) || aj.idx != a0.idx || aj.sh != a0.sh)
+          continue;
+        i64 d = aj.off - a0.off;
+        if (d > 0 && d < 16 && d % 4 == 0 && idx[(u32)(d / 4)] == ~0u)
+          idx[(u32)(d / 4)] = j;
+      }
+      if (idx[1] == ~0u || idx[2] == ~0u || idx[3] == ~0u)
+        continue;
+      Grp g{};
+      for (u32 k = 0; k < 4; k++) {
+        g.phi[k] = phis[idx[k]];
+        g.init[k] = g.phi[k]->args[preIdx];
+        g.next[k] = g.phi[k]->args[backIdx];
+      }
+      curSeg = seg[g.init[0]->id];
+      if (!canGroupLoads(g.init, 4))
+        continue;
+      bool ok = true;
+      Block* eb = nullptr;
+      u32 nOut = 0;
+      for (u32 k = 0; k < 4 && ok; k++) {
+        Inst* st = nullptr;
+        for (Inst* u : g.next[k]->users) {
+          if (u->dead || u->op == Op::DbgValue || u->bb == b)
+            continue;
+          if (st || u->op != Op::Store || u->vol || u->size != 4 || u->args[1] != g.next[k] || u->args[0] == g.next[k]) {
+            ok = false;
+            break;
+          }
+          st = u;
+        }
+        g.exitStore[k] = st;
+        if (st) {
+          nOut++;
+          if (!eb)
+            eb = st->bb;
+          else if (eb != st->bb)
+            ok = false;
+        }
+      }
+      if (!ok || (nOut && nOut != 4))
+        continue;
+      if (eb) {
+        B = eb;
+        reindex();
+        if (!canGroupStores(g.exitStore, 4)) {
+          B = pre;
+          reindex();
+          continue;
+        }
+        g.exitB = eb;
+        B = pre;
+        reindex();
+      }
+      for (u32 k = 0; k < 4; k++)
+        used[idx[k]] = 1;
+      grps.push(g);
+    }
+    if (!grps.n || (M.vec.regs && grps.n + 4 > M.vec.regs))
+      return false;
+
+    B = b;
+    curScalarTy = IT_W;
+    curVecTy = IT_V32;
+    curElemBytes = 4;
+    curW = 4;
+    reindex();
+    curSeg = 0;
+    for (const Grp& g : grps)
+      for (u32 k = 0; k < 4; k++)
+        if (seg[g.next[k]->id] != 0)
+          return false;
+
+    bundleMap.clear();
+    for (const Grp& g : grps) {
+      Bundle bd{};
+      for (u32 k = 0; k < 4; k++)
+        bd.v[k] = g.phi[k];
+      bd.w = 4;
+      bd.vecTy = IT_V32;
+      bd.vec = g.phi[0];
+      bundleMap.push(bd);
+    }
+    nodes.clear();
+    i32 sc = 0, vc = 0;
+    Vec<i32> roots;
+    for (const Grp& g : grps) {
+      sc += 4;
+      vc += 1;
+      if (g.exitB) {
+        sc += 4;
+        vc += 1;
+      }
+      roots.push(build(g.next, 4, 24, sc, vc));
+    }
+    if (vc >= sc)
+      return false;
+    for (const Node& n : nodes)
+      if (n.k == N_PACK)
+        for (u32 k = 0; k < n.w; k++)
+          if (n.v[k]->bb == b)
+            return false;
+
+    // Emit initial vector loads (or forward from preceding matching VStore) in pre.
+    Vec<Inst*> vinits;
+    B = pre;
+    reindex();
+    for (const Grp& g : grps) {
+      Inst* first = g.init[0];
+      u32 fp = pos[first->id];
+      u8 tc = g.init[0]->tc;
+      for (u32 k = 1; k < 4; k++) {
+        if (pos[g.init[k]->id] < fp) {
+          fp = pos[g.init[k]->id];
+          first = g.init[k];
+        }
+        if (g.init[k]->tc != tc)
+          tc = TC_ANY;
+      }
+      Addr a0 = decomposeScaledAddr(g.init[0]->args[0]);
+      Inst* fwd = nullptr;
+      for (u32 k = fp; k-- > 0;) {
+        Inst* m = pre->insts[k];
+        if (m->dead || m->op == Op::DbgValue)
+          continue;
+        if (isCall(m->op) || m->op == Op::Syscall || m->op == Op::Asm || isMemOp(m->op) || m->vol)
+          break;
+        if (m->op == Op::VStore && m->size == 4 && m->args[1]->ty == IT_V32 && isC(m->args.back()) &&
+            m->args.back()->imm == 4 && adjacentAt(a0, decomposeScaledAddr(m->args[0]), 0)) {
+          fwd = m->args[1];
+          break;
+        }
+        if ((m->op == Op::Store || m->op == Op::VStore) &&
+            mayAlias(m->args[0], irAccessBytes(m), m->tc, g.init[0]->args[0], 16, tc))
+          break;
+      }
+      if (fwd) {
+        vinits.push(fwd);
+      } else {
+        Loc loc = g.init[0]->loc;
+        Inst* cw = newInst(Op::Const, IT_W, loc);
+        cw->imm = 4;
+        Inst* vl = newInst(Op::VLoad, IT_V32, loc, g.init[0]->args[0], cw);
+        vl->size = 4;
+        vl->tc = tc;
+        insertBefore(first, cw);
+        insertBefore(first, vl);
+        vinits.push(vl);
+      }
+    }
+
+    // Create vector Phis in b and emit the vectorized loop body.
+    B = b;
+    for (Grp& g : grps) {
+      g.vphi = newInst(Op::Phi, IT_V32, g.phi[0]->loc);
+      b->insts.insert(0, g.vphi);
+    }
+    for (Node& n : nodes)
+      if (n.reused)
+        for (const Grp& g : grps)
+          if (n.reused == g.phi[0])
+            n.reused = g.vphi;
+    for (Bundle& bd : bundleMap)
+      for (const Grp& g : grps)
+        if (bd.vec == g.phi[0])
+          bd.vec = g.vphi;
+    reindex();
+    curSeg = 0;
+    curPre = pre;
+    permCache.clear();
+    Vec<Inst*> vnexts;
+    for (u32 gi = 0; gi < grps.n; gi++)
+      vnexts.push(emit(roots[gi]));
+    curPre = nullptr;
+    for (u32 gi = 0; gi < grps.n; gi++) {
+      if (preIdx == 0) {
+        addArg(grps[gi].vphi, vinits[gi]);
+        addArg(grps[gi].vphi, vnexts[gi]);
+      } else {
+        addArg(grps[gi].vphi, vnexts[gi]);
+        addArg(grps[gi].vphi, vinits[gi]);
+      }
+    }
+
+    // Emit vector exit stores and forward to matching VLoads in exitB.
+    for (u32 gi = 0; gi < grps.n; gi++) {
+      Grp& g = grps[gi];
+      if (!g.exitB)
+        continue;
+      B = g.exitB;
+      Inst* last = g.exitStore[0];
+      u32 lp = indexOf(last);
+      u8 tc = g.exitStore[0]->tc;
+      for (u32 k = 1; k < 4; k++) {
+        u32 p = indexOf(g.exitStore[k]);
+        if (p > lp) {
+          lp = p;
+          last = g.exitStore[k];
+        }
+        if (g.exitStore[k]->tc != tc)
+          tc = TC_ANY;
+      }
+      Loc loc = g.exitStore[0]->loc;
+      Inst* cw = newInst(Op::Const, IT_W, loc);
+      cw->imm = 4;
+      Inst* vst = newInst(Op::VStore, IT_VOID, loc, g.exitStore[0]->args[0], vnexts[gi], cw);
+      vst->size = 4;
+      vst->tc = tc;
+      insertBefore(last, cw);
+      insertBefore(last, vst);
+      for (u32 k = 0; k < 4; k++) {
+        for (Inst* arg : g.exitStore[k]->args)
+          removeUser(arg, g.exitStore[k]);
+        g.exitStore[k]->args.clear();
+        g.exitStore[k]->dead = true;
+      }
+      Addr a0 = decomposeScaledAddr(vst->args[0]);
+      for (u32 p = indexOf(vst) + 1; p < B->insts.n; p++) {
+        Inst* m = B->insts[p];
+        if (m->dead || m->op == Op::DbgValue)
+          continue;
+        if (isCall(m->op) || m->op == Op::Syscall || m->op == Op::Asm || isMemOp(m->op) || m->vol)
+          break;
+        if (m->op == Op::VLoad && m->size == 4 && m->ty == IT_V32 && isC(m->args.back()) &&
+            m->args.back()->imm == 4 && adjacentAt(a0, decomposeScaledAddr(m->args[0]), 0)) {
+          replaceAllUses(m, vnexts[gi]);
+          killInst(m);
+          continue;
+        }
+        if ((m->op == Op::Store || m->op == Op::VStore) &&
+            mayAlias(m->args[0], irAccessBytes(m), m->tc, vst->args[0], 16, tc))
+          break;
+      }
+    }
+    return true;
+  }
+
   bool runBlock(Block* b) {
     if (M.vec.bytes && M.vec.bytes < 16)
       return false;
@@ -6474,13 +6934,16 @@ struct SLP {
         }
     }
     bundleMap.clear();
+    permCache.clear();
     bool any = false;
     if ((M.vec.caps[IT_VF64 - IT_V8] & (VC_FADD | VC_FMUL)) == (VC_FADD | VC_FMUL))
       any |= runConfig(b, IT_F64, IT_VF64, 8, 2);
     if ((M.vec.caps[IT_VF32 - IT_V8] & (VC_FADD | VC_FMUL)) == (VC_FADD | VC_FMUL))
       any |= runConfig(b, IT_F32, IT_VF32, 4, 4);
-    if (M.vec.caps[IT_V32 - IT_V8] & VC_ADD)
+    if (M.vec.caps[IT_V32 - IT_V8] & VC_ADD) {
+      any |= runLoopPhis(b);
       any |= runConfig(b, IT_W, IT_V32, 4, 4);
+    }
     if (M.wordBits == 64 && (M.vec.caps[IT_V64 - IT_V8] & VC_ADD))
       any |= runConfig(b, IT_W, IT_V64, 8, 2);
     return any;

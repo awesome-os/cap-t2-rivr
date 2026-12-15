@@ -3199,10 +3199,20 @@ RIVR_NOINLINE void Opt::promoteIn(const Vec<Block*>& bs, Block* pre, Inst* X, u3
       u32 k = 0;
       while (s->preds[k] != b)
         k++;
-      exits.push(splitEdge(s, k));
+      exits.push(s->preds.n == 1 ? s : splitEdge(s, k));
     }
   u32 j = pre->insts.n - 1;
+  i64 xOff = 0;
+  Inst* xBase = addrBase(X, xOff);
   Inst* A = fixedAddr(X) ? fixedCopy(X, pre, j) : X;
+  if (A->bb->id < in.n && in[A->bb->id]) {
+    A = fixedAddr(xBase) ? fixedCopy(xBase, pre, j) : xBase;
+    if (xOff) {
+      Inst* k = op2(Op::Const, nullptr, nullptr, pre, j, X->loc);
+      k->imm = xOff;
+      A = op2(Op::Add, A, k, pre, j, X->loc);
+    }
+  }
   Op load = isVecTy(ty) ? Op::VLoad : Op::Load, store = isVecTy(ty) ? Op::VStore : Op::Store;
   Inst* v0 = insertAt(pre, j, load, ty, pre->term()->loc);
   v0->size = (u8)(packed ? 2 * sz : sz);
@@ -3215,7 +3225,13 @@ RIVR_NOINLINE void Opt::promoteIn(const Vec<Block*>& bs, Block* pre, Inst* X, u3
   Repair r(*this, ty);
   r.define(pre, v0);
   auto at = [&](Inst* i) {
-    return !i->dead && (i->op == load || i->op == store) && sameAddr(i->args[0], X);
+    if (i->dead || (i->op != load && i->op != store))
+      return false;
+    if (sameAddr(i->args[0], X))
+      return true;
+    i64 o = 0;
+    Inst* b = addrBase(i->args[0], o);
+    return o == xOff && sameAddr(b, xBase);
   };
   for (Block* b : bs)
     for (Inst* i : b->insts)
@@ -3230,7 +3246,10 @@ RIVR_NOINLINE void Opt::promoteIn(const Vec<Block*>& bs, Block* pre, Inst* X, u3
     return op2(Op::ShrL, v, bits, before->bb, j, before->loc);
   };
   for (Block* E : exits) {
-    Inst* st = insertAt(E, 0, store, IT_VOID, E->term()->loc);
+    u32 p = 0;
+    while (p < E->insts.n && E->insts[p]->op == Op::Phi)
+      p++;
+    Inst* st = insertAt(E, p, store, IT_VOID, E->term()->loc);
     st->size = (u8)sz;
     st->tc = tc;
     st->aux = aux;
@@ -3922,19 +3941,28 @@ bool Opt::sinkLoopStores() {
             inner = false;
     if (!inner)
       continue;
+    auto sameBaseOff = [](Inst* a, Inst* b) {
+      if (sameAddr(a, b))
+        return true;
+      i64 oa = 0, ob = 0;
+      Inst *ba = addrBase(a, oa), *bb = addrBase(b, ob);
+      return oa == ob && sameAddr(ba, bb);
+    };
     Vec<Inst*> cands;
     for (Block* b : body)
       for (Inst* s : b->insts) {
-        if (s->dead || s->op != Op::Store || s->vol || !invariant(L, s->args[0]))
+        if (s->dead || s->op != Op::Store || s->vol)
           continue;
         Inst* X = s->args[0];
-        bool seen = false;
-        for (Inst* c : cands)
-          seen |= sameAddr(c->args[0], X);
-        if (seen)
-          continue;
         i64 off = 0;
         Inst* base = addrBase(X, off);
+        if (!invariant(L, X) && !invariant(L, base))
+          continue;
+        bool seen = false;
+        for (Inst* c : cands)
+          seen |= sameBaseOff(c->args[0], X);
+        if (seen)
+          continue;
         bool writable = false;
         if (base->op == Op::Global) {
           const Global& gl = M.globals[(u32)base->imm];
@@ -3954,7 +3982,7 @@ bool Opt::sinkLoopStores() {
       Inst* base = addrBase(X, off);
       for (Block* b : body)
         for (Inst* i : b->insts)
-          if (!i->dead && (i->op == Op::Load || i->op == Op::Store) && sameAddr(i->args[0], X)) {
+          if (!i->dead && (i->op == Op::Load || i->op == Op::Store) && sameBaseOff(i->args[0], X)) {
             if (i->tc != tc)
               tc = TC_ANY;
             aux |= (u8)i->aux;
@@ -3972,7 +4000,7 @@ bool Opt::sinkLoopStores() {
             ok = false;
             break;
           }
-          bool exact = (i->op == Op::Load || i->op == Op::Store) && sameAddr(i->args[0], X);
+          bool exact = (i->op == Op::Load || i->op == Op::Store) && sameBaseOff(i->args[0], X);
           if (exact) {
             Inst* v = i->op == Op::Store ? i->args[1] : i;
             if (i->vol || v->ty != ty || (i->op == Op::Store && v == X))
