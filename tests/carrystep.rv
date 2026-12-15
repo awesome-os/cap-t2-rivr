@@ -1,0 +1,14 @@
+// a loop's index step sunk past its last address use landed between a 64-bit
+// sum's low add and the AddC that takes its carry: m68k's flag X was lost
+// exit: 0
+u64 gsum = 7;
+[64]u32 ga;
+
+fn isize main(isize argc, **u8 argv) {
+    for (isize i = 0; i < 64; i += 1)
+        ga[i] = (i as u32) * 2654435761;
+    u64 h = gsum;
+    for (isize i = 0; i < 64; i += 1)
+        h = h * 31 + (ga[i] as u64);
+    if (h == 6250640412082912807) 0 else 1
+}
