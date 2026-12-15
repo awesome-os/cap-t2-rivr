@@ -51,6 +51,9 @@ other users also read the low bits.
 SLP discounts shared loads when costing a vector copy. When scalar uses
 are conditional, it can extract words from the vector on the paths that
 need them.
+On AVX-512, packed floating-point arithmetic uses 128 or 256 bits when
+all consumers need only those low lanes. Folded loads keep their exact
+width.
 Scalar passes also combine byte accesses in straight-line `inline` helpers
 before costing, lower single-bit products to masks, fold conditional bit
 toggles into a shifted XOR, propagate exact branch conditions into phi
