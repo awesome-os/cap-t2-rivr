@@ -4,17 +4,27 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+import sys;
 import std.fs;
 import std.io;
+import std.string;
 import std.term;
 
-// Linux termios/winsize ioctl requests: generic (x86/arm/rv64) and PowerPC
+// Linux termios/winsize/PTY ioctl requests: generic (x86/arm/rv64) and PowerPC
 const u64 TCGETS_GEN = 0x5401;
 const u64 TCSETS_GEN = 0x5402;
+const u64 TIOCSCTTY_GEN = 0x540e;
 const u64 TIOCGWINSZ_GEN = 0x5413;
+const u64 TIOCSWINSZ_GEN = 0x5414;
+const u64 TIOCGPTN_GEN = 0x80045430;
+const u64 TIOCSPTLCK_GEN = 0x40045431;
 const u64 TCGETS_PPC = 0x402c7413;
 const u64 TCSETS_PPC = 0x802c7414;
+const u64 TIOCSCTTY_PPC = 0x20007461;
 const u64 TIOCGWINSZ_PPC = 0x40087468;
+const u64 TIOCSWINSZ_PPC = 0x80087467;
+const u64 TIOCGPTN_PPC = 0x40045430;
+const u64 TIOCSPTLCK_PPC = 0x80045431;
 
 // generic Linux termios flag bits (x86-64, i386, arm, arm64, rv64)
 const u32 GEN_ICRNL = 0x0100;
@@ -101,6 +111,42 @@ pub fn bool winsize(i64 fd, *Winsize ws) {
     if (ioctl(fd, TIOCGWINSZ_GEN, ws as *u8) == 0)
         return true;
     ioctl(fd, TIOCGWINSZ_PPC, ws as *u8) == 0
+}
+
+pub fn bool set_winsize(i64 fd, isize rows, isize cols) {
+    Winsize ws = { .ws_row = rows as u16, .ws_col = cols as u16 };
+    if (ioctl(fd, TIOCSWINSZ_GEN, &ws as *u8) == 0)
+        return true;
+    ioctl(fd, TIOCSWINSZ_PPC, &ws as *u8) == 0
+}
+
+pub fn bool tcsetctty(i64 fd) {
+    if (ioctl(fd, TIOCSCTTY_GEN, null) == 0)
+        return true;
+    ioctl(fd, TIOCSCTTY_PPC, null) == 0
+}
+
+// allocate a Linux UNIX98 PTY master fd and its /dev/pts/N slave path
+pub fn bool pty_open(*i64 master_out, *String slave_path) {
+    i64 mfd = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+    if (mfd < 0)
+        return false;
+    i32 unlock = 0;
+    if ioctl(mfd, TIOCSPTLCK_GEN, &unlock as *u8) < 0 &&
+            ioctl(mfd, TIOCSPTLCK_PPC, &unlock as *u8) < 0 {
+        close(mfd);
+        return false;
+    }
+    u32 ptn = 0;
+    if ioctl(mfd, TIOCGPTN_GEN, &ptn as *u8) < 0 && ioctl(mfd, TIOCGPTN_PPC, &ptn as *u8) < 0 {
+        close(mfd);
+        return false;
+    }
+    slave_path.clear();
+    slave_path.append("/dev/pts/");
+    slave_path.append(ptn as u64);
+    *master_out = mfd;
+    true
 }
 
 // query terminal dimensions on fd with fallback defaults
