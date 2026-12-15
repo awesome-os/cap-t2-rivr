@@ -103,6 +103,13 @@ struct Sel : ISel {
   }
 
   Vec<u8> blkDone;
+  Vec<Inst*> ternlogChild;
+  struct FMask {
+    Inst* cond;
+    u32 reg;
+    u8 prec;
+  };
+  Vec<FMask> fmasks;
   bool m32 = false;  // i386
   // a float type in SSE registers (i386: by the extensions in scal, none
   // where vectors hold the xmm registers; else the x87)
@@ -1444,6 +1451,29 @@ struct Sel : ISel {
     return false;
   }
   void prepare(Block* b) override {
+    fmasks.clear();
+    if (evex() && vecUsed) {
+      if (!ternlogChild.n)
+        ternlogChild.assign(f.nextId, nullptr);
+      for (Inst* i : b->insts) {
+        if (i->dead || !isVecBitOp(i) || tests(i) || (i->op == ::Op::Not && fusedEq(i->args[0])))
+          continue;
+        if (i->op == ::Op::And && (andNot(i->args[0]) || andNot(i->args[1])))
+          continue;
+        for (Inst* x : i->args) {
+          if (!isVecBitOp(x) || x->bb != b || realUsers(x) != 1)
+            continue;
+          if (x->op == ::Op::Not && (tests(x) || fusedEq(x->args[0]) || andNot(x)))
+            continue;
+          if (x->op == ::Op::And && (andNot(x->args[0]) || andNot(x->args[1])))
+            continue;
+          if (!ternlogChild[x->id]) {
+            ternlogChild[i->id] = x;
+            break;
+          }
+        }
+      }
+    }
     Pair p;
     for (Inst* i : b->insts)
       if (!i->dead && pairOf(i, p))
@@ -2441,29 +2471,13 @@ struct Sel : ISel {
   static bool isVecBitOp(const Inst* x) {
     return isVecTy(x->ty) && (x->op == ::Op::And || x->op == ::Op::Or || x->op == ::Op::Xor || x->op == ::Op::Not);
   }
-  // AVX-512 vpternlogd/q: match a 2-op bitwise vector tree in the same block
-  RIVR_NOINLINE Inst* ternlogChildOf(Inst* i) {
-    if (!evex() || !isVecBitOp(i) || tests(i) || (i->op == ::Op::Not && fusedEq(i->args[0])))
-      return nullptr;
-    if (i->op == ::Op::And && (andNot(i->args[0]) || andNot(i->args[1])))
-      return nullptr;
-    for (Inst* x : i->args) {
-      if (!isVecBitOp(x) || x->bb != i->bb || realUsers(x) != 1)
-        continue;
-      if (x->op == ::Op::Not && (tests(x) || fusedEq(x->args[0]) || andNot(x)))
-        continue;
-      if (x->op == ::Op::And && (andNot(x->args[0]) || andNot(x->args[1])))
-        continue;
-      if (!ternlogChildOf(x))
-        return x;
-    }
-    return nullptr;
-  }
-  RIVR_NOINLINE bool isTernlogFolded(Inst* x) {
-    if (!evex() || !isVecBitOp(x) || realUsers(x) != 1)
+  // AVX-512 vpternlogd/q: O(1) lookup populated by prepare(Block*)
+  Inst* ternlogChildOf(Inst* i) const { return ternlogChild.n ? ternlogChild[i->id] : nullptr; }
+  bool isTernlogFolded(Inst* x) const {
+    if (!ternlogChild.n || !isVecBitOp(x) || realUsers(x) != 1)
       return false;
     Inst* u = realUser(x);
-    return u && u->bb == x->bb && ternlogChildOf(u) == x;
+    return u && u->bb == x->bb && ternlogChild[u->id] == x;
   }
   RIVR_NOINLINE static u8 bitOpTT(::Op op, u8 a, u8 b) {
     switch (op) {
@@ -2621,8 +2635,11 @@ struct Sel : ISel {
     if (blkDone[i->id])
       return;
     u32 L = lane, s = lgBytes(i->size), d = v(i);
-    if (!avx() && !evex() && !mmx() && !part && !i->vol && L == 1 && s == 0 && !i->sign &&
-        isC(i->args[1]) && i->args[1]->imm == 8) {
+    bool pairOk = !mmx() && !part && !i->vol && L == s + 1 && (avx() || evex() || (L == 1 && !i->sign));
+    u32 step = evex() ? 32u : avx() ? 16u
+                                    : 8u;
+    u32 n = (step * 2u) >> L;
+    if (pairOk && isC(i->args[1]) && (u64)i->args[1]->imm == n) {
       Addr ai = address(a, 16);
       Inst* pair = nullptr;
       bool rev = false;
@@ -2630,11 +2647,11 @@ struct Sel : ISel {
         Inst* w = i->bb->insts[p];
         if (w->dead || w->op == ::Op::DbgValue)
           continue;
-        if (w->op == ::Op::VLoad && w->aux != 4 && w->size == 1 && w->ty == IT_V16 && !w->sign &&
-            isC(w->args[1]) && w->args[1]->imm == 8 && !w->vol && !blkDone[w->id]) {
+        if (w->op == ::Op::VLoad && w->aux != 4 && w->size == i->size && w->ty == i->ty && w->sign == i->sign &&
+            isC(w->args[1]) && (u64)w->args[1]->imm == n && !w->vol && !blkDone[w->id]) {
           Addr aw = address(w->args[0], 16);
           if (aw.base == ai.base && aw.slot == ai.slot && aw.index == ai.index && aw.shift == ai.shift &&
-              (aw.disp == ai.disp + 8 || aw.disp == ai.disp - 8)) {
+              (aw.disp == ai.disp + (i64)step || aw.disp == ai.disp - (i64)step)) {
             pair = w;
             rev = aw.disp < ai.disp;
             break;
@@ -2647,17 +2664,27 @@ struct Sel : ISel {
       if (pair) {
         Addr base = ai;
         if (rev)
-          base.disp -= 8;
+          base.disp -= (i64)step;
         if (dispOk(base.disp)) {
           blkDone[pair->id] = 1;
-          u32 raw = newV(RC_VEC), z = vconst(VZERO);
+          u32 raw = newV(RC_VEC);
           MInst ld = mLd(MOVDQU_LD, raw, 0, 0);
-          ld.aux = x128();
+          ld.aux = evex() ? (u32)X_EVEX : avx() ? (u32)X_VEX
+                                                : x128();
           setAddr(base, ld, 1);
           put(ld);
           u32 d0 = v(rev ? pair : i), d1 = v(rev ? i : pair);
-          vbin(PUNPCKLBW, d0, raw, z);
-          vbin(PUNPCKHBW, d1, raw, z);
+          if (avx() || evex()) {
+            u32 hi = vextract(evex() ? VEXTRACTI64X4 : VEXTRACTI128, raw, 1, evex() ? X_EVEX : X_VEX);
+            u8 msz = (u8)((i->sign ? 0x20 : 0x30) + (s == 0 ? L - 1 : s == 1 ? L + 1
+                                                                             : 5));
+            putVmRR(PMOVXR, d0, raw).msize = msz;
+            putVmRR(PMOVXR, d1, hi).msize = msz;
+          } else {
+            u32 z = vconst(VZERO);
+            vbin(PUNPCKLBW, d0, raw, z);
+            vbin(PUNPCKHBW, d1, raw, z);
+          }
           return;
         }
       }
@@ -4415,57 +4442,65 @@ struct Sel : ISel {
     if (isFloatTy(i->ty)) {
       u32 rx = reg(b), ry = reg(i->args[2]), p = fprec(i->ty);
       u16 bop = p ? BLENDVPD : BLENDVPS;
-      if (folded[a->id] && isFCmp(a->op) && a->args[0]->ty == i->ty && (sse41() || evex())) {
-        u8 pred = a->op == ::Op::FEq ? 0 : a->op == ::Op::FLt ? 1
-                                       : a->op == ::Op::FLe   ? 2
-                                                              : 4;
-        u32 ra = reg(a->args[0]), rb = reg(a->args[1]);
-        if (vexScalar()) {
-          u32 mask = newV(RC_FP);
-          MInst& cm = putSse(CMPS, mask, rb, p);
-          cm.r[1] = ra;
-          cm.imm = pred;
-          putR3(bop, v(i), ry, rx, mask).aux = X_VEX | X_V128;
+      u32 mask = 0;
+      for (const FMask& fm : fmasks)
+        if (fm.cond == a && (fm.prec == 2 || fm.prec == p)) {
+          mask = fm.reg;
+          break;
+        }
+      if (!mask) {
+        if (folded[a->id] && isFCmp(a->op) && a->args[0]->ty == i->ty && (sse41() || evex())) {
+          u8 pred = a->op == ::Op::FEq ? 0 : a->op == ::Op::FLt ? 1
+                                         : a->op == ::Op::FLe   ? 2
+                                                                : 4;
+          u32 ra = reg(a->args[0]), rb = reg(a->args[1]);
+          mask = newV(RC_FP);
+          if (vexScalar()) {
+            MInst& cm = putSse(CMPS, mask, rb, p);
+            cm.r[1] = ra;
+            cm.imm = pred;
+          } else {
+            putMov(mask, ra);
+            putSse(CMPS, mask, rb, p).imm = pred;
+          }
+          fmasks.push(FMask{a, mask, (u8)p});
         } else {
-          putMov(v(i), ry);
-          putMov(XMM0, ra);
-          putSse(CMPS, XMM0, rb, p).imm = pred;
-          put2(bop, v(i), rx);
+          u32 c;
+          u8 mp = 2;
+          u32 cw = a->imm ? (u32)a->imm : (m32 ? 32u : 64u);
+          if ((vexScalar() || sse41()) && a->op == ::Op::LtS && !folded[a->args[0]->id] && isC(a->args[1]) &&
+              !a->args[1]->imm && cw == (p ? 64u : 32u)) {
+            c = reg(a->args[0]);
+            mp = (u8)p;
+          } else if (folded[a->id] && isFCmp(a->op)) {
+            u8 cc = fcmp(a);
+            bool eq = a->op == ::Op::FEq, two = eq || a->op == ::Op::FNe;
+            c = newV(RC_INT);
+            u32 o = newV(RC_INT);
+            putU(MOVRI, c, eq ? -1 : 0);
+            putU(MOVRI, o, eq ? 0 : -1);
+            for (u8 k : {two ? (u8)CNE : cc, two ? (u8)CP : (u8)0xff}) {
+              if (k == 0xff)
+                break;
+              put2(CMOVCC, c, o).imm = k;
+            }
+          } else {
+            c = flag(condFlags(a));
+            putRR(NEG, c, c);
+          }
+          mask = newV(RC_FP);
+          putRR(MOVQ_FX, mask, c);
+          fmasks.push(FMask{a, mask, mp});
         }
-        return;
-      }
-      u32 c;
-      u32 cw = a->imm ? (u32)a->imm : (m32 ? 32u : 64u);
-      if ((vexScalar() || sse41()) && a->op == ::Op::LtS && !folded[a->args[0]->id] && isC(a->args[1]) &&
-          !a->args[1]->imm && cw == (p ? 64u : 32u)) {
-        c = reg(a->args[0]);
-      } else if (folded[a->id] && isFCmp(a->op)) {
-        u8 cc = fcmp(a);
-        bool eq = a->op == ::Op::FEq, two = eq || a->op == ::Op::FNe;
-        c = newV(RC_INT);
-        u32 o = newV(RC_INT);
-        putU(MOVRI, c, eq ? -1 : 0);
-        putU(MOVRI, o, eq ? 0 : -1);
-        for (u8 k : {two ? (u8)CNE : cc, two ? (u8)CP : (u8)0xff}) {
-          if (k == 0xff)
-            break;
-          put2(CMOVCC, c, o).imm = k;
-        }
-      } else {
-        c = flag(condFlags(a));
-        putRR(NEG, c, c);
       }
       if (vexScalar()) {
-        u32 mask = newV(RC_FP);
-        putRR(MOVQ_FX, mask, c);
         putR3(bop, v(i), ry, rx, mask).aux = X_VEX | X_V128;
       } else if (sse41()) {
         putMov(v(i), ry);
-        putRR(MOVQ_FX, XMM0, c);
+        putMov(XMM0, mask);
         put2(bop, v(i), rx);
       } else {
-        u32 mask = newV(RC_FP), t1 = newV(RC_FP), t2 = newV(RC_FP);
-        putRR(MOVQ_FX, mask, c);
+        u32 t1 = newV(RC_FP), t2 = newV(RC_FP);
         putRR(P_FMV, t1, mask);
         put2(PAND, t1, rx);
         putRR(P_FMV, t2, mask);

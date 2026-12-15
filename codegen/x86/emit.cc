@@ -1508,26 +1508,44 @@ RIVR_NOINLINE u8 X86::flagsRW(const MInst& m) {
     return 0;
   if (m.op == OP_ASM)
     return 2;
-  switch (m.op) {
-  case P_CALL:
-  case P_CALLR:
-  case P_TAIL:
-  case SYSCALL:
-  case WINCALL:
-  case INT80:
-  case KORTESTQ: return 2;
-  default: break;
+  if (m.op == MOVZX8R || m.op == MOVSX8R)
+    return m32 && m.r[1] >= 4 ? 2 : 0;
+  if (m.op == XCMP)
+    return m.aux ? 2 : 0;
+  if (m.op >= OP_COUNT)
+    return 0;
+  static u8 cache[OP_COUNT];
+  static bool init = false;
+  if (!init) {
+    init = true;
+    SchedInfo s;
+    for (u32 op = 0; op < OP_COUNT; op++) {
+      switch (op) {
+      case P_CALL:
+      case P_CALLR:
+      case P_TAIL:
+      case SYSCALL:
+      case WINCALL:
+      case INT80:
+      case KORTESTQ: cache[op] = 2; continue;
+      default: break;
+      }
+      MInst probe{};
+      probe.op = (u16)op;
+      s.uses.clear();
+      s.defs.clear();
+      schedInfo(probe, s);
+      u8 a = 0;
+      for (u32 r : s.uses)
+        if (r == RES0)
+          a |= 1;
+      for (u32 r : s.defs)
+        if (r == RES0)
+          a |= 2;
+      cache[op] = a;
+    }
   }
-  SchedInfo s;
-  schedInfo(m, s);
-  u8 a = 0;
-  for (u32 r : s.uses)
-    if (r == RES0)
-      a |= 1;
-  for (u32 r : s.defs)
-    if (r == RES0)
-      a |= 2;
-  return a;
+  return cache[m.op];
 }
 
 // remove test r, r when an earlier ALU instruction in the block already set

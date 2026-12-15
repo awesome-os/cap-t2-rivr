@@ -338,8 +338,11 @@ bool deadDefs(MFunc& f, Target& T, Vec<u64>& gen, Vec<u64>& kill) {
             }
           }
         }
-        if (!dead)
-          is[k++] = m;
+        if (!dead) {
+          if (k != j)
+            is[k] = m;
+          k++;
+        }
       }
       is.resize(k);
     }
