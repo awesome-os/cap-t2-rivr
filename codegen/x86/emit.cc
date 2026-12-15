@@ -432,6 +432,8 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows) {
   static const u8 order[] = {R9, R8, RDI, RSI, RDX, RCX, RAX, RBX, R12, R13, R14, R15, RBP};
   static const u8 winOrder[] = {R9, R8, RDX, RCX, RAX, RBX, RSI, RDI, R12, R13, R14, R15, RBP};
   initRegs(RC_INT, windows ? winOrder : order, countof(order), 0, R10, R11, 3);
+  ri.needsDisp.set(R13);
+  ri.needsDisp.set(RBP);
   for (u32 r : {RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11})
     (windows && (r == RSI || r == RDI) ? ri.calleeSaved : ri.callerSaved).set(r);
   for (u32 r : {RBX, RBP, R12, R13, R14, R15})

@@ -48,6 +48,8 @@ number of active lanes, including in the final partial vector.
 On x86, different conditional moves can share the same register comparison.
 On x86-64, a 32-bit operation can supply a zero-extended result even when
 other users also read the low bits.
+On x86-64, linear scan prefers bases that can encode scaled accesses
+with no displacement byte when the offset is zero.
 SLP discounts shared loads when costing a vector copy. When scalar uses
 are conditional, it can extract words from the vector on the paths that
 need them.

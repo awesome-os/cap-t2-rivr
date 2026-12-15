@@ -849,7 +849,7 @@ struct AllocScratch {
   Vec<CopyHint> copies;
   Vec<i32> rdefIdx, assign, spill;
   Vec<MInst> rematDefs;
-  Vec<u8> pinned, remat, callSplit;
+  Vec<u8> pinned, remat, callSplit, zeroBase;
   Vec<CallSite> callSites;
   Vec<u32> starts[RC_COUNT], ordS[RC_COUNT];
   Vec<u32> hintAt, hints, fill, order, restricted;
@@ -904,6 +904,7 @@ static RIVR_NOINLINE void trimRegallocScratch() {
       TRIM_SLOT(AllocScratch, spill),
       TRIM_SLOT(AllocScratch, rematDefs),
       TRIM_SLOT(AllocScratch, pinned),
+      TRIM_SLOT(AllocScratch, zeroBase),
       TRIM_SLOT(AllocScratch, remat),
       TRIM_SLOT(AllocScratch, callSplit),
       TRIM_SLOT(AllocScratch, callSites),
@@ -1150,6 +1151,7 @@ void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
   rdefIdx.assign(nv, -1);
   rematDefs.clear();
   pinned.assign(nv, 0);
+  sc.zeroBase.assign(nv, 0);
   Vec<CallSite>& callSites = sc.callSites;
   callSites.clear();
   RegSet allocSet = ri.allocatable;
@@ -1201,6 +1203,8 @@ void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
       if (m.flags & MF_DBG)
         continue;
       u32 idx = first[b] + --real, pu = 2 * idx, pd = pu + 1;
+      if (m.index && m.shift && !m.imm && !(m.flags & MF_DATA) && isVreg(m.r[m.base]))
+        sc.zeroBase[m.r[m.base] - VREG0] = 1;
       InstOpsView ov = instOperandsView(T, f, m, uses, defs);
       bool splitCall = ov.clobber && !m.pred && !m.nd;
       if (splitCall)
@@ -1832,12 +1836,14 @@ void Allocator::linearScan() {
           bool lruPref = false;
           for (u32 r : ord(c)) {
             if (freeUntil[r] > end && allowed(x, r) && (pass || ((!avoid || !inSub(r)) && !inact.has(r)))) {
+              if (pick < 0)
+                pick = (i32)r;
               if (!spread) {
+                if (sc.zeroBase[x] && ri.needsDisp.has(r))
+                  continue;
                 pick = (i32)r;
                 break;
               }
-              if (pick < 0)
-                pick = (i32)r;
               u32 fe = fixedCur[r] ? fixed[r][fixedCur[r] - 1].e : 0;
               if (callsCur && allocCallerSaved.has(r) && calls[callsCur - 1].e > fe)
                 fe = calls[callsCur - 1].e;
