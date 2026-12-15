@@ -64,7 +64,7 @@ void Opt::sroa() {
       return false;
     for (u32 k = atLd + 1; k < atSt; k++) {
       Inst* mid = ld->bb->insts[k];
-      if (!mid->dead && !isPure(mid))
+      if (!mid->dead && mid->op != Op::DbgValue && !isPure(mid))
         return false;
     }
     Inst* other = u == ld ? st : ld;
