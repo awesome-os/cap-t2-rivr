@@ -56,8 +56,9 @@ struct Sel : ISel {
     want.assign(n, 0);
     for (Block* b : f.blocks)
       for (Inst* i : b->insts) {
-        if (i->op == ::Op::Load || i->op == ::Op::Store) {
-          Addr r = address(i->args[0], i->size);
+        bool lanes = i->op == ::Op::VLoad || i->op == ::Op::VStore;
+        if (i->op == ::Op::Load || i->op == ::Op::Store || lanes) {
+          Addr r = address(i->args[0], lanes ? 4 : i->size);
           if (r.base)
             want[r.base->id] = 1;
         } else if (i->op == ::Op::CallInd) {
