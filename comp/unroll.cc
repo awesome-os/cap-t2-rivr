@@ -28,7 +28,7 @@ struct Unroller {
   Inst *down = nullptr, *count = nullptr;  // countdown after the step and on entry, at the tested width
   u32 pk = 0, lk = 0, ops = 0;
   bool cont = true;  // the latch continues on a true condition
-  bool grd = false;  // i0 < n on entry
+  bool grd = false;  // i0 < n on entry and no wrap
   i64 step = 0;
   Op lt = Op::LtS;
   Loc loc;
@@ -445,8 +445,9 @@ struct Unroller {
 
   RIVR_NOINLINE void transform(u32 K, i32 room, bool exact) {
     loc = L->term()->loc;
+    bool positive = !exact && !down && guarded(iv->args[pk]);
     if (!exact) {
-      grd = !down && guarded(iv->args[pk]) && noWrap();
+      grd = positive && noWrap();
       if (down)
         cmp->op = cont ? Op::Ne : Op::Eq;  // nonnegative even on the last step
     }
@@ -518,8 +519,8 @@ struct Unroller {
         xphis.push(p);
       }
 
-    Block* PE = nullptr;
-    Inst *m = nullptr, *zero = nullptr, *limit = nullptr, *enter = nullptr;
+    Block *PE = nullptr, *setup = nullptr;
+    Inst *iExit = nullptr, *m = nullptr, *zero = nullptr, *limit = nullptr, *enter = nullptr;
     if (!exact) {
       // the entry test, K copies of the loop counted by u up to m, the test
       // for a remainder and its preheader RJ joining both ways into the loop
@@ -527,11 +528,22 @@ struct Unroller {
       while (f->blocks[at] != H)
         at++;
       PE = block(at);
-      // A countdown supplies the remaining trip count directly: enter and repeat while K - 1 < count.
-      m = down ? count : steps(PE, K);
+      setup = PE;
       zero = down ? nullptr : k(PE, 0);
       limit = down ? k(PE, K - 1) : zero;
-      enter = make(PE, Op::LtU, IT_W, limit, m);
+      // The Kth iteration starts at (K - 1) * step. Round only on the long path.
+      if (positive && !grd && !inc->imm && log2u(K) + log2u((u64)step) < M.wordBits) {
+        Inst *init = iv->args[pk], *span = make(PE, Op::Sub, IT_W, n, init);
+        enter = make(PE, Op::LtU, IT_W, k(PE, (K - 1) * step), span);
+        setup = block(at);
+        // Compare the IV for equality even if the last group wraps to the start.
+        Inst* rounded = make(setup, Op::Add, IT_W, span, k(setup, step - 1));
+        Inst* delta = make(setup, Op::And, IT_W, rounded, k(setup, -(i64)K * step));
+        iExit = make(setup, Op::Add, IT_W, init, delta);
+      } else {
+        m = down ? count : steps(PE, K);
+        enter = make(PE, Op::LtU, IT_W, limit, m);
+      }
       Inst* pt = P->term();
       for (u32 q = 0; q < countof(pt->tgt); q++)
         if (pt->tgt[q] == H)
@@ -616,7 +628,7 @@ struct Unroller {
         map[x->id] = exact ? hv[q] : redOp[q] != Op::Const ? accPhis[q][j]
                                                            : (j ? hv[q] : phis0[q]);
       }
-      if (!exact && !j && !down)
+      if (!exact && !j && !down && !iExit)
         u = make(H0, Op::Phi, IT_W);
       for (u32 b = 0; b < body.n; b++)
         for (Inst* x : body[b]->insts) {
@@ -695,14 +707,16 @@ struct Unroller {
       // guarded ascending loops run the remainder tc mod K times, counted by a counter
       // of its own after a test of that count (the guard of counted loops)
       Block *R = block(at), *RJ = block(at), *RH = grd ? block(at) : nullptr;
-      Inst* u1 = down ? nullptr : make(prevL, Op::Add, IT_W, u, k(prevL, 1));
-      Inst* more = down ? make(prevL, Op::LtU, IT_W, limit, mapped(down)) : make(prevL, Op::LtU, IT_W, u1, m);
+      Inst* u1 = u ? make(prevL, Op::Add, IT_W, u, k(prevL, 1)) : nullptr;
+      Inst* more = iExit ? make(prevL, Op::Ne, IT_W, mapped(inc), iExit) : down ? make(prevL, Op::LtU, IT_W, limit, mapped(down))
+                                                                                : make(prevL, Op::LtU, IT_W, u1, m);
       condbr(prevL, more, H0, R);
-      condbr(PE, enter, H0, RJ);
+      condbr(PE, enter, setup == PE ? H0 : setup, RJ);
+      if (setup != PE)
+        br(setup, H0);
       // closed-form exit value of the counted IV after m unrolled iterations
-      Inst* iExit = nullptr;
       u32 sh = step > 1 ? log2u(K) + log2u((u64)step) : 0;
-      if (!down && !inc->imm && sh < M.wordBits) {
+      if (!iExit && !down && !inc->imm && sh < M.wordBits) {
         Inst* delta = step == 1 ? make(R, Op::And, IT_W, tc, k(R, -(i64)K))
                                 : make(R, Op::Shl, IT_W, m, k(R, sh));
         iExit = make(R, Op::Add, IT_W, iv->args[pk], delta);
@@ -717,7 +731,7 @@ struct Unroller {
         condbr(R, mapped(cmp), XE, RJ);
       if (u)
         for (Block* p : H0->preds)
-          addArg(u, p == PE ? zero : u1);
+          addArg(u, p == setup ? zero : u1);
       // a loop value after the loop from PE (only where i0 < n fails: never)
       Vec<Inst*> none;
       for (Inst* v : outs) {
@@ -738,13 +752,13 @@ struct Unroller {
           Inst* id = identityConst(PE, x->ty, redOp[q]);
           for (u32 j = 0; j < K; j++)
             for (Block* p : H0->preds)
-              addArg(accPhis[q][j], p == PE ? (j ? id : init) : accFin[q][j]);
+              addArg(accPhis[q][j], p == setup ? (j ? id : init) : accFin[q][j]);
           fin = combineTree(R, redOp[q], x->ty, accFin[q]);
           redComb[x->args[lk]->id] = fin;
         } else {
           fin = mapped(x->args[lk]);
           for (Block* p : H0->preds)
-            addArg(phis0[q], p == PE ? init : fin);
+            addArg(phis0[q], p == setup ? init : fin);
           if (x == iv && iExit)
             fin = iExit;
         }

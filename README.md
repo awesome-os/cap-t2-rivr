@@ -47,7 +47,8 @@ Scalable vector loops advance a counter used after the loop by the
 number of active lanes, including in the final partial vector.
 Scalar runtime unrolling can reuse the same temporaries for consecutive
 copies and fills with constant-offset addresses, even when unrelated values
-are live across the loop.
+are live across the loop. Guarded strided loops can test the span before
+rounding it to a whole number of unrolled groups.
 Indexed addressing can fold a shared base and index into field accesses
 across branches even when another path needs the computed pointer.
 On x86, different conditional moves can share the same register comparison.

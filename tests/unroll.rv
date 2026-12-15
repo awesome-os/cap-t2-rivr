@@ -96,6 +96,10 @@ fn main() {
         i64 s = stepped(1, n, &last);
         printf("%d/%d ", s, last);
     }
+    for (i64 n = 5; n <= 7; n += 1) {
+        i64 s = stepped(-7, n, &last);
+        printf("\n%d/%d", s, last);
+    }
     [37]u8 b;
     [37]u8 o;
     for (isize i = 0; i < sizeof(b); i += 1)
