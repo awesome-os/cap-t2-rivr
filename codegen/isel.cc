@@ -512,7 +512,8 @@ ISel::Addr ISel::address(Inst* a, u32 size, bool self) {
     }
     // (j + c) << s is j << s plus c << s, unless j + c is computed anyway
     // (an induction variable's next value): then j would stay live too
-    if (x->op == Op::Add && isC(x->args[1]) && onlyAddresses(x) && indexDisp() && !condUser(x) &&
+    if (x->op == Op::Add && isC(x->args[1]) && (!insAt.n || !insAt[x->id]) && onlyAddresses(x) && indexDisp() &&
+        !condUser(x) &&
         !__builtin_add_overflow(d, (i64)((u64)x->args[1]->imm << s), &nd) && dispOk(nd)) {
       d = nd;
       x = x->args[0];

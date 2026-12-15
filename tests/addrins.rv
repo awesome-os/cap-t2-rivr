@@ -1,0 +1,18 @@
+// exit: 0
+// an index that is a sum with a constant and, where the target has bit
+// field insertions (m68k's bfins), one of those: the address of an access
+// takes the sum whole, its shifted operand has no value of its own
+fn isize at(*isize w, *isize n) {
+    w[4 * *n + 1] = 7;
+    w[4 * *n + 1]
+}
+
+fn isize main(isize argc, **u8 argv) {
+    [16]isize w;
+    isize n = argc + 1;
+    for (isize i = 0; i < 16; i += 1)
+        w[i] = i;
+    if (at(&w[0], &n) != 7 || w[9] != 7 || w[8] != 8)
+        return 1;
+    0
+}
