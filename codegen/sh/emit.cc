@@ -171,6 +171,11 @@ SH4::SH4() {
         ri.alias[FV0 + k].push(r);
         ri.alias[r].push(FV0 + k);
       }
+  // a double in drk is also frk+1 (the odd singles hold arguments and results)
+  for (u32 k = 0; k < NDR; k++) {
+    ri.alias[D0 + k].push(FO0 + k);
+    ri.alias[FO0 + k].push(D0 + k);
+  }
 }
 
 // an access without a displacement for r0: indexed, at @Rn or mov.l's
