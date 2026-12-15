@@ -616,9 +616,30 @@ RIVR_NOINLINE void Sema::fold(Expr* e, const CVal& c) {
   e->ival = e->neg ? 0 - c.v : c.v;
 }
 
-// a global's initializer: constant expressions, folded; not reported
+// a copy of the folded literal a constant was declared with
+RIVR_NOINLINE Expr* Sema::constCopy(Expr* x) {
+  Expr* c = m.A.make<Expr>();
+  *c = *x;
+  if (x->k == EK::ArrayLit || x->k == EK::StructLit) {
+    Vec<Expr*> v;
+    for (Expr* a : x->args)
+      v.push(a ? constCopy(a) : nullptr);
+    c->args = m.A.slice(v);
+  }
+  return c;
+}
+
+// a global's initializer: constant expressions, folded, and the value of
+// another constant of a struct type (its literal's copy); not reported
 // again after errors since mark
 RIVR_NOINLINE void Sema::constInit(Expr* e, u32 mark) {
+  Stmt* d = e->k == EK::Name && e->var && e->var->global ? e->var->decl : nullptr;
+  if (d && !d->mut && d->e && d->e->k == EK::StructLit) {
+    Loc l = e->loc;
+    *e = *constCopy(d->e);
+    e->loc = l;
+    return;
+  }
   if (e->k == EK::ArrayLit || e->k == EK::StructLit) {
     for (Expr* x : e->args)
       if (x)

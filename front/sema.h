@@ -133,6 +133,7 @@ struct Sema {
   bool binaryConst(Expr* e, Type* t, CVal& c);
   bool castConst(Expr* e, Type* to, CVal& c);
   static void fold(Expr* e, const CVal& c);
+  Expr* constCopy(Expr* x);
   void constInit(Expr* e, u32 mark);
   Type* init(Expr* e, Type* t);
   Type* named(Sym s);
