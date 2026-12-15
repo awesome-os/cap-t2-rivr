@@ -1939,9 +1939,9 @@ bool Opt::simplifyInst(Inst* i) {
           return true;
         }
         if ((i->op == Op::LeU && isK(b, 0)) || (i->op == Op::LtU && isK(b, 1)))
-          return mutate2(i, Op::Eq, a, isK(b, 0) ? b : constBefore(i, 0, IT_W));
+          return mutate2(i, Op::Eq, a, isK(b, 0) ? b : constBefore(i, 0, b->ty));
         if ((i->op == Op::LtU && isK(a, 0)) || (i->op == Op::LeU && isK(a, 1)))
-          return mutate2(i, Op::Ne, b, isK(a, 0) ? a : constBefore(i, 0, IT_W));
+          return mutate2(i, Op::Ne, b, isK(a, 0) ? a : constBefore(i, 0, a->ty));
       }
       return cmpSameAddr();
     case Op::Eq:

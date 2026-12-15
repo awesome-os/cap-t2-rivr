@@ -1,0 +1,57 @@
+// a 64-bit x <u 1 became x == 0 with a zero of word type (the simplifier during
+// inlining), which the legalization of 64-bit values on 32-bit targets refused
+// flags: -Wno-unused-variable
+// exit: 0
+fn T gsel<T>(T a, T b, bool c) {
+    if (c) a else b
+}
+
+[64]i8 ga_i8_0;
+[128]i8 ga_i8_1;
+u8 g_u8_1 = 43;
+u16 g_u16_0 = 0x20;
+i32 g_i32_1 = 9;
+[64]u32 ga_u32_0;
+const i64 K_i64 = 4;
+u64 g_u64_1 = 0;
+[64]u64 ga_u64_0;
+f32 g_f32_0 = (-483.0);
+bool g_bool_1 = false;
+
+fn i8 f4(i64 p0) {
+    u64 h = 9223372036854775807;
+    h = ((h ^ g_u64_1) * 1099511628211);
+    if !(((h << 5) < ((1 as i8) as u64)) && ((ga_u32_0[8] == 4294967294) &&
+            ((((3114 as i32) & 1023) as f32) > g_f32_0))) {}
+    (h as i8)
+}
+
+fn i8 f5(i8 p0) {
+    u64 h = 0xeea6300;
+    switch (((g_u16_0 >> (g_u8_1 & 15)) - min((0x8 as u16), g_u16_0)) & 3) {
+    default:
+        {
+            for (isize i4 = 0; i4 < 8; i4 += 1) {
+                switch ((i4 as i8) & 31) {
+                case 31:
+                    {
+                        i8 v5 = ((f4((if (g_bool_1) (2 as i64) else K_i64)) <<< h) *
+                            (gsel<i8>((ga_i8_0[i4] - (-93)), p0, g_bool_1) <<
+                            ((gsel<u64>(h, ga_u64_0[i4], g_bool_1) as u8) & 7)));
+                    }
+                }
+            }
+        }
+    }
+    ((h ^ (h >> 36)) as i8)
+}
+
+fn drv0() {
+    u64 r = (f4((((-4) as i64) ^ 33595933690450)) as u64);
+    u64 r = (f5((ga_i8_1[64] >> (g_i32_1 & 7))) as u64);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    0
+}
