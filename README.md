@@ -72,7 +72,8 @@ On x86-64 with AVX-512, `vcvtusi2ss` and `vcvtusi2sd` convert an unsigned
 64-bit integer from a register or memory directly to a float.
 For nested loops, the emitter can move alignment padding to the outer loop
 entry so the inner loop stays within a fetch line without executing that
-padding on every outer iteration.
+padding on every outer iteration. On x86-64, inner loops with more than
+12 instructions are shifted so no 64-byte op-cache window exceeds that limit.
 On x86-64, linear scan prefers bases that can encode scaled accesses
 with no displacement byte when the offset is zero.
 SLP discounts shared loads when costing a vector copy. When scalar uses

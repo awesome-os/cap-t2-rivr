@@ -60,6 +60,8 @@ struct Emitter {
   // an innermost loop of at most loopLine() bytes that would cross a
   // multiple of it starts at the next one (fetch lines; 0: none)
   virtual u32 loopLine() { return 0; }
+  // max instructions packed into one loopLine() op-cache window (0: unlimited)
+  virtual u32 loopLineOps() { return 0; }
   virtual u32 loopPad() { return 0; }
   // a block that must start at a multiple of this (0: none), whatever the padding costs
   virtual u32 blockAlign(u32 b) { return 0; }

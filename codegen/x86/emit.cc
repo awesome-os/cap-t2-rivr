@@ -2220,10 +2220,12 @@ struct X64Emitter : Emitter {
   u32 funcAlign() override { return 16; }
   u32 codeAlign() override { return 1; }
   // a short loop in one 64-byte line: LINPACK's daxpy loop took twice
-  // the time where its 36 bytes crossed one (Zen 5)
+  // the time where its 36 bytes crossed one (Zen 5); cap at 12 ops per
+  // 64-byte op-cache window so denser loops split across two windows
   u32 loopAlign() override { return 16; }
   u32 loopPad() override { return 15; }
   u32 loopLine() override { return 64; }
+  u32 loopLineOps() override { return m32 ? 0 : 12; }
   // the SDM's recommended multi-byte nops
   void nops(u32 bytes) override {
     // 0F 1F needs the P6 family (SDM, NOP): on i386 lea of %esi with a zero
