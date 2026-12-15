@@ -1913,28 +1913,41 @@ struct Sel : ISel {
     vfl = isVecFloat(x->ty);
     lane = lgBytes(laneBytes(x->ty));
     // AVX-512: the mask's bytes into k2, all set (CF), or ~x's none (ZF);
-    // the lanes of a compare only this tests directly
+    // the lanes of a compare only this tests directly; VAll's imm lanes: a
+    // kortest of that many bits, byte signs as AVX2 (vpmovmskb: xmm0-15)
     if (evex()) {
+      u32 kn = kwidth(c->imm ? (u32)c->imm * laneBytes(x->ty) : 64);
+      if (isSignZero(x) && c->imm == 32) {
+        u32 s = reg(x->args[1]);
+        if (isVreg(s))
+          mf.restrict(s, 1);
+        putRR(PMOVMSKB, g, s).aux = X_VEX;
+        MInst& m = putP(TEST);
+        m.nu = 1;
+        m.r[0] = g;
+        m.aux = 1;
+        return CE;
+      }
       if (isSignZero(x)) {
         auto _h0 = reg(x->args[1]);
         MInst& k = putP(VPMOVB2M);
         k.nu = 1;
         k.r[0] = _h0;
-        putP(KORTESTQ);
+        putP(KORTESTQ).imm = kn;
         return CE;
       }
       bool nx = x->op == ::Op::Not;
       Inst* y = nx ? x->args[0] : x;
       if (fusedEq(y)) {
         u32 kl = kcompare(y);
-        putP(KORTESTQ).imm = kl;
+        putP(KORTESTQ).imm = c->imm ? kwidth((u32)c->imm) : kl;
         return nx ? CE : CB;
       }
       auto _h0 = reg(nx ? x->args[0] : x);
       MInst& k = putP(nx ? VPTESTMB : VPMOVB2M);
       k.nu = 1;
       k.r[0] = _h0;
-      putP(KORTESTQ);
+      putP(KORTESTQ).imm = kn;
       return nx ? CE : CB;
     }
     if (!mmx() && isSignZero(x)) {
@@ -2561,7 +2574,18 @@ struct Sel : ISel {
   // through a not): each compares into k2 again, no vector mask
   static bool tests(Inst* x) { return vecTestsOnly(x); }
   bool fusedMaskAcc(Inst* e) { return evex() && vecFusedMaskAcc(e); }
-  bool fusedEq(Inst* e) { return evex() && (vecFusedMaskAcc(e) || vecFusedEq(e)); }
+  // tests of fewer than 8 lanes (kortestb's) keep the compare as a vector
+  static bool fewLanes(Inst* e) {
+    for (Inst* u : e->users)
+      if (u->op == ::Op::Not ? fewLanes(u) : (u->op == ::Op::VAll || u->op == ::Op::VFirst) && u->imm && u->imm < 8)
+        return true;
+    return false;
+  }
+  bool fusedEq(Inst* e) { return evex() && (vecFusedMaskAcc(e) || (vecFusedEq(e) && !fewLanes(e))); }
+  // kortest's width (q, d, w, b) for n bits
+  static u32 kwidth(u32 n) { return n >= 64 ? 0 : n >= 32 ? 1
+                                              : n >= 16   ? 2
+                                                          : 3; }
   // the compare of fused e into k2..k5 (2 + kr); its lanes' log2 bytes
   RIVR_NOINLINE u32 kcompare(Inst* e, u32 kr = 0) {
     u32 lb = laneBytes(e->ty), lg = lb == 1 ? 0 : lb == 2 ? 1
@@ -3210,10 +3234,10 @@ struct Sel : ISel {
   }
   RIVR_NOINLINE void vfirst(Inst* i, Inst* a) {
     // A folded VAll on the incoming edge already extracted the byte sign bits.
-    if (!evex() && !mmx() && isSignZero(a) && i->bb->preds.n == 1) {
+    if ((!evex() || i->imm == 32) && !mmx() && isSignZero(a) && i->bb->preds.n == 1) {
       Inst* t = i->bb->preds[0]->term();
       Inst* c = t->op == ::Op::CondBr ? t->args[0] : nullptr;
-      if (c && c->op == ::Op::VAll && c->args[0] == a && folded[c->id] == F_COND) {
+      if (c && c->op == ::Op::VAll && c->args[0] == a && c->imm == i->imm && folded[c->id] == F_COND) {
         putRR(BSF, v(i), v(c));
         return;
       }

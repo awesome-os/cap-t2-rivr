@@ -62,6 +62,12 @@ copies on SSE2 and lets AVX2 and AVX-512 fold loads into OR operations.
 Bounded scans with one unconditional load can start with a vector when
 the bounds and page checks pass. SSE2 and AVX2 can reuse the sign mask
 from the branch to locate the first failing byte.
+On AVX-512, the single-vector loop that leads into a scan's aligned
+4×64-byte loop loads 32 bytes (`VecUnit::entry`) and tests that many
+lanes: byte signs by `vpmovmskb` as on AVX2, compares by a narrower
+`kortest`. Short runs avoid the latency of moving a k register's mask and
+loads split across cache lines (utf8 `valid` on mixed text: 835M to 748M
+cycles on Zen 5, AVX2 701M).
 Scalar passes also combine byte accesses in straight-line `inline` helpers
 before costing, lower single-bit products to masks, fold conditional bit
 toggles into a shifted XOR, propagate exact branch conditions into phi

@@ -4815,7 +4815,8 @@ struct EarlyExit : VecBase {
   Vec<u8> mask;                  // by id: a compare or logic of compares, its lanes all ones or zero
   static const u32 PAGE = 4096;  // the smallest page of every target
 
-  bool ff;  // first-faulting loads: lane 0 safe is enough
+  bool ff;     // first-faulting loads: lane 0 safe is enough
+  u32 nl = 0;  // lanes of the narrower vectors being emitted (VecUnit::entry), 0 the unit's
   EarlyExit(IRModule& m, IRFunc* fn) : VecBase(m, fn), ff(m.vec.partial && m.vec.ff) {}
 
   bool inLoop(Inst* x) override { return x->bb->id < in.n && in[x->bb->id]; }
@@ -5190,6 +5191,10 @@ struct EarlyExit : VecBase {
   // the loop from block B at index vi, continuing to phi x of block back
   RIVR_NOINLINE void emitLoop(Block* B, Inst* vi, bool aligned, Block* back, Inst* x, i32 al, u32 lanes,
                               const Vec<Inst*>* lims = nullptr) {
+    // a single vector ahead of the aligned loop: the unit's entry width
+    nl = !aligned && al >= 0 && !ff && U.entry && U.entry < U.bytes && U.entry >= S ? U.entry / S : 0;
+    if (nl)
+      lanes = nl;
     u32 unroll = unrollOf(al, aligned);
     u32 step = unroll * lanes;
     // a branch per check: bounds i < n of all lanes, then every array's
@@ -5276,6 +5281,7 @@ struct EarlyExit : VecBase {
       }
     }
     Inst* go = mkW(VB, Op::VAll, all);
+    go->imm = nl;
     // down to the aligned index (at least one element on) only when continuing;
     // in an aligned loop, a continuation block lets vn coalesce into vi
     Block* VC = al >= 0 ? blockAfter(VB) : nullptr;
@@ -5283,7 +5289,7 @@ struct EarlyExit : VecBase {
     Inst* vn = mkW(VNext, Op::Add, vi, got ? got : k(VNext, step));
     if (VC) {
       if (!aligned) {
-        Inst* m = misalign(VC, al, vn, U.bytes);
+        Inst* m = misalign(VC, al, vn, lanes * S);
         vn = mkW(VC, Op::Sub, vn, S == 1 ? m : make(VC, Op::ShrL, IT_W, m, k(VC, lg(S))));
       }
       br(VC, back);
@@ -5316,10 +5322,13 @@ struct EarlyExit : VecBase {
         curX = nxt;
       }
     } else {
-      Inst* at = mkW(VX, Op::Add, vi, make(VX, Op::VFirst, IT_W, !ff && U.partial ? body(VX, vi, got) : all));
+      Inst* first = make(VX, Op::VFirst, IT_W, !ff && U.partial && !nl ? body(VX, vi, got) : all);
+      first->imm = nl;
+      Inst* at = mkW(VX, Op::Add, vi, first);
       br(VX, H);
       addArg(iv, at);
     }
+    nl = 0;
   }
 
   RIVR_NOINLINE void transform() {
@@ -5482,7 +5491,7 @@ struct EarlyExit : VecBase {
       vl = mkW(VB, Op::VLen, rem);
       vl->imm = S;
     } else {
-      vl = k(VB, U.bytes / S);
+      vl = k(VB, nl ? nl : U.bytes / S);
     }
     Inst* all = nullptr;
     for (u32 pass = part ? 0 : 1; pass < 2; pass++) {

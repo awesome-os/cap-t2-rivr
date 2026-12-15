@@ -453,6 +453,7 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows) {
   setRange(ri.allocatable, MM0, MM0 + 7);
   addRange(RC_VEC, ZMM16, ZMM16 + 15, false, false, 1);
   setRange(ri.allocatable, ZMM16, ZMM16 + 15);
+  setRange(ri.sub[1], XMM0, XMM0 + 15);  // VEX operands with AVX-512 (vpmovmskb)
   static_assert(OP32_END <= 512, "x64ImpOps covers opcodes 0..511");
   struct ImpBits {
     u64 w[8] = {};
@@ -1458,6 +1459,7 @@ bool X86::enableExt64(std::string_view name) {
     vec.perm = 0;
     vec.slp = false;
     vec.earlyUnroll = false;
+    vec.entry = 0;
     return true;
   }
   vec.perm = 16;
@@ -1480,10 +1482,13 @@ bool X86::enableExt64(std::string_view name) {
   ext = (ext & EXT_SCALAR) | p->extAdd;
   vec.bytes = p->bytes;
   vec.fpBytes = 0;
+  vec.entry = 0;
   vec.regs = p->regs;
   vec.caps[4] = (vec.caps[4] & VC_HALF) | VC_FTOI | VC_FLOAT | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FMA | VC_RED;
   vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FMA | VC_RED;
   if (p->bytes == 64) {
+    // short scans by ymm: a k register's mask costs latency, zmm loads split lines
+    vec.entry = 32;
     vec.partial = true;
     vec.slp = true;
     vec.caps[0] = VC_ADD | VC_LOGIC | VC_CMP | VC_LT | VC_LTU | VC_USAT | VC_ABS | VC_SMIN | VC_UMIN | VC_RED | VC_NARROW;

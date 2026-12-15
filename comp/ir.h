@@ -127,7 +127,8 @@ enum class Op : u8 {
   // operand type, VAll(m) is 1 when every lane of m is nonzero, VFirst(m)
   // the index of m's first
   // zero lane (only defined when there is one; on partial units, lanes are
-  // the active ones, and without a zero lane VFirst is their number);
+  // the active ones, and without a zero lane VFirst is their number); imm
+  // n > 0: of m's first n lanes only (vectors of VecUnit::entry bytes);
   // VLanes is the lanes of imm bytes of a whole vector (units with exact);
   // VRed(v, vl[, acc]) the reduction of v's vl lanes by the operation imm (Add,
   // Xor, Or, And, FAdd) into a word or float, modulo the lanes' width (units
@@ -745,6 +746,7 @@ struct VecUnit {
   bool slp = false;          // 2-wide f64 SLP (VPack, VSwap, 2-lane VLoad/VStore)
   bool permMem = false;      // VPerm reads a constant control from memory (no register)
   bool earlyUnroll = false;  // unroll fixed-width EarlyExit loops 4x
+  u8 entry = 0;              // bytes of an EarlyExit loop's single vectors ahead of its aligned loop, 0 = bytes
   u32 width(u8 ty) const { return isVecFloat(ty) && fpBytes ? (u32)fpBytes : bytes; }
   u32 maxBytes() const { return fpBytes > bytes ? (u32)fpBytes : bytes; }
 };
