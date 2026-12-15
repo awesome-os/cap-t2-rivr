@@ -1,0 +1,93 @@
+// driver: tests/tools/re2rv.sh
+// re2rv: std.regex patterns as rivr source, each a constant Pattern with
+// its DFAs as tables (Regex.generate), for programs that know their patterns
+// when they are compiled: re2rv [-r] [-m BYTES] [-s] FILE... writes the
+// module of the patterns in the files, a line a name and after blanks its
+// pattern in the Perl syntax; empty lines and those of a # are skipped. -r:
+// the constants alone, the patterns compiled when the program runs; -m: the
+// most bytes of tables a pattern gets (its DFAs, then its groups' one-pass
+// table where those bytes hold it too); -s: an error for a pattern that
+// needs its program when the program runs, which brings std.regex's parser,
+// compiler and matchers by a program into it
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std;
+import std.string;
+import std.bufio;
+import std.io;
+import std.regex;
+
+fn bool blank(u8 c) return c == ' ' || c == '\t';
+
+fn isize main(isize argc, **u8 argv) {
+    String out;
+    out.append_c("// made by re2rv, not to be edited\n\nimport std.string;\nimport std.regex;\n");
+    bool bad = false, strict = false;
+    isize most = TABLES_MOST;
+    for (isize a = 1; a < argc; a += 1) {
+        if argv[a][0] == '-' && argv[a][1] == 'r' && argv[a][2] == 0 {
+            most = 0;
+            continue;
+        }
+        if argv[a][0] == '-' && argv[a][1] == 's' && argv[a][2] == 0 {
+            strict = true;
+            continue;
+        }
+        if argv[a][0] == '-' && argv[a][1] == 'm' && argv[a][2] == 0 && a + 1 < argc {
+            Str number(argv[a + 1]);
+            i64 m;
+            bool ok;
+            m, ok = number.to_i64();
+            if !ok || m < 0 {
+                fprintf(2, "re2rv: -m takes a number of bytes\n");
+                return 2;
+            }
+            most = min(m, TABLES_MOST as i64) as isize;
+            a += 1;
+            continue;
+        }
+        i64 fd = if (is_dash(argv[a])) 0 else open(argv[a]);
+        if fd < 0 {
+            fprintf(2, "re2rv: cannot open %s\n", argv[a]);
+            return 2;
+        }
+        Reader r(fd);
+        Str line;
+        for (isize no = 1; r.line('\n', &line); no += 1) {
+            isize n = line.n, i = 0;
+            if (n > 0 && line.p[n - 1] == '\n')
+                n -= 1;
+            while (i < n && blank(line.p[i]))
+                i += 1;
+            if (i == n || line.p[i] == '#')
+                continue;
+            isize s = i;
+            while (i < n && !blank(line.p[i]))
+                i += 1;
+            Str name(&line.p[s], i - s);
+            while (i < n && blank(line.p[i]))
+                i += 1;
+            Str pattern(&line.p[i], n - i);
+            Regex re(pattern);
+            out.push('\n');
+            if re.error() >= 0 {
+                fprintf(2, "%s:%d: %s, at %d of the pattern\n", argv[a], no, re.message(),
+                    re.error());
+                bad = true;
+            } else if !re.generate(&out, name, pattern, most) {
+                fprintf(2, "%s:%d: the pattern's DFAs are too big\n", argv[a], no);
+                bad = true;
+            } else if strict && re.fallback() != null {
+                fprintf(2, "%s:%d: %s\n", argv[a], no, re.fallback());
+                bad = true;
+            }
+        }
+        if (fd > 0)
+            close(fd);
+    }
+    if (bad)
+        return 1;
+    write(1, out.c(), out.len() as i64);
+    0
+}

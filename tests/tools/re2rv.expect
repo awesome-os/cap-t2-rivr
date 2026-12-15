@@ -1,0 +1,26 @@
+-- exit 0
+same
+// made by re2rv, not to be edited
+import std.string;
+import std.regex;
+pub const Pattern ident = { .p = "[A-Za-z_][A-Za-z0-9_]*", .n = 22, .slow = regex_engine };
+pub const Pattern number = { .p = "[0-9]+(\\.[0-9]+)?", .n = 17, .groups = 1, .slow = regex_engine };
+pub const Pattern pair = { .p = "(\\w+)=(\\d+)", .n = 11, .groups = 2, .slow = regex_engine };
+pub const Pattern bline = { .p = "(?m)^b.*$", .n = 9, .slow = regex_engine };
+pub const Pattern lazy = { .p = "a.*?b|c", .n = 7, .slow = regex_engine };
+pub const Pattern empty = { .p = "x*", .n = 2, .slow = regex_engine };
+pub const Pattern euro = { .p = "(?u)[\xc3\xa0-\xc3\xbf]+\xe2\x82\xac", .n = 15, .slow = regex_engine };
+pub const Pattern edge = { .p = "\\b[a-z]+\\b", .n = 10, .slow = regex_engine };
+pub const Pattern word = { .p = "hello", .n = 5, .pre = "hello", .npre = 5 };
+pub const Pattern named = { .p = "(?<key>\\w+)=(\\d+)(?P<unit>[a-z]*)", .n = 33, .groups = 3, .slow = regex_engine };
+-- exit 0
+2
+-- exit 1
+needs:1: the pattern's groups need the Pike VM, or their table more bytes
+-- exit 0
+0
+-- exit 1
+bad:1: Unmatched ( or \(, at 0 of the pattern
+bad:2: nested quantifier, at 2 of the pattern
+bad:5: the pattern's DFAs are too big
+0
