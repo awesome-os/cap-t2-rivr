@@ -1,0 +1,32 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// ir-target: x86-64
+// The pointer escapes on one path. Both inputs have other uses across the branches.
+// asm: << 2, 1
+// asm: << 2, 2
+
+pub fn u64 read_or_save(*u8 base, isize index, **u8 out, i32 mode) {
+    *u8 p = &base[index << 2];
+    if mode == 0 {
+        *out = p;
+        return 0;
+    }
+    if (mode == 1)
+        return p[1] as u64 + base[0] as u64;
+    p[2] as u64 + (index << 2) as u64
+}
+
+fn isize main() {
+    [8]u8 bytes;
+    *u8 out;
+    bytes[0] = 0;
+    bytes[5] = 19;
+    bytes[6] = 23;
+    if (read_or_save(&bytes[0], 1, &out, 2) != 27)
+        return 2;
+    if (read_or_save(&bytes[0], 1, &out, 1) != 19)
+        return 1;
+    read_or_save(&bytes[0], 1, &out, 0);
+    (out != &bytes[4]) as isize
+}

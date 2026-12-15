@@ -479,7 +479,11 @@ ISel::Addr ISel::address(Inst* a, u32 size, bool self) {
     a = peelData(a, r.disp, a == top);
   r.base = a;
   u32 shifts = indexShifts(size);
-  if (!shifts || a->op != Op::Add || condUser(a) || (insAt.n && insAt[a->id]) || (a != top && !onlyAddresses(a)))
+  if (!shifts || a->op != Op::Add || condUser(a) || (insAt.n && insAt[a->id]))
+    return r;
+  // Across branches, fold a shared base and index into the access so the
+  // sum need only be materialized on paths that use it as a value.
+  if (a != top && !onlyAddresses(a) && (a->bb == top->bb || irSoleUser(a->args[0]) || irSoleUser(a->args[1])))
     return r;
   // a sum with a constant left whole (needed elsewhere) is the base
   i64 nd;

@@ -48,6 +48,8 @@ number of active lanes, including in the final partial vector.
 Scalar runtime unrolling can reuse the same temporaries for consecutive
 copies and fills with constant-offset addresses, even when unrelated values
 are live across the loop.
+Indexed addressing can fold a shared base and index into field accesses
+across branches even when another path needs the computed pointer.
 On x86, different conditional moves can share the same register comparison.
 On x86-64, a 32-bit operation can supply a zero-extended result even when
 other users also read the low bits.
