@@ -761,83 +761,51 @@ void Opt::slotEscapeAnalysis() {
       }
       trimScratchVec(work);
     } else if (cands.n > 1) {
-      // bit-parallel forward reachability over all escaping slots at once
-      static Vec<Block*> work;
-      static Vec<u8> inQ;
-      work.reserve(nb);
-      inQ.resize(nb);
-      if (nb)
-        memset(inQ.p, 0, nb);
+      // bit-parallel forward reachability over all escaping slots at once: a
+      // block reaches what its predecessors do, in reverse postorder (then the
+      // blocks entry does not reach) until nothing changes, a pass per loop level
       u32 K = cands.n, W = (K + 63) / 64;
       slotReachW = W;
       slotReachBits.resize(nb * W);
       u64* rp = slotReachBits.p;
       if (nb)
         memset(rp, 0, (size_t)nb * W * sizeof(u64));
-      Block** wp = work.p;
-      u8* iq = inQ.p;
-      u32 wn = 0;
       for (u32 j = 0; j < K; j++) {
         slotBit[cands[j]] = (i32)j;
         u64 bit = 1ull << (j & 63);
         u32 w = j >> 6;
-        for (Inst* u : esc[cands[j]]) {
-          u32 bid = u->bb->id;
-          rp[bid * W + w] |= bit;
-          if (!iq[bid]) {
-            iq[bid] = 1;
-            wp[wn++] = u->bb;
-          }
-        }
+        for (Inst* u : esc[cands[j]])
+          rp[u->bb->id * W + w] |= bit;
       }
-      if (W == 1) {
-        while (wn) {
-          Block* b = wp[--wn];
-          iq[b->id] = 0;
-          u64 rb = rp[b->id];
-          Block** sp = b->succs.p;
-          u32 sn = b->succs.n;
-          for (u32 k = 0; k < sn; k++) {
-            Block* s = sp[k];
-            u32 sid = s->id;
-            u64 nv = rp[sid] | rb;
-            if (nv != rp[sid]) {
-              rp[sid] = nv;
-              if (!iq[sid]) {
-                iq[sid] = 1;
-                wp[wn++] = s;
-              }
-            }
-          }
-        }
-      } else {
-        while (wn) {
-          Block* b = wp[--wn];
-          iq[b->id] = 0;
+      static Vec<Block*> ord;
+      static Vec<u8> inOrd;
+      ord.clear();
+      inOrd.assign(nb, 0);
+      for (Block* b : irRPO(f)) {
+        inOrd[b->id] = 1;
+        ord.push(b);
+      }
+      for (Block* b : f->blocks)
+        if (!inOrd[b->id])
+          ord.push(b);
+      for (bool ch = true; ch;) {
+        ch = false;
+        for (Block* b : ord) {
           u64* rb = rp + b->id * W;
-          Block** sp = b->succs.p;
-          u32 sn = b->succs.n;
-          for (u32 k = 0; k < sn; k++) {
-            Block* s = sp[k];
-            u32 sid = s->id;
-            u64* rs = rp + sid * W;
-            bool ch = false;
+          for (Block* p : b->preds) {
+            const u64* rq = rp + p->id * W;
             for (u32 w = 0; w < W; w++) {
-              u64 nv = rs[w] | rb[w];
-              if (nv != rs[w]) {
-                rs[w] = nv;
+              u64 nv = rb[w] | rq[w];
+              if (nv != rb[w]) {
+                rb[w] = nv;
                 ch = true;
               }
             }
-            if (ch && !iq[sid]) {
-              iq[sid] = 1;
-              wp[wn++] = s;
-            }
           }
         }
       }
-      trimScratchVec(work);
-      trimScratchVec(inQ);
+      trimScratchVec(ord);
+      trimScratchVec(inOrd);
     }
     // A noncapturing call can still read and write its arguments in this block.
     for (LocalUse u : local) {
