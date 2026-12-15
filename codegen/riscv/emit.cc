@@ -233,6 +233,7 @@ static constexpr char opNames[] =
     "vmerge.vim\0"
     "vadd.vi\0"
     "vcpop.m\0"
+    "vfirst.m\0"
     "vmsbf.m\0"
     "vid.v\0"
     "vle8ff.v\0"
@@ -545,6 +546,7 @@ const OpInfo info[] = {
     {F_V, 0x57, 3, 0x17},
     {F_V, 0x57, 3, 0x00},
     {F_VM, 0x57, 2, 0x10, 16},
+    {F_VM, 0x57, 2, 0x10, 17},
     {F_VM, 0x57, 2, 0x14, 1},
     {F_VM, 0x57, 2, 0x14, 17},
     {F_VL, 0x07, 0, 0, 16},
@@ -911,6 +913,7 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
       {VFREDUSUM_VS, scOp(OC_VMUL)},
       {VFREDOSUM_VS, scOp(OC_VMUL)},
       {VCPOP_M, scOp(OC_VMUL)},
+      {VFIRST_M, scOp(OC_VMUL)},
       {VMV_X_S, scOp(OC_VMUL)},
       {VFADD_VV, scOp(OC_VFP)},
       {VFSUB_VV, scOp(OC_VFP)},
@@ -1337,7 +1340,7 @@ static u32 compress(u32 w) {
 // mul (RISC-V unprivileged ISA, "Zc*" Extension for Code Size Reduction)
 static u32 compressZcb(u32 w) {
   u32 op = w & 0x7f, rd = (w >> 7) & 31, f3 = (w >> 12) & 7, rs1 = (w >> 15) & 31, rs2 = (w >> 20) & 31, f7 = w >> 25;
-  i64 immI = (i32)w >> 20, immS = (i64)((i32)w >> 25) << 5 | ((w >> 7) & 31);
+  i64 immI = (i32)w >> 20, immS = (i64)((i32)w >> 25) * 32 | ((w >> 7) & 31);
   // the offset's bit 0 in bit 6, bit 1 in bit 5; halfwords: lh's 1 in bit 6
   auto mem = [](u32 f6, u32 base, i64 off, u32 r, u32 b6) { return f6 << 10 | (base - 8) << 7 | b6 << 6 | bit(off, 1) << 5 | (r - 8) << 2; };
   auto unary = [](u32 r, u32 f) { return 0x9c60u | (r - 8) << 7 | f << 2 | 1; };
@@ -1515,6 +1518,9 @@ struct RvEmitter : Emitter {
       if (xthead) {
         if (m.op == VCPOP_M) {
           f6 = 0x14;
+          rs1 = 0;
+        } else if (m.op == VFIRST_M) {
+          f6 = 0x15;
           rs1 = 0;
         } else if (m.op == VMSBF_M || m.op == VID_V) {
           f6 = 0x16;

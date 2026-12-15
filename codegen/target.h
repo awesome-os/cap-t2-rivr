@@ -202,6 +202,23 @@ inline RIVR_NOINLINE void instOperands(Target& T, const MFunc& f, const MInst& m
   T.operands(m, uses, defs, clobber);
 }
 
+struct InstOpsView {
+  const u32 *dp, *up;
+  u32 dn, un;
+  bool clobber;
+};
+
+inline InstOpsView instOperandsView(Target& T, const MFunc& f, const MInst& m, Vec<u32>& uses, Vec<u32>& defs) {
+  u16 op = m.op;
+  if (__builtin_expect(T.impOpBits && op < 512 && !(T.impOpBits[op >> 6] & (1ull << (op & 63))), 1))
+    return InstOpsView{m.r, m.r + m.nd, m.nd, m.nu, false};
+  uses.clear();
+  defs.clear();
+  bool clobber = false;
+  instOperands(T, f, m, uses, defs, clobber);
+  return InstOpsView{defs.p, uses.p, defs.n, uses.n, clobber};
+}
+
 Target* targetRV64();
 Target* targetRV64Krnl();
 Target* targetARM64();

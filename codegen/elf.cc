@@ -167,6 +167,47 @@ struct ElfFile {
     o.word(s.type == PT_LOAD ? T.pageSize : 16);
   }
 
+  // mode: 0 = exec (fixed offs, relro RO before data), 1 = reloc object (relro RW after bss),
+  //       2 = shared (.dynamic between relro and data)
+  RIVR_NOINLINE u16 addCoreSections(const Obj& o, const Layout& L, u64 textAlign, u16* secIdx, u8 mode,
+                                    u64 textOff = 0, u64 roOff = 0, u64 dataOff = 0, u16* dynIdx = nullptr,
+                                    u64 dynVA = 0, u64 dynSize = 0, const Vec<u8>* dynData = nullptr) {
+    auto fix = [&](u16 idx, u64 off) {
+      if (mode == 0) {
+        secs[idx].fixed = true;
+        secs[idx].off = off;
+      }
+    };
+    u16 textIdx = section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, L.textVA, o.text.n, textAlign, &o.text);
+    fix(textIdx, textOff);
+    if (o.rodata.n) {
+      secIdx[Global::RODATA] = section(".rodata", SHT_PROGBITS, SHF_ALLOC, L.roVA, o.rodata.n, 16, &o.rodata);
+      fix(secIdx[Global::RODATA], roOff);
+    }
+    auto addRelro = [&]() {
+      if (o.relro.n) {
+        secIdx[Global::RELRO] = section(".data.rel.ro", SHT_PROGBITS, SHF_ALLOC | (mode ? SHF_WRITE : 0), L.relroVA,
+                                        o.relro.n, 16, &o.relro);
+        fix(secIdx[Global::RELRO], roOff + (L.relroVA - L.roVA));
+      }
+    };
+    if (mode != 1)
+      addRelro();
+    if (mode == 2 && dynIdx)
+      *dynIdx = section(".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, dynVA, dynSize, is64 ? 8 : 4, dynData);
+    if (o.data.n) {
+      secIdx[Global::DATA] = section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, L.dataVA, o.data.n, 16, &o.data);
+      fix(secIdx[Global::DATA], dataOff);
+    }
+    if (o.bss) {
+      secIdx[Global::BSS] = section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, L.bssVA, o.bss, 16, nullptr);
+      fix(secIdx[Global::BSS], dataOff + (L.bssVA - L.dataVA));
+    }
+    if (mode == 1)
+      addRelro();
+    return textIdx;
+  }
+
   RIVR_NOINLINE void finish(Vec<u8>& out, u16 type, u64 entry, const Vec<Seg>& segs) {
     u32 ehsize = is64 ? 64 : 52, phsize = is64 ? 56 : 32, shsize = is64 ? 64 : 40;
     Out st{Vec<u8>(), be, is64};
@@ -335,31 +376,8 @@ void buildElf(Vec<u8>& out, Obj& o, ObjTarget& T, const Layout& L, bool debug) {
   if (debug)
     buildDwarf(o, T, L, dbg);
 
-  u16 textIdx = e.section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, L.textVA, o.text.n, 64, &o.text);
-  e.secs[textIdx].fixed = true;
-  e.secs[textIdx].off = textOff;
   u16 secIdx[Global::NONE] = {};  // by Global::Sect
-  if (o.rodata.n) {
-    secIdx[Global::RODATA] = e.section(".rodata", SHT_PROGBITS, SHF_ALLOC, L.roVA, o.rodata.n, 16, &o.rodata);
-    e.secs[secIdx[Global::RODATA]].fixed = true;
-    e.secs[secIdx[Global::RODATA]].off = roOff;
-  }
-  // relocated by now, read-only after the rest
-  if (o.relro.n) {
-    secIdx[Global::RELRO] = e.section(".data.rel.ro", SHT_PROGBITS, SHF_ALLOC, L.relroVA, o.relro.n, 16, &o.relro);
-    e.secs[secIdx[Global::RELRO]].fixed = true;
-    e.secs[secIdx[Global::RELRO]].off = roOff + (L.relroVA - L.roVA);
-  }
-  if (o.data.n) {
-    secIdx[Global::DATA] = e.section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, L.dataVA, o.data.n, 16, &o.data);
-    e.secs[secIdx[Global::DATA]].fixed = true;
-    e.secs[secIdx[Global::DATA]].off = dataOff;
-  }
-  if (o.bss) {
-    secIdx[Global::BSS] = e.section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, L.bssVA, o.bss, 16, nullptr);
-    e.secs[secIdx[Global::BSS]].fixed = true;
-    e.secs[secIdx[Global::BSS]].off = dataOff + (L.bssVA - L.dataVA);
-  }
+  u16 textIdx = e.addCoreSections(o, L, 64, secIdx, 0, textOff, roOff, dataOff);
   for (DebugSection& d : dbg)
     e.section(d.name, SHT_PROGBITS, 0, 0, d.data.n, 1, &d.data);
   Vec<u32> funcSym;
@@ -401,17 +419,8 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
       setN(&s.data[f.off], 0, f.size, T.bigEndian);
   const char* rel = T.elfRel ? ".rel" : ".rela";
   // loop heads align within it (Emitter::loopAlign)
-  u16 textIdx = e.section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, o.text.n, o.textAlign, &o.text);
   u16 secIdx[Global::NONE] = {};  // by Global::Sect
-  if (o.rodata.n)
-    secIdx[Global::RODATA] = e.section(".rodata", SHT_PROGBITS, SHF_ALLOC, 0, o.rodata.n, 16, &o.rodata);
-  if (o.data.n)
-    secIdx[Global::DATA] = e.section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, o.data.n, 16, &o.data);
-  if (o.bss)
-    secIdx[Global::BSS] = e.section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0, o.bss, 16, nullptr);
-  // written by the dynamic linker of a position-independent program
-  if (o.relro.n)
-    secIdx[Global::RELRO] = e.section(".data.rel.ro", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, o.relro.n, 16, &o.relro);
+  u16 textIdx = e.addCoreSections(o, L0, o.textAlign, secIdx, 1);
   u16 dbgIdx[DS_COUNT] = {};
   for (u32 k = 0; k < dbg.n; k++)
     dbgIdx[k] = e.section(dbg[k].name, SHT_PROGBITS, 0, 0, dbg[k].data.n, 1, &dbg[k].data);
@@ -615,8 +624,7 @@ void buildElfShared(Vec<u8>& out, Obj& o, ObjTarget& T, const char* soname, bool
 
   // the code must link to the same bytes at any address: no text relocations
   Vec<u8> text0;
-  for (u8 c : o.text)
-    text0.push(c);
+  appendBytes(text0, o.text);
   Layout Lm = L;
   for (u64* va : {&Lm.textVA, &Lm.roVA, &Lm.relroVA, &Lm.dataVA, &Lm.bssVA, &Lm.loadVA})
     *va += page;
@@ -641,17 +649,9 @@ void buildElfShared(Vec<u8>& out, Obj& o, ObjTarget& T, const char* soname, bool
   u16 dynsymIdx = e.section(".dynsym", SHT_DYNSYM, SHF_ALLOC, dynsymOff, (u64)nsym * symEnt, W, &e.owned[OWN_DYNSYM]);
   u16 dynstrIdx = e.section(".dynstr", SHT_STRTAB, SHF_ALLOC, dynstrOff, dynstr.n, 1, &dynstr);
   u16 relIdx = nrel ? e.section(rel ? ".rel.dyn" : ".rela.dyn", rel ? SHT_REL : SHT_RELA, SHF_ALLOC, relOff, (u64)nrel * relEnt, W, &e.owned[OWN_REL]) : 0;
-  u16 textIdx = e.section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, L.textVA, o.text.n, 64, &o.text);
   u16 secIdx[Global::NONE] = {};  // by Global::Sect
-  if (o.rodata.n)
-    secIdx[Global::RODATA] = e.section(".rodata", SHT_PROGBITS, SHF_ALLOC, L.roVA, o.rodata.n, 16, &o.rodata);
-  if (o.relro.n)
-    secIdx[Global::RELRO] = e.section(".data.rel.ro", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, L.relroVA, o.relro.n, 16, &o.relro);
-  u16 dynIdx = e.section(".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, dynVA, dynSize, W, &e.owned[OWN_DYN]);
-  if (o.data.n)
-    secIdx[Global::DATA] = e.section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, L.dataVA, o.data.n, 16, &o.data);
-  if (o.bss)
-    secIdx[Global::BSS] = e.section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, L.bssVA, o.bss, 16, nullptr);
+  u16 dynIdx = 0;
+  u16 textIdx = e.addCoreSections(o, L, 64, secIdx, 2, 0, 0, 0, &dynIdx, dynVA, dynSize, &e.owned[OWN_DYN]);
   for (u16 k = 1; k < e.secs.n; k++) {
     e.secs[k].fixed = true;
     e.secs[k].off = e.secs[k].addr;

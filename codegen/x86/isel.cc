@@ -1888,11 +1888,11 @@ struct Sel : ISel {
            x->args[0]->args[0]->op == ::Op::Const && x->args[0]->args[0]->imm == -1;
   }
   RIVR_NOINLINE static bool vAllOnly(Inst* x) {
-    bool any = false;
+    bool any = false, sz = isSignZero(x);
     for (Inst* u : x->users) {
       if (u->op == ::Op::DbgValue)
         continue;
-      if (u->op != ::Op::VAll)
+      if (u->op != ::Op::VAll && !(sz && u->op == ::Op::VFirst))
         return false;
       any = true;
     }
@@ -2635,6 +2635,39 @@ struct Sel : ISel {
   static u32 lgBytes(u32 b) { return b == 1 ? 0 : b == 2 ? 1
                                               : b == 4   ? 2
                                                          : 3; }
+  // Scan forward in i->bb for an adjacent vector load/store pair at disp +/- step.
+  // kind: 0 = extLoad, 1 = truncStore, 2 = blockLoad
+  RIVR_NOINLINE Inst* findMemPair(Inst* i, const Addr& ai, i64 step, u8 kind, u32 lanes, bool& rev) {
+    for (u32 p = at[i->id] + 1; p < i->bb->insts.n; p++) {
+      Inst* w = i->bb->insts[p];
+      if (w->dead || w->op == ::Op::DbgValue)
+        continue;
+      bool ok = false;
+      if (!w->vol && !blkDone[w->id]) {
+        if (kind == 0)
+          ok = w->op == ::Op::VLoad && w->aux != 4 && w->size == i->size && w->ty == i->ty && w->sign == i->sign &&
+               isC(w->args[1]) && (u64)w->args[1]->imm == lanes;
+        else if (kind == 1)
+          ok = w->op == ::Op::VStore && w->aux != 4 && w->size == i->size && w->args[1]->ty == i->args[1]->ty &&
+               isC(w->args[2]) && (u64)w->args[2]->imm == lanes &&
+               (w->args[1]->bb != i->bb || at[w->args[1]->id] < at[i->id]);
+        else
+          ok = w->op == ::Op::VLoad && w->aux == 4 && w->imm == 32;
+      }
+      if (ok) {
+        Addr aw = address(w->args[0], 16);
+        if (aw.base == ai.base && aw.slot == ai.slot && aw.index == ai.index && aw.shift == ai.shift &&
+            (aw.disp == ai.disp + step || aw.disp == ai.disp - step)) {
+          rev = aw.disp < ai.disp;
+          return w;
+        }
+      }
+      if ((kind == 1 && (w->op == ::Op::Load || w->op == ::Op::VLoad)) || w->op == ::Op::Store || w->op == ::Op::VStore ||
+          w->op == ::Op::Call || w->op == ::Op::CallInd || w->op == ::Op::Syscall || w->op == ::Op::Asm || isMemOp(w->op) || w->vol)
+        break;
+    }
+    return nullptr;
+  }
   // pmovzx/pmovsx (SSE4.1 on), or the low bytes unpacked with zeros, or
   // with themselves and shifted back arithmetically (pcmpgtd's signs for
   // quads)
@@ -2648,26 +2681,8 @@ struct Sel : ISel {
     bool pairOk = !avx() && !evex() && !mmx() && !part && !i->vol && L == 1 && s == 0 && !i->sign;
     if (pairOk && isC(i->args[1]) && (u64)i->args[1]->imm == 8) {
       Addr ai = address(a, 16);
-      Inst* pair = nullptr;
       bool rev = false;
-      for (u32 p = at[i->id] + 1; p < i->bb->insts.n; p++) {
-        Inst* w = i->bb->insts[p];
-        if (w->dead || w->op == ::Op::DbgValue)
-          continue;
-        if (w->op == ::Op::VLoad && w->aux != 4 && w->size == i->size && w->ty == i->ty && w->sign == i->sign &&
-            isC(w->args[1]) && (u64)w->args[1]->imm == 8 && !w->vol && !blkDone[w->id]) {
-          Addr aw = address(w->args[0], 16);
-          if (aw.base == ai.base && aw.slot == ai.slot && aw.index == ai.index && aw.shift == ai.shift &&
-              (aw.disp == ai.disp + 8 || aw.disp == ai.disp - 8)) {
-            pair = w;
-            rev = aw.disp < ai.disp;
-            break;
-          }
-        }
-        if (w->op == ::Op::Store || w->op == ::Op::VStore || w->op == ::Op::Call ||
-            w->op == ::Op::CallInd || w->op == ::Op::Syscall || w->op == ::Op::Asm || isMemOp(w->op) || w->vol)
-          break;
-      }
+      Inst* pair = findMemPair(i, ai, 8, 0, 8, rev);
       if (pair) {
         Addr base = ai;
         if (rev)
@@ -2756,27 +2771,8 @@ struct Sel : ISel {
     if ((ssePair || avxPair) && !part && !i->vol &&
         isC(i->args[2]) && i->args[2]->imm == pairLanes) {
       Addr ai = address(a, 16);
-      Inst* pair = nullptr;
       bool rev = false;
-      for (u32 p = at[i->id] + 1; p < i->bb->insts.n; p++) {
-        Inst* w = i->bb->insts[p];
-        if (w->dead || w->op == ::Op::DbgValue)
-          continue;
-        if (w->op == ::Op::VStore && w->aux != 4 && w->size == i->size && w->args[1]->ty == b->ty &&
-            isC(w->args[2]) && w->args[2]->imm == pairLanes && !w->vol && !blkDone[w->id] &&
-            (w->args[1]->bb != i->bb || at[w->args[1]->id] < at[i->id])) {
-          Addr aw = address(w->args[0], 16);
-          if (aw.base == ai.base && aw.slot == ai.slot && aw.index == ai.index && aw.shift == ai.shift &&
-              (aw.disp == ai.disp + pairBytes || aw.disp == ai.disp - pairBytes)) {
-            pair = w;
-            rev = aw.disp < ai.disp;
-            break;
-          }
-        }
-        if (w->op == ::Op::Load || w->op == ::Op::VLoad || w->op == ::Op::Store || w->op == ::Op::VStore ||
-            w->op == ::Op::Call || w->op == ::Op::CallInd || w->op == ::Op::Syscall || w->op == ::Op::Asm || isMemOp(w->op) || w->vol)
-          break;
-      }
+      Inst* pair = findMemPair(i, ai, pairBytes, 1, pairLanes, rev);
       if (pair) {
         Addr base = ai;
         if (rev)
@@ -2857,25 +2853,8 @@ struct Sel : ISel {
       return;
     if ((evex() || avx()) && i->imm == 32 && !i->vol) {
       Addr ai = address(a, 16);
-      Inst* pair = nullptr;
       bool rev = false;
-      for (u32 p = at[i->id] + 1; p < i->bb->insts.n; p++) {
-        Inst* w = i->bb->insts[p];
-        if (w->dead || w->op == ::Op::DbgValue)
-          continue;
-        if (w->op == ::Op::VLoad && w->aux == 4 && w->imm == 32 && !w->vol && !blkDone[w->id]) {
-          Addr aw = address(w->args[0], 16);
-          if (aw.base == ai.base && aw.slot == ai.slot && aw.index == ai.index && aw.shift == ai.shift &&
-              (aw.disp == ai.disp + 16 || aw.disp == ai.disp - 16)) {
-            pair = w;
-            rev = aw.disp < ai.disp;
-            break;
-          }
-        }
-        if (w->op == ::Op::Store || w->op == ::Op::VStore || w->op == ::Op::Call ||
-            w->op == ::Op::CallInd || w->op == ::Op::Syscall || w->op == ::Op::Asm || isMemOp(w->op) || w->vol)
-          break;
-      }
+      Inst* pair = findMemPair(i, ai, 16, 2, 0, rev);
       if (pair) {
         Addr base = ai;
         if (rev)
@@ -3219,7 +3198,10 @@ struct Sel : ISel {
     u32 g = newV(), lb = laneBytes(a->ty);
     bool nx = a->op == ::Op::Not;
     Inst* y = nx ? a->args[0] : a;
-    if (fusedEq(y)) {
+    bool sz = !mmx() && !nx && isSignZero(y);
+    if (sz) {
+      y = y->args[1];
+    } else if (fusedEq(y)) {
       kcompare(y);
       MInst& m = putP(KMOVQG);
       m.nd = 1;
@@ -3228,8 +3210,7 @@ struct Sel : ISel {
         putRR(NOT, g, g);
       putRR(BSF, v(i), g);
       return;
-    }
-    if (avx1() && vfl) {
+    } else if (avx1() && vfl) {
       MInst& pm = putRR(PMOVMSKB, g, reg(y));
       pm.aux = vaux() | (lane << X_LANE);
       if (!nx) {
@@ -3250,7 +3231,7 @@ struct Sel : ISel {
     } else {
       putVmRR(PMOVMSKB, g, reg(y));
     }
-    if (!nx) {
+    if (!nx && !sz) {
       MInst& n = putRR(NOT, g, g);
       n.aux = evex() ? 0 : 1;
     }

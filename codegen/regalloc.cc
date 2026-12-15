@@ -37,6 +37,20 @@ static RIVR_NOINLINE void sortRanges(Range* p, u32 m) {
   if (p[0].s > p[m - 1].s)
     for (u32 lo = 0, hi = m - 1; lo < hi; lo++, hi--)
       std::swap(p[lo], p[hi]);
+  if (m <= 32) {
+    for (u32 i = 1; i < m; i++) {
+      Range x = p[i];
+      if (x.s >= p[i - 1].s)
+        continue;
+      u32 j = i;
+      while (j && p[j - 1].s > x.s) {
+        p[j] = p[j - 1];
+        j--;
+      }
+      p[j] = x;
+    }
+    return;
+  }
   bool sorted = true;
   for (u32 i = 1; i < m; i++)
     if (p[i].s < p[i - 1].s) {
@@ -269,21 +283,23 @@ bool deadDefs(MFunc& f, Target& T, Vec<u64>& gen, Vec<u64>& kill) {
     for (MInst& m : f.blocks[b].insts) {
       if (m.flags & MF_DBG)
         continue;
-      us.clear();
-      ds.clear();
-      instOperands(T, f, m, us, ds, clob);
-      for (u32 u : us)
+      InstOpsView ov = instOperandsView(T, f, m, us, ds);
+      for (u32 j = 0; j < ov.un; j++) {
+        u32 u = ov.up[j];
         if (isVreg(u)) {
           u32 x = u - VREG0;
           uses[x]++;
           if (!(k[x >> 6] >> (x & 63) & 1))
             g[x >> 6] |= 1ull << (x & 63);
         }
-      for (u32 d : ds)
+      }
+      for (u32 j = 0; j < ov.dn; j++) {
+        u32 d = ov.dp[j];
         if (isVreg(d)) {
           u32 x = d - VREG0;
           k[x >> 6] |= 1ull << (x & 63);
         }
+      }
     }
   }
   bool killed = false;
@@ -1185,10 +1201,8 @@ void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
       if (m.flags & MF_DBG)
         continue;
       u32 idx = first[b] + --real, pu = 2 * idx, pd = pu + 1;
-      uses.clear();
-      defs.clear();
-      instOperands(T, f, m, uses, defs, clob);
-      bool splitCall = clob && !m.pred && !m.nd;
+      InstOpsView ov = instOperandsView(T, f, m, uses, defs);
+      bool splitCall = ov.clobber && !m.pred && !m.nd;
       if (splitCall)
         callSites.push(CallSite{idx, pu, pd, bfreq[b]});
       u32 pv = T.earlyDef(m) ? pu : pd;
@@ -1199,7 +1213,8 @@ void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
         if (isVreg(cs))
           copies.push(CopyHint{cs - VREG0, cd, bfreq[b]});
       }
-      for (u32 d : defs) {
+      for (u32 j = 0; j < ov.dn; j++) {
+        u32 d = ov.dp[j];
         if (isVreg(d)) {
           u32 x = d - VREG0;
           weight[x] += freq;
@@ -1210,7 +1225,7 @@ void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
             rdefIdx[x] = (i32)rematDefs.n;
             rematDefs.push(m);
           }
-          if (m.index && m.nd == 1 && m.nu == 2 && m.r[0] == d && !m.flags && !m.pred && !clob && defs.n == 1 && uses.n == m.nu &&
+          if (m.index && m.nd == 1 && m.nu == 2 && m.r[0] == d && !m.flags && !m.pred && !ov.clobber && ov.dn == 1 && ov.un == m.nu &&
               f.level >= 2 && !f.size && ndefs[x] == 1 && f.vclass[x] == RC_INT && isVreg(m.r[1]) && isVreg(m.r[2]) && T.invariant(m))
             addresses.push(AddrCand{x, b, m});
           if (openEnd[x] != NONE) {
@@ -1228,7 +1243,7 @@ void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
             fixOpen.clr(d);
         }
       }
-      if (clob) {
+      if (ov.clobber) {
         calls.push(Range{pd, pd});
         if (!splitCall) {
           nonSplitCalls.push(Range{pd, pd});
@@ -1237,7 +1252,8 @@ void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
               fixedNoCall[w * 64 + (u32)__builtin_ctzll(m)].push(Range{pd, pd});
         }
       }
-      for (u32 u : uses) {
+      for (u32 j = 0; j < ov.un; j++) {
+        u32 u = ov.up[j];
         if (isVreg(u)) {
           u32 x = u - VREG0;
           weight[x] += freq;
@@ -1935,15 +1951,13 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
     addresses.resize(n);
   }
   u32 pos = 1;
-  bool clob;
   for (u32 b = 0; b < nb && L.body.n; b++)
     for (const MInst& m : f.blocks[b].insts) {
       if (m.flags & MF_DBG)
         continue;
-      us.clear();
-      ds.clear();
-      instOperands(T, f, m, us, ds, clob);
-      for (u32 d : ds)
+      InstOpsView ov = instOperandsView(T, f, m, us, ds);
+      for (u32 j = 0; j < ov.dn; j++) {
+        u32 d = ov.dp[j];
         if (isVreg(d)) {
           u32 x = d - VREG0;
           if (split[x] || (input.n && input[x]))
@@ -1953,8 +1967,10 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
           for (i32 l = L.inner[b]; l >= 0; l = L.parent[(u32)l])
             touched[(u32)l * W + x / 64] |= 1ull << (x % 64);
         }
+      }
       pos += 2;
-      for (u32 u : us)
+      for (u32 j = 0; j < ov.un; j++) {
+        u32 u = ov.up[j];
         if (isVreg(u)) {
           u32 x = u - VREG0;
           if (split[x])
@@ -1962,6 +1978,7 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
           for (i32 l = L.inner[b]; l >= 0; l = L.parent[(u32)l])
             touched[(u32)l * W + x / 64] |= 1ull << (x % 64);
         }
+      }
     }
   // Rebuild a cheap address at its less frequent uses if neither input
   // is spilled or redefined while the address is live (Briggs et al. 1992).
@@ -3201,16 +3218,16 @@ static RIVR_NOINLINE void sweepDead(MFunc& f, Target& T, u32 first, const CopyTr
         T.ri.allocatable.has(cd) && ct.isFullCopy(cd, m) && dead.has(cd))
       drop = true;
     if (!drop && !(m.flags & MF_DBG)) {
-      bool clobber = false;
-      uses.clear();
-      defs.clear();
-      instOperands(T, f, m, uses, defs, clobber);
+      InstOpsView ov = instOperandsView(T, f, m, uses, defs);
       // a predicated instruction may leave its defs as they were;
       // defining a sub-register does not kill an aliased super-register
-      for (u32 d : defs)
+      for (u32 j = 0; j < ov.dn; j++) {
+        u32 d = ov.dp[j];
         if (!m.pred && d < NPHYS)
           dead.set(d);
-      for (u32 u : uses) {
+      }
+      for (u32 j = 0; j < ov.un; j++) {
+        u32 u = ov.up[j];
         if (u >= NPHYS)
           continue;
         dead.clr(u);

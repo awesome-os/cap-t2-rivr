@@ -266,8 +266,9 @@ enum Op : u16 {
   VMERGE_VIM,  // d, imm / d, d, imm
   VADD_VIM,    // d, d, imm under v0.t (masked accumulate)
   VCPOP_M,
-  VMSBF_M,  // d, mask s
-  VID_V,    // d: lane j is j
+  VFIRST_M,  // d, mask s: index of first set bit, or -1 if none
+  VMSBF_M,   // d, mask s
+  VID_V,     // d: lane j is j
   VLE8FF,
   VLE16FF,
   VLE32FF,

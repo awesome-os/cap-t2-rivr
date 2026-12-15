@@ -127,6 +127,20 @@ RIVR_NOINLINE u32 putCoffSym(Vec<u8>& syms, u32& nsyms, u32 off, u32 value, u32 
   return nsyms++;
 }
 
+RIVR_NOINLINE u32 putPeSym(Vec<u8>& syms, Vec<u8>& strs, u32& nsyms, std::string_view p1, std::string_view p2,
+                           std::string_view name, i32 atVal, u32 value, u32 sect, u32 type, u32 cls) {
+  u32 off = strs.n;
+  putStr(strs, p1);
+  putStr(strs, p2);
+  putStr(strs, name);
+  if (atVal >= 0) {
+    put8(strs, '@');
+    putU32Dec(strs, (u32)atVal);
+  }
+  put8(strs, 0);
+  return putCoffSym(syms, nsyms, off, value, sect, type, cls);
+}
+
 RIVR_NOINLINE void appendCoffSyms(Vec<u8>& img, Vec<u8>& syms, Vec<u8>& strs) {
   setN(strs.p, strs.n, 4, false);
   appendBytes(img, syms);
@@ -660,6 +674,65 @@ struct ObjSect {
   Vec<u8> rel;
 };
 
+RIVR_NOINLINE u32 addObjSect(Vec<ObjSect>& secs, const char* name, Vec<u8>* raw, u64 size, u32 flags, u32 align) {
+  if (size >> 32)
+    fatal("section %s of %llu bytes: a COFF object has 32-bit sizes", name, (unsigned long long)size);
+  u32 log = 0;
+  while ((1u << log) < align)
+    log++;
+  ObjSect& s = secs.add();
+  s.name = name;
+  s.raw = raw;
+  s.size = (u32)size;
+  s.flags = flags | SCN_ALIGN * (log + 1);
+  return secs.n;
+}
+
+RIVR_NOINLINE void addObjReloc(Vec<ObjSect>& secs, u32 s, u64 off, u32 sym, u16 type) {
+  ObjSect& x = secs[s - 1];
+  put32(x.rel, (u32)off);
+  put32(x.rel, sym);
+  put16(x.rel, type);
+  x.nrel++;
+}
+
+RIVR_NOINLINE void addPeSect(Vec<Sect>& secs, const char* name, u64 va, u64 vsize, const Vec<u8>* raw, u32 flags) {
+  secs.push(Sect{name, va, vsize, raw, flags});
+}
+
+RIVR_NOINLINE void addPeCoreSections(Vec<Sect>& secs, const Obj& o, const Layout& L, const Vec<u8>& ro,
+                                     const Vec<u8>& idata, const Vec<u8>& esyms, u64 esymVA, const Vec<u8>& xdata,
+                                     u64 xdataVA, const Vec<u8>& pdata, u64 pdataVA, const Vec<u8>& edata, u64 edataVA,
+                                     const Vec<u8>& rsrc, u64 rsrcVA, const Vec<u8>& moves, u64 movesVA,
+                                     Vec<DebugSection>& dbg, u64 page, u64& end) {
+  addPeSect(secs, ".text", L.textVA, o.text.n, &o.text, SCN_CODE | SCN_EXEC | SCN_READ);
+  if (ro.n)
+    addPeSect(secs, ".rdata", L.roVA, ro.n, &ro, SCN_DATA | SCN_READ);
+  if (o.data.n || o.bss)
+    addPeSect(secs, ".data", L.dataVA, L.bssVA - L.dataVA + o.bss, &o.data, SCN_DATA | SCN_READ | SCN_WRITE);
+  if (idata.n)
+    addPeSect(secs, ".idata", L.iatVA, idata.n, &idata, SCN_DATA | SCN_READ | SCN_WRITE);
+  if (esyms.n)
+    addPeSect(secs, ".elfsym", esymVA, esyms.n, &esyms, SCN_DATA | SCN_READ);
+  if (pdata.n) {
+    addPeSect(secs, ".xdata", xdataVA, xdata.n, &xdata, SCN_DATA | SCN_READ);
+    addPeSect(secs, ".pdata", pdataVA, pdata.n, &pdata, SCN_DATA | SCN_READ);
+  }
+  if (edata.n)
+    addPeSect(secs, ".edata", edataVA, edata.n, &edata, SCN_DATA | SCN_READ);
+  if (rsrc.n)
+    addPeSect(secs, ".rsrc", rsrcVA, rsrc.n, &rsrc, SCN_DATA | SCN_READ);
+  if (moves.n)
+    addPeSect(secs, ".reloc", movesVA, moves.n, &moves, SCN_DATA | SCN_READ | SCN_DISCARDABLE);
+  end = alignUp(secs.back().va + secs.back().vsize, page);
+  // not needed to run: the loader maps them on demand only
+  for (DebugSection& d : dbg)
+    if (d.data.n) {
+      addPeSect(secs, d.name, end, d.data.n, &d.data, SCN_DATA | SCN_READ | SCN_DISCARDABLE);
+      end = alignUp(end + d.data.n, page);
+    }
+}
+
 }  // namespace
 
 // The sections as they are, each with a symbol the relocations of data and
@@ -727,17 +800,7 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
 
   Vec<ObjSect> secs;
   auto section = [&](const char* name, Vec<u8>* raw, u64 size, u32 flags, u32 align) {
-    if (size >> 32)
-      fatal("section %s of %llu bytes: a COFF object has 32-bit sizes", name, (unsigned long long)size);
-    u32 log = 0;
-    while ((1u << log) < align)
-      log++;
-    ObjSect& s = secs.add();
-    s.name = name;
-    s.raw = raw;
-    s.size = (u32)size;
-    s.flags = flags | SCN_ALIGN * (log + 1);
-    return secs.n;
+    return addObjSect(secs, name, raw, size, flags, align);
   };
   u32 text = section(".text", &o.text, o.text.n, SCN_CODE | SCN_EXEC | SCN_READ, o.textAlign);
   u32 sec[Global::NONE] = {}, dsec[DS_COUNT] = {}, xsec = 0, psec = 0, esec = 0;
@@ -766,26 +829,12 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   Vec<u8> syms, strs, img;
   u32 nsyms = 0;
   put32(strs, 0);
-  auto symbolOff = [&](u32 off, u32 value, u32 sect, u32 type, u32 cls) {
-    return putCoffSym(syms, nsyms, off, value, sect, type, cls);
-  };
-  auto symbol = [&](std::string_view name, u32 value, u32 sect, u32 type, u32 cls) {
-    u32 off = strs.n;
-    putZStr(strs, name);
-    return symbolOff(off, value, sect, type, cls);
-  };
   auto symPre = [&](std::string_view p1, std::string_view p2, std::string_view name, i32 atVal,
                     u32 value, u32 sect, u32 type, u32 cls) {
-    u32 off = strs.n;
-    putStr(strs, p1);
-    putStr(strs, p2);
-    putStr(strs, name);
-    if (atVal >= 0) {
-      put8(strs, '@');
-      putU32Dec(strs, (u32)atVal);
-    }
-    put8(strs, 0);
-    return symbolOff(off, value, sect, type, cls);
+    return putPeSym(syms, strs, nsyms, p1, p2, name, atVal, value, sect, type, cls);
+  };
+  auto symbol = [&](std::string_view name, u32 value, u32 sect, u32 type, u32 cls) {
+    return symPre("", "", name, -1, value, sect, type, cls);
   };
   for (u32 k = 0; k < secs.n; k++)
     secs[k].sym = symbol(secs[k].name, 0, k + 1, 0, SYM_STATIC);
@@ -812,13 +861,7 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   }
 
   // relocations: offset, symbol, type
-  auto reloc = [&](u32 s, u64 off, u32 sym, u16 type) {
-    ObjSect& x = secs[s - 1];
-    put32(x.rel, (u32)off);
-    put32(x.rel, sym);
-    put16(x.rel, type);
-    x.nrel++;
-  };
+  auto reloc = [&](u32 s, u64 off, u32 sym, u16 type) { addObjReloc(secs, s, off, sym, type); };
   auto dataSym = [&](u32 g) { return secs[sec[o.dataSec[g]] - 1].sym; };
   for (const Reloc& r : o.relocs) {
     if (r.skind != RS_FUNC && r.skind != RS_DATA && r.skind != RS_IMPORT)
@@ -971,32 +1014,9 @@ static bool writeImage(const char* path, Obj& o, ObjTarget& T, u64 base, bool de
   // the read-only data with its relocated part as one section
   mergeRodata(o, ro, L.relroVA - L.roVA);
   Vec<Sect> secs;
-  secs.push(Sect{".text", L.textVA, o.text.n, &o.text, SCN_CODE | SCN_EXEC | SCN_READ});
-  if (ro.n)
-    secs.push(Sect{".rdata", L.roVA, ro.n, &ro, SCN_DATA | SCN_READ});
-  if (o.data.n || o.bss)
-    secs.push(Sect{".data", L.dataVA, L.bssVA - L.dataVA + o.bss, &o.data, SCN_DATA | SCN_READ | SCN_WRITE});
-  if (idata.n)
-    secs.push(Sect{".idata", L.iatVA, idata.n, &idata, SCN_DATA | SCN_READ | SCN_WRITE});
-  if (esyms.n)
-    secs.push(Sect{".elfsym", esymVA, esyms.n, &esyms, SCN_DATA | SCN_READ});
-  if (pdata.n) {
-    secs.push(Sect{".xdata", xdataVA, xdata.n, &xdata, SCN_DATA | SCN_READ});
-    secs.push(Sect{".pdata", pdataVA, pdata.n, &pdata, SCN_DATA | SCN_READ});
-  }
-  if (edata.n)
-    secs.push(Sect{".edata", edataVA, edata.n, &edata, SCN_DATA | SCN_READ});
-  if (rsrc.n)
-    secs.push(Sect{".rsrc", rsrcVA, rsrc.n, &rsrc, SCN_DATA | SCN_READ});
-  if (moves.n)
-    secs.push(Sect{".reloc", movesVA, moves.n, &moves, SCN_DATA | SCN_READ | SCN_DISCARDABLE});
-  u64 end = alignUp(secs.back().va + secs.back().vsize, page);
-  // not needed to run: the loader maps them on demand only
-  for (DebugSection& d : dbg)
-    if (d.data.n) {
-      secs.push(Sect{d.name, end, d.data.n, &d.data, SCN_DATA | SCN_READ | SCN_DISCARDABLE});
-      end = alignUp(end + d.data.n, page);
-    }
+  u64 end = 0;
+  addPeCoreSections(secs, o, L, ro, idata, esyms, esymVA, xdata, xdataVA, pdata, pdataVA, edata, edataVA, rsrc, rsrcVA,
+                    moves, movesVA, dbg, page, end);
   if ((end - base) >> 32 || (!w64 && end >> 32))
     fatal("image of %llu bytes at 0x%llx: a PE image has 32-bit offsets, PE32 32-bit addresses", (unsigned long long)(end - base),
           (unsigned long long)base);
@@ -1016,9 +1036,7 @@ static bool writeImage(const char* path, Obj& o, ObjTarget& T, u64 base, bool de
   u32 nsyms = 0;
   put32(strs, 0);
   auto sym = [&](const char* name, u32 at, u32 cls) {
-    u32 off = strs.n;
-    putZStr(strs, name);
-    putCoffSym(syms, nsyms, off, at, 1, SYM_FUNCTION, cls);
+    putPeSym(syms, strs, nsyms, "", "", name, -1, at, 1, SYM_FUNCTION, cls);
   };
   if (o.startSize)
     sym(T.startSym, o.startOff, SYM_EXTERNAL);

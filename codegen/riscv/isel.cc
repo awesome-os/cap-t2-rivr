@@ -907,7 +907,7 @@ struct Sel : ISel {
     Inst* c = t->args[0];
     u32 tb = t->tgt[0]->id, fb = t->tgt[1]->id;
     if (folded[c->id] && c->op == ::Op::VAll) {
-      putBr2(BEQ, stopLanes(c), ZERO, tb);
+      putBr2(BLT, stopLanes(c), ZERO, tb);
     } else if (folded[c->id] && c->op == ::Op::FNe) {
       u32 ra = reg(c->args[0]), rb = reg(c->args[1]), r = newV();
       putRI(FEQ, r, ra, rb, fpFmt(c->args[0]->ty));
@@ -1150,11 +1150,11 @@ struct Sel : ISel {
     }
     putI(nx ? VMSNE_VI : VMSEQ_VI, V0, reg(e), 0);
   }
-  // VAll(m): the number of lanes that stop m
+  // VAll(m): index of first lane that stops m (-1 when all pass)
   RIVR_NOINLINE u32 stopLanes(Inst* c) {
     stopMask(c->args[0]);
     u32 n = newV();
-    putI(VCPOP_M, n, V0, 0);
+    putI(VFIRST_M, n, V0, 0);
     return n;
   }
   // a vector not only VAll tests, which tests its operand instead
@@ -1745,17 +1745,14 @@ struct Sel : ISel {
     case ::Op::VAll:
       if (!folded[i->id]) {
         u32 n = stopLanes(i);
-        putI(SLTIU, v(i), n, 1);
+        putI(SLTI, v(i), n, 0);
       }
       break;
-    // the active lanes before the first zero one: all of them without one
-    case ::Op::VFirst: {
+    // the index of the first zero lane (defined when there is one)
+    case ::Op::VFirst:
       stopMask(a);
-      u32 m = newV(RC_VEC);
-      putI(VMSBF_M, m, V0, 0);
-      putI(VCPOP_M, v(i), m, 0);
+      putI(VFIRST_M, v(i), V0, 0);
       break;
-    }
     // the whole register group, whatever vl is
     // the addend copied into d: vfmacc d, a, b (or a negated form)
     case ::Op::FMA: {
