@@ -36,7 +36,7 @@ struct Unroller {
   Unroller(IRModule& m, IRFunc* fn) : M(m), f(fn) {}
 
   bool dom(Block* a, Block* b) { return irDominates(f->domIdom, a, b); }
-  bool inLoop(Inst* x) { return x->bb->id < in.n && in[x->bb->id]; }
+  bool inLoop(Inst* x) const { return x->bb->id < in.n && in[x->bb->id]; }
   RIVR_NOINLINE bool addrOnly(Inst* x, u32 d = 0) const {
     if (d > 4 || x->ty != IT_W || (x->op != Op::Shl && x->op != Op::Add))
       return false;
@@ -189,6 +189,29 @@ struct Unroller {
           keys.add() = std::move(key);
       }
     return keys.n;
+  }
+
+  // Copies and fills with constant-offset addresses reuse the same temporaries.
+  bool copyOrFill() const {
+    if (body.n != 1)
+      return false;
+    Inst *load = nullptr, *store = nullptr;
+    for (Inst* x : H->insts) {
+      if (x->dead || x == iv || x == inc || x == cmp || x == H->term() ||
+          x->op == Op::Const || x->op == Op::DbgValue || addrOnly(x))
+        continue;
+      if (x->op == Op::Load && !x->vol && !load)
+        load = x;
+      else if (x->op == Op::Store && !x->vol && !store)
+        store = x;
+      else
+        return false;
+    }
+    if (!store)
+      return false;
+    Inst* value = store->args[1];
+    return load ? value == load && store->args[0] != load && irSoleUser(load) == store
+                : value->op == Op::Const || !inLoop(value);
   }
 
   static bool same(Inst* a, Inst* b) { return a == b || (a->op == Op::Const && b->op == Op::Const && a->imm == b->imm); }
@@ -844,20 +867,21 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
       }
     }
     u32 rs = u.streams();
-    i32 room = (i32)m.addr.intRegs - loopValues(f, u.in, (m.features & FT_INDEXED) != 0, !exact);
+    bool indexed = (m.features & FT_INDEXED) != 0;
+    i32 regs = (i32)m.addr.intRegs;
+    i32 room = regs - loopValues(f, u.in, indexed, !exact);
     if (rs) {
       while (K >= 2 && (i32)((K - 1) * rs) > room)
         K /= 2;
       if (K < 2)
         continue;
-    } else if (room < (exact || m.addr.intRegs < 8 ? -2 : 0)) {
+    } else if (exact && room < -2) {
       u32 shiftPhis = 0;
-      if (exact)
-        for (Inst* p : u.H->insts)
-          if (!p->dead && p->op == Op::Phi) {
-            Inst* bk = p->args[u.lk];
-            shiftPhis += bk && !bk->dead && bk->bb == u.H && bk->op == Op::Phi && bk != p;
-          }
+      for (Inst* p : u.H->insts)
+        if (!p->dead && p->op == Op::Phi) {
+          Inst* bk = p->args[u.lk];
+          shiftPhis += bk && !bk->dead && bk->bb == u.H && bk->op == Op::Phi && bk != p;
+        }
       if (shiftPhis < 3)
         continue;
       while (K > 4)
@@ -866,6 +890,9 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
         K /= 2;
       if (K < 2)
         continue;
+    } else if (!exact && room < (regs < 8 ? -2 : 0) &&
+               (!u.copyOrFill() || loopValues(f, u.in, indexed, false) >= regs)) {
+      continue;
     }
     bool doExact = exact && ctc >= K && !(ctc % K);
     if (!doExact && u.ops > UNROLL_BODY)

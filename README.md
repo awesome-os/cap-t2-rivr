@@ -45,6 +45,9 @@ loop covers the whole range and its counter is unused afterwards, it
 skips the cleanup loop and its additional overlap checks.
 Scalable vector loops advance a counter used after the loop by the
 number of active lanes, including in the final partial vector.
+Scalar runtime unrolling can reuse the same temporaries for consecutive
+copies and fills with constant-offset addresses, even when unrelated values
+are live across the loop.
 On x86, different conditional moves can share the same register comparison.
 On x86-64, a 32-bit operation can supply a zero-extended result even when
 other users also read the low bits.
