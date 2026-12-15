@@ -432,6 +432,8 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows) {
   static const u8 order[] = {R9, R8, RDI, RSI, RDX, RCX, RAX, RBX, R12, R13, R14, R15, RBP};
   static const u8 winOrder[] = {R9, R8, RDX, RCX, RAX, RBX, RSI, RDI, R12, R13, R14, R15, RBP};
   initRegs(RC_INT, windows ? winOrder : order, countof(order), 0, R10, R11, 3);
+  ri.needsDisp.set(R13);
+  ri.needsDisp.set(RBP);
   for (u32 r : {RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11})
     (windows && (r == RSI || r == RDI) ? ri.calleeSaved : ri.callerSaved).set(r);
   for (u32 r : {RBX, RBP, R12, R13, R14, R15})
@@ -2255,6 +2257,16 @@ struct X64Emitter : Emitter {
     if (vexAll && !(aux & (X_VEX | X_EVEX | X_MMX)))
       aux |= X_VEX | X_V128;
     u32 x = xreg != NONE ? xreg : 0;
+    // Short VEX.128 forms for low registers and simple indirect operands.
+    if ((aux & X_EVEX) && (aux & X_V128) && !(aux & (X_MASK | X_KMASK)) &&
+        reg < ZMM16 && vvvv < ZMM16 && rmr < ZMM16 && (!mem || (!disp && xreg == NONE))) {
+      u16 op = cur->op;
+      if ((op >= ADDPS && op <= MAXPD) ||
+          ((op == MOVDQU_LD || op == MOVDQU_ST) && (aux & X_FLT)))
+        aux = (aux & ~(X_EVEX | X_W)) | X_VEX;
+      else if (op == VFMADD)
+        aux = (aux & ~X_EVEX) | X_VEX;
+    }
     if (aux & X_EVEX) {
       u32 r = zi(reg), v = zi(vvvv), b = mem ? rmr : zi(rmr), xx = mem ? x : b >> 1;
       bool masked = aux & X_MASK, kmasked = aux & X_KMASK;

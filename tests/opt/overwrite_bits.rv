@@ -1,0 +1,37 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 42
+// ir-target: x86-64
+// ir-count: 3 = and %
+// ir-count: 4 = or %
+// Only discard a mask if the next operation overwrites every affected bit.
+
+pub fn usize setFlags(usize x) {
+    (x & ~12) | 28
+}
+
+pub fn usize clearFlags(usize x) {
+    (x | 12) & ~28
+}
+
+pub fn usize partial(usize x) {
+    (x & ~12) | 4
+}
+
+pub fn usize truncate(usize x) {
+    (x & 0xfffffffb) | 4
+}
+
+pub fn usize narrow(*u32 x) {
+    (*x as usize & 0xfffffffb) | 4
+}
+
+fn isize main() {
+    auto set = setFlags, clear = clearFlags, part = partial, high = truncate, load = narrow;
+    u32 x = 9;
+    if (set(35) != 63 || clear(63) != 35 || part(63) != 55)
+        return 1;
+    if (high(~0) != 0xffffffff || load(&x) != 13)
+        return 2;
+    42
+}

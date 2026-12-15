@@ -1758,6 +1758,9 @@ bool Opt::simplifyInst(Inst* i) {
         return mutate2K(i, Op::Shl, a, log2u((u64)b->imm));
       break;
     case Op::And:
+      // An outer mask discards all the bits set by the inner OR.
+      if (i->ty == IT_W && isC(b) && a->op == Op::Or && isC(a->args[1]) && !(a->args[1]->imm & b->imm))
+        return mutate2(i, Op::And, a->args[0], b);
       // (-x) & 2^k -> x << k (or x when k == 0) for 1-bit x
       if (i->ty == IT_W && isC(b) && a->op == Op::Neg && a->ty == IT_W && bounds(a->args[0]).isBool()) {
         u64 u = (u64)b->imm & wmask;
@@ -1773,6 +1776,9 @@ bool Opt::simplifyInst(Inst* i) {
     case Op::Or:
       if (i->ty != IT_W)
         break;
+      // A following OR restores every bit the AND could clear.
+      if (isC(b) && a->op == Op::And && isC(a->args[1]) && !(bounds(a->args[0]).uMask() & ~(u64)(a->args[1]->imm | b->imm)))
+        return mutate2(i, Op::Or, a->args[0], b);
       // (x << c1) | (x >>u c2) -> rotl_w(x, c1) for w = 32 or 64 (c1 + c2 == w)
       if (!expanded) {
         auto strip32 = [](Inst* v) {

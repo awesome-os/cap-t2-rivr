@@ -57,12 +57,19 @@ other users also read the low bits.
 For nested loops, the emitter can move alignment padding to the outer loop
 entry so the inner loop stays within a fetch line without executing that
 padding on every outer iteration.
+On x86-64, linear scan prefers bases that can encode scaled accesses
+with no displacement byte when the offset is zero.
 SLP discounts shared loads when costing a vector copy. When scalar uses
 are conditional, it can extract words from the vector on the paths that
 need them.
+On x86, an unsigned comparison against the midpoint of the word range
+can test the sign flag directly.
 On AVX-512, packed floating-point arithmetic uses 128 or 256 bits when
 all consumers need only those low lanes. Folded loads keep their exact
 width.
+When packed floating-point arithmetic fits in 128 bits, the allocator
+prefers the low registers so unmasked operations can use shorter VEX
+encodings.
 Byte scans can merge the input vectors before testing their sign bits,
 avoiding separate comparison masks on x86. Once earlier vectors have
 passed, the sign bits of their OR with the next vector identify its
@@ -77,9 +84,13 @@ lanes: byte signs by `vpmovmskb` as on AVX2, compares by a narrower
 `kortest`. Short runs avoid the latency of moving a k register's mask and
 loads split across cache lines (utf8 `valid` on mixed text: 835M to 748M
 cycles on Zen 5, AVX2 701M).
+At `-O2` and above, a bounded switch index can address a dense table
+directly. Unused high entries select the default without a separate
+range check. The extra entries share one control-flow edge.
 Scalar passes also combine byte accesses in straight-line `inline` helpers
 before costing, lower single-bit products to masks, fold conditional bit
-toggles into a shifted XOR, propagate exact branch conditions into phi
+toggles into a shifted XOR, discard masks overwritten by later bitwise
+operations, propagate exact branch conditions into phi
 operands, bound guarded unit-step induction variables (through casts and
 signed limit offsets), fold power-of-two and bounded remainder-zero tests,
 carry shifted/masked load expressions across read-only loops, sink stores
@@ -101,6 +112,9 @@ Under register pressure, linear scan compares saving a value around calls with
 spilling or evicting other live values, reuses stack slots for saves around
 separate calls, and at `-O2`+ can rematerialize indexed addresses at less
 frequent uses to keep loop invariants in registers.
+When a caller-saved register is otherwise free, linear scan also compares
+the geometric means of total and per-instruction costs before evicting
+a long-lived value to avoid a save around a call.
 
 ## Targets
 

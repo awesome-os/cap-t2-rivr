@@ -1861,7 +1861,7 @@ RIVR_NOINLINE bool ISel::vecFusedMaskAcc(Inst* e) {
 u32 ISel::table(Block* b) {
   u32 t = tables[b->id];
   MBlock& tb = mf.blocks[t];
-  if (!tb.insts.n)
+  if (!tb.insts.n) {
     for (Block* s : b->succs) {
       MInst m;
       m.op = OP_TABLE;
@@ -1869,6 +1869,11 @@ u32 ISel::table(Block* b) {
       m.aux = t;
       tb.insts.push(m);
     }
+    for (i64 n = b->term()->imm; n > 0; n--) {
+      MInst last = tb.insts.back();
+      tb.insts.push(last);
+    }
+  }
   return t;
 }
 
