@@ -686,10 +686,145 @@ fn bool empty_loop(isize k) {
     }
 }
 
+// whether a and b find the same match in t from `from` on, with the same
+// groups, and take the same whole texts; a also finds that t has one or none
+fn bool agree(*Regex a, *Regex b, Str t, isize from) {
+    if (a.contains(t) != b.search(t, 0) || a.start(0) >= 0)
+        return false;
+    if (a.search(t, from) != b.search(t, from))
+        return false;
+    for (isize g = 0; g <= a.groups(); g += 1)
+        if (a.start(g) != b.start(g) || a.end(g) != b.end(g))
+            return false;
+    a.matches(t) == b.matches(t)
+}
+
+// pat in t by DFAs of that room (0: the default) against the Pike VM alone
+fn long(*u8 name, *u8 pat, Str t, isize room) {
+    Str p(pat);
+    Regex a(p);
+    Regex b(p);
+    if (room > 0)
+        a.dfa_room(room);
+    b.dfa_room(0);
+    bool ok = agree(&a, &b, t, 0) && agree(&a, &b, t, t.n / 2) && a.search(t, 0);
+    printf("%s: %s by the %s\n", name, if (ok) "ok" else "wrong", if (a.dfa()) "DFAs" else "VM");
+}
+
+// the n patterns at pats, of syntax m, by the DFAs against the Pike VM
+// alone, on random texts of the bytes of `of`, from their start and from any
+// position
+fn versus(*u8 name, **u8 pats, isize n, *u8 bytes, ReMode m) {
+    Rand rnd(13);
+    Str of(bytes);
+    [64]u8 text;
+    isize wrong = 0;
+    for (isize k = 0; k < n; k += 1) {
+        Str p(pats[k]);
+        Regex re(p, m);
+        Regex vm(p, m);
+        vm.dfa_room(0);
+        for (isize r = 0; r < 1500; r += 1) {
+            isize len = rnd.top(8) as isize % sizeof(text);
+            for (isize i = 0; i < len; i += 1)
+                text[i] = of.p[rnd.top(16) as isize % of.n];
+            Str t(&text[0], len);
+            if (!agree(&re, &vm, t, 0) || !agree(&re, &vm, t, rnd.top(8) as isize % (len + 1)))
+                wrong += 1;
+        }
+    }
+    printf("%s: %d patterns, %d wrong\n", name, n, wrong);
+}
+
+// the POSIX syntaxes: of the matches at the leftmost start the longest,
+// whatever the order of the alternatives (as regexec; the Perl syntax takes
+// the first), by the DFAs and by the Pike VM
+fn longest() {
+    ReMode e = ReMode.Extended, b = ReMode.Basic;
+    show("a|ab", "ab");
+    show_in(e, "E ", "a|ab", "ab");
+    show_in(e, "E ", "(a|ab)(c|bcd)", "abcd");
+    show_in(e, "E ", "(a*)(ab)*b*", "aabb");
+    show_in(e, "E ", "x(ab|a)(bc|c)?", "xabc");
+    show_in(e, "E ", "a*(ab|b)", "aab");
+    show_in(e, "E ", "ab|abc|a", "xabcd");
+    show_in(e, "E ", "(a|b)*c|(a|ab)*c", "abc");
+    show_in(e, "E ", "a|ab|abc", "abc ab");
+    show_in(b, "B ", "a\\{1,2\\}b*", "aabbb");
+    show_in(b, "B ", "\\(a*\\)\\(ab\\)*", "xaab");
+    [10]*u8 pats = ["a|ab", "(a|ab)(c|bcd)", "(a*)(ab)*b*", "a*(ab|b)", "x(ab|a)(bc|c)?",
+        "(a|b)*c|(a|ab)*c", "ab|abc|a", "(a+|b+)*c", "a{1,2}b|ab+", "(^|c)a+"];
+    versus("longest", &pats[0], countof(pats), "abcx\n", e);
+}
+
+// groups with names: their numbers by name, as those of any group
+fn named() {
+    show("(?<key>\\w+)=(?P<val>\\d+)", "x key=42;");
+    Str p("(?<key>\\w+)(x)=(?P<val_2>\\d+)");
+    Regex re(p);
+    Str key("key");
+    Str val("val_2");
+    Str none("val");
+    Str t("x keyx=42;");
+    printf("names: %d %d %d of %d", re.group(key), re.group(val), re.group(none), re.groups());
+    printf(", %d %d,%d\n", re.search(t, 0) as i32, re.start(re.group(val)), re.end(re.group(val)));
+    show("(?<1a>x)", "");
+    show("(?<a", "");
+    show("(?<>x)", "");
+    show("(?<a-b>x)", "");
+    show("(?P=a)", "");
+    show("(?<=a)b", "");
+}
+
+// \b and \B: at a word's edge or not, by the DFAs (whose states know the
+// byte before) as by the Pike VM
+fn words() {
+    ReMode perl;
+    show("\\bfoo\\b", "a foo.bar food foo");
+    show("a\\b", "a");
+    show("\\ba", "a");
+    show("x\\b y", "x y");
+    show("\\b", "");
+    show("\\B", "");
+    show("\\Bb\\B", "abc b");
+    show("a\\b|\\Bb", "ab");
+    show("[\\b]", "");
+    all("\\b\\w+\\b", "ab cd_1 e");
+    all("\\B.\\B", "abc de");
+    all("\\b", "ab c");
+    all("x*\\b", "xx a");
+    [7]*u8 edges = ["\\bab\\b", "\\b[ab]+\\B", "a\\b|\\Bb", "(a|b)\\b c", "\\Ba+\\b", "x*\\b",
+        "(?m)^\\b[ab]+$"];
+    versus("words", &edges[0], countof(edges), "ab _c\n.x", perl);
+}
+
+// long texts: a DFA of thousands of states, the same with a cache too small
+// to pay (given up), and a cache of three states that starts over as the
+// text goes round
+fn caches() {
+    Rand rnd(11);
+    String text;
+    isize n = 200000, at = 150000, len = 12;
+    for (isize i = 0; i < n; i += 1)
+        text.push('a' + (rnd.top(8) % 2) as u8);
+    Str t = text.view();
+    t.p[at - len - 1] = 'a';
+    t.p[at] = 'c';
+    long("states", "a[ab]{12}c", t, 0);
+    long("small", "a[ab]{12}c", t, 4096);
+
+    String round;
+    for (isize i = 0; i < 20 * 4 * 500; i += 1)
+        round.push('a' + (i / 500 % 4) as u8);
+    round.push('z');
+    long("three", "(a+b+c+d+)+z", round.view(), 48);
+}
+
 // random patterns against random texts: whether and where the leftmost
 // match starts and whole-text matches equal the backtracker's, its end and
 // groups too unless a loop repeats something that can match nothing (an
-// NFA state does not tell whether its iteration was empty)
+// NFA state does not tell whether its iteration was empty); and the DFAs
+// equal the Pike VM alone, from any position
 fn random() {
     Rand rnd(2026);
     isize checks, strict, wrong;
@@ -710,6 +845,11 @@ fn random() {
             wrong += 1;
             continue;
         }
+        // the Pike VM alone, and DFAs whose caches hold a few states
+        Regex vm(pv, mode);
+        vm.dfa_room(0);
+        Regex small(pv, mode);
+        small.dfa_room(40);
         bool loose = empty_loop(root);
         for (isize j = 0; j < 4; j += 1) {
             tn = rnd.top(3) as isize;
@@ -736,6 +876,9 @@ fn random() {
             }
             full = true;
             if (re.matches(t) != m(root, 0, null))
+                same = false;
+            isize from = rnd.top(3) as isize % (tn + 1);
+            if (!agree(&re, &vm, t, 0) || !agree(&re, &vm, t, from) || !agree(&small, &vm, t, from))
                 same = false;
             checks += 1;
             if !same {
@@ -806,6 +949,10 @@ fn main() {
     posix();
     modes();
     utf8();
+    words();
+    named();
+    longest();
+    caches();
     random();
     plain();
 }

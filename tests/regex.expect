@@ -201,7 +201,44 @@ U [^a] ~ \xed\xa0\x80: no
 U . ~ \xe2\x82: no
 U . ~ \x80\xc3\xa9: 1,3
 sets: 24000 checks, 0 wrong
-random: 12000 checks, 7232 with groups, 0 wrong
+\bfoo\b ~ a foo.bar food foo: 2,5
+a\b ~ a: 0,1
+\ba ~ a: 0,1
+x\b y ~ x y: 0,3
+\b ~ : no
+\B ~ : 0,0
+\Bb\B ~ abc b: 1,2
+a\b|\Bb ~ ab: 1,2
+[\b]: error at 1: unknown escape
+\b\w+\b in ab cd_1 e: 0,2 3,7 8,9
+\B.\B in abc de: 1,2
+\b in ab c: 0,0 2,2 3,3 4,4
+x*\b in xx a: 0,2 2,2 3,3 4,4
+words: 7 patterns, 0 wrong
+(?<key>\w+)=(?P<val>\d+) ~ x key=42;: 2,8 2,5 6,8
+names: 1 3 -1 of 3, 1 7,9
+(?<1a>x): error at 3: Invalid group name
+(?<a: error at 3: Invalid group name
+(?<>x): error at 1: Invalid preceding regular expression
+(?<a-b>x): error at 3: Invalid group name
+(?P=a): error at 1: Invalid preceding regular expression
+(?<=a)b: error at 1: Invalid preceding regular expression
+a|ab ~ ab: 0,1
+E a|ab ~ ab: 0,2
+E (a|ab)(c|bcd) ~ abcd: 0,4 0,1 1,4
+E (a*)(ab)*b* ~ aabb: 0,4 0,2 -1,-1
+E x(ab|a)(bc|c)? ~ xabc: 0,4 1,3 3,4
+E a*(ab|b) ~ aab: 0,3 2,3
+E ab|abc|a ~ xabcd: 1,4
+E (a|b)*c|(a|ab)*c ~ abc: 0,3 1,2 -1,-1
+E a|ab|abc ~ abc ab: 0,3
+B a\{1,2\}b* ~ aabbb: 0,5
+B \(a*\)\(ab\)* ~ xaab: 0,0 0,0 -1,-1
+longest: 10 patterns, 0 wrong
+states: ok by the DFAs
+small: ok by the VM
+three: ok by the DFAs
+random: 12000 checks, 7165 with groups, 0 wrong
 a\.b ~ axb a.b: 4,7
 \n\t\{x} ~ -\n\t{x}: 1,6
  ~ abc: 0,0

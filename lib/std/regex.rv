@@ -1,6 +1,7 @@
 // rivr - std.regex: regular expressions over bytes, compiled by recursive
-// descent into a Thompson NFA program run by the Pike VM; on std.sys
-// (alloc, free) and std.string (Str, mem_move)
+// descent into a Thompson NFA program, run as DFAs made on the fly and by
+// the Pike VM; on std.sys (alloc, free), std.string (Str, mem_move) and
+// std.vector (sort)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -51,9 +52,17 @@ const isize DUP_MAX = 32767;
 const isize MAX_PROG = 1 << 16;
 
 // an Assert's place: the text's start, with AT_END its end, with AT_LINE
-// also after or before a newline
+// also after or before a newline; or between a word's byte (a letter, a
+// digit or _) and another byte or the text's edge (AT_WORD), or not there
+// (AT_NOWORD)
 const isize AT_END = 1;
 const isize AT_LINE = 2;
+const isize AT_WORD = 4;
+const isize AT_NOWORD = 8;
+
+fn bool is_word(isize b) {
+    ((b | 32) >= 'a' && (b | 32) <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
 
 // the last code point and the surrogates, which UTF-8 does not encode
 const isize MAX_RUNE = 0x10ffff;
@@ -88,6 +97,11 @@ struct Inst {
     isize x, y;
 }
 
+// a group's name: its n bytes at `at` of the names' text, and the group
+struct Named {
+    isize at, n, group;
+}
+
 // the parser of a pattern into a syntax tree, and its code generator
 struct Compiler {
     Str re;
@@ -96,13 +110,19 @@ struct Compiler {
     bool basic, posix, literal;
     ReMode on;  // Icase, Multiline and Dotall where the parser is
     Buf<Node> nodes;
-    *Buf<Inst> prog;
+    *Buf<Inst> prog, back;
     *Buf<ByteSet> sets;
+    *Buf<Named> names;  // the named groups, their names in ntext
+    *Buf<u8> ntext;
 
-    Compiler(*Buf<Inst> pr, *Buf<ByteSet> cs, ReMode m) {
+    Compiler(*Buf<Inst> pr, *Buf<Inst> rev, *Buf<ByteSet> cs, *Buf<Named> ns, *Buf<u8> nt,
+            ReMode m) {
         err = -1;
         prog = pr;
+        back = rev;
         sets = cs;
+        names = ns;
+        ntext = nt;
         basic = (m & ReMode.Basic) != 0;
         posix = (m & (ReMode.Basic | ReMode.Extended)) != 0;
         literal = (m & ReMode.Literal) != 0;
@@ -404,7 +424,8 @@ struct Compiler {
         node(Op.Assert, end | (if (has(ReMode.Multiline)) AT_LINE else 0), 0)
     }
 
-    fn bool is_bol(isize k) return nodes.p[k].op == Op.Assert && (nodes.p[k].a & AT_END) == 0;
+    fn bool is_bol(isize k) return nodes.p[k].op == Op.Assert &&
+        (nodes.p[k].a | AT_LINE) == AT_LINE;
 
     // an atom; lead: first of its sequence, where the basic syntax takes *
     // as a byte and ^ as an anchor
@@ -419,8 +440,25 @@ struct Compiler {
                 i += 1;
             // the flags set in a group end with it
             ReMode outer = on;
-            isize g = 0;
-            if !posix && peek('?') {
+            isize g = 0, nm = i + 1;
+            // (?<name> or (?P<name>
+            if (!posix && peek('?') && nm < re.n && re.p[nm] == 'P')
+                nm += 1;
+            if !posix && peek('?') && nm + 1 < re.n && re.p[nm] == '<' &&
+                    is_word(re.p[nm + 1] as isize) {
+                isize j = nm + 1;
+                while (j < re.n && is_word(re.p[j] as isize))
+                    j += 1;
+                if (j >= re.n || re.p[j] != '>' || (re.p[nm + 1] >= '0' && re.p[nm + 1] <= '9'))
+                    return fail(nm + 1, "Invalid group name");
+                groups += 1;
+                g = groups;
+                Named name = { ntext.n, j - nm - 1, g };
+                names.push(name);
+                for (isize k = nm + 1; k < j; k += 1)
+                    ntext.push(re.p[k]);
+                i = j + 1;
+            } else if !posix && peek('?') {
                 isize j = flags(i + 1);
                 if j > i + 1 && j < re.n && re.p[j] == ')' {
                     // flags alone: an empty sequence, for the rest of the group around
@@ -473,6 +511,10 @@ struct Compiler {
             if !posix && (peek('A') || peek('z')) {
                 i += 1;
                 return node(Op.Assert, if (re.p[i - 1] == 'z') AT_END else 0, 0);
+            }
+            if !posix && (peek('b') || peek('B')) {
+                i += 1;
+                return node(Op.Assert, if (re.p[i - 1] == 'b') AT_WORD else AT_NOWORD, 0);
             }
             ByteSet s;
             isize b = escape(&s);
@@ -746,6 +788,31 @@ struct Compiler {
         emit(root);
         inst(Op.Save, 1, 0);
         inst(Op.Match, 0, 0);
+
+        // the program of the reversed patterns, which finds a match's start
+        // from its end: each sequence back to front, the ends of the anchors
+        // swapped (a word's edge is one either way), no slots
+        for (isize k = 0; k < nodes.n; k += 1) {
+            *Node d = &nodes.p[k];
+            if d.op == Op.Assert {
+                if (d.a < AT_WORD)
+                    d.a = d.a ^ AT_END;
+            } else if d.op == Op.Group {
+                d.b = 0;
+            } else if d.op == Op.Cat {
+                isize c = d.a, prev = -1;
+                while c >= 0 {
+                    isize after = nodes.p[c].next;
+                    nodes.p[c].next = prev;
+                    prev = c;
+                    c = after;
+                }
+                d.a = prev;
+            }
+        }
+        prog = back;
+        emit(root);
+        inst(Op.Match, 0, 0);
     }
 }
 
@@ -805,26 +872,175 @@ fn isize find_byte2(*u8 p, isize n, u8 a, u8 b) {
     -1
 }
 
-// a compiled pattern, run by the Pike VM (R. Cox, "Regular Expression Matching: the Virtual
-// Machine Approach", 2009) on Thompson's NFA (K. Thompson, CACM 11(6), 1968): O(text * program)
+// the symbols of the DFAs: the bytes in the classes no instruction tells
+// apart (cls; rep a byte of each, nl the newline's), then the text's end (n)
+const isize NBYTE = 256;
+
+struct Symbols {
+    *u8 cls, rep;
+    isize n, nl;
+}
+
+// a DFA state's place and scan: at the scan's first position where the text
+// starts (ends, backwards), after a newline; a thread starts at each
+// position until a match (unanchored), Match counts at the text's end only
+// (the whole text), Match ends no thread (the longest match); after a
+// word's byte; the leftmost start's longest match (POSIX): a state's threads
+// are in groups by their start, a -1 between them, and a Match ends the
+// groups after its own
+const isize ST_FIRST = 1;
+const isize ST_NL = 2;
+const isize ST_RESTART = 4;
+const isize ST_FULL = 8;
+const isize ST_LONG = 16;
+const isize ST_WORD = 32;
+const isize ST_POSIX = 64;
+
+// the most entries of a DFA's table and of its states' lists, and the bytes
+// of text a state is worth: a scan that fills the cache again within fewer
+// per state gives the DFA up
+const isize DFA_ROOM = 1 << 18;
+const isize DFA_WORTH = 10;
+
+// the most bytes of tables a pattern is generated with, where no fewer are
+// asked for: its two DFAs at their room
+pub const isize TABLES_MOST = 2 * DFA_ROOM * sizeof(i32);
+
+// the numbers of a line of a generated table
+const isize PER_LINE = 16;
+
+// how a scan passes the text no match starts in (ahead): not at all; by the
+// set of a match's first bytes (the VM alone: a DFA's state stays there), by
+// its one or two first bytes, by its literal prefix
+const isize SKIP_NONE = 0;
+const isize SKIP_SET = 1;
+const isize SKIP_BYTE2 = 2;
+const isize SKIP_PREFIX = 3;
+
+// whether a state stays through text: not known yet, it does (no lower case
+// letter and no space leaves it, the bytes text is mostly made of, as
+// searches for rare bytes go by their frequency), it does not
+const isize STAY_ASK = 0;
+const isize STAYS = 1;
+const isize LEAVES = 2;
+
+// a DFA state: len threads in priority order at off of the lists, flags,
+// the hash of both; whether it stays
+struct DState {
+    isize off, len, flags;
+    usize h;
+    isize stay;
+}
+
+// a DFA as a constant table, every entry known, and the rows its scans
+// start in: at the text's start (end, backwards), after a newline, after a
+// word's byte, elsewhere, and of the whole text
+pub struct Scan {
+    *i32 tab;
+    isize first, line, word, mid, whole;
+}
+
+// a DFA made from a program while it runs (Thompson 1968; R. Cox, "Regular
+// Expression Matching in the Wild", 2010): the states met so far, each with
+// a row of the table, an entry per symbol (row 0 is no state): 0 not known
+// yet, the next state's row, or -1 - (row << 3 | idle << 2 | stay << 1 |
+// match) where a match ends before the symbol, the row is 0 (no thread
+// left), or the symbol keeps a state that stays: the scan passes such bytes
+// in a loop of their own, and where the state is idle (no thread but the new
+// one of each position) searches for the first bytes of a match. work: the
+// marks of the instructions and of the threads, the stack and the threads
+// of the state being made. fixed: the table of a Pattern in place of all
+// that
+struct Dfa {
+    Buf<i32> tab;
+    Buf<DState> st;
+    Buf<isize> lists;
+    *i32 slots;  // the states by hash: index + 1, 0 none
+    *isize work;
+    isize nslots, gen, ctx, flush_at;
+    bool rev, flushed, off;
+    Scan fixed;
+
+    ~Dfa() {
+        free(slots as *u8);
+        free(work as *u8);
+    }
+}
+
+// a pattern fixed when the program is compiled, in the Perl syntax (its
+// flags in the pattern): its n bytes at p, its groups, and its DFAs as
+// tables a generator made (Regex.generate): the symbol of each byte (cls,
+// syms of them; null: no tables, the pattern is compiled when the program
+// runs), the program's DFA and the reversed one's; what a match starts
+// with, to search for: the npre bytes at pre, or (first not 0) one of the
+// two bytes of first - 1
+pub struct Pattern {
+    *u8 p;
+    isize n, groups;
+    *u8 cls;
+    isize syms;
+    Scan fwd, rev;
+    *u8 pre;
+    isize npre, first;
+    // with tables: the names of its groups in their order, a ',' after each
+    // (alone for a group without one); null: no group has a name
+    *u8 names;
+    // regex_engine where the pattern needs its program when the program
+    // runs (no tables, or groups without a table): the parser,
+    // the compiler and the matchers by a program are part of a program only
+    // through this, or a Regex of a pattern's text
+    fn isize(*Regex, isize, isize, isize, isize) slow;
+}
+
+// what a Regex asks of regex_engine: the program of its Pattern; the row a
+// scan of the DFA (b: the reversed one's) starts in, of flags c after byte
+// d; the entry of symbol c in row b going forward, backward; the groups of
+// the match from b to c (d: of the whole text); a match from b on (c: of the
+// whole text) by the Pike VM alone
+const isize EN_COMPILE = 0;
+const isize EN_START = 1;
+const isize EN_STEP = 2;
+const isize EN_BACK = 3;
+const isize EN_GROUPS = 4;
+const isize EN_SEARCH = 5;
+
+// the side of a Regex that needs its pattern's program (Regex.program)
+pub fn isize regex_engine(*Regex re, isize op, isize a, isize b, isize c) return re.program(op, a,
+    b, c);
+
 // an entry of add's stack: an instruction, or a slot (>= 0) and the value
 // it gets back, in isizes
 const isize FRAME = 3;
 
+// a compiled pattern: a match's bounds by DFAs of its program and of the
+// reversed one, its groups by the Pike VM (R. Cox, "Regular Expression
+// Matching: the Virtual Machine Approach", 2009) on Thompson's NFA (K.
+// Thompson, CACM 11(6), 1968), which also runs alone: O(text * program)
 pub struct Regex {
-    private Buf<Inst> prog;
+    private Buf<Inst> prog, back;
     private Buf<ByteSet> sets;
     private isize err, ngroups, nslots;
     private *u8 msg;
     private Str text;
     private List cur, next;
-    private *isize mem, mark, stack, scratch, best;
-    private Buf<u8> lit;  // literal pattern or leading literal prefix
+    private *isize mem, mark, stack, scratch;
+    private Buf<isize> best;  // the slots of the last match
+    private Buf<u8> lit;      // literal pattern or leading literal prefix
     private Finder pref;
     private ByteSet first;
     private u8 first0, first1;
-    private bool plain, use_pref, use_first, use_first2, block_safe;
-    private isize lstart, lend;
+    private bool plain, block_safe;
+    private isize skip;        // how ahead passes text (SKIP_)
+    private Buf<Named> names;  // the named groups, their names in ntext
+    private Buf<u8> ntext;
+    private Buf<u8> symbuf;  // made here: the symbols' memory
+    private bool longest;    // the POSIX syntaxes: of the leftmost start the longest match
+    private isize lstart, lend, room;
+    private Symbols sy;
+    private Dfa fwd, rev;
+    private Pattern made;                                         // with cls: matched by its tables
+    private fn isize(*Regex, isize, isize, isize, isize) engine;  // regex_engine, null: tables alone
+    private *u8 why;                                              // generate: why the Pattern needs its program, null: it does not
 
     Regex(Str pattern) {
         ReMode perl;
@@ -840,27 +1056,110 @@ pub struct Regex {
         build(patterns, n, m);
     }
 
+    // a fixed pattern: matched by its tables where it has them, its program
+    // compiled only when a match's groups are wanted
+    Regex(Pattern pattern) {
+        made = pattern;
+        engine = pattern.slow;
+        err = -1;
+        if pattern.cls == null {
+            // its bytes alone (no operators), or its program
+            if pattern.pre != null {
+                for (isize i = 0; i < pattern.npre; i += 1)
+                    lit.push(pattern.pre[i]);
+                literal();
+            } else {
+                slow(EN_COMPILE, 0, 0, 0);
+            }
+            return;
+        }
+        ngroups = pattern.groups;
+        nslots = 2 * (ngroups + 1);
+        room = DFA_ROOM;
+        sy.cls = pattern.cls;
+        sy.n = pattern.syms;
+        fwd.fixed = pattern.fwd;
+        rev.fixed = pattern.rev;
+        if pattern.npre > 0 {
+            Str l(pattern.pre, pattern.npre);
+            pref = finder(l);
+            skip = SKIP_PREFIX;
+        } else if pattern.first != 0 {
+            first0 = (pattern.first - 1) as u8;
+            first1 = ((pattern.first - 1) >> 8) as u8;
+            skip = SKIP_BYTE2;
+        }
+    }
+
     ~Regex() {
         free(mem as *u8);
     }
 
+    // the pattern is the bytes of lit
+    private fn literal() {
+        plain = true;
+        nslots = 2;
+        block_safe = lit.n > 0;
+        for (isize i = 0; i < lit.n; i += 1)
+            if (lit.p[i] == '\n')
+                block_safe = false;
+        if lit.n > 0 {
+            Str l(lit.p, lit.n);
+            pref = finder(l);
+        }
+    }
+
+    // the engine's side, for regex_engine alone: what needs the pattern's
+    // program (the EN_ constants)
+    fn isize program(isize op, isize a, isize b, isize c) {
+        switch op {
+        case EN_COMPILE:
+            Str p(made.p, made.n);
+            ReMode perl;
+            build(&p, 1, perl);
+        case EN_START:
+            *Dfa d = if (a != 0) &rev else &fwd;
+            dinit(d);
+            return dstart(d, b, c, if ((b & ST_RESTART) != 0) 0 else 1);
+        case EN_STEP:
+            isize e = dstep(&fwd, a, b, c);
+            return if (e == a && !fwd.flushed && !fwd.off) dstay(&fwd, a, b, c) else e;
+        case EN_BACK:
+            return dstep(&rev, a, b, c);
+        case EN_GROUPS:
+            if (mem == null)
+                program(EN_COMPILE, 0, 0, 0);
+            return vm(text, a, true, c != 0) as isize;
+        default:
+            if (mem == null)
+                program(EN_COMPILE, 0, 0, 0);
+            bool found = vm(text, a, b != 0, b != 0);
+            lstart = best.p[0];
+            lend = best.p[1];
+            return found as isize;
+        }
+        0
+    }
+
+    // asks the engine: a Pattern that needs its program names it (slow)
+    private fn isize slow(isize op, isize a, isize b, isize c) {
+        if (engine == null)
+            throw "std.regex: a Pattern that needs its program names no engine";
+        engine(this, op, a, b, c)
+    }
+
     private fn build(*Str pats, isize n, ReMode m) {
         err = -1;
+        engine = regex_engine;
         if n == 1 && plain_bytes(pats[0], m, &lit) {
-            plain = true;
-            nslots = 2;
-            block_safe = lit.n > 0;
-            for (isize i = 0; i < lit.n; i += 1)
-                if (lit.p[i] == '\n')
-                    block_safe = false;
-            if lit.n > 0 {
-                Str l(lit.p, lit.n);
-                pref = finder(l);
-            }
+            literal();
             return;
         }
         lit.n = 0;
-        Compiler c(&prog, &sets, m);
+        room = DFA_ROOM;
+        rev.rev = true;
+        longest = (m & (ReMode.Basic | ReMode.Extended)) != 0;
+        Compiler c(&prog, &back, &sets, &names, &ntext, m);
         c.compile(pats, n);
         err = c.err;
         msg = c.msg;
@@ -869,11 +1168,11 @@ pub struct Regex {
             return;
 
         // the lists, marks, the stack of add (at most 2 pushes per
-        // instruction) and two sets of slots in one block
+        // instruction) and a set of slots in one block; a match's slots
         isize pn = prog.n;
         nslots = 2 * (ngroups + 1);
         i64 pn64 = pn as i64, ns64 = nslots as i64;
-        i64 size = 2 * pn64 + 2 * pn64 * ns64 + pn64 + FRAME as i64 * (2 * pn64 + 1) + 2 * ns64;
+        i64 size = 2 * pn64 + 2 * pn64 * ns64 + pn64 + FRAME as i64 * (2 * pn64 + 1) + ns64;
         i64 bytes = size * sizeof(isize) as i64;
         mem = if (size < 0 || bytes / sizeof(isize) as i64 !=
             size) null else alloc(bytes) as *isize;
@@ -886,21 +1185,77 @@ pub struct Regex {
         mark = &next.caps[pn * nslots];
         stack = &mark[pn];
         scratch = &stack[FRAME * (2 * pn + 1)];
-        best = &scratch[nslots];
+        for (isize i = best.n; i < nslots; i += 1)
+            best.push(-1);
         analyze(m);
     }
 
-    // extract a leading literal prefix or a conservative set of starting
-    // bytes to skip non-matching positions before entering the VM, and check
-    // whether the pattern is safe for multi-line block scanning (no anchors,
-    // cannot match '\n' or empty)
+    // the bytes instruction in takes, into s
+    private fn bytes_of(*ByteSet s, Inst in) {
+        if in.op == Op.Class {
+            s.join(&sets.p[in.x]);
+        } else if in.op != Op.Any {
+            s.add_range(in.x, if (in.op == Op.Range) in.y else in.x);
+        } else {
+            s.add_range(0, '\n' - 1);
+            s.add_range('\n' + 1, NBYTE - 1);
+        }
+    }
+
+    // The instructions that take a byte and are reached from the n places
+    // at `from` without one, in priority order: the places after them at
+    // `to` (their number the result), their bytes into set (not null); *over
+    // where a match is reached
+    private fn isize reach(*isize from, isize n, *isize to, *ByteSet set, *bool over) {
+        isize m = 0;
+        for (isize i = 0; i < prog.n; i += 1)
+            mark[i] = 0;
+        for (isize k = 0; k < n; k += 1) {
+            stack[0] = from[k];
+            isize sp = 1;
+            while sp > 0 {
+                sp -= 1;
+                isize pc = stack[sp];
+                if (mark[pc] != 0)
+                    continue;
+                mark[pc] = 1;
+                Inst in = prog.p[pc];
+                switch in.op {
+                case Op.Jmp:
+                    stack[sp] = in.x;
+                    sp += 1;
+                case Op.Split:
+                    stack[sp] = in.y;
+                    stack[sp + 1] = in.x;
+                    sp += 2;
+                case Op.Save, Op.Assert:
+                    stack[sp] = pc + 1;
+                    sp += 1;
+                case Op.Match:
+                    *over = true;
+                default:
+                    if (set != null)
+                        bytes_of(set, in);
+                    to[m] = pc + 1;
+                    m += 1;
+                }
+            }
+        }
+        m
+    }
+
+    // What the program tells of where its matches are, for the scans to
+    // pass the rest: a literal prefix (not with Icase), else the bytes a
+    // match starts with. block_safe: no match is empty, has a newline or
+    // asks for a place
     private fn analyze(ReMode m) {
-        bool has_nl_or_anchor = false;
+        bool newline = false, anchor = false;
         for (isize i = 0; i < prog.n; i += 1) {
             Inst in = prog.p[i];
-            if (in.op == Op.Assert || (in.op == Op.Byte && in.x == '\n') ||
-                    (in.op == Op.Class && sets.p[in.x].has('\n')))
-                has_nl_or_anchor = true;
+            if (in.op == Op.Assert)
+                anchor = true;
+            if ((in.op == Op.Byte && in.x == '\n') || (in.op == Op.Class && sets.p[in.x].has('\n')))
+                newline = true;
         }
         if (m & ReMode.Icase) == 0 {
             for (isize i = 0; i < prog.n; i += 1)
@@ -920,89 +1275,67 @@ pub struct Regex {
                     break;
                 }
             }
-            if lit.n >= 1 {
-                Str l(lit.p, lit.n);
-                pref = finder(l);
-                use_pref = true;
-                block_safe = !has_nl_or_anchor;
-                return;
-            }
-            lit.n = 0;
         }
-
-        for (isize i = 0; i < prog.n; i += 1)
-            mark[i] = 0;
-        bool can_empty = false;
-        stack[0] = 0;
-        isize sp = 1;
-        while sp > 0 {
-            sp -= 1;
-            isize pc = stack[sp];
-            if (mark[pc] != 0)
-                continue;
-            mark[pc] = 1;
-            Inst in = prog.p[pc];
-            switch in.op {
-            case Op.Jmp:
-                stack[sp] = in.x;
-                sp += 1;
-            case Op.Split:
-                stack[sp] = in.y;
-                stack[sp + 1] = in.x;
-                sp += 2;
-            case Op.Save, Op.Assert:
-                stack[sp] = pc + 1;
-                sp += 1;
-            case Op.Byte:
-                first.add(in.x as u8);
-            case Op.Range:
-                first.add_range(in.x, in.y);
-            case Op.Class:
-                first.join(&sets.p[in.x]);
-            case Op.Any:
-                ByteSet any;
-                any.invert();
-                any.w['\n' >> 6] &= ~((1 as u64) << ('\n' & 63) as u64);
-                first.join(&any);
-            case Op.Match:
-                can_empty = true;
-            default:
-            }
-        }
-        use_first = !can_empty && !first.all();
-        if use_first {
+        // the instructions that take a match's first byte, and their bytes
+        *isize heads = cur.pc, from = next.pc;
+        bool empty = false;
+        from[0] = 0;
+        reach(from, 1, heads, &first, &empty);
+        block_safe = !newline && !anchor && !empty;
+        if lit.n > 0 {
+            Str l(lit.p, lit.n);
+            pref = finder(l);
+            skip = SKIP_PREFIX;
+        } else if !empty && !first.all() {
             isize cnt = 0;
-            for (isize c = 0; c < 256; c += 1) {
-                if first.has(c as u8) {
-                    if (cnt == 0)
-                        first0 = c as u8;
-                    else if (cnt == 1)
-                        first1 = c as u8;
-                    cnt += 1;
-                    if (cnt > 2)
-                        break;
-                }
+            for (isize c = 0; c < NBYTE; c += 1) {
+                if (!first.has(c as u8))
+                    continue;
+                if (cnt == 0)
+                    first0 = c as u8;
+                if (cnt <= 1)
+                    first1 = c as u8;
+                cnt += 1;
             }
-            if cnt == 1 {
-                first1 = first0;
-                use_first2 = true;
-            } else if cnt == 2 {
-                use_first2 = true;
-            }
+            skip = if (cnt == 1 || cnt == 2) SKIP_BYTE2 else SKIP_SET;
         }
-        block_safe = !has_nl_or_anchor && !can_empty;
     }
 
     // the position of a syntax error in the pattern, -1 if none; its message
     fn isize error() return err;
     fn *u8 message() return msg;
     fn isize groups() return ngroups;
+
+    // the number of the group named so ((?<name>...) or (?P<name>...)), -1
+    // if none is
+    fn isize group(Str name) {
+        // a Pattern with tables has its names
+        if made.cls != null {
+            isize g = 1, s = 0;
+            for (isize i = 0; made.names != null && made.names[i] != 0; i += 1) {
+                if (made.names[i] != ',')
+                    continue;
+                Str have(&made.names[s], i - s);
+                if (have.n > 0 && have.eq(name))
+                    return g;
+                g += 1;
+                s = i + 1;
+            }
+            return -1;
+        }
+        for (isize k = 0; k < names.n; k += 1) {
+            Str g(&ntext.p[names.p[k].at], names.p[k].n);
+            if (g.eq(name))
+                return names.p[k].group;
+        }
+        -1
+    }
     fn bool can_block_scan() return block_safe;
 
     private fn isize slot(isize i) {
-        if (plain)
+        if (ngroups == 0)
             return if (i == 0) lstart else if (i == 1) lend else -1;
-        if ((i as usize) < (nslots as usize)) best[i] else -1
+        if ((i as usize) < (best.n as usize)) best.p[i] else -1
     }
 
     // the bounds of group g (0 the whole match) of the last match, -1 for
@@ -1013,6 +1346,11 @@ pub struct Regex {
     // whether the Assert of place k holds at pos
     private fn bool at(isize k, isize pos) {
         bool line = (k & AT_LINE) != 0;
+        if k >= AT_WORD {
+            bool before = pos > 0 && is_word(text.p[pos - 1] as isize);
+            bool after = pos < text.n && is_word(text.p[pos] as isize);
+            return (before != after) == (k == AT_WORD);
+        }
         if ((k & AT_END) != 0)
             return pos == text.n || (line && text.p[pos] == '\n');
         pos == 0 || (line && text.p[pos - 1] == '\n')
@@ -1069,8 +1407,527 @@ pub struct Regex {
         }
     }
 
-    // a match starting at from or later, or (full) one of the whole text
-    private fn bool run(Str t, isize from, bool full) {
+    // the first position from pos on where a match may start, -1: none
+    private fn isize ahead(Str t, isize pos) {
+        if (skip == SKIP_PREFIX)
+            return pref.find(t, pos);
+        if skip == SKIP_BYTE2 {
+            isize i = find_byte2(&t.p[pos], t.n - pos, first0, first1);
+            return if (i < 0) -1 else pos + i;
+        }
+        if skip == SKIP_SET {
+            while (pos < t.n && !first.has(t.p[pos]))
+                pos += 1;
+            if (pos >= t.n)
+                return -1;
+        }
+        pos
+    }
+
+    // the Pike VM: a match starting at from or later, at from only (anchor),
+    // that ends with the text (full); its slots in best
+    private fn bool vm(Str t, isize from, bool anchor, bool full) {
+        for (isize i = 0; i < prog.n; i += 1)
+            mark[i] = -1;
+        for (isize i = 0; i < nslots; i += 1)
+            best.p[i] = -1;
+        *List cl = &cur;
+        *List nl = &next;
+        cl.n = 0;
+        bool matched = false;
+        for (isize pos = from; pos <= t.n; pos += 1) {
+            if cl.n == 0 && !matched && !anchor {
+                pos = ahead(t, pos);
+                if (pos < 0)
+                    break;
+            }
+            if !matched && (!anchor || pos == from) {
+                for (isize i = 0; i < nslots; i += 1)
+                    scratch[i] = -1;
+                add(cl, 0, pos, scratch);
+            }
+            if (cl.n == 0 && (matched || anchor))
+                break;
+
+            nl.n = 0;
+            u8 c = if (pos < t.n) t.p[pos] else 0;
+            threads: for (isize i = 0; i < cl.n; i += 1) {
+                Inst in = prog.p[cl.pc[i]];
+                *isize caps = &cl.caps[i * nslots];
+                // POSIX: no thread of a later start than the match's
+                if (longest && matched && caps[0] > best.p[0])
+                    continue;
+                if in.op == Op.Match {
+                    if longest && !full {
+                        // the leftmost start's longest match: an earlier
+                        // start's, or a later end of the same
+                        if (!matched || caps[0] < best.p[0] || caps[1] > best.p[1])
+                            mem_move(best.p as *u8, caps as *u8, nslots * sizeof(isize));
+                        matched = true;
+                    } else if !full || pos == t.n {
+                        // the threads after this one have lower priority
+                        matched = true;
+                        mem_move(best.p as *u8, caps as *u8, nslots * sizeof(isize));
+                        break threads;
+                    }
+                } else if pos < t.n && takes(in, c) {
+                    add(nl, cl.pc[i] + 1, pos + 1, caps);
+                }
+            }
+            *List l = cl;
+            cl = nl;
+            nl = l;
+        }
+        matched
+    }
+
+    // whether instruction in takes byte c
+    private fn bool takes(Inst in, u8 c) {
+        bool ok = false;
+        switch in.op {
+        case Op.Byte:
+            ok = c == in.x as u8;
+        case Op.Range:
+            ok = c >= in.x as u8 && c <= in.y as u8;
+        case Op.Any:
+            ok = c != '\n';
+        case Op.Class:
+            ok = sets.p[in.x].has(c);
+        default:
+        }
+        ok
+    }
+
+    // the classes of bytes: a new one starts where the bytes of an
+    // instruction start or end, the newline one of its own, and where a
+    // program asks for a word's edge the bytes of words apart from the others
+    private fn symbols() {
+        ByteSet cut;
+        cut.add('\n');
+        cut.add('\n' + 1);
+        for (isize i = 0; i < prog.n; i += 1) {
+            Inst in = prog.p[i];
+            if (in.op == Op.Assert && in.x >= AT_WORD)
+                for (isize b = 1; b < NBYTE; b += 1)
+                    if (is_word(b) != is_word(b - 1))
+                        cut.add(b as u8);
+            if in.op == Op.Byte || in.op == Op.Range {
+                isize hi = if (in.op == Op.Byte) in.x else in.y;
+                cut.add(in.x as u8);
+                if (hi + 1 < NBYTE)
+                    cut.add((hi + 1) as u8);
+            }
+        }
+        for (isize k = 0; k < sets.n; k += 1)
+            for (isize c = 1; c < NBYTE; c += 1)
+                if (sets.p[k].has(c as u8) != sets.p[k].has((c - 1) as u8))
+                    cut.add(c as u8);
+        for (isize c = symbuf.n; c < 2 * NBYTE; c += 1)
+            symbuf.push(0);
+        sy.cls = symbuf.p;
+        sy.rep = &symbuf.p[NBYTE];
+        isize k = 0;
+        for (isize c = 0; c < NBYTE; c += 1) {
+            if (c > 0 && cut.has(c as u8))
+                k += 1;
+            sy.cls[c] = k as u8;
+            sy.rep[k] = c as u8;
+        }
+        sy.n = k + 1;
+        sy.nl = sy.cls['\n'] as isize;
+    }
+
+    // a DFA's memory at its first scan: the marks (of generation 0), the
+    // stack (at most 2 pushes per instruction) and the threads; the places
+    // its program's anchors tell apart; the table's row 0
+    private fn dinit(*Dfa d) {
+        if (d.work != null)
+            return;
+        if (sy.rep == null)
+            symbols();
+        isize pn = prog.n;
+        d.work = alloc(((6 * pn + 2) * sizeof(isize)) as i64) as *isize;
+        if (d.work == null)
+            throw "std.regex: out of memory";
+        for (isize i = 0; i < 2 * pn; i += 1)
+            d.work[i] = 0;
+        *Buf<Inst> p = if (d.rev) &back else &prog;
+        for (isize i = 0; i < p.n; i += 1) {
+            Inst in = p.p[i];
+            if (in.op != Op.Assert)
+                continue;
+            if in.x >= AT_WORD {
+                d.ctx |= ST_WORD;
+            } else if (in.x & AT_END) == 0 {
+                d.ctx |= ST_FIRST;
+                if ((in.x & AT_LINE) != 0)
+                    d.ctx |= ST_NL;
+            }
+        }
+        for (isize i = 0; i <= sy.n; i += 1)
+            d.tab.push(0);
+    }
+
+    // the slot of the state of the n threads at kern, flags f and hash h, or
+    // the empty one it goes to
+    private fn isize dfind(*Dfa d, *isize kern, isize n, isize f, usize h) {
+        isize i = (h & (d.nslots - 1) as usize) as isize;
+        for (; d.slots[i] != 0; i = (i + 1) & (d.nslots - 1)) {
+            DState q = d.st.p[d.slots[i] as isize - 1];
+            if (q.h != h || q.len != n || q.flags != f)
+                continue;
+            isize k = 0;
+            while (k < n && d.lists.p[q.off + k] == kern[k])
+                k += 1;
+            if (k == n)
+                break;
+        }
+        i
+    }
+
+    // the row of the state of the n threads in the work and flags f, a new
+    // one when it was not met yet, at `at` bytes of the scan. A full cache
+    // starts over (flushed: the rows before are gone); when it did so
+    // within too few bytes, or holds no two states, the DFA is given up
+    private fn isize dstate(*Dfa d, isize n, isize f, isize at) {
+        isize w = sy.n + 1;
+        *isize kern = &d.work[4 * prog.n + 1];
+        usize h = f as usize;
+        for (isize k = 0; k < n; k += 1)
+            h = (h ^ kern[k] as usize) * 16777619;
+        if d.nslots > 0 {
+            isize i = dfind(d, kern, n, f, h);
+            if (d.slots[i] != 0)
+                return d.slots[i] as isize * w;
+        }
+        if d.tab.n + w > room || d.lists.n + n > room {
+            bool slow = d.flush_at >= 0 && at - d.flush_at < DFA_WORTH * d.st.n;
+            if (slow || 2 * w > room || n > room)
+                d.off = true;
+            d.flush_at = at;
+            d.flushed = true;
+            d.st.n = 0;
+            d.lists.n = 0;
+            d.tab.n = w;
+            for (isize i = 0; i < d.nslots; i += 1)
+                d.slots[i] = 0;
+        }
+        if 2 * (d.st.n + 1) > d.nslots {
+            // twice the slots, the states entered again
+            isize ns = max(2 * d.nslots, 64);
+            *i32 s = alloc((ns * sizeof(i32)) as i64) as *i32;
+            if (s == null)
+                throw "std.regex: out of memory";
+            for (isize i = 0; i < ns; i += 1)
+                s[i] = 0;
+            for (isize k = 0; k < d.st.n; k += 1) {
+                isize i = (d.st.p[k].h & (ns - 1) as usize) as isize;
+                while (s[i] != 0)
+                    i = (i + 1) & (ns - 1);
+                s[i] = (k + 1) as i32;
+            }
+            free(d.slots as *u8);
+            d.slots = s;
+            d.nslots = ns;
+        }
+        DState q = { .off = d.lists.n, .len = n, .flags = f, .h = h };
+        isize i = dfind(d, kern, n, f, h);
+        for (isize k = 0; k < n; k += 1)
+            d.lists.push(kern[k]);
+        d.slots[i] = (d.st.push(q) + 1) as i32;
+        for (isize k = 0; k < w; k += 1)
+            d.tab.push(0);
+        d.st.n * w
+    }
+
+    // the row of a scan's first state: no thread, or (n 1) one at the
+    // program's start, flags mode and its place by the byte before it (after
+    // it, backwards; -1: the text's edge)
+    private fn isize dstart(*Dfa d, isize mode, isize prev, isize n) {
+        d.work[4 * prog.n + 1] = 0;
+        if (prev < 0)
+            mode |= ST_FIRST & d.ctx;
+        else if (prev == '\n')
+            mode |= ST_NL & d.ctx;
+        else if (is_word(prev))
+            mode |= ST_WORD & d.ctx;
+        dstate(d, n, mode, 0)
+    }
+
+    // the entry of the state at row s for symbol c, at `at` bytes of the
+    // scan, computed as the VM does a position: the state's threads in
+    // order, with ST_RESTART then a new one, each through the instructions
+    // that take no byte (an anchor by the state's place and c); a Match ends
+    // the threads after it; those that take c are the next state's, each at
+    // its next instruction that is no jump
+    private fn isize dstep(*Dfa d, isize s, isize c, isize at) {
+        *Buf<Inst> p = if (d.rev) &back else &prog;
+        isize pn = prog.n, w = sy.n + 1;
+        *isize mark = d.work, kmark = &mark[pn], stack = &kmark[pn], kern = &stack[2 * pn + 1];
+        DState q = d.st.p[s / w - 1];
+        isize f = q.flags, n = 0, threads = q.len + ((f & ST_RESTART) != 0) as isize;
+        bool matched = false, posix = (f & ST_POSIX) != 0;
+        d.gen += 1;
+        if d.gen <= 0 {
+            for (isize i = 0; i < 2 * pn; i += 1)
+                mark[i] = 0;
+            d.gen = 1;
+        }
+        all: for (isize k = 0; k < threads; k += 1) {
+            isize first = if (k < q.len) d.lists.p[q.off + k] else 0;
+            // a group of a later start: none after a match
+            if posix && (first < 0 || k == q.len) {
+                if (matched)
+                    break;
+                if n > 0 && kern[n - 1] >= 0 {
+                    kern[n] = -1;
+                    n += 1;
+                }
+                if (first < 0)
+                    continue;
+            }
+            stack[0] = first;
+            isize sp = 1;
+            while sp > 0 {
+                sp -= 1;
+                isize pc = stack[sp];
+                if (mark[pc] == d.gen)
+                    continue;
+                mark[pc] = d.gen;
+                Inst in = p.p[pc];
+                switch in.op {
+                case Op.Jmp:
+                    stack[sp] = in.x;
+                    sp += 1;
+                case Op.Split:
+                    stack[sp] = in.y;
+                    stack[sp + 1] = in.x;
+                    sp += 2;
+                case Op.Save:
+                    stack[sp] = pc + 1;
+                    sp += 1;
+                case Op.Assert:
+                    bool line = (in.x & AT_LINE) != 0;
+                    bool ok = (f & ST_FIRST) != 0 || (line && (f & ST_NL) != 0);
+                    if in.x >= AT_WORD {
+                        bool after = c < sy.n && is_word(sy.rep[c] as isize);
+                        ok = (((f & ST_WORD) != 0) != after) == (in.x == AT_WORD);
+                    } else if (in.x & AT_END) != 0 {
+                        ok = c == sy.n || (line && c == sy.nl);
+                    }
+                    if ok {
+                        stack[sp] = pc + 1;
+                        sp += 1;
+                    }
+                case Op.Match:
+                    if (f & ST_FULL) == 0 || c == sy.n {
+                        matched = true;
+                        if ((f & (ST_LONG | ST_POSIX)) == 0)
+                            break all;
+                    }
+                default:
+                    if c < sy.n && takes(in, sy.rep[c]) {
+                        isize to = pc + 1;
+                        while (p.p[to].op == Op.Jmp || p.p[to].op == Op.Save)
+                            to = if (p.p[to].op == Op.Jmp) p.p[to].x else to + 1;
+                        if kmark[to] != d.gen {
+                            kmark[to] = d.gen;
+                            kern[n] = to;
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        while (n > 0 && kern[n - 1] < 0)
+            n -= 1;
+        isize nf = f & (ST_FULL | ST_LONG | ST_POSIX), next = 0;
+        if ((f & ST_RESTART) != 0 && !matched)
+            nf |= ST_RESTART;
+        if (c == sy.nl)
+            nf |= ST_NL & d.ctx;
+        if (c < sy.n && is_word(sy.rep[c] as isize))
+            nf |= ST_WORD & d.ctx;
+        d.flushed = false;
+        if (c < sy.n && (n > 0 || (nf & ST_RESTART) != 0))
+            next = dstate(d, n, nf, at);
+        if (d.off)
+            return -1;
+        isize e = next;
+        if (matched || next == 0)
+            e = -1 - (next << 3 | matched as isize);
+        else if (!d.flushed && next == s && q.stay == STAYS)
+            e = stay_code(d, s);
+        if (!d.flushed)
+            d.tab.p[s + c] = e as i32;
+        e
+    }
+
+    // the entry of a symbol that keeps the state at row s, which stays
+    private fn isize stay_code(*Dfa d, isize s) {
+        DState q = d.st.p[s / (sy.n + 1) - 1];
+        isize idle = if (q.len == 0 && (q.flags & ST_RESTART) != 0) 4 else 0;
+        -1 - (s << 3 | idle | 2)
+    }
+
+    // The state at row s, which a symbol just kept, is asked whether it
+    // stays: every lower case letter and the space keep it (their entries
+    // are made; not asked without room for their states, which would start
+    // the cache over), or it is idle and a match starts with bytes to search
+    // for. The entries that keep a state that stays then say so. The entry
+    // of symbol c
+    private fn isize dstay(*Dfa d, isize s, isize c, isize at) {
+        isize w = sy.n + 1, i = s / w - 1;
+        if d.st.p[i].stay == STAY_ASK {
+            isize letters = 'z' - 'a' + 2, kind = STAYS;
+            DState q = d.st.p[i];
+            bool idle = q.len == 0 && (q.flags & ST_RESTART) != 0;
+            bool search = idle && skip == SKIP_PREFIX && lit.n > 1;
+            if (!search && (d.tab.n + letters * w > room || d.lists.n + letters * prog.n > room))
+                kind = LEAVES;
+            for (isize b = 'a' - 1; b <= 'z' && kind == STAYS && !search; b += 1) {
+                isize cb = sy.cls[if (b < 'a') ' ' else b] as isize, e = d.tab.p[s + cb] as isize;
+                if (e == 0)
+                    e = dstep(d, s, cb, at);
+                if (e != s)
+                    kind = LEAVES;
+            }
+            d.st.p[i].stay = kind;
+            for (isize k = 0; kind == STAYS && k < sy.n; k += 1)
+                if (d.tab.p[s + k] as isize == s)
+                    d.tab.p[s + k] = stay_code(d, s) as i32;
+        }
+        d.tab.p[s + c] as isize
+    }
+
+    // the row a scan of d starts in, of flags mode, by the byte before its
+    // place (after it, backwards; -1: the text's edge)
+    private fn isize enter(*Dfa d, isize mode, isize prev) {
+        if d.fixed.tab != null {
+            if (mode == ST_FULL)
+                return d.fixed.whole;
+            if (prev < 0)
+                return d.fixed.first;
+            if (prev == '\n')
+                return d.fixed.line;
+            return if (is_word(prev)) d.fixed.word else d.fixed.mid;
+        }
+        slow(EN_START, d.rev as isize, mode, prev)
+    }
+
+    // the end of the leftmost match from `from` on that ends at `to` or
+    // before, or of the whole text (full), by the program's DFA (any: of
+    // the first match that ends); -1: none, or the DFA gave up
+    private fn isize forward(Str t, isize from, bool full, isize to, bool any) {
+        *Dfa d = &fwd;
+        bool fixed = d.fixed.tab != null, skips = !full && skip >= SKIP_BYTE2;
+        d.flush_at = -1;
+        isize last = -1, pos = from, mode = if (full) ST_FULL else ST_RESTART;
+        if (longest && !full)
+            mode |= ST_POSIX;
+        isize s = enter(d, mode, if (pos > 0) t.p[pos - 1] as isize else -1);
+        *u8 cls = sy.cls;  // made with a DFA's first state
+        // the stay and idle bits of the entry taken: a search starts idle
+        isize stay = if (skips) 6 else 0;
+        for (;;) {
+            if skips && (stay & 4) != 0 {
+                // no thread: on to where the first bytes of a match are,
+                // up to the scan's end
+                Str within(t.p, to);
+                isize at = ahead(within, pos);
+                if (at < 0)
+                    break;
+                if (at > pos && (fixed || d.ctx != 0))
+                    s = enter(d, ST_RESTART, t.p[at - 1] as isize);
+                pos = at;
+                stay = 0;
+            }
+            if (d.off)
+                return -1;
+            *i32 tab = if (fixed) d.fixed.tab else d.tab.p;
+            if stay != 0 {
+                // past the bytes that keep the state: their entries do not
+                // wait for one another
+                *i32 row = &tab[s];
+                isize code = -1 - (s << 3 | stay);
+                while (pos < to && row[cls[t.p[pos]]] as isize == code)
+                    pos += 1;
+                stay = 0;
+            }
+            // the transitions known, without a match: read without a sign,
+            // whose extension each step would wait for
+            *u32 known = tab as *u32;
+            while pos < to {
+                u32 e = known[s + cls[t.p[pos]] as isize];
+                if (e as i32 <= 0)
+                    break;
+                s = e as isize;
+                pos += 1;
+            }
+            isize c = if (pos < t.n) cls[t.p[pos]] as isize else sy.n;
+            isize e = tab[s + c] as isize;
+            if (e == 0)
+                e = slow(EN_STEP, s, c, pos - from);
+            if (d.off)
+                return -1;
+            if e < 0 {
+                e = -1 - e;
+                if ((e & 1) != 0)
+                    last = pos;
+                stay = e & 6;
+                e = e >> 3;
+            }
+            if (any && last >= 0)
+                break;
+            if (e == 0 || pos == to)
+                break;
+            s = e;
+            pos += 1;
+        }
+        last
+    }
+
+    // the start of the match that ends at end: the least from `from` on, by
+    // the reversed program's DFA; -1 when it gave up
+    private fn isize backward(Str t, isize from, isize end) {
+        *Dfa d = &rev;
+        bool fixed = d.fixed.tab != null;
+        d.flush_at = -1;
+        isize s = enter(d, ST_LONG, if (end < t.n) t.p[end] as isize else -1), start = -1;
+        *u8 cls = sy.cls;
+        for (isize pos = end; !d.off; pos -= 1) {
+            *i32 tab = if (fixed) d.fixed.tab else d.tab.p;
+            // the transitions known, without a match, as forward's
+            *u32 known = tab as *u32;
+            while pos > from {
+                u32 e = known[s + cls[t.p[pos - 1]] as isize];
+                if (e as i32 <= 0)
+                    break;
+                s = e as isize;
+                pos -= 1;
+            }
+            isize c = if (pos > 0) cls[t.p[pos - 1]] as isize else sy.n;
+            isize e = tab[s + c] as isize;
+            if (e == 0)
+                e = slow(EN_BACK, s, c, end - pos);
+            if e < 0 {
+                e = -1 - e;
+                if ((e & 1) != 0)
+                    start = pos;
+                e = e >> 3;
+            }
+            if (e == 0 || pos == from)
+                break;
+            s = e;
+        }
+        if (d.off) -1 else start
+    }
+
+    // a match starting at from or later, or (full) one of the whole text:
+    // its end by the DFA, its start by the reversed one, its groups by the VM
+    // from that start (any: whether there is one, the scan ends with the
+    // first match's end); by the VM alone when a DFA gave up
+    private fn bool run(Str t, isize from, bool full, bool any) {
         if (err >= 0)
             return false;
         if plain {
@@ -1082,78 +1939,217 @@ pub struct Regex {
         }
         text = t;
         from = max(0, min(from, t.n));
-        for (isize i = 0; i < prog.n; i += 1)
-            mark[i] = -1;
-        for (isize i = 0; i < nslots; i += 1)
-            best[i] = -1;
-        *List cl = &cur;
-        *List nl = &next;
-        cl.n = 0;
-        bool matched = false;
-        for (isize pos = from; pos <= t.n; pos += 1) {
-            if cl.n == 0 && !matched && !full {
-                if use_pref {
-                    pos = pref.find(t, pos);
-                    if (pos < 0)
-                        break;
-                } else if use_first2 {
-                    isize i = find_byte2(&t.p[pos], t.n - pos, first0, first1);
-                    if (i < 0)
-                        break;
-                    pos += i;
-                } else if use_first {
-                    while (pos < t.n && !first.has(t.p[pos]))
-                        pos += 1;
-                    if (pos >= t.n)
-                        break;
-                }
+        if room > 0 && !fwd.off && !rev.off {
+            isize e, s = from;
+            e = forward(t, from, full, t.n, any);
+            if (e >= 0 && !full && !any)
+                s = backward(t, from, e);
+            if !fwd.off && !rev.off && (e < 0 || s >= 0) {
+                // the groups by the program
+                if (e >= 0 && ngroups > 0 && !any)
+                    return slow(EN_GROUPS, s, e, full as isize) != 0;
+                lstart = if (e < 0) -1 else s;
+                lend = e;
+                for (isize i = 0; i < best.n; i += 1)
+                    best.p[i] = -1;
+                return e >= 0;
             }
-            if !matched && (!full || pos == from) {
-                for (isize i = 0; i < nslots; i += 1)
-                    scratch[i] = -1;
-                add(cl, 0, pos, scratch);
-            }
-            if (cl.n == 0 && (matched || full))
-                break;
-
-            nl.n = 0;
-            u8 c = if (pos < t.n) t.p[pos] else 0;
-            threads: for (isize i = 0; i < cl.n; i += 1) {
-                Inst in = prog.p[cl.pc[i]];
-                *isize caps = &cl.caps[i * nslots];
-                bool ok = false;
-                switch in.op {
-                case Op.Byte:
-                    ok = c == in.x as u8;
-                case Op.Any:
-                    ok = c != '\n';
-                case Op.Range:
-                    ok = c >= in.x as u8 && c <= in.y as u8;
-                case Op.Class:
-                    ok = sets.p[in.x].has(c);
-                case Op.Match:
-                    if !full || pos == t.n {
-                        // the threads after this one have lower priority
-                        matched = true;
-                        mem_move(best as *u8, caps as *u8, nslots * sizeof(isize));
-                        break threads;
-                    }
-                default:
-                }
-                if (ok && pos < t.n)
-                    add(nl, cl.pc[i] + 1, pos + 1, caps);
-            }
-            *List l = cl;
-            cl = nl;
-            nl = l;
         }
-        matched
+        slow(EN_SEARCH, from, full as isize, 0) != 0
     }
+
+    // the room of each DFA's cache: entries of its table (one per state and
+    // class of bytes) and of the states' threads; 0: the Pike VM alone
+    fn dfa_room(isize entries) {
+        room = max(0, min(entries, 1 << 28));
+    }
+
+    // whether the DFAs are in use: there is room and none gave up
+    fn bool dfa() return room > 0 && !fwd.off && !rev.off;
+
+    // every state the scans from d's states reach, each entry of the table
+    // made; false when the room does not hold them
+    private fn bool dall(*Dfa d) {
+        isize w = sy.n + 1;
+        for (isize i = 0; i < d.st.n && d.flush_at < 0; i += 1)
+            for (isize c = 0; c < w; c += 1)
+                if (d.tab.p[(i + 1) * w + c] == 0)
+                    dstep(d, (i + 1) * w, c, 0);
+        d.flush_at < 0 && !d.off
+    }
+
+    // the array NAME KIND of n numbers as source at o: the bytes at b or
+    // the entries at e
+    private fn numbers(*String o, Str name, *u8 kind, *u8 b, *i32 e, isize n) {
+        o.append_c("const [");
+        o.append_i64(n as i64);
+        o.append_c(if (b != null) "]u8 " else "]i32 ");
+        o.append(name);
+        o.append_c(kind);
+        o.append_c(" = [");
+        for (isize i = 0; i < n; i += 1) {
+            o.append_c(if (i % PER_LINE == 0) "\n    " else " ");
+            o.append_i64(if (b != null) b[i] as i64 else e[i] as i64);
+            if (i + 1 < n)
+                o.push(',');
+        }
+        o.append_c("\n];\n\n");
+    }
+
+    // a Scan of row numbers as source at o: its table NAME KIND
+    private fn scan(*String o, Str name, *u8 kind, Scan s) {
+        o.append_c(" = { .tab = &");
+        o.append(name);
+        o.append_c(kind);
+        o.append_c("[0], .first = ");
+        o.append_i64(s.first as i64);
+        o.append_c(", .line = ");
+        o.append_i64(s.line as i64);
+        o.append_c(", .word = ");
+        o.append_i64(s.word as i64);
+        o.append_c(", .mid = ");
+        o.append_i64(s.mid as i64);
+        if s.whole != 0 {
+            o.append_c(", .whole = ");
+            o.append_i64(s.whole as i64);
+        }
+        o.append_c(" }");
+    }
+
+    // the bytes of s as a string literal at o
+    private fn quoted(*String o, Str s) {
+        o.push('"');
+        for (isize i = 0; i < s.n; i += 1) {
+            u8 c = s.p[i];
+            if c == '\\' || c == '"' {
+                o.push('\\');
+                o.push(c);
+            } else if c < ' ' || c >= 0x7f {
+                u8 hi = c >> 4, lo = c & 15;
+                o.append_c("\\x");
+                o.push(if (hi < 10) '0' + hi else 'a' + hi - 10);
+                o.push(if (lo < 10) '0' + lo else 'a' + lo - 10);
+            } else {
+                o.push(c);
+            }
+        }
+        o.push('"');
+    }
+
+    // the pattern (its text given again) as rivr source at o: the constant
+    // Pattern NAME with its DFAs, every state made, as the tables NAME_fwd
+    // and NAME_rev and the symbols NAME_cls, of at most `most` bytes
+    // together. With most 0, or for a pattern without operators, the
+    // constant alone: the pattern is compiled when the program runs. False:
+    // an error in the pattern, or DFAs of more bytes
+    fn bool generate(*String o, Str name, Str pattern, isize most) {
+        if (err >= 0)
+            return false;
+        bool tables = most > 0 && !plain;
+        why = null;
+        Scan f, r;
+        if tables {
+            room = min(room, most / sizeof(i32));
+            dinit(&fwd);
+            dinit(&rev);
+            fwd.flush_at = -1;
+            rev.flush_at = -1;
+            // the places a scan starts at: the text's edge, after a
+            // newline, a space, a letter
+            f.whole = dstart(&fwd, ST_FULL, -1, 1);
+            f.first = dstart(&fwd, ST_RESTART, -1, 0);
+            f.line = dstart(&fwd, ST_RESTART, 10, 0);
+            f.mid = dstart(&fwd, ST_RESTART, 32, 0);
+            f.word = dstart(&fwd, ST_RESTART, 97, 0);
+            r.first = dstart(&rev, ST_LONG, -1, 1);
+            r.line = dstart(&rev, ST_LONG, 10, 1);
+            r.mid = dstart(&rev, ST_LONG, 32, 1);
+            r.word = dstart(&rev, ST_LONG, 97, 1);
+            if (!dall(&fwd) || !dall(&rev))
+                return false;
+            for (isize i = 1; i <= fwd.st.n; i += 1)
+                dstay(&fwd, i * (sy.n + 1), 0, 0);
+            isize bytes = NBYTE + (fwd.tab.n + rev.tab.n) * sizeof(i32);
+            if (bytes > most)
+                return false;
+            numbers(o, name, "_cls", sy.cls, null, NBYTE);
+            numbers(o, name, "_fwd", null, fwd.tab.p, fwd.tab.n);
+            numbers(o, name, "_rev", null, rev.tab.p, rev.tab.n);
+        }
+        o.append_c("pub const Pattern ");
+        o.append(name);
+        o.append_c(" = { .p = ");
+        quoted(o, pattern);
+        o.append_c(", .n = ");
+        o.append_i64(pattern.n as i64);
+        if plain || (tables && skip == SKIP_PREFIX) {
+            Str l(lit.p, lit.n);
+            o.append_c(", .pre = ");
+            quoted(o, l);
+            o.append_c(", .npre = ");
+            o.append_i64(lit.n as i64);
+        } else if tables && skip == SKIP_BYTE2 {
+            o.append_c(", .first = ");
+            o.append_i64(1 + (first0 as i64 | (first1 as i64) << 8));
+        }
+        if ngroups > 0 {
+            o.append_c(", .groups = ");
+            o.append_i64(ngroups as i64);
+        }
+        if tables {
+            o.append_c(", .cls = &");
+            o.append(name);
+            o.append_c("_cls[0], .syms = ");
+            o.append_i64(sy.n as i64);
+            o.append_c(", .fwd");
+            scan(o, name, "_fwd", f);
+            o.append_c(", .rev");
+            scan(o, name, "_rev", r);
+        }
+        if tables && names.n > 0 {
+            // in the order of the groups, as the names are
+            String list;
+            isize k = 0;
+            for (isize g = 1; k < names.n; g += 1) {
+                if names.p[k].group == g {
+                    Str have(&ntext.p[names.p[k].at], names.p[k].n);
+                    list.append(have);
+                    k += 1;
+                }
+                list.push(',');
+            }
+            o.append_c(", .names = ");
+            quoted(o, list.view());
+        }
+        if (!tables && !plain)
+            why = "the pattern has no tables";
+        else if (ngroups > 0 && !plain)
+            why = "the pattern's groups need the Pike VM";
+        if (why != null)
+            o.append_c(", .slow = regex_engine");
+        o.append_c(" };\n");
+        true
+    }
+
+    // why the Pattern generate wrote last needs its program when the
+    // program runs (and with it the parser, the compiler and the matchers
+    // by a program), null: its tables are all it needs
+    fn *u8 fallback() return why;
 
     // the leftmost match at from or later (first by priority among those
     // starting there); its bounds by start and end
-    fn bool search(Str t, isize from) return run(t, from, false);
+    fn bool search(Str t, isize from) return run(t, from, false, false);
+
+    // whether t has a match: the scan ends where the first one does, its
+    // bounds are not found (start and end give none)
+    fn bool contains(Str t) {
+        bool found = run(t, 0, false, true);
+        lstart = lend = -1;
+        for (isize i = 0; i < best.n; i += 1)
+            best.p[i] = -1;
+        found
+    }
 
     // whether the whole text matches
-    fn bool matches(Str t) return run(t, 0, true);
+    fn bool matches(Str t) return run(t, 0, true, false);
 }
