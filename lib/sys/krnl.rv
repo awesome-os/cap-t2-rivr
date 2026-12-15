@@ -117,6 +117,7 @@ const i64 KRNL_HALF_PAGE = KRNL_SHM_SMALL / 2;
 [KRNL_FDS]u64 g_krnl_fd_size;
 [KRNL_FDS]bool g_krnl_fd_sized;
 [KRNL_FDS]i64 g_krnl_fd_chunk;
+[KRNL_FDS]i64 g_krnl_fd_wchunk;
 
 pub fn bool krnl_is_udp(i64 fd) return fd >= 0 && fd < KRNL_FDS && g_krnl_udp[fd];
 
@@ -221,6 +222,7 @@ pub fn i64 krnl_open(*u8 path, i64 flags, i64 mode = 0o644) {
         g_krnl_fd_size[fd] = 0;
         g_krnl_fd_sized[fd] = false;
         g_krnl_fd_chunk[fd] = KRNL_SHM_SMALL;
+        g_krnl_fd_wchunk[fd] = KRNL_SHM_BYTES;
         KrnlStatInfo st;
         i64 sr = KRNL_ERR_AGAIN;
         while (sr == KRNL_ERR_AGAIN)
@@ -267,6 +269,7 @@ pub fn i64 krnl_close(i64 fd) {
         g_krnl_fd_size[fd] = 0;
         g_krnl_fd_sized[fd] = false;
         g_krnl_fd_chunk[fd] = 0;
+        g_krnl_fd_wchunk[fd] = 0;
     }
     krnl_ring_call(KRNL_OP_CLOSE, fd as u32, 0, 0, 0)
 }
@@ -472,20 +475,25 @@ pub fn i64 krnl_write(i64 fd, *u8 buf, i64 n) {
         }
         return off;
     }
-    // Use the upper half of the page for output.
+    // Writes span the whole window like reads; servers that reject it get half-page transfers.
     if fd >= 0 && fd < KRNL_FDS && krnl_ensure_shm() {
         i64 off = 0;
+        i64 max_chunk = if (g_krnl_fd_wchunk[fd] > 0) g_krnl_fd_wchunk[fd] else KRNL_HALF_PAGE;
         while off < n {
             i64 chunk = n - off;
-            if (chunk > KRNL_HALF_PAGE)
-                chunk = KRNL_HALF_PAGE;
-            krnl_copy(&g_krnl_shm_buf[KRNL_HALF_PAGE], &buf[off], chunk);
+            if (chunk > max_chunk)
+                chunk = max_chunk;
+            krnl_copy(g_krnl_shm_buf, &buf[off], chunk);
             u64 foff = g_krnl_fd_off[fd];
             i64 r = KRNL_ERR_AGAIN;
             while (r == KRNL_ERR_AGAIN)
                 r = krnl_ring_call_flags(KRNL_OP_WRITE, KRNL_SQE_SHM | KRNL_SQE_WAIT_REPLY,
-                    fd as u32, 0, chunk as u32, 0, KRNL_HALF_PAGE as u64, g_krnl_shm_id as u64,
-                    foff);
+                    fd as u32, 0, chunk as u32, 0, 0, g_krnl_shm_id as u64, foff);
+            if r == KRNL_ERR_INVAL && max_chunk > KRNL_HALF_PAGE {
+                g_krnl_fd_wchunk[fd] = KRNL_HALF_PAGE;
+                max_chunk = KRNL_HALF_PAGE;
+                continue;
+            }
             if (r < 0)
                 return if (off > 0) off else r;
             if (r == 0)
