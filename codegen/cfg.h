@@ -37,5 +37,10 @@ void loopDepth(const MFunc& f, Vec<u32>& depth);
 // backward bitset liveness fixpoint over per-block gen/kill (W 64-bit words per block)
 void solveLiveness(const MFunc& f, u32 W, const Vec<u64>& gen, const Vec<u64>& kill, Vec<u64>& liveIn, Vec<u64>* liveOut = nullptr);
 
-// vreg liveness across f's blocks (one pass for gen/kill, then solveLiveness)
-void vregLiveness(MFunc& f, Target& T, Vec<u64>& liveIn, Vec<u64>* liveOut = nullptr);
+// the vregs live into and out of each block, ascending (sparse: dense sets of
+// blocks x vregs take gigabytes in long functions)
+struct LiveSets {
+  Vec<u32> inOff, in, outOff, out;
+  bool liveIn(u32 b, u32 x) const;
+};
+void vregLiveness(MFunc& f, Target& T, LiveSets& L);

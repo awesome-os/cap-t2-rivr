@@ -258,7 +258,6 @@ struct Split {
 };
 
 struct RegallocScratch {
-  Vec<u64> gen, kill;
   Vec<u32> uses, us, ds;
   Vec<MInst> out;
   Vec<u8> over;
@@ -269,39 +268,22 @@ static RegallocScratch rsc;
 // removes instructions whose defs are all vregs no other instruction reads,
 // like address arithmetic that selection folded into its loads; stores,
 // calls, branches, volatile accesses and anything defining physical registers stay
-bool deadDefs(MFunc& f, Target& T, Vec<u64>& gen, Vec<u64>& kill) {
-  u32 nb = f.blocks.n, nv = f.nvregs - VREG0, W = (nv + 63) / 64;
+bool deadDefs(MFunc& f, Target& T) {
+  u32 nb = f.blocks.n, nv = f.nvregs - VREG0;
   Vec<u32>& uses = rsc.uses;
   uses.assign(nv, 0);
-  gen.assign(nb * W, 0);
-  kill.assign(nb * W, 0);
   Vec<u32>& us = rsc.us;
   Vec<u32>& ds = rsc.ds;
   bool clob;
-  for (u32 b = 0; b < nb; b++) {
-    u64 *g = gen.p + b * W, *k = kill.p + b * W;
+  for (u32 b = 0; b < nb; b++)
     for (MInst& m : f.blocks[b].insts) {
       if (m.flags & MF_DBG)
         continue;
       InstOpsView ov = instOperandsView(T, f, m, us, ds);
-      for (u32 j = 0; j < ov.un; j++) {
-        u32 u = ov.up[j];
-        if (isVreg(u)) {
-          u32 x = u - VREG0;
-          uses[x]++;
-          if (!(k[x >> 6] >> (x & 63) & 1))
-            g[x >> 6] |= 1ull << (x & 63);
-        }
-      }
-      for (u32 j = 0; j < ov.dn; j++) {
-        u32 d = ov.dp[j];
-        if (isVreg(d)) {
-          u32 x = d - VREG0;
-          k[x >> 6] |= 1ull << (x & 63);
-        }
-      }
+      for (u32 j = 0; j < ov.un; j++)
+        if (isVreg(ov.up[j]))
+          uses[ov.up[j] - VREG0]++;
     }
-  }
   bool killed = false;
   for (bool again = true; again;) {
     again = false;
@@ -507,13 +489,13 @@ struct LiveThruSpec {
 };
 
 // Exit placement points for vreg x leaving loop l; false if any live-out exit is a critical edge.
-RIVR_NOINLINE bool findLoopExits(MFunc& f, Target& T, const Loops& L, const Vec<u64>& lin, u32 W, u32 l, u32 x, Vec<LoopExit>& exits) {
+RIVR_NOINLINE bool findLoopExits(MFunc& f, Target& T, const Loops& L, const LiveSets& lv, u32 l, u32 x, Vec<LoopExit>& exits) {
   exits.clear();
   for (u32 u : L.body[l])
     for (u32 v : f.blocks[u].succs) {
       if (L.has(l, v))
         continue;
-      if (!(lin[v * W + x / 64] >> (x % 64) & 1))
+      if (!lv.liveIn(v, x))
         continue;
       bool allIn = v != 0 && L.preds[v].n > 0;
       for (u32 p : L.preds[v])
@@ -843,7 +825,7 @@ struct CallSite {
 };
 struct AllocScratch {
   Vec<u32> first, uses, defs, depth, ndefs, openEnd, opened;
-  Vec<u64> lin, lout;
+  LiveSets lv;
   Vec<double> bfreq, weight, useFreq, defFreq, raw, hintW, effWeight;
   Vec<Ranges> live;
   Vec<CopyHint> copies;
@@ -868,8 +850,6 @@ static RegSet prevAllocSet;
 
 static RIVR_NOINLINE void trimRegallocScratch() {
   static constexpr TrimSlot rSlots[] = {
-      TRIM_SLOT(RegallocScratch, gen),
-      TRIM_SLOT(RegallocScratch, kill),
       TRIM_SLOT(RegallocScratch, uses),
       TRIM_SLOT(RegallocScratch, us),
       TRIM_SLOT(RegallocScratch, ds),
@@ -889,8 +869,10 @@ static RIVR_NOINLINE void trimRegallocScratch() {
       TRIM_SLOT(AllocScratch, ndefs),
       TRIM_SLOT(AllocScratch, openEnd),
       TRIM_SLOT(AllocScratch, opened),
-      TRIM_SLOT(AllocScratch, lin),
-      TRIM_SLOT(AllocScratch, lout),
+      TRIM_SLOT(AllocScratch, lv.inOff),
+      TRIM_SLOT(AllocScratch, lv.in),
+      TRIM_SLOT(AllocScratch, lv.outOff),
+      TRIM_SLOT(AllocScratch, lv.out),
       TRIM_SLOT(AllocScratch, bfreq),
       TRIM_SLOT(AllocScratch, weight),
       TRIM_SLOT(AllocScratch, useFreq),
@@ -1060,7 +1042,7 @@ struct Allocator {
     return changed;
   }
 
-  [[gnu::noinline]] void buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill);
+  [[gnu::noinline]] void buildLiveRanges();
   [[gnu::noinline]] i32 pickSpillOrCallSplit(u32 x, u8 c, u32 pos, u32 end, bool avoid,
                                              const RegSet (&inOrd)[RC_COUNT], u32* fixedCur, u32* fixedNoCallCur,
                                              u32& callsCur, double* cost);
@@ -1070,7 +1052,7 @@ struct Allocator {
   [[gnu::noinline]] void rewriteOperands();
 };
 
-void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
+void Allocator::buildLiveRanges() {
   Vec<u32>& first = sc.first;
   first.resize(nb + 1);
   // positions count instructions, not debug markers: -g must not change
@@ -1083,13 +1065,7 @@ void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
   }
   first[nb] = ni;
 
-  // without vregs W is 0, the sets empty (pointers, no element references)
-  Vec<u64>& lin = sc.lin;
-  Vec<u64>& lout = sc.lout;
-  if (gen && kill)
-    solveLiveness(f, W, *gen, *kill, lin, &lout);
-  else
-    vregLiveness(f, T, lin, &lout);
+  vregLiveness(f, T, sc.lv);
   Vec<u32>& uses = sc.uses;
   Vec<u32>& defs = sc.defs;
   bool clob;
@@ -1188,12 +1164,11 @@ void Allocator::buildLiveRanges(const Vec<u64>* gen, const Vec<u64>* kill) {
     u32 bs = 2 * first[b], be = first[b + 1] > first[b] ? 2 * first[b + 1] - 1 : bs;
     double freq = bfreq[b];
     opened.clear();
-    for (u32 w = 0; w < W; w++)
-      for (u64 m = lout[b * W + w]; m; m &= m - 1) {
-        u32 x = w * 64 + (u32)__builtin_ctzll(m);
-        openEnd[x] = be;
-        opened.push(x);
-      }
+    for (u32 k = sc.lv.outOff[b]; k < sc.lv.outOff[b + 1]; k++) {
+      u32 x = sc.lv.out[k];
+      openEnd[x] = be;
+      opened.push(x);
+    }
     RegSet fixOpen;
     MBlock& mb = f.blocks[b];
     u32 real = first[b + 1] - first[b];
@@ -2069,9 +2044,9 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
         continue;
       double yw = weight[y] == HUGE_VAL ? HUGE_VAL : raw[y];
       if (allowSplit && L.pre[l] >= 0 && !sp.temp[y] && !remat[y] && !sc.pinned[y] &&
-          (f.vclass[y] != RC_VEC || T.vecSpills()) && (sc.lin[h * W + y / 64] >> (y % 64) & 1) &&
+          (f.vclass[y] != RC_VEC || T.vecSpills()) && sc.lv.liveIn(h, y) &&
           !(touched[l * W + y / 64] >> (y % 64) & 1) &&
-          findLoopExits(f, T, L, sc.lin, W, l, y, ltExits) && ltExits.n) {
+          findLoopExits(f, T, L, sc.lv, l, y, ltExits) && ltExits.n) {
         double scost = pow8(sc.depth[(u32)L.pre[l]]);
         for (const LoopExit& ex : ltExits)
           scost += pow8(sc.depth[ex.b]);
@@ -2168,9 +2143,9 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
         if (clash)
           continue;
         bool rw = defd[l] != 0;
-        bool liveInH = !rw || (sc.lin[L.body[l][0] * W + x / 64] >> (x % 64) & 1) != 0;
+        bool liveInH = !rw || sc.lv.liveIn(L.body[l][0], x);
         rwExits.clear();
-        if (rw && !findLoopExits(f, T, L, sc.lin, W, l, x, rwExits))
+        if (rw && !findLoopExits(f, T, L, sc.lv, l, x, rwExits))
           continue;
         bool hasOutside = !rw || liveInH || rwExits.n > 0;
         if (!hasOutside) {
@@ -2769,10 +2744,10 @@ void Allocator::rewriteOperands() {
 }
 
 // one linear scan; false after rewriting spilled vregs, to run again
-[[gnu::noinline]] bool allocate(MFunc& f, Target& T, Split& sp, const Vec<u64>* gen = nullptr, const Vec<u64>* kill = nullptr) {
+[[gnu::noinline]] bool allocate(MFunc& f, Target& T, Split& sp) {
   AllocScratch& sc = asc;
   Allocator A(f, T, sp, sc, fixedReg, fixedNoCallReg, callRanges, nonSplitCallRanges, prevAllocSet);
-  A.buildLiveRanges(gen, kill);
+  A.buildLiveRanges();
   A.linearScan();
   Vec<u8> split;
   split.assign(A.nv, 0);
@@ -3747,9 +3722,7 @@ static RIVR_NOINLINE void shrinkWrapSplit(MFunc& f, Target& T) {
 void regalloc(MFunc& f, Target& T) {
   sinkPostCallCopies(f, T);
   shrinkWrapSplit(f, T);
-  Vec<u64>& gen = rsc.gen;
-  Vec<u64>& kill = rsc.kill;
-  bool haveGK = !deadDefs(f, T, gen, kill);
+  deadDefs(f, T);
   Split& sp = rsc.sp;
   sp.home.assign(f.nvregs - VREG0, -1);
   sp.temp.assign(f.nvregs - VREG0, 0);
@@ -3761,8 +3734,8 @@ void regalloc(MFunc& f, Target& T) {
     sp.noTemps[c] = 0;
   // slots from here on are spill slots
   u32 first = f.slots.n;
-  while (!allocate(f, T, sp, haveGK ? &gen : nullptr, haveGK ? &kill : nullptr))
-    haveGK = false;
+  while (!allocate(f, T, sp))
+    ;
   coalesceSlots(f, T, first);
   redundantReloads(f, T, first);
   deadSpillStores(f, T, first);

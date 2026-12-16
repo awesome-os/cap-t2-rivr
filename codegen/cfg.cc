@@ -628,15 +628,50 @@ void solveLiveness(const MFunc& f, u32 W, const Vec<u64>& gen, const Vec<u64>& k
   trimVec(dirty);
 }
 
-void vregLiveness(MFunc& f, Target& T, Vec<u64>& liveIn, Vec<u64>* liveOut) {
-  u32 nb = f.blocks.n, nv = f.nvregs - VREG0, W = (nv + 63) / 64;
-  Vec<u64> gen, kill;
-  gen.assign(nb * W, 0);
-  kill.assign(nb * W, 0);
+bool LiveSets::liveIn(u32 b, u32 x) const {
+  u32 lo = inOff[b], hi = inOff[b + 1];
+  while (lo < hi) {
+    u32 mid = lo + (hi - lo) / 2;
+    if (in[mid] < x)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo < inOff[b + 1] && in[lo] == x;
+}
+
+// (block, vreg) pairs generated vreg by vreg into per-block lists, ascending
+static void pairsToCSR(u32 nb, const Vec<u64>& pairs, Vec<u32>& off, Vec<u32>& data) {
+  off.assign(nb + 1, 0);
+  for (u64 p : pairs)
+    off[(u32)(p >> 32) + 1]++;
+  for (u32 b = 0; b < nb; b++)
+    off[b + 1] += off[b];
+  data.resize(off[nb]);
+  static Vec<u32> fill;
+  fill.resize(nb);
+  if (nb)
+    memcpy(fill.p, off.p, (size_t)nb * sizeof(u32));
+  for (u64 p : pairs)
+    data[fill[(u32)(p >> 32)]++] = (u32)p;
+  trimVec(fill);
+}
+
+// one vreg at a time (Appel, "Modern Compiler Implementation", 10.1;
+// Brandner et al. 2011): backward from the blocks that read it before any
+// write to it, through predecessors until blocks that write it
+void vregLiveness(MFunc& f, Target& T, LiveSets& L) {
+  u32 nb = f.blocks.n, nv = f.nvregs - VREG0;
+  // upward exposed uses and definitions as (vreg, block), counted by vreg
+  static Vec<u32> genAt, defAt, genOff, genBlk, defOff, defBlk;
+  static Vec<u64> genPairs, defPairs;
+  genAt.assign(nv, 0);
+  defAt.assign(nv, 0);
+  genPairs.clear();
+  defPairs.clear();
   Vec<u32> uses, defs;
   bool clob = false;
-  for (u32 b = 0; b < nb; b++) {
-    u64 *g = gen.p + b * W, *k = kill.p + b * W;
+  for (u32 b = 0; b < nb; b++)
     for (MInst& m : f.blocks[b].insts) {
       if (m.flags & MF_DBG)
         continue;
@@ -644,19 +679,60 @@ void vregLiveness(MFunc& f, Target& T, Vec<u64>& liveIn, Vec<u64>* liveOut) {
       defs.clear();
       instOperands(T, f, m, uses, defs, clob);
       for (u32 u : uses)
-        if (isVreg(u)) {
-          u32 x = u - VREG0;
-          if (!(k[x >> 6] >> (x & 63) & 1))
-            g[x >> 6] |= 1ull << (x & 63);
+        if (isVreg(u) && defAt[u - VREG0] != b + 1 && genAt[u - VREG0] != b + 1) {
+          genAt[u - VREG0] = b + 1;
+          genPairs.push((u64)(u - VREG0) << 32 | b);
         }
       for (u32 d : defs)
-        if (isVreg(d)) {
-          u32 x = d - VREG0;
-          k[x >> 6] |= 1ull << (x & 63);
+        if (isVreg(d) && defAt[d - VREG0] != b + 1) {
+          defAt[d - VREG0] = b + 1;
+          defPairs.push((u64)(d - VREG0) << 32 | b);
         }
     }
+  pairsToCSR(nv, genPairs, genOff, genBlk);
+  pairsToCSR(nv, defPairs, defOff, defBlk);
+  static Vec<u32> predOff, predData, fill, inMark, outMark, defMark, work;
+  buildPredCSR(f, predOff, predData, fill);
+  inMark.assign(nb, 0);
+  outMark.assign(nb, 0);
+  defMark.assign(nb, 0);
+  Vec<u64>& ins = genPairs;
+  Vec<u64>& outs = defPairs;
+  ins.clear();
+  outs.clear();
+  for (u32 x = 0; x < nv; x++) {
+    u32 stamp = x + 1;
+    for (u32 k = defOff[x]; k < defOff[x + 1]; k++)
+      defMark[defBlk[k]] = stamp;
+    work.clear();
+    for (u32 k = genOff[x]; k < genOff[x + 1]; k++) {
+      inMark[genBlk[k]] = stamp;
+      work.push(genBlk[k]);
+    }
+    while (work.n) {
+      u32 b = work.back();
+      work.pop();
+      ins.push((u64)b << 32 | x);
+      for (u32 e = predOff[b]; e < predOff[b + 1]; e++) {
+        u32 p = predData[e];
+        if (outMark[p] != stamp) {
+          outMark[p] = stamp;
+          outs.push((u64)p << 32 | x);
+        }
+        if (defMark[p] != stamp && inMark[p] != stamp) {
+          inMark[p] = stamp;
+          work.push(p);
+        }
+      }
+    }
   }
-  solveLiveness(f, W, gen, kill, liveIn, liveOut);
+  pairsToCSR(nb, ins, L.inOff, L.in);
+  pairsToCSR(nb, outs, L.outOff, L.out);
+  for (Vec<u32>* v : {&genAt, &defAt, &genOff, &genBlk, &defOff, &defBlk, &predOff, &predData, &fill, &inMark, &outMark,
+                      &defMark, &work})
+    trimVec(*v);
+  trimVec(genPairs);
+  trimVec(defPairs);
 }
 
 u32 savePoint(const MFunc& f, const Vec<i32>& idom, const Vec<u8>& need, const Vec<u32>* domIn, const Vec<u32>* domOut) {
