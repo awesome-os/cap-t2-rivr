@@ -127,6 +127,12 @@ RIVR_NOINLINE static bool splatFolded(Inst* s) {
   for (Inst* u : s->users) {
     if (u->op == ::Op::DbgValue)
       continue;
+    // one scalar operand: a user reading the splat twice needs its register
+    u32 reads = 0;
+    for (Inst* a : u->args)
+      reads += a == s;
+    if (reads > 1)
+      return false;
     bool ok = false;
     for (const VxForm& x : vxForms) {
       if (x.op != u->op || x.fl != sfl)
