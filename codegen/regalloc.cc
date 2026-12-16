@@ -539,6 +539,7 @@ static RIVR_NOINLINE u32 cloneVreg(MFunc& f, u32 x) {
 
 static RIVR_NOINLINE u32 allocSpillSlot(MFunc& f, Target& T, u8 c) {
   f.slots.push(MSlot{T.spillSize(c), T.spillAlign(c), 0});
+  f.slots.back().scalable = c == RC_VEC && !T.vecSpills();
   return f.slots.n - 1;
 }
 
@@ -940,6 +941,7 @@ struct Allocator {
   RegSet& prevAlloc;
   RegSet allocCallerSaved, callClobSet;
   u32 nb, nv, W, slots0;
+  bool restart = false;  // spillTo: the target reserved registers, allocate again
   u8 withScratch[RC_COUNT] = {};
   Vec<AddrCand> addresses;
   static constexpr double bias = 25;
@@ -983,9 +985,16 @@ struct Allocator {
   [[gnu::noinline]] void spillTo(u32 x) {
     if (sc.remat[x])
       return;
-    // scalable vectors have no fixed size spill slot yet
-    if (f.vclass[x] == RC_VEC && !T.vecSpills())
-      fatal("internal: vector register spill not supported yet in '%s'", S(f.name));
+    // scalable vectors: slots sized at run time, the allocation again once the target reserved their addressing
+    if (f.vclass[x] == RC_VEC && !T.vecSpills()) {
+      if (!T.scalableSpills())
+        fatal("internal: vector register spill not supported yet in '%s'", S(f.name));
+      if (!f.scalableSlots) {
+        f.scalableSlots = true;
+        T.reserveScalable(f);
+        restart = true;
+      }
+    }
     sc.spill[x] = (i32)allocSpillSlot(f, T, f.vclass[x]);
   }
   [[gnu::noinline]] static void emitAt(Vec<MInst>& out, const MInst& x, const MInst& at) {
@@ -2630,6 +2639,7 @@ void Allocator::rewriteOperands() {
           if (emergency[nb] < 0 || (!sz) != (!f.slots[(u32)emergency[nb]].size) ||
               f.slots[(u32)emergency[nb]].size < sz || f.slots[(u32)emergency[nb]].align < al) {
             f.slots.push(MSlot{sz, al, 0});
+            f.slots.back().scalable = fbCls == RC_VEC && !T.vecSpills();
             emergency[nb] = (i32)f.slots.n - 1;
           }
           emitStore(out, fbSave, (u32)emergency[nb], fbCls, m);
@@ -2749,6 +2759,10 @@ void Allocator::rewriteOperands() {
   Allocator A(f, T, sp, sc, fixedReg, fixedNoCallReg, callRanges, nonSplitCallRanges, prevAllocSet);
   A.buildLiveRanges();
   A.linearScan();
+  if (A.restart) {
+    f.slots.resize(A.slots0);
+    return false;
+  }
   Vec<u8> split;
   split.assign(A.nv, 0);
   bool rewrite = false;

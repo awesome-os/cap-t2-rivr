@@ -8,6 +8,7 @@
 void markCfiDef(MInst& m, i64 cfaOffset);
 void markCfiSave(MInst& m, u32 dwarfReg, i64 cfaOffset);
 void markCfiReg(MInst& m, u32 dwarfReg, u32 reg);
+void markCfiCfaReg(MInst& m, u32 dwarfReg, i64 cfaOffset);
 void markCfiRestore(MInst& m, u32 dwarfReg);
 void pushCfi(Vec<MInst>& out, u16 op, u32 dwarfReg, i64 cfaOffset, bool save);
 

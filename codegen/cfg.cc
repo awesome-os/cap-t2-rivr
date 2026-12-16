@@ -917,6 +917,8 @@ void insertFrame(MFunc& f, const Vec<MInst>& pro, const Vec<MInst>& epi, u16 ret
         out.push(CfiEvent{0, CFI_DEF, 0, m.coff});
       if (m.cfi & CFI_REG)
         out.push(CfiEvent{0, CFI_REG, m.creg, m.coff});
+      if (m.cfi & CFI_CFAREG)
+        out.push(CfiEvent{0, CFI_CFAREG, m.creg, m.coff});
       if (m.cfi & CFI_SAVE)
         out.push(CfiEvent{0, CFI_SAVE, m.creg, (m.cfi & CFI_DEF) ? -m.coff : m.coff});
       if (m.cfi & CFI_RESTORE)
@@ -942,6 +944,12 @@ void markCfiReg(MInst& m, u32 dwarfReg, u32 reg) {
   m.cfi |= CFI_REG;
   m.creg = (u16)dwarfReg;
   m.coff = (i32)reg;
+}
+
+void markCfiCfaReg(MInst& m, u32 dwarfReg, i64 cfaOffset) {
+  m.cfi |= CFI_CFAREG;
+  m.creg = (u16)dwarfReg;
+  m.coff = (i32)cfaOffset;
 }
 
 void markCfiRestore(MInst& m, u32 dwarfReg) {
@@ -1056,7 +1064,8 @@ void Target::layoutFrame(MFunc& f, const FrameSpec& spec, FrameResult& res) {
     patchFrame(f, F, spec.keepFlags);
 }
 
-void Target::emitStandardFrame(MFunc& f, const FrameResult& res, const StdFrameOps& ops) {
+void Target::emitStandardFrame(MFunc& f, const FrameResult& res, const StdFrameOps& ops, const Vec<MInst>* proTail,
+                               const Vec<MInst>* epiHead) {
   i64 F = res.F;
   if (!F)
     return;
@@ -1069,6 +1078,10 @@ void Target::emitStandardFrame(MFunc& f, const FrameResult& res, const StdFrameO
     bool fp = ri.cls[s.first] == RC_FP;
     markCfiSave(pushS(pro, fp ? ops.stFp : ops.stInt, ops.sp, s.first, s.second), dw(s.first), s.second - F);
   }
+  for (u32 k = 0; proTail && k < proTail->n; k++)
+    pro.push((*proTail)[k]);
+  for (u32 k = 0; epiHead && k < epiHead->n; k++)
+    epi.push((*epiHead)[k]);
   for (auto& s : res.saved) {
     bool fp = ri.cls[s.first] == RC_FP;
     markCfiRestore(pushI(epi, fp ? ops.ldFp : ops.ldInt, s.first, ops.sp, s.second), dw(s.first));

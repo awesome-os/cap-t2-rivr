@@ -2829,7 +2829,8 @@ void RISCV::isel(IRModule& m, IRFunc& f, MFunc& mf) {
     s.wideSeg = wideSeg;
     u32 step = 1u << (l + (wideSeg ? 1u : 0u));
     for (u32 r = step; r < 32; r += step)
-      mf.order[RC_VEC].push(V0 + r);
+      if (r != 16 && r != 24)  // the scratch registers
+        mf.order[RC_VEC].push(V0 + r);
   }
   s.run();
   if (s.usesVxrm && mf.blocks.n) {

@@ -196,6 +196,7 @@ struct MSlot {
   i64 offset;
   bool taken = false;
   bool temp = false;  // a value through memory within one block (shareTempSlots)
+  bool scalable = false;  // sized at run time (Target::scalableSpills): offset counts those units
 };
 
 struct MFunc {
@@ -212,6 +213,7 @@ struct MFunc {
   Vec<MSlot> slots;
   u32 outArgs = 0;
   bool hasCalls = false;
+  bool scalableSlots = false;     // spill slots sized at run time (Target::reserveScalable done)
   RegSet window;                  // registers whose first use saves a register window for all (SPARC leaf functions)
   u8 size = 0;                    // 1: -Os, 2: -Oz: no alignment padding
   u8 level = 0;                   // -O level

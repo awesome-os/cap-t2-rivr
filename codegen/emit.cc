@@ -1055,7 +1055,12 @@ void Emitter::run() {
           i64 val = p ? m.coff : m.imm;
           switch (r.kind[p]) {
           case DK_REG: r.reg[p] = m.r[p]; break;
-          case DK_SPILL: r.val[p] = f.slots[m.r[p]].offset - f.cfaFromSP; break;
+          case DK_SPILL:
+            // a slot sized at run time has no frame offset
+            if (f.slots[m.r[p]].scalable)
+              r.kind[p] = DK_NONE;
+            r.val[p] = f.slots[m.r[p]].offset - f.cfaFromSP;
+            break;
           case DK_SLOTADDR: r.val[p] = f.slots[(u32)val].offset - f.cfaFromSP; break;
           default: r.val[p] = val;
           }
@@ -1116,6 +1121,8 @@ void Emitter::run() {
       of.cfi.push(CfiEvent{after, CFI_WINDOW, m.creg, m.coff});
     if (m.cfi & CFI_REG)
       of.cfi.push(CfiEvent{after, CFI_REG, m.creg, m.coff});
+    if (m.cfi & CFI_CFAREG)
+      of.cfi.push(CfiEvent{after, CFI_CFAREG, m.creg, m.coff});
   }
   for (u32 v = 0; v < open.n; v++)
     closeVar(v);

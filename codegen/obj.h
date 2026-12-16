@@ -23,6 +23,7 @@ enum CfiFlag : u8 {
   CFI_RESTATE = 1u << 4,   // after: back to the remembered body state
   CFI_WINDOW = 1u << 5,    // after: SPARC save, CFA = creg + its offset, the window saved, RA in coff
   CFI_REG = 1u << 6,       // after: creg in register coff (IA-64: b0 and ar.pfs in stacked registers)
+  CFI_CFAREG = 1u << 7,    // after: CFA = creg + coff (a frame pointer)
 };
 
 struct CfiEvent {
