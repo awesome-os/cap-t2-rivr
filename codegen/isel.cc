@@ -2131,13 +2131,17 @@ static void sinkLatchSteps(Block* b) {
     }
     if (lastP <= k)
       continue;
-    // not between a sum and the AddC or SubC that takes its carry (flags)
-    if (lastP + 1 < n - 1) {
-      Inst* c = b->insts[lastP + 1];
+    // not between a sum and the AddC or SubC that takes its carry (flags);
+    // skip debug markers and dead instructions so -g sees the same pair
+    u32 nx = lastP + 1;
+    while (nx < n - 1 && (b->insts[nx]->dead || b->insts[nx]->op == Op::DbgValue))
+      nx++;
+    if (nx < n - 1) {
+      Inst* c = b->insts[nx];
       if ((c->op == Op::AddC || c->op == Op::SubC) && c->args.n > 2 && c->args[2] == b->insts[lastP]) {
         if (c->args[0] == s || c->args[1] == s)
           continue;
-        lastP++;
+        lastP = nx;
       }
     }
     for (u32 j = k; j < lastP; j++)
