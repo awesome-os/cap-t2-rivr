@@ -56,7 +56,7 @@ pub fn i64 pipe(*i32 fds) return krnl_pipe(fds);
 pub fn i64 dup2(i64 oldfd, i64 newfd) {
     if (oldfd == newfd)
         return newfd;
-    krnl_ring_call(KRNL_OP_DUP2, oldfd as u32, 0, 0, newfd as u32)
+    krnl_dup2(oldfd, newfd)
 }
 
 pub fn i64 fcntl(i64 fd, i64 cmd, i64 arg) return -6;
