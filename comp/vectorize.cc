@@ -2758,12 +2758,22 @@ struct Vectorizer : VecBase {
     // live throughout, two for temporaries of the selected instructions;
     // groups load their fields at the first member (packed structures live
     // to the last), store them at the last
-    u32 nb = seq.n;
+    // positions without the debug markers: -g must not change the estimate
+    Vec<Inst*> sq;
+    Vec<u32> bs;
+    for (u32 r = 0; r + 1 < bstart.n; r++) {
+      bs.push(sq.n);
+      for (u32 j = bstart[r]; j < bstart[r + 1]; j++)
+        if (seq[j]->op != Op::DbgValue)
+          sq.push(seq[j]);
+    }
+    bs.push(sq.n);
+    u32 nb = sq.n;
     Vec<u32> last, at, born, dies, liveAt;
     last.assign(f->nextId, ~0u);
     at.resize(f->nextId);
     for (u32 j = 0; j < nb; j++)
-      at[seq[j]->id] = j;
+      at[sq[j]->id] = j;
     born.resize(nb + 1);
     dies.resize(nb + 2);
     liveAt.resize(nb);
@@ -2780,7 +2790,7 @@ struct Vectorizer : VecBase {
     // chain nodes of reductions are lane values (what their paths add)
     auto lv = [&](Inst* y) { return laneValue(y) || (inLoop(y) && role[y->id] == 5); };
     for (u32 j = 0; j < nb; j++) {
-      Inst* x = seq[j];
+      Inst* x = sq[j];
       bool br = x->op == Op::CondBr || x->op == Op::Switch;
       if (!(role[x->id] == 1 || role[x->id] == 5 || x->op == Op::Store || br) || aff[x->id] ||
           (role[x->id] == 5 && reds[chain[x->id]].dep != ~0u))
@@ -2837,7 +2847,7 @@ struct Vectorizer : VecBase {
     Vec<u8> alias;
     alias.resize(f->nextId);
     for (u32 j = nb; j-- > 0;) {
-      Inst* x = seq[j];
+      Inst* x = sq[j];
       if (role[x->id] != 5 || reds[chain[x->id]].dep != ~0u || x->op == Op::Phi || x->op == Op::Select)
         continue;
       Inst* a = isExt(x) ? x->args[0] : role[x->args[0]->id] == 4 || role[x->args[1]->id] == 4 ? redX(x)
@@ -2851,7 +2861,7 @@ struct Vectorizer : VecBase {
     // a splat of 1
     bool ones = false;
     for (u32 j = 0; j < nb; j++) {
-      Inst* x = seq[j];
+      Inst* x = sq[j];
       if (dotOnly() && role[x->id] == 5 && redX(x)->op != Op::FMul)
         ones = true;
       if (!lv(x) || role[x->id] == 2 || aff[x->id] || alias[x->id] || (role[x->id] == 5 && reds[chain[x->id]].dep != ~0u) ||
@@ -2880,17 +2890,17 @@ struct Vectorizer : VecBase {
     auto user = [&](Block* p, Block* s) {
       if (s == H)
         return ~0u;
-      u32 r = ri[s->id], u = every[r] ? ~0u : bstart[r];
+      u32 r = ri[s->id], u = every[r] ? ~0u : bs[r];
       bool sel = false;
       for (u32 k = 0; k + 1 < s->preds.n; k++)
         sel |= s->preds[k] == p;
-      for (u32 j = bstart[r]; sel && j < bstart[r + 1] && seq[j]->op == Op::Phi; j++)
+      for (u32 j = bs[r]; sel && j < bs[r + 1] && sq[j]->op == Op::Phi; j++)
         u = j;
       return u;
     };
     for (u32 r = 0; r < R.n; r++) {
       Inst* t = R[r]->term();
-      u32 end = bstart[r + 1] - 1;
+      u32 end = bs[r + 1] - 1;
       // a block's: by its branch, merged stores and its unconditional edge
       if (!every[r]) {
         u32 me = t->op != Op::Br ? end : user(R[r], t->tgt[0]);
@@ -2898,7 +2908,7 @@ struct Vectorizer : VecBase {
           if (slast[j] != ~0u && mem[j].op->bb == R[r])
             me = later(me, at[mem[j].op->id]);
         if (me != ~0u)
-          span(bstart[r], me);
+          span(bs[r], me);
       }
       for (u32 k = 0; k < R[r]->succs.n && t->op != Op::Br; k++)
         if (user(R[r], R[r]->succs[k]) != ~0u)
@@ -2964,7 +2974,7 @@ struct Vectorizer : VecBase {
     for (Inst* y : invs) {
       u32 newPeak = peak;
       for (u32 j = 0; j < nb; j++) {
-        Inst* x = seq[j];
+        Inst* x = sq[j];
         bool br = x->op == Op::CondBr || x->op == Op::Switch;
         if (!(role[x->id] == 1 || role[x->id] == 5 || x->op == Op::Store || br) || aff[x->id] ||
             (role[x->id] == 5 && reds[chain[x->id]].dep != ~0u))
