@@ -270,7 +270,7 @@ pub fn i64 tcp_listen(u32 ip, u16 port) {
         return -98;
     }
     krnl_close(ctl);
-    i64 lfd = krnl_open(&listen_path[0], O_RDONLY);
+    i64 lfd = krnl_tcp_open(&listen_path[0], parse_conn(&cid[0]));
     krnl_close(cfd);
     lfd
 }
@@ -280,15 +280,18 @@ pub fn i64 tcp_accept(i64 lfd) {
         return -9;
     [16]u8 cid;
     i64 n = 0;
-    for (isize tries = 0; tries < 2000; tries += 1) {
+    while n <= 0 || cid[0] < '0' || cid[0] > '9' {
+        PollFd p = { lfd as i32, POLLIN, 0 };
+        i64 r = poll(&p, 1, -1);
+        if (r < 0)
+            return r;
+        if ((p.revents & POLLIN) == 0)
+            return -22;
         krnl_lseek(lfd, 0, 0);
         n = krnl_read(lfd, &cid[0], 15);
-        if (n > 0 && cid[0] >= '0' && cid[0] <= '9')
-            break;
-        krnl_ring_call(KRNL_OP_YIELD, 0, 0, 0, 0);
+        if (n < 0)
+            return n;
     }
-    if (n <= 0 || cid[0] < '0' || cid[0] > '9')
-        return -11;
     isize clen = 0;
     while (clen < n as isize && cid[clen] >= '0' && cid[clen] <= '9')
         clen += 1;
