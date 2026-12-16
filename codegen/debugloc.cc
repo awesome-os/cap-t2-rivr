@@ -109,7 +109,8 @@ struct Flow {
             changed = true;
           }
         }
-        if (!dead && l.r[k] == cs && cd != cs && l.alt[k] == NOREG)
+        // the newest copy, whatever the input's alternative: keeps the transfer monotone
+        if (!dead && l.r[k] == cs && cd != cs)
           l.alt[k] = cd;
       }
       if (dead)
