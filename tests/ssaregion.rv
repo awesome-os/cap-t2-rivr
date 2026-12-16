@@ -1,0 +1,122 @@
+// exit: 0
+// a variable assigned anywhere inside an if, switch, loop, && or inline for
+// (by break or continue to an outer loop, defer, a block expression or the
+// loop step) keeps that value after the construct; one not assigned there
+// keeps the value from before it
+volatile i64 vn = 3;
+
+fn i64 labelled(i64 n) {
+    i64 hit = -1, kept = 7;
+    i64 r = 0;
+    outer: while r < n {
+        i64 c = 0;
+        while c < n {
+            if r * n + c == 5 {
+                hit = r * 10 + c;
+                break outer;
+            }
+            c += 1;
+        }
+        r += 1;
+    }
+    hit + kept * 100
+}
+
+fn i64 switched(i64 n) {
+    i64 seen = 0, kept = 4;
+    i64 i = 0;
+    loop: while i < n {
+        i += 1;
+        switch i {
+        case 2:
+            seen += 10;
+            continue loop;
+        case 3:
+            seen += 100;
+            break loop;
+        default:
+            seen += 1;
+        }
+    }
+    seen + kept * 1000
+}
+
+fn i64 deferred(i64 n) {
+    i64 last = 0, kept = 2;
+    for (i64 i = 0; i < n; i += 1) {
+        defer last = i + 1;
+        if (i == 1)
+            break;
+    }
+    last + kept * 10
+}
+
+fn i64 shortCircuit(i64 n) {
+    i64 calls = 0, kept = 5;
+    if (n > 1 && ({
+        calls += 1;
+        n > 2
+    }))
+        kept += 0;
+    if (n > 9 && ({
+        calls += 100;
+        true
+    }))
+        calls += 1000;
+    calls + kept * 10
+}
+
+fn i64 valued(i64 n) {
+    i64 side = 0, kept = 6;
+    i64 y = if (n > 2) ({
+        side = 4;
+        1
+    }) else 2;
+    i64 z = switch n {
+    case 3:
+        ({
+            side += 20;
+            30
+        })
+    default:
+        40
+    };
+    side + y * 100 + z * 1000 + kept * 100000
+}
+
+fn i64 steps(i64 n) {
+    i64 k = 0, kept = 9;
+    for (; k < n * 4; k += 3)
+        if (k == 6)
+            continue;
+    k + kept * 100
+}
+
+fn i64 copies<>(i64 n, ...args) {
+    i64 s = 0, kept = 1;
+    inline for (auto a : args) {
+        if (a == n)
+            continue;
+        s = s * 10 + a;
+    }
+    s + kept * 1000
+}
+
+fn isize main() {
+    i64 n = vn;
+    if (labelled(n) != 712)
+        return 1;
+    if (switched(n) != 4111)
+        return 2;
+    if (deferred(n) != 22)
+        return 3;
+    if (shortCircuit(n) != 51)
+        return 4;
+    if (valued(n) != 630124)
+        return 5;
+    if (steps(n) != 912)
+        return 6;
+    if (copies<>(n, 1, 3, 4) != 1014)
+        return 7;
+    0
+}
