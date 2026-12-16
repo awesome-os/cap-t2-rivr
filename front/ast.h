@@ -128,6 +128,7 @@ enum Builtin : u8 { BI_NONE,
                     BI_PROGRAM_COUNTER,
                     BI_EH_FRAME,
                     BI_REGISTER_STACK,
+                    BI_FRAME_POINTER,
                     BI_COUNT };
 enum class EK : u8 { Int,
                      Float,

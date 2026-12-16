@@ -303,6 +303,9 @@ static constexpr char opNames[] =
     "vsse16.v\0"
     "vsse32.v\0"
     "vsse64.v\0"
+    "vlr.v\0"
+    "vsr.v\0"
+    "csrr\0"
     "mv\0"
     "la\0"
     "j\0"
@@ -314,7 +317,9 @@ static constexpr char opNames[] =
     "jr\0"
     "callr\0"
     "laf\0"
-    "tail\0";
+    "tail\0"
+    "vsld\0"
+    "vsst\0";
 static_assert(countStrs(opNames) == OP_COUNT, "opNames out of sync");
 
 const OpInfo info[] = {
@@ -616,6 +621,11 @@ const OpInfo info[] = {
     {F_VSS, 0x27, 5, 0},
     {F_VSS, 0x27, 6, 0},
     {F_VSS, 0x27, 7, 0},
+    {F_VWR, 0x07, 0, 0},
+    {F_VWR, 0x27, 0, 0},
+    {F_I, 0x73, 2, 0},
+    {F_P, 0, 0, 0},
+    {F_P, 0, 0, 0},
     {F_P, 0, 0, 0},
     {F_P, 0, 0, 0},
     {F_P, 0, 0, 0},
@@ -730,6 +740,7 @@ RISCV::RISCV(bool krnl) {
   dwarfSP = SP;
   dwarfRA = RA;
   elfMachine = 243;  // EM_RISCV
+  framePtr = true;   // s0 below vector spills (finalize)
   abiExt = ABI_EXT_SEXT32;
   cc = CC_LP64D;
   features = FT_MUL | FT_DIV | FT_REM | FT_FSQRT | FT_FMA | FT_FMOVE | FT_FDIV | FT_MULHS;  // RV64G (C: baseExts); Zbb adds rotates and byte reversal
@@ -763,9 +774,15 @@ RISCV::RISCV(bool krnl) {
   addRange(RC_FP, F0 + 10, F0 + 17, false, false, 1);
   addRange(RC_FP, F0 + 18, F0 + 27, false, false, -1);
   addRange(RC_FP, F0 + 28, F0 + 31, false, false, 1);
-  // vectors: v0 stays free for masks, all are caller saved
+  // vectors: v0 stays free for masks, all are caller saved; v16 and v24 (aligned
+  // for groups of 8) reload spilled operands, allocated where nothing spills
   addRange(RC_VEC, V0, V0, false, false, 1);
-  addRange(RC_VEC, V0 + 1, V0 + 31, false, true, 1);
+  addRange(RC_VEC, V0 + 1, V0 + 15, false, true, 1);
+  addRange(RC_VEC, V0 + 16, V0 + 16, false, false, 1);
+  addRange(RC_VEC, V0 + 17, V0 + 23, false, true, 1);
+  addRange(RC_VEC, V0 + 24, V0 + 24, false, false, 1);
+  addRange(RC_VEC, V0 + 25, V0 + 31, false, true, 1);
+  setScratch(RC_VEC, V0 + 16, V0 + 24, 3);
 }
 
 void RISCV::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobber) {
@@ -891,6 +908,8 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
       {VSSE16, scSt(OC_VALU, 0)},
       {VSSE32, scSt(OC_VALU, 0)},
       {VSSE64, scSt(OC_VALU, 0)},
+      {P_VSLD, scLd(OC_FLOAD, 0)},
+      {P_VSST, scSt(OC_VALU, 0)},
       {VMUL_VV, scOp(OC_VMUL)},
       {VMUL_VX, scOp(OC_VMUL)},
       {VMACC_VV, scOp(OC_VMUL)},
@@ -974,6 +993,15 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
 }
 
 MInst RISCV::spillLoad(u32 reg, u32 slot, u8 cls) {
+  if (cls == RC_VEC) {
+    MInst m;
+    m.op = P_VSLD;
+    m.nd = 1;
+    m.r[0] = reg;
+    m.flags = MF_FRAME;
+    m.sym = slot;
+    return m;
+  }
   MInst m = mI(cls == RC_FP ? FLD : LD, reg, SP, 0);
   m.flags = MF_FRAME;
   m.sym = slot;
@@ -981,6 +1009,15 @@ MInst RISCV::spillLoad(u32 reg, u32 slot, u8 cls) {
 }
 
 MInst RISCV::spillStore(u32 reg, u32 slot, u8 cls) {
+  if (cls == RC_VEC) {
+    MInst m;
+    m.op = P_VSST;
+    m.nu = 1;
+    m.r[0] = reg;
+    m.flags = MF_FRAME;
+    m.sym = slot;
+    return m;
+  }
   MInst m = mS(cls == RC_FP ? FSD : SD, SP, reg, 0);
   m.flags = MF_FRAME;
   m.sym = slot;
@@ -1144,15 +1181,86 @@ void RISCV::afterAlloc(MFunc& f) {
   elimRedundantVsetvli(f, false);
 }
 
+// s0 keeps the fixed frame's stack pointer, t6 a vector slot's address
+void RISCV::reserveScalable(MFunc& f) {
+  Vec<u32>& o = f.order[RC_INT];
+  if (!o.n)
+    for (u32 r : ri.order[RC_INT])
+      o.push(r);
+  u32 k = 0;
+  for (u32 r : o)
+    if (r != S0 && r != T6)
+      o[k++] = r;
+  o.resize(k);
+}
+
+// Vector spill slots are vlenb bytes per register of a group (RVV 1.0, 3.4.2):
+// below the fixed frame, slot j at s0 - its end * vlenb, the outgoing
+// arguments below them; frame accesses go from s0, the CFA from s0 too.
 void RISCV::finalize(MFunc& f) {
   FrameSpec spec;
   spec.sp = SP;
   spec.nPhys = NPHYS;
   spec.maxFrame = INT32_MAX - 0x1000;
   spec.order = FO_SAVED_RA_SLOTS;
+  u32 units = 0, regs = f.order[RC_VEC].n ? f.order[RC_VEC][0] - V0 : 1;
+  if (f.scalableSlots) {
+    Vec<u8> used;
+    used.assign(f.slots.n, 0);
+    for (MBlock& b : f.blocks)
+      for (MInst& m : b.insts)
+        if (m.op == P_VSLD || m.op == P_VSST)
+          used[m.sym] = 1;
+    for (u32 s = 0; s < f.slots.n; s++)
+      if (f.slots[s].scalable && used[s])
+        f.slots[s].offset = units += regs;
+  }
+  if (units) {
+    f.usedRegs.set(S0);
+    for (MBlock& b : f.blocks)
+      for (MInst& m : b.insts)
+        if ((m.flags & (MF_FRAME | MF_INARG)) && !(m.flags & MF_DBG))
+          for (u32 j = 0; j < (u32)m.nd + m.nu; j++)
+            if (m.r[j] == SP)
+              m.r[j] = S0;
+  }
   FrameResult fr;
   layoutFrame(f, spec, fr);
-  emitStandardFrame(f, fr, StdFrameOps{ADDI, SD, LD, FSD, FLD, SD, LD, P_RET, P_TAIL, SP, RA, true});
+  Vec<MInst> pro, epi;
+  if (units) {
+    // s0 = the stack pointer of the fixed frame, then units * vlenb and the outgoing arguments below it
+    markCfiCfaReg(pushI(pro, ADDI, S0, SP, 0), dwarfReg(S0), fr.F);
+    pushI(pro, CSRR_VLENB, T6, ZERO, (i64)0xC22 - 4096);
+    pushI(pro, ADDI, T2, ZERO, units);
+    pushR(pro, MUL, T6, T6, T2);
+    pushR(pro, SUB, SP, SP, T6);
+    if (u32 out = (f.outArgs + 15) & ~15u)
+      pushI(pro, ADDI, SP, SP, -(i64)out);
+    markCfiCfaReg(pushI(epi, ADDI, SP, S0, 0), dwarfReg(SP), fr.F);
+    for (MBlock& b : f.blocks) {
+      Vec<MInst> out;
+      for (MInst& m : b.insts) {
+        if (m.op != P_VSLD && m.op != P_VSST) {
+          out.push(m);
+          continue;
+        }
+        MInst at = m;
+        auto put = [&](MInst x) {
+          x.line = at.line;
+          x.file = at.file;
+          x.site = at.site;
+          out.push(x);
+        };
+        put(mI(CSRR_VLENB, T6, ZERO, (i64)0xC22 - 4096));
+        put(mI(ADDI, T2, ZERO, at.imm));
+        put(mR(MUL, T6, T6, T2));
+        put(mR(SUB, T6, S0, T6));
+        put(at.op == P_VSLD ? mI(VLR_V, at.r[0], T6, regs - 1) : mS(VSR_V, T6, at.r[0], regs - 1));
+      }
+      b.insts = std::move(out);
+    }
+  }
+  emitStandardFrame(f, fr, StdFrameOps{ADDI, SD, LD, FSD, FLD, SD, LD, P_RET, P_TAIL, SP, RA, true}, &pro, &epi);
 }
 
 // x0..x31 are 0..31, f0..f31 are 32..63
@@ -1490,6 +1598,12 @@ struct RvEmitter : Emitter {
     // mop 2: strided by rs2 (XTheadVector: bit 28 signs narrower loads)
     case F_VLS: b32((m.imm ? 1u << 28 : 0u) | 1u << 27 | 1u << 25 | (m.r[2] & 31) << 20 | (m.r[1] & 31) << 15 | (u32)in.f3 << 12 | (m.r[0] & 31) << 7 | in.opc); break;
     case F_VSS: b32(1u << 27 | 1u << 25 | (m.r[2] & 31) << 20 | (m.r[0] & 31) << 15 | (u32)in.f3 << 12 | (m.r[1] & 31) << 7 | in.opc); break;
+    case F_VWR: {
+      // vl<nf>re8.v vd, (rs1) and vs<nf>r.v vs3, (rs1): lumop and sumop 01000, width e8
+      bool st = in.opc == 0x27;
+      b32((u32)(m.imm & 7) << 29 | 1u << 25 | 8u << 20 | (m.r[st ? 0 : 1] & 31) << 15 | (m.r[st ? 1 : 0] & 31) << 7 | in.opc);
+      break;
+    }
     case F_V: {
       // XTheadVector has no vmv<n>r.v: emit th.vmv.v.v vd, vs1
       if (xthead && m.op == VMV1R_V) {

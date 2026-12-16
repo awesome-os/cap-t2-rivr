@@ -1313,12 +1313,20 @@ struct Expander {
     }
     sweep();
   }
+  // the dead first, then each operand's users at once (a value of thousands of
+  // users loses many)
   void sweep() {
+    for (Inst* i : dead)
+      i->dead = true;
+    Vec<u8> done;
+    done.resize(f->nextId);
     for (Inst* i : dead) {
       for (Inst* a : i->args)
-        removeUser(a, i);
+        if (!done[a->id]) {
+          done[a->id] = 1;
+          removeDeadUsers(a);
+        }
       i->args.clear();
-      i->dead = true;
       irEpoch++;
     }
     irCleanup(f);

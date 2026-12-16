@@ -1,0 +1,79 @@
+// a delay slot filled with an instruction before a call reads a register
+// the call clobbers; the liveness of the delay slot filler took the call's
+// clobbers first and let the fall-through's first instruction, writing
+// that register, into the slot of the loop's branch (MIPS -Os)
+// flags: -Os -Wno-unused-variable
+// exit: 0
+import std;
+u64 gsum, gd;
+bool verbose;
+
+fn note(i64 id, u64 v) {
+    gsum = ((gsum ^ v) * 1099511628211);
+    if (verbose)
+        printf("f%d %u\n", id, v);
+}
+
+fn T gsel<T>(T a, T b, bool c) {
+    if (c) a else b
+}
+
+struct P1 {}
+
+P1 gs_1;
+
+struct P2 {
+    [2]u32 m0;
+    fn u64 mix() {
+        u64 h = 3;
+        h
+    }
+}
+
+P2 gs_2;
+[16]i8 ga_i8_1;
+u16 g_u16_2 = 2;
+const u16 K_u16 = 4362;
+const i32 K_i32 = (-705323832);
+u32 g_u32_0 = 0;
+i64 g_i64_1 = 0;
+i64 g_i64_2 = 0;
+
+fn u64 gstate() {
+    u64 r = gsum;
+    r
+}
+
+fn bool f8(*P1 p0) {
+    u64 h = 1152921504606846976;
+    h = ((h ^ (gsel<i8>(ga_i8_1[((0x7 as u8) & 15)], ((((-87) as i8) <= (-46)) as i8),
+        (!(g_i64_1 != 7))) as u64)) * 1099511628211);
+    ((h & 1) == 1)
+}
+
+fn i8 f25(u16 p0, i32 p1, u16 p2, P2 p3, *P2 p4) {
+    u64 h = 3049;
+    isize i6 = 8;
+    while i6 > 0 {
+        i6 -= 1;
+        bool r8 = f8(&gs_1);
+        p3.m0[(gsel<u32>((g_u32_0 >> 27), p4.m0[1], (g_i64_2 != 12742167865465)) &
+            1)] += gs_2.m0[(((7 as u8) as i32) & 1)];
+        h = ((h <<< 2) + ((p4.mix() as u16) as u64));
+    }
+    h = ((h ^ ((K_i32 | p1) as u64)) * 1099511628211);
+    bool r12 = f8(&gs_1);
+    ((h ^ (h >> 28)) as i8)
+}
+
+fn drv0() {
+    u64 r = (f25(K_u16, max(((-1560399809) as i32), 3), (g_u16_2 % 8), gs_2, &gs_2) as u64);
+    note(25, r * 31 + gstate());
+    if (gsum != 1976921907523378)
+        exit(1);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    0
+}

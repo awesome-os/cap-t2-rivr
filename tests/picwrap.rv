@@ -1,0 +1,57 @@
+// a branch taken only where the index is -1335732565 reads kt_u32 there:
+// i386 and hppa position independent code refused that address's PC-relative
+// relocation, which wraps modulo 2^32 as the program's own sums do
+// flags: -Wno-unused-variable -Wno-array-bounds
+// flags-i386: --pic
+// flags-hppa: --pic
+// exit: 0
+struct V0 {
+    u64 k;
+    V0(u64 x) {}
+    virtual fn u64 vf(u64 x) {
+        k + x
+    }
+}
+
+struct V1 : V0 {
+    V1(u64 x) : V0(x + 1) {}
+}
+
+struct V2 : V0 {
+    V2(u64 x) : V0(x * 3) {}
+}
+
+i8 g_i8_1 = 0;
+const [16]u32 kt_u32 = [4096, 0x7fffffff, 2, 0x4c, 411073, 187, 352, 4294967295, 5, 3286432296,
+    0xfffffffe, 486472749, 3267455359, 0xdeaf51db, 15, 7];
+
+fn u8 f10(i16 p0, bool p1) {
+    u64 h = 9223372036854775809;
+    ((h ^ (h >> 26)) as u8)
+}
+
+pub fn i16 f18() {
+    u64 h = 4565516;
+    isize i1 = 7;
+    while i1 > 0 {
+        i1 -= 1;
+        if (((-1335732565) as i32) == (i1 as i32))
+            h = ((h <<< 9) + (kt_u32[i1] as u64));
+        V2 o9_0(h);
+        V1 o9_1(h);
+        V2 o9_2((((0x2eca39f3b0 as u64) << ((i1 as u64) & 63)) << 14));
+        [3]*V0 p10 = [&o9_0, &o9_1, &o9_2];
+        for (isize i11 = 0; i11 < 3; i11 += 1)
+            h = ((h * 31) ^ p10[i11].vf(h));
+    }
+    (h as i16)
+}
+
+fn drv0() {
+    u64 r = (f10(f18(), ((357.0 as f32) <= ((g_i8_1 & 63) as f32))) as u64);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    0
+}

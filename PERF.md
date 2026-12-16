@@ -1879,6 +1879,38 @@ idle): SHA-256 123.7 MB/s, Dhrystone 41487 DMIPS, CoreMark 16777 / 17389
 machine's run-to-run spread of the code unchanged there (up to about 10%
 on a passively cooled tablet: SciMark's scalar LU 2523 to 2812).
 
+### Intel Core i7-4650U (Haswell)
+
+On an Intel Core i7-4650U (Haswell ULT, 1.70 GHz base / 3.30 GHz turbo,
+2 cores, 4 threads, 4 MiB L3, `PIN=2`, AVX2/FMA/BMI2/F16C), `main` `648940f`
+(after PR #27 and PR #28) against gcc 16.2.0 (T2 SDE), calibrated 100 ms
+best of 3 (0.0–0.7% spread on most kernels):
+
+| Intel Core i7-4650U (`x86-64`) | rivr `-O2` scalar | gcc `-O2` scalar | rivr `-O2` `+avx2` | gcc `-O3 -march=native` |
+|---|---:|---:|---:|---:|
+| SHA-256 (MB/s, blocks) | 246.5 (1.26x) | 196.0 (`-O2`) | — | — |
+| Dhrystone (DMIPS) | 77526 (2.88x) | 26888 (`-O2`) | — | — |
+| UTF-8 ascii / count / lead (MB/s) | 2296 / 2791 / 2504 | 2297 / 1420 / 1969 | 37796 / 37103 / 15653 | 28571 / 4974 / 15568 |
+| UTF-8 latin1 / valid-a / valid-m | 2684 / 2297 / 302 | 2687 / 2189 / 316 | 9454 / 37755 / 427 | 9541 / 28524 / 286 |
+| Adler-32 bytes / sums (MB/s) | 2468 / 2162 | 2070 / 1550 | 12355 / 11202 | 2069 / 3481 (zlib 2740) |
+| image rgba-y / planar-y / ycbcr / blend | 775 / 798 / 357 / 960 | 684 / 722 / 323 / 876 | 3228 / 3981 / 1113 / 3987 | 2575 / 3992 / 633 / 2228 |
+| image adds / thresh / blur / sobel | 1415 / 1794 / 530 / 329 | 1242 / 1517 / 567 / 323 | 5607 / 14522 / 3522 / 3496 | 5724 / 14233 / 2788 / 2804 |
+| LINPACK 100 / 100-u / 500 / 500-u | 2776 / 3360 / 2751 / 3070 | 2759 / 3491 / 2765 / 3064 | 5971 / 6479 / 4975 / 5182 | 5310 / 5739 / 4746 / 4938 |
+| SciMark FFT / SOR / MC / sparse / LU | 1457 / 1573 / 920 / 2481 / 2622 | 1565 / 1104 / 541 / 2296 / 2573 | 2108 / 2046 / 930 / 2318 / 5802 | 1841 / 2036 / 531 / 1164 / 5052 |
+| SciMark composite (MFLOPS) | 1811 (1.12x) | 1616 | 2641 (1.24x) | 2125 |
+| CoreMark workloads (iter/s) | 27713 (1.19x) | 23302 | 27903 (1.19x; SSE2 27587) | 23438 (23206 `-O2`) |
+| Richards (ms, lower is better) | 43.2 (1.10x) | 47.5 | 42.9 (1.08x; SSE2 42.4) | 46.4 (47.3 `-O2`) |
+| nn16 matvec / matmul / relu / gelu / sm | 424 / 418 / 196 / 54 / 33 | 230 / 222 / 127 / 23 / 9 | 1611 / 1593 / 41827 / 97 / 86 | 1345 / 1405 / 251 / 65 / 62 |
+
+Compared to the earlier Haswell (`i5-4200U`, `2f8fecb`) run above, the image
+kernels flipped from trailing gcc `-O3 -march=native` to leading across
+`rgba-y` (1.25x), `ycbcr` (1.76x), `blend` (1.79x), `blur` (1.26x), `sobel`
+(1.25x, up from 0.10x), and `thresh` (1.02x), with `planar-y` (1.00x) and
+`adds` (0.98x) at parity. SHA-256 rose from 0.86x to 1.26x gcc `-O2`,
+CoreMark from 0.97x to 1.19x, the AVX2 Richards regression is gone (42.9 ms
+vs 43.2 ms scalar), and `rivr +avx2` leads gcc `-O3 -march=native` across all
+four LINPACK sizes, all five SciMark sub-kernels, and all five `nn16` kernels.
+
 ### Intel Core 2 Duo T7200
 
 On a MacBook with an Intel Core 2 Duo T7200 (Merom, 2.00 GHz, 2 cores, 4 MiB

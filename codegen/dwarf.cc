@@ -775,6 +775,11 @@ RIVR_NOINLINE void frame(W& w, Obj& o, ObjTarget& T, Vec<Pair<u32, u32>>* eh) {
         w.uleb(e.reg);
         w.uleb((u64)e.val);
         break;
+      case CFI_CFAREG:
+        w.u8_(DW_CFA_def_cfa);
+        w.uleb(e.reg);
+        w.uleb((u64)e.val);
+        break;
       }
     }
     pad(w, fde);

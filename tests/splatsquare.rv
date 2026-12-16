@@ -1,0 +1,18 @@
+// exit: 0
+// a vector operation reading one splat twice (the square of a loop-invariant
+// value) keeps the splat in a register: RISC-V's vx forms take one scalar
+// modes: ext
+fn isize main() {
+    [16]u16 r, m;
+    for (isize i = 250; i < 300; i += 1) {
+        for (isize j = 0; j < 16; j += 1)
+            r[j] = (i as u16) * (i as u16) + (j as u16);
+        for (isize j = 0; j < 16; j += 1)
+            m[j] = max((i as u16) * (i as u16), j as u16);
+        isize sq = (i * i) & 0xffff;
+        for (isize j = 0; j < 16; j += 1)
+            if (r[j] as isize != ((sq + j) & 0xffff) || m[j] as isize != (if (sq > j) sq else j))
+                return 1;
+    }
+    0
+}

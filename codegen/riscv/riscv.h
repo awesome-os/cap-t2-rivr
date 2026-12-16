@@ -341,6 +341,10 @@ enum Op : u16 {
   VSSE16,
   VSSE32,
   VSSE64,
+  // whole registers of any vtype (d, base / base, s; imm = registers - 1), d = vlenb
+  VLR_V,
+  VSR_V,
+  CSRR_VLENB,
   // pseudo instructions
   P_MV,
   P_LA,
@@ -354,6 +358,8 @@ enum Op : u16 {
   P_CALLR,
   P_LAF,   // jalr s / d = address of function sym
   P_TAIL,  // tail call to function sym (auipc t1, jr t1): a sibling call (aux as P_CALL's)
+  P_VSLD,  // d / s: vector spill slot sym, addressed at run time by finalize (scalableSpills)
+  P_VSST,
   OP_COUNT
 };
 
@@ -368,6 +374,7 @@ inline u8 fpFmt(u8 ty) { return ty == IT_F32 ? FMT_S : ty == IT_F64 ? FMT_D
 // F_R1: R-type with one source and a fixed rs2 field
 // F_VSET vsetvli, F_VL/F_VS vector loads and stores, F_V OP-V arithmetic, F_VU splats
 // F_VM a mask unary (vs1 field fixed in rs2), F_VLS/F_VSS strided loads and stores (stride rs2 last)
+// F_VWR whole register loads and stores (nf from imm)
 enum Fmt : u8 { F_R,
                 F_I,
                 F_SH,
@@ -389,7 +396,8 @@ enum Fmt : u8 { F_R,
                 F_VM,
                 F_R4,
                 F_VLS,
-                F_VSS };
+                F_VSS,
+                F_VWR };
 // optional extensions
 enum Ext : u32 { EXT_ZBA = 1u << 0,
                  EXT_ZBB = 1u << 1,
@@ -468,6 +476,9 @@ struct RISCV : Target {
   }
   MInst spillLoad(u32 reg, u32 slot, u8 cls) override;
   MInst spillStore(u32 reg, u32 slot, u8 cls) override;
+  u32 spillSize(u8 cls) override { return cls == RC_VEC ? 0 : 8; }
+  bool scalableSpills() override { return (ext & EXT_V) && !(ext & EXT_XTHEADVECTOR); }
+  void reserveScalable(MFunc& f) override;
   bool reloadCopy(u32 d, u32 s, MInst& m) override;
   bool fullCopy(const MInst& m) override;
   bool isCopy(const MInst& m, u32& d, u32& s) override;

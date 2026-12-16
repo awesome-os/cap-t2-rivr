@@ -674,8 +674,8 @@ Type* Sema::call(Expr* e, Type* ex) {
       return bitcast(e, ex);
     if (bi == BI_BUILD_ERROR)
       return buildError(e);
-    // the stack pointer, an address of this code, the register stack (usize), the frame table
-    if (bi >= BI_STACK_POINTER && bi <= BI_REGISTER_STACK) {
+    // the stack pointer, an address of this code, the register stack, the frame pointer (usize), the frame table
+    if (bi >= BI_STACK_POINTER && bi <= BI_FRAME_POINTER) {
       if (e->args.n)
         errorAt(e->loc, "'%s' takes no arguments", S(e->sym));
       e->builtin = bi;

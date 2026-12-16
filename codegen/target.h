@@ -93,7 +93,9 @@ struct Target : TargetCost, ObjTarget {
   void setRange(RegSet& s, u32 lo, u32 hi);
   void setScratch(u8 cls, u32 s0, u32 s1, u8 sFree = 0);
   void layoutFrame(MFunc& f, const FrameSpec& spec, FrameResult& res);
-  void emitStandardFrame(MFunc& f, const FrameResult& res, const StdFrameOps& ops);
+  // proTail runs after the prologue's saves, epiHead before the epilogue's restores
+  void emitStandardFrame(MFunc& f, const FrameResult& res, const StdFrameOps& ops, const Vec<MInst>* proTail = nullptr,
+                         const Vec<MInst>* epiHead = nullptr);
   void computeFrameNeed(MFunc& f, u32 sp, const Vec<Pair<u32, i64>>& saved, Vec<u8>& need);
   void computeFrameNeedRegs(MFunc& f, u32 sp, const Vec<u32>& saved, const Vec<u32>* saved2, Vec<u8>& need);
   void markCalleeSavedDefs(MFunc& f, u32 watchReg = ~0u, bool* watchSeen = nullptr);
@@ -142,8 +144,11 @@ struct Target : TargetCost, ObjTarget {
   // below the size where the stack is aligned less (x86's 32 and 64-byte
   // vectors through unaligned moves)
   virtual u32 spillAlign(u8 cls) { return spillSize(cls); }
-  // vector registers of a fixed size spill, scalable ones (SVE, RISC-V V) not yet
+  // vector registers of a fixed size spill, scalable ones (SVE, RISC-V V) where scalableSpills:
+  // in slots sized at run time, the allocation again after reserveScalable took their addressing's registers
   virtual bool vecSpills() { return false; }
+  virtual bool scalableSpills() { return false; }
+  virtual void reserveScalable(MFunc& f) {}
   virtual bool isCopy(const MInst& m, u32& d, u32& s) = 0;
   // m loads a constant into r[0] alone, so it may run again at each use
   virtual bool remat(const MInst& m) { return false; }

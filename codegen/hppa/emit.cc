@@ -1554,10 +1554,14 @@ void HPPA::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
     setN(&o.text[r.off], a | (r.kind == REL_PCREL17 ? w17(d) : w22(d)), 4, true);
     return;
   }
-  // REL_PCREL_LR: relative to the mfia before the addil
+  // REL_PCREL_LR: relative to the mfia before the addil; 32-bit addresses
+  // wrap modulo 2^32 as the program's own sums do (a large constant folded in)
   i64 v = r.kind == REL_PCREL_LR ? (i64)(S - (P - 4)) : (i64)S;
-  if (r.kind == REL_PCREL_LR && v != (i32)v)
-    fatal("data out of the PC-relative range of 2 GB");
+  if (r.kind == REL_PCREL_LR && v != (i32)v) {
+    if (w64)
+      fatal("data out of the PC-relative range of 2 GB");
+    v = (i32)v;
+  }
   u32 b = (u32)getN(&o.text[r.off + 4], 4, true);
   setN(&o.text[r.off], a | a21(lsel(v)), 4, true);
   setN(&o.text[r.off + 4], b | im14(rsel(v)), 4, true);

@@ -509,7 +509,8 @@ void Opt::computeBounds() {
   bool hasInd = false;
   for (Block* b : po)
     for (Inst* x : b->insts) {
-      if (x->dead || x->ty != IT_W || !x->users.n)
+      // (debug markers are no users: -g must not change the code)
+      if (x->dead || x->ty != IT_W || !hasRealUser(x))
         continue;
       Op op = x->op;
       if (op == Op::Const) {
@@ -1938,9 +1939,9 @@ bool Opt::simplifyInst(Inst* i) {
           return true;
         }
         if ((i->op == Op::LeU && isK(b, 0)) || (i->op == Op::LtU && isK(b, 1)))
-          return mutate2(i, Op::Eq, a, isK(b, 0) ? b : constBefore(i, 0, IT_W));
+          return mutate2(i, Op::Eq, a, isK(b, 0) ? b : constBefore(i, 0, b->ty));
         if ((i->op == Op::LtU && isK(a, 0)) || (i->op == Op::LeU && isK(a, 1)))
-          return mutate2(i, Op::Ne, b, isK(a, 0) ? a : constBefore(i, 0, IT_W));
+          return mutate2(i, Op::Ne, b, isK(a, 0) ? a : constBefore(i, 0, a->ty));
       }
       return cmpSameAddr();
     case Op::Eq:
@@ -2071,7 +2072,7 @@ void Opt::simplify() {
   if (wEpoch != irEpoch)
     wEpoch = 0;
   wKeep = true;
-  u32 next0 = f->nextId;
+  u32 next0 = f->realIds;
   simpWl.clear();
   simpIn.resize(f->nextId);
   if (simpIn.n)
@@ -2109,7 +2110,7 @@ void Opt::simplify() {
   }
   simpActive = false;
   wKeep = false;
-  if (wEpoch && f->nextId == next0)
+  if (wEpoch && f->realIds == next0)
     wEpoch = irEpoch;
   simpEpoch = irEpoch;
   simpCfgEpoch = f->cfgEpoch;
@@ -2222,20 +2223,77 @@ RIVR_NOINLINE bool Opt::factor(Op out, Vec<Inst*>& ls, Block* b, u32& j, const L
   return any;
 }
 
-// the new operations [from, to) each right after its operands, not before the tree's first
+// the new operations [from, to) each right after its latest operand, not before
+// the tree's first: a list ordered by labels (Bender, Cole, Demaine, Farach-Colton
+// and Zito, "Two Simplified Algorithms for Maintaining Order in a List", ESA 2002)
 RIVR_NOINLINE void Opt::place(Block* b, u32 lo, u32 from, u32 to) {
-  for (u32 j = from; j < to; j++) {
-    Inst* x = b->insts[j];
-    u32 at = lo;
-    for (u32 p = lo; p < j; p++)
-      for (Inst* a : x->args)
-        if (b->insts[p] == a)
-          at = p + 1;
-    if (at < j) {
-      memmove(b->insts.p + at + 1, b->insts.p + at, (size_t)(j - at) * sizeof(Inst*));
-      b->insts[at] = x;
-    }
+  struct Node {
+    u32 next, prev;
+    u64 label;
+  };
+  static Vec<Node> nd;
+  static Vec<u32> at;  // by id: the node + 1 of an instruction in the list
+  const u64 U = 1ull << 62;
+  u32 n = to - lo, head = n;
+  nd.resize(n + 1);
+  if (at.n < f->nextId)
+    at.resize(f->nextId);
+  nd[head] = Node{head, head, 0};
+  auto link = [&](u32 a, u32 x) {
+    nd[x].prev = a;
+    nd[x].next = nd[a].next;
+    nd[nd[a].next].prev = x;
+    nd[a].next = x;
+  };
+  for (u32 k = 0; k < from - lo; k++) {
+    nd[k].label = (k + 1) * (U / (n + 1));
+    link(nd[head].prev, k);
+    at[b->insts[lo + k]->id] = k + 1;
   }
+  for (u32 k = from - lo; k < n; k++) {
+    Inst* x = b->insts[lo + k];
+    u32 a = head;
+    for (Inst* y : x->args)
+      if (y->id < at.n && at[y->id] && nd[at[y->id] - 1].label > nd[a].label)
+        a = at[y->id] - 1;
+    u64 nl = nd[a].next == head ? U : nd[nd[a].next].label;
+    link(a, k);
+    if (nl - nd[a].label >= 2) {
+      nd[k].label = nd[a].label + (nl - nd[a].label) / 2;
+    } else {
+      // the smallest aligned window around a of 2^i labels holding at most 2^i / 1.5^i nodes, spread evenly
+      double t = 1;
+      for (u64 w = 2;; w <<= 1) {
+        t *= 1.5;
+        u64 base = nd[a].label & ~(w - 1);
+        u32 first = k, cnt = 1;
+        for (u32 p = nd[k].prev; p != head && nd[p].label >= base; p = nd[p].prev, cnt++)
+          first = p;
+        for (u32 q = nd[k].next; q != head && nd[q].label < base + w; q = nd[q].next)
+          cnt++;
+        if (cnt * t > (double)w)
+          continue;
+        u64 b0 = base ? base : 1, step = (base + w - b0) / cnt;  // 0 is the head's
+        u32 p = first;
+        for (u32 j = 0; j < cnt; j++, p = nd[p].next)
+          nd[p].label = b0 + j * step;
+        break;
+      }
+    }
+    at[x->id] = k + 1;
+  }
+  static Vec<Inst*> old;
+  old.clear();
+  for (u32 k = 0; k < n; k++)
+    old.push(b->insts[lo + k]);
+  u32 j = lo;
+  for (u32 p = nd[head].next; p != head; p = nd[p].next) {
+    at[old[p]->id] = 0;
+    b->insts[j++] = old[p];
+  }
+  trimScratchVec(nd);
+  trimScratchVec(at);
+  trimScratchVec(old);
 }
 
 // the most leaves of b[lo..k] live at once, from definition to use: the
@@ -4294,6 +4352,18 @@ Inst* Opt::Repair::atEntry(Block* b, bool make) {
   return v;
 }
 
+// after the arguments, slots and their debug markers (-g must not move it)
+Inst* Opt::Repair::entryConst(Inst* x) {
+  Block* e = o.f->blocks[0];
+  u32 at = 0;
+  while (at < e->insts.n &&
+         (e->insts[at]->op == Op::Arg || e->insts[at]->op == Op::Slot || e->insts[at]->op == Op::DbgValue))
+    at++;
+  Inst* c = o.insertAt(e, at, Op::Const, x->ty, x->loc);
+  c->imm = x->imm;
+  return c;
+}
+
 RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
   us.clear();
   if (seen.n < o.f->nextId)
@@ -4311,26 +4381,15 @@ RIVR_NOINLINE void Opt::Repair::rewrite(Inst* v, const Vec<u8>* skip) {
     if (v->bb == o.f->blocks[0])
       return;
     Inst* c = nullptr;
-    auto entryConst = [&]() -> Inst* {
-      if (!c) {
-        Block* e = o.f->blocks[0];
-        u32 at = 0;
-        while (at < e->insts.n && (e->insts[at]->op == Op::Arg || e->insts[at]->op == Op::Slot))
-          at++;
-        c = o.insertAt(e, at, Op::Const, v->ty, v->loc);
-        c->imm = v->imm;
-      }
-      return c;
-    };
     for (Inst* u : us) {
       if (u->dead || u->op == Op::DbgValue)
         continue;
       if (u->op == Op::Phi) {
         for (u32 k = 0; k < u->args.n; k++)
           if (u->args[k] == v)
-            o.setArg(u, k, entryConst());
+            o.setArg(u, k, c ? c : c = entryConst(v));
       } else if (!isDef(u->bb->id)) {
-        o.swapArg(u, v, entryConst());
+        o.swapArg(u, v, c ? c : c = entryConst(v));
       }
     }
     for (Inst* u : us) {
@@ -4390,12 +4449,7 @@ void Opt::Repair::copied(Block* b, Inst* x, Block* c, Inst* nx) {
   if (x->op == Op::Const) {
     if (x->bb == o.f->blocks[0])
       return;
-    Block* e = o.f->blocks[0];
-    u32 at = 0;
-    while (at < e->insts.n && (e->insts[at]->op == Op::Arg || e->insts[at]->op == Op::Slot))
-      at++;
-    Inst* ec = o.insertAt(e, at, Op::Const, x->ty, x->loc);
-    ec->imm = x->imm;
+    Inst* ec = entryConst(x);
     own.clear();
     for (Inst* u : x->users)
       if (u->op == Op::Phi || u->bb != b)
@@ -4919,10 +4973,40 @@ void Opt::dominatingConditions() {
   }
   i32* eqSlotP = eqSlot.p;
   u32* factCntP = factCnt.p;
+  // by block: the switch it is a case of (SW_SHARED: of several), how many
+  // of its cases and the last (searching each switch per case is quadratic)
+  const u32 SW_NONE = ~0u, SW_SHARED = ~1u;
+  static Vec<u32> swFrom, swHits, swHit;
+  u32 maxBlk = 0;
+  for (Block* b : f->blocks)
+    maxBlk = b->id + 1 > maxBlk ? b->id + 1 : maxBlk;
+  swFrom.assign(maxBlk, SW_NONE);
+  swHits.resize(maxBlk);
+  swHit.resize(maxBlk);
+  for (Block* p : f->blocks) {
+    Inst* t = p->term();
+    if (!t || t->op != Op::Switch)
+      continue;
+    for (u32 si = 1; si < p->succs.n && si < t->args.n; si++) {
+      u32 s = p->succs[si]->id;
+      if (swFrom[s] == SW_NONE) {
+        swFrom[s] = p->id;
+        swHits[s] = 0;
+      } else if (swFrom[s] != p->id)
+        swFrom[s] = SW_SHARED;
+      swHits[s]++;
+      swHit[s] = si;
+    }
+  }
   auto pushEq = [&](Block* b, Inst* x, i64 v) {
-    if (x->id >= maxId || x->users.n <= 1)
+    // by the users that are no debug markers (-g must not change the code)
+    u32 nu = 0;
+    for (Inst* u : x->users)
+      if (u->op != Op::DbgValue && ++nu > 16)
+        break;
+    if (x->id >= maxId || nu <= 1)
       return;
-    if (x->users.n <= 16) {
+    if (nu <= 16) {
       bool any = false;
       for (Inst* u : x->users)
         if (!u->dead && u->op != Op::Phi && u->op != Op::DbgValue && u->op != Op::BuildError && dominates(b, u->bb)) {
@@ -4995,11 +5079,15 @@ void Opt::dominatingConditions() {
       } else if (q && q->op == Op::Switch && q->args.n > 1 && q->args[0]->ty == IT_W && !isC(q->args[0]) &&
                  p->succs.n && p->succs[0] != b) {
         u32 hits = 0, hit = 0;
-        for (u32 si = 1; si < p->succs.n && si < q->args.n; si++)
-          if (p->succs[si] == b) {
-            hits++;
-            hit = si;
-          }
+        if (b->id < swFrom.n && swFrom[b->id] == p->id) {
+          hits = swHits[b->id];
+          hit = swHit[b->id];
+        } else if (b->id >= swFrom.n || swFrom[b->id] == SW_SHARED)
+          for (u32 si = 1; si < p->succs.n && si < q->args.n; si++)
+            if (p->succs[si] == b) {
+              hits++;
+              hit = si;
+            }
         if (hits == 1 && isC(q->args[hit]))
           pushEq(b, q->args[0], q->args[hit]->imm);
       }
@@ -5211,6 +5299,9 @@ void Opt::dominatingConditions() {
   trimScratchVec(dfs);
   trimScratchVec(depthStart);
   trimScratchVec(eqs);
+  trimScratchVec(swFrom);
+  trimScratchVec(swHits);
+  trimScratchVec(swHit);
   if (eqSlot.cap > 65536)
     eqSlot.reset();
   if (factCnt.cap > 65536)
@@ -6662,11 +6753,21 @@ double Opt::branchProb(Block* b) {
     auto guard = [&](Block* x) {
       if (postdominates(x, b))
         return false;
+      auto use = [&](Inst* u) { return u->op != Op::Phi && u->op != Op::DbgValue && !isCmp(u->op) && !isFCmp(u->op); };
+      // by v's users or x's instructions, the fewer (a switch's value has thousands)
       auto used = [&](Inst* v) {
         if (isC(v))
           return false;
+        if (v->users.n > x->insts.n) {
+          for (Inst* u : x->insts)
+            if (use(u))
+              for (Inst* a : u->args)
+                if (a == v)
+                  return true;
+          return false;
+        }
         for (Inst* u : v->users)
-          if (u->bb == x && u->op != Op::Phi && u->op != Op::DbgValue && !isCmp(u->op) && !isFCmp(u->op))
+          if (u->bb == x && use(u))
             return true;
         return false;
       };
@@ -7315,9 +7416,9 @@ RIVR_NOINLINE void Opt::tidy() {
     auto clean = [&]() {
       if (changed) {
         bool keepW = wEpoch == irEpoch;
-        u32 prevNext = f->nextId;
+        u32 prevNext = f->realIds;
         irCleanup(f, false);
-        if (keepW && f->nextId == prevNext)
+        if (keepW && f->realIds == prevNext)
           wEpoch = irEpoch;
         any = true;
         changed = false;
@@ -7829,9 +7930,9 @@ RIVR_NOINLINE void Opt::fixpoint(bool late) {
     auto clean = [&](bool cyc = false) {
       if (changed) {
         bool keepW = wEpoch == irEpoch;
-        u32 prevNext = f->nextId;
+        u32 prevNext = f->realIds;
         irCleanup(f, cyc);
-        if (keepW && f->nextId == prevNext)
+        if (keepW && f->realIds == prevNext)
           wEpoch = irEpoch;
         any = true;
         didAny = true;
@@ -8252,6 +8353,10 @@ void Opt::trimScratch() {
       TRIM_SLOT(Opt, slotEscapes),
       TRIM_SLOT(Opt, slotReachBits),
       TRIM_SLOT(Opt, slotBit),
+      TRIM_SLOT(Opt, objMark),
+      TRIM_SLOT(Opt, sideInsts),
+      TRIM_SLOT(Opt, objAddrs),
+      TRIM_SLOT(Opt, addrSeen),
       TRIM_SLOT(Opt, aoVal),
       TRIM_SLOT(Opt, blkMem),
       TRIM_SLOT(Opt, scrMemOps),

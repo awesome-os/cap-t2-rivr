@@ -214,6 +214,7 @@ enum class Op : u8 {
   // inputs (args), outputs (result + CallRes), and clobbers
   Asm,
   UAvg,  // unsigned rounded average of byte or halfword lanes, (a + b + 1) >> 1
+  Fp,    // as Sp, the frame pointer of a target that bases CFAs on it (IRModule::framePtr: RISC-V s0)
   COUNT,
 };
 
@@ -452,9 +453,15 @@ struct IRFunc {
   Vec<Slot> slots;
   FuncArena A;  // owns this function's Inst and Block nodes
   u32 nextId = 0;
-  // irCleanup's state at its end: the IR epoch, CFG epoch, blocks and ids
+  // ids given to instructions that are no debug markers: what renumbering
+  // and the caches go by (-g must not change the code)
+  u32 realIds = 0;
+  // instructions made that may write objects (calls, system calls, asm,
+  // memory operations) or are their addresses (slots, globals): memoryAt's index
+  u32 writerGen = 0;
+  // irCleanup's state at its end: the IR epoch, CFG epoch, blocks and realIds
   u64 cfgEpoch = 1, cleanCfgEpoch = 0;
-  u64 cleanEpoch = 0;
+  u64 cleanEpoch = 0, cleanDbg = 0;
   u32 cleanBlocks = 0, cleanNext = 0;
   bool cleanCyclic = false;
   // cached reverse postorder, keyed by cfgEpoch and blocks.n
@@ -834,6 +841,7 @@ struct IRModule {
   Vec<Sym> imports;                 // pe: the functions system calls name, "dll!function"
   i32 ehFrame = -1;                 // the global of the frame table (eh_frame()), -1 none
   bool regStack = false;            // IA-64 register stack or SPARC windows: Op::Bsp flushes them
+  bool framePtr = false;            // Op::Fp reads the frame pointer (frame_pointer(), else 0)
   bool balance = false;             // sums as balanced trees (wide in-order issue)
   u8 unroll = 0;                    // runtime unrolling of small loops by up to this factor (--unroll)
   i8 mainCalled = -1;               // -1 unknown, 0 main never called/addressed, 1 called/addressed
@@ -876,6 +884,7 @@ inline bool isPure(Inst* i) { return isPure(i->op) && !i->vol && !((i->op == Op:
 const char* opName(Op o);
 void addArg(Inst* i, Inst* a);
 void removeUser(Inst* v, Inst* user);
+void removeDeadUsers(Inst* v);
 void replaceAllUses(Inst* old, Inst* nw);
 void clearDbg(Inst* u);
 // a block of its own, after `after` in f's blocks (null: last), for the edges into b

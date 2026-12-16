@@ -68,12 +68,15 @@ struct Lower {
         fire();
       return;
     }
+    Block* e0 = cur;
+    u32 d0 = defs;
     Block *run = newBlock(false), *skip = newBlock(false);
     condbr(fl, run, skip);
     seal(run);
     cur = run;
     fire();
     br(skip);
+    region(e0, d0, skip);
     seal(skip);
     cur = skip;
   }
@@ -321,6 +324,8 @@ struct Lower {
   // x where c holds, else y, by a branch and a temporary
   RIVR_NOINLINE Inst* branchSelect(Inst* c, Inst* x, Inst* y, u8 ty) {
     u32 tv = newTemp(ty);
+    Block* e0 = cur;
+    u32 d0 = defs;
     Block *th = newBlock(false), *el = newBlock(false), *join = newBlock(false);
     condbr(c, th, el);
     seal(th);
@@ -331,6 +336,7 @@ struct Lower {
     cur = el;
     writeVar(tv, cur, y);
     br(join);
+    region(e0, d0, join);
     seal(join);
     cur = join;
     return readVar(tv, join);
@@ -385,6 +391,9 @@ struct Lower {
     // flushes the register stack or windows; the backing store (IA-64) or 0
     if (e->builtin == BI_REGISTER_STACK)
       return M.regStack ? emit(Op::Bsp) : cnst(0);
+    // the frame pointer where CFAs may be based on it, else 0
+    if (e->builtin == BI_FRAME_POINTER)
+      return M.framePtr ? emit(Op::Fp) : cnst(0);
     if (e->builtin == BI_PREFETCH) {
       Inst* addr = rval(e->args[0]);
       Inst* rw = e->args.n > 1 ? rval(e->args[1]) : nullptr;
@@ -582,11 +591,18 @@ struct Lower {
       v = v->fwd;
     return v;
   }
+  // phis only go in at this end, so they are the block's first instructions:
+  // a binary search (a block of many variables' phis made a scan quadratic)
   RIVR_NOINLINE static u32 phiEnd(Block* b) {
-    u32 k = 0;
-    while (k < b->insts.n && b->insts[k]->op == Op::Phi)
-      k++;
-    return k;
+    u32 lo = 0, hi = b->insts.n;
+    while (lo < hi) {
+      u32 mid = lo + (hi - lo) / 2;
+      if (b->insts[mid]->op == Op::Phi)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    return lo;
   }
   // --- debug info, only with -g ---
   RIVR_NOINLINE u32 dbgType(Type* t) {
@@ -710,6 +726,38 @@ struct Lower {
     defTab.fill(DefEnt{0, nullptr});
     for (u32 k = 0; k < incomplete.n; k++)
       incomplete[k].clear();
+    for (u32 k = 0; k < defSeq.n; k++)
+      defSeq[k].clear();
+    regionOf.clear();
+    defs = 0;
+  }
+  // a construct's join has its entry's values of the variables it does not assign
+  // (Brandis and Moessenboeck 1994): reads skip the construct, no phis there
+  struct Region {
+    Block* entry;
+    u32 from, to;  // the definitions numbered in (from, to] are the construct's
+  };
+  Vec<Region> regionOf;  // by join block id
+  Vec<Vec<u32>> defSeq;  // by variable: the numbers of its definitions
+  u32 defs = 0;
+  void region(Block* entry, u32 from, Block* join) {
+    if (regionOf.n <= join->id)
+      regionOf.resize(join->id + 1);
+    regionOf[join->id] = Region{entry, from, defs};
+  }
+  bool assignedIn(u32 v, const Region& r) {
+    if (v >= defSeq.n)
+      return false;
+    const Vec<u32>& s = defSeq[v];
+    u32 lo = 0, hi = s.n;
+    while (lo < hi) {
+      u32 mid = lo + (hi - lo) / 2;
+      if (s[mid] <= r.from)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    return lo < s.n && s[lo] <= r.to;
   }
   RIVR_NOINLINE static u32 defHash(u64 k) {
     k ^= k >> 33;
@@ -732,6 +780,12 @@ struct Lower {
     defTab = std::move(nxt);
   }
   RIVR_NOINLINE void writeVar(u32 v, Block* b, Inst* val) {
+    if (defSeq.n <= v)
+      defSeq.resize(v + 1);
+    defSeq[v].push(++defs);
+    setDef(v, b, val);
+  }
+  RIVR_NOINLINE void setDef(u32 v, Block* b, Inst* val) {
     if (defCount * 2 >= defTab.n)
       defGrow();
     u64 key = ((u64)b->id << 32) | v;
@@ -764,6 +818,8 @@ struct Lower {
         incomplete.resize(b->id + 1);
       incomplete[b->id].push(makePair(v, val));
       dbgPhi(v, b, val);
+    } else if (b->id < regionOf.n && regionOf[b->id].entry && !assignedIn(v, regionOf[b->id])) {
+      val = readVar(v, regionOf[b->id].entry);
     } else if (b->preds.n == 1) {
       val = readVar(v, b->preds[0]);
     } else if (b->preds.n == 0) {
@@ -771,10 +827,10 @@ struct Lower {
     } else {
       val = newPhi(b, varTy[v]);
       dbgPhi(v, b, val);
-      writeVar(v, b, val);
+      setDef(v, b, val);
       val = addPhiOperands(v, val);
     }
-    writeVar(v, b, val);
+    setDef(v, b, val);
     return val;
   }
   Inst* addPhiOperands(u32 v, Inst* phi) {
@@ -1423,6 +1479,7 @@ struct Lower {
     writeVar(tv, cur, a);
     Block* pre = cur;
     Inst* zero = cnst(0);
+    u32 d0 = defs;
     Block *rhs = newBlock(false), *join = newBlock(false);
     if (e->op == T_ANDAND)
       condbr(a, rhs, join);
@@ -1444,6 +1501,7 @@ struct Lower {
     }
     writeVar(tv, cur, b);
     br(join);
+    region(pre, d0, join);
     seal(join);
     cur = join;
     return readVar(tv, join);
@@ -1536,7 +1594,15 @@ struct Lower {
         Inst* a = rval(e->args[k]);
         callBuf.push(a->ty == IT_F32 || a->ty == IT_F64 ? a : toWord(a));
       }
-      Inst* c = emit(Op::Syscall);
+      // freestanding: a call of the runtime's function of word parameters,
+      // missing arguments 0 (before the call that reads them)
+      Func* g = imp ? nullptr : sysFn(e->loc);
+      if (g) {
+        while (callBuf.n - base < g->params.n)
+          callBuf.push(cnst(0));
+        callBuf.resize(base + g->params.n);
+      }
+      Inst* c = emit(g ? Op::Call : Op::Syscall);
       if (imp) {
         u32 k = 0;
         while (k < M.imports.n && M.imports[k] != e->args[0]->sym)
@@ -1544,15 +1610,8 @@ struct Lower {
         if (k == M.imports.n)
           M.imports.push(e->args[0]->sym);
         c->imm = k;
-      } else if (Func* g = sysFn(e->loc)) {
-        // freestanding: a call of the runtime's function of word parameters,
-        // missing arguments 0
-        while (callBuf.n - base < g->params.n)
-          callBuf.push(cnst(0));
-        callBuf.resize(base + g->params.n);
-        c->op = Op::Call;
+      } else if (g)
         c->imm = g->index;
-      }
       for (u32 k = base; k < callBuf.n; k++)
         addArg(c, callBuf[k]);
       callBuf.resize(base);
@@ -1854,6 +1913,8 @@ struct Lower {
       // the branch values meet in a temporary, like those of && and ||
       curLoc = s->loc;
       u32 tv = dst ? 0 : newTemp(ity(s->ty));
+      Block* e0 = cur;
+      u32 d0 = defs;
       Block *th = newBlock(false), *el = newBlock(false), *join = newBlock(false);
       branch(s->e, th, el);
       seal(th);
@@ -1874,6 +1935,7 @@ struct Lower {
           br(join);
         }
       }
+      region(e0, d0, join);
       seal(join);
       cur = join;
       return dst ? nullptr : readVar(tv, join);
@@ -1967,6 +2029,8 @@ struct Lower {
   }
   RIVR_NOINLINE Inst* switchStmt(Stmt* s, bool val = false, Inst* dst = nullptr, Type* dstTy = nullptr, u32 dstAl = 0) {
     Type* st = s->e->ty->plain();
+    Block* e0 = cur;
+    u32 d0 = defs;
     Block *join = newBlock(false), *def = join;
     Vec<Block*> bodies;
     bool hasDef = false;
@@ -2129,6 +2193,7 @@ struct Lower {
         emitDtor(td);
       br(join);
     }
+    region(e0, d0, join);
     seal(join);
     cur = join;
     return val && !dst && s->ty ? readVar(tv, join) : nullptr;
@@ -2273,6 +2338,8 @@ struct Lower {
       break;
     }
     case SK::If: {
+      Block* e0 = cur;
+      u32 d0 = defs;
       Block *th = newBlock(false), *el = s->else_ ? newBlock(false) : nullptr, *join = newBlock(false);
       branch(s->e, th, el ? el : join);
       seal(th);
@@ -2286,11 +2353,14 @@ struct Lower {
         stmt(s->else_);
         br(join);
       }
+      region(e0, d0, join);
       seal(join);
       cur = join;
       break;
     }
     case SK::While: {
+      Block* e0 = cur;
+      u32 d0 = defs;
       Block *head = newBlock(false), *body = newBlock(false), *exit = newBlock(false);
       Block* step = s->else_ ? newBlock(false) : head;
       br(head);
@@ -2309,12 +2379,15 @@ struct Lower {
         br(head);
       }
       seal(head);
+      region(e0, d0, exit);
       seal(exit);
       cur = exit;
       break;
     }
     // inline for: the copies in order, continue goes to the next one
     case SK::Inline: {
+      Block* e0 = cur;
+      u32 d0 = defs;
       Block* exit = newBlock(false);
       for (u32 k = 0; k < s->body.n; k++) {
         Block* next = k + 1 < s->body.n ? newBlock(false) : exit;
@@ -2331,6 +2404,7 @@ struct Lower {
       }
       if (!s->body.n)
         br(exit);
+      region(e0, d0, exit);
       seal(exit);
       cur = exit;
       break;

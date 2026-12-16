@@ -1,0 +1,135 @@
+// SH-4: a double in dr4 also overwrites fr5, the register of a single
+// argument; the copy of the argument back into fr5 for a call was taken for
+// redundant (no alias between a pair and its odd half). Reduced from a fuzz program
+// exit: 0
+import std;
+volatile u64 vseed = 906315;
+u64 gsum, gd;
+bool verbose;
+
+fn note(i64 id, u64 v) {
+    gsum = ((gsum ^ v) * 1099511628211);
+    if (verbose)
+        printf("f%d %u\n", id, v);
+}
+
+fn u64 shash(*u8 s) {
+    u64 h = 5381;
+    for (isize i = 0; s[i] != 0; i += 1)
+        h = h * 33 + s[i] as u64;
+    h
+}
+
+fn T gmix<T>(T a, T b) {
+    a * b + a
+}
+
+fn u64 reven(u64 x, i32 d) {
+    rodd(x + d as u64, d - 1)
+}
+
+fn u64 rodd(u64 x, i32 d) {
+    reven(x * 3, d - 1)
+}
+
+fn u64 fbits(f64 x) {
+    u64 b = bitcast(x);
+    b
+}
+
+struct P0 {
+    u32 m0;
+    i8 m1;
+}
+
+P0 gs_0;
+
+struct P1 {
+    P0 m0;
+    u8 m1;
+}
+
+fn P1 mk_P1(u64 x) {
+    P1 r;
+    r
+}
+
+P1 gs_1;
+
+struct P2 {
+    i16 m1;
+    u32 m2;
+    u64 m3;
+    i64 m4;
+}
+
+fn P2 mk_P2(u64 x) {
+    P2 r;
+    r.m1 = (((x >> 28) + 0) as i16);
+    r
+}
+
+P2 gs_2;
+[128]u8 ga_u8_1;
+const u16 K_u16 = 32768;
+i32 g_i32_0 = (-126040737);
+i32 g_i32_1 = 4;
+[64]i32 ga_i32_0;
+const u32 K_u32 = 3598705359;
+[64]i64 ga_i64_0;
+u64 g_u64_1 = 0;
+[64]u64 ga_u64_0;
+f64 g_f64_0 = 0.0;
+const bool K_bool = false;
+
+fn init2() {
+    u64 x = vseed ^ 2;
+    for (isize i = 0; i < 16; i += 1)
+        x = x * 6364136223846793005 + 1442695040888963407;
+    gs_2 = mk_P2(x + 2);
+}
+
+fn reinit() {
+    init2();
+}
+
+fn u64 gstate() {
+    u64 r = gsum;
+    r
+}
+
+fn i64 f5(u32 p0, *u64 p1, i32 p2, *P2 p3, *P1 p4, f32 p5, u8 p6) {
+    u64 h = 0x9;
+    if ((((fbits(abs(g_f64_0) + 1.0) >= (ctz((p3.m3 | 1)) as u64)) as u64) as i16) >=
+            ((~((clz(((-13979) as i16)) as i16) | p3.m1)) * p3.m1))
+        return ((h ^ (h >> 17)) as i64);
+    h ^= ((p5 as i64) as u64);
+    [4]i16 a45;
+    bool v46 = K_bool;
+    P1 s49 = mk_P1(((g_u64_1 ^ ((((0x2 as u64) + p3.m3) * p3.m3) -
+        (if ((a45[1] <= p3.m1)) (v46 as u64) else (h >> (K_u16 & 63))))) <<
+        (gmix<u32>((((h >> 17) - (p3.m3 * p3.m3)) as u32),
+        (((K_u32 | 262143) >> ((gs_0.m1 * p4.m0.m1) & 31)) |
+        ((p3.m2 & p0) + ((13043 as u32) | p3.m2)))) & 63)));
+    s49.m1 <<<= ((if (((!v46) != (((0x3214d01b51605 as u64) > 0x3bca34294f3b0) ||
+        (ga_i64_0[15] <= p3.m4)))) ((s49.m1 != p6) as u32) else ((p4.m0.m0 & s49.m0.m0) +
+        (gs_2.m2 ^ p4.m0.m0))) ^ ((if ((p2 <=
+        g_i32_0)) p0 else (shash("pfaftubnzblpdytybfr") as u32)) + ((v46 != true) as u32)));
+    (h as i64)
+}
+
+fn drv0() {
+    u64 x = vseed + 0;
+    reinit();
+    u64 r = (f5(gmix<u32>(32768, K_u32), &ga_u64_0[0], (g_i32_1 * ga_i32_0[17]), &gs_2, &gs_1,
+        (if (((0x9e as u8) == 11)) ((x & 7) as f32) else ((x & 1023) as f32)),
+        (0 - ga_u8_1[112])) as u64);
+    note(5, r * 31 + gstate());
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    if (gsum != 2249600791319706)
+        return 1;
+    0
+}

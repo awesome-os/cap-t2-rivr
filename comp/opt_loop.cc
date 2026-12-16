@@ -491,7 +491,8 @@ RIVR_NOINLINE bool Opt::known(const EVal& a, u32 n, u64& v) {
 RIVR_NOINLINE bool Opt::writes(Inst* i, bool slot, u32 obj, i64& off) {
   off = -1;
   if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op))
-    return !slot || !slotPrivateAt(obj, i->bb);
+    return !slot || (objAt == OBJ_ANALYSIS ? !slotPrivateAt(obj, i->bb) : objAt == OBJ_MARK ? objMark[i->bb->id] != 0
+                                                                                            : objAt == OBJ_NONE);
   if (i->op != Op::Store && i->op != Op::VStore)
     return false;
   Inst* o = addrObj(i->args[0]);
@@ -515,10 +516,107 @@ bool Opt::privateAtLoop(u32 slot) {
   return true;
 }
 
+// the instructions that may write any object and each slot's and global's
+// addresses, found again only when f made such instructions
+void Opt::writerIndex() {
+  if (writersAt == f->writerGen + 1)
+    return;
+  sideInsts.clear();
+  objAddrs.clear();
+  for (Block* b : f->blocks)
+    for (Inst* i : b->insts) {
+      if (i->dead)
+        continue;
+      if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op))
+        sideInsts.push(i);
+      else if (i->op == Op::Slot || i->op == Op::Global)
+        objAddrs.push(ObjAddr{(u64)(i->op == Op::Global) << 32 | (u32)i->imm, i});
+    }
+  msort(objAddrs, [](const ObjAddr& a, const ObjAddr& b) { return a.key < b.key; });
+  writersAt = f->writerGen + 1;
+}
+
+// the Slot or Global instructions of an object (n of them)
+Inst* const* Opt::objectAddrs(bool slot, u32 obj, u32& n) {
+  writerIndex();
+  u64 key = (u64)!slot << 32 | obj;
+  u32 lo = 0, hi = objAddrs.n;
+  while (lo < hi) {
+    u32 mid = lo + (hi - lo) / 2;
+    if (objAddrs[mid].key < key)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  static Vec<Inst*> found;
+  found.clear();
+  for (u32 k = lo; k < objAddrs.n && objAddrs[k].key == key; k++)
+    found.push(objAddrs[k].i);
+  n = found.n;
+  return found.p;
+}
+
+// privateAtLoop or globalPrivate of one object by its own address uses
+// where slotEscapeAnalysis is out of date (it would look at every object);
+// objAt keeps where the slot is private for writes()
+bool Opt::objectPrivateAtLoop(bool slot, u32 obj) {
+  if (escEpoch == memEpoch && escCfgEpoch == f->cfgEpoch) {
+    objAt = OBJ_ANALYSIS;
+    return slot ? obj < slotEscapes.n && (!slotEscapes[obj] || privateAtLoop(obj)) : globalPrivate(obj);
+  }
+  objAt = OBJ_NONE;
+  if (slot ? obj >= f->slots.n : obj >= M.escapes.n || M.escapes[obj])
+    return false;
+  static Vec<Inst*> esc;
+  esc.clear();
+  u32 n;
+  for (Inst* const* a = objectAddrs(slot, obj, n); n--; a++)
+    if (!(*a)->dead) {
+      if (!slot && addressEscapes(*a))
+        return false;
+      if (slot)
+        addressEscapes(*a, &esc);
+    }
+  objAt = OBJ_ALL;
+  if (!esc.n)
+    return true;
+  // 2: reached from an escape, 1: a block with a transient call of the slot
+  objMark.assign(f->blocks.n, 0);
+  static Vec<Block*> work;
+  work.clear();
+  for (Inst* u : esc)
+    if (transientUse(u, obj))
+      objMark[u->bb->id] |= 1;
+    else if (u->bb == f->blocks[0]) {
+      objAt = OBJ_NONE;
+      return false;
+    } else if (!(objMark[u->bb->id] & 2)) {
+      objMark[u->bb->id] |= 2;
+      work.push(u->bb);
+    }
+  while (work.n) {
+    Block* b = work.back();
+    work.pop();
+    for (Block* s : b->succs)
+      if (!(objMark[s->id] & 2)) {
+        objMark[s->id] |= 2;
+        work.push(s);
+      }
+  }
+  objAt = OBJ_MARK;
+  if (objMark[evalP->id])
+    return false;
+  for (Block* b : *evalLoop)
+    if (objMark[b->id])
+      return false;
+  return true;
+}
+
 RIVR_NOINLINE bool Opt::memoryAt(KnownMem& km) {
-  slotEscapeAnalysis();
-  bool priv = km.slot ? km.obj < slotEscapes.n && (!slotEscapes[km.obj] || privateAtLoop(km.obj))
-                      : globalPrivate(km.obj);
+  writerIndex();
+  for (u32 k = 0; k < f->blocks.n; k++)
+    f->blocks[k]->id = k;
+  bool priv = objectPrivateAtLoop(km.slot, km.obj);
   u64 size = km.slot ? f->slots[km.obj].size : M.globals[km.obj].size;
   if (!priv || size > 4096 || !size)
     return false;
@@ -541,63 +639,134 @@ RIVR_NOINLINE bool Opt::memoryAt(KnownMem& km) {
       for (u32 k = 0; k < M.wordBits / 8; k++)
         init[r.off + k] = -1;
   }
-  u32 nb = f->blocks.n;
-  Vec<Vec<i16>> out;
-  out.resize(nb);
-  Vec<u8> done;
-  done.resize(nb);
+  // a dataflow over the blocks that reach the preheader; a block without
+  // writes whose predecessors agree shares their state (an index into pool)
+  u32 nb = f->blocks.n, sz = (u32)size;
+  static Vec<u8> anc;
+  static Vec<Block*> work;
+  anc.assign(nb, 0);
+  work.clear();
+  anc[evalP->id] = 1;
+  work.push(evalP);
+  while (work.n) {
+    Block* b = work.back();
+    work.pop();
+    for (Block* p : b->preds)
+      if (!anc[p->id]) {
+        anc[p->id] = 1;
+        work.push(p);
+      }
+  }
+  // anc: 1 reaches the preheader, 2 also writes the object: by a call or the
+  // like (the index), or a store to an address of the object (its uses)
+  auto mark = [&](Inst* i) {
+    if (!i->dead && anc[i->bb->id] == 1 && writes(i, km.slot, km.obj, off))
+      anc[i->bb->id] = 2;
+  };
+  for (Inst* i : sideInsts)
+    mark(i);
+  static Vec<Inst*> addrs;
+  addrs.clear();
+  if (++addrGen == 0) {
+    addrSeen.fill(0);
+    addrGen = 1;
+  }
+  auto add = [&](Inst* a) {
+    if (addrSeen.n < f->nextId)
+      addrSeen.resize(f->nextId);
+    if (addrSeen[a->id] != addrGen) {
+      addrSeen[a->id] = addrGen;
+      addrs.push(a);
+    }
+  };
+  u32 na;
+  for (Inst* const* a = objectAddrs(km.slot, km.obj, na); na--; a++)
+    if (!(*a)->dead)
+      add(*a);
+  for (u32 k = 0; k < addrs.n; k++)
+    for (Inst* u : addrs[k]->users)
+      if (u->op == Op::Add || u->op == Op::Sub || u->op == Op::Phi)
+        add(u);
+      else if (u->op == Op::Store || u->op == Op::VStore)
+        mark(u);
+  Vec<i16> pool;
+  pool.assign(sz, -1);  // state 0: no byte known
+  u32 initId = 0;
+  if (mainEntry) {
+    initId = 1;
+    for (i16 x : init)
+      pool.push(x);
+  }
+  const u32 NONE = ~0u;
+  Vec<u32> out;
+  out.assign(nb, NONE);
   Vec<i16> st;
+  st.resize(sz);
   const Vec<Block*>& po = irRPO(f);
   for (bool changed = true; changed;) {
     changed = false;
     for (Block* b : po) {
-      st.clear();
-      if (b == f->blocks[0])
-        for (i16 x : init)
-          st.push(x);
-      bool first = st.n == 0;
+      if (!anc[b->id])
+        continue;
+      // the predecessors' states: one shared index, or a join in st
+      u32 id = b == f->blocks[0] ? initId : NONE;
+      bool own = false;
       for (Block* p : b->preds) {
-        if (!done[p->id])
+        u32 q = out[p->id];
+        if (q == NONE || q == id)
           continue;
-        if (first) {
-          for (i16 x : out[p->id])
-            st.push(x);
-          first = false;
+        if (id == NONE) {
+          id = q;
           continue;
         }
-        for (u32 k = 0; k < st.n; k++)
-          if (st[k] != out[p->id][k])
+        if (!own) {
+          memcpy(st.p, pool.p + (size_t)id * sz, (size_t)sz * sizeof(i16));
+          own = true;
+        }
+        const i16* o = pool.p + (size_t)q * sz;
+        for (u32 k = 0; k < sz; k++)
+          if (st[k] != o[k])
             st[k] = -1;
       }
-      if (first)
-        st.assign((u32)size, -1);
-      for (Inst* i : b->insts) {
-        if (i->dead || !writes(i, km.slot, km.obj, off))
-          continue;
-        bool cst = i->op == Op::Store && off >= 0 && isC(i->args[1]) && !isFloatTy(i->args[1]->ty);
-        if (off < 0 || (u64)off + i->size > size) {
-          st.fill(-1);
-          continue;
-        }
-        for (u32 k = 0; k < i->size; k++) {
-          u32 sh = M.bigEndian ? 8 * (i->size - 1 - k) : 8 * k;
-          st[(u32)off + k] = cst ? (i16)((u64)i->args[1]->imm >> sh & 255) : (i16)-1;
+      if (id == NONE)
+        id = 0;
+      if (anc[b->id] == 2) {
+        if (!own)
+          memcpy(st.p, pool.p + (size_t)id * sz, (size_t)sz * sizeof(i16));
+        own = true;
+        for (Inst* i : b->insts) {
+          if (i->dead || !writes(i, km.slot, km.obj, off))
+            continue;
+          bool cst = i->op == Op::Store && off >= 0 && isC(i->args[1]) && !isFloatTy(i->args[1]->ty);
+          if (off < 0 || (u64)off + i->size > size) {
+            st.fill(-1);
+            continue;
+          }
+          for (u32 k = 0; k < i->size; k++) {
+            u32 sh = M.bigEndian ? 8 * (i->size - 1 - k) : 8 * k;
+            st[(u32)off + k] = cst ? (i16)((u64)i->args[1]->imm >> sh & 255) : (i16)-1;
+          }
         }
       }
-      bool same = done[b->id];
-      for (u32 k = 0; same && k < st.n; k++)
-        same = st[k] == out[b->id][k];
-      if (!same) {
-        out[b->id].clear();
+      if (own) {
+        u32 prev = out[b->id];
+        if (prev != NONE && !memcmp(st.p, pool.p + (size_t)prev * sz, (size_t)sz * sizeof(i16)))
+          continue;
+        id = pool.n / sz;
         for (i16 x : st)
-          out[b->id].push(x);
-        done[b->id] = 1;
+          pool.push(x);
+      }
+      if (out[b->id] != id) {
+        out[b->id] = id;
         changed = true;
       }
     }
   }
-  for (i16 x : out[evalP->id])
-    km.bytes.push(x);
+  if (out[evalP->id] == NONE)
+    return true;
+  const i16* r = pool.p + (size_t)out[evalP->id] * sz;
+  for (u32 k = 0; k < sz; k++)
+    km.bytes.push(r[k]);
   return true;
 }
 

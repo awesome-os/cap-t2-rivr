@@ -70,38 +70,59 @@ struct Lower {
     edge(b, e);
   }
 
-  // 3+ cases all targeting one non-default block within wordBits -> bit test
-  RIVR_NOINLINE bool bitTest(const Vec<Cluster>& r, u32 i, u32 j, u64 n) const {
+  // 3+ cases all targeting one non-default block within wordBits -> bit test;
+  // same (cluster's): by range the last of the run of ranges with its target
+  RIVR_NOINLINE bool bitTest(const Vec<Cluster>& r, u32 i, u32 j, u64 n, const Vec<u32>* same = nullptr) const {
     if (n < 3 || j <= i || (u64)r[j].hi - (u64)r[i].lo >= M.wordBits)
       return false;
     Block* t = r[i].to;
     if (!t || t == def)
       return false;
+    if (same)
+      return j <= (*same)[i];
     for (u32 q = i + 1; q <= j; q++)
       if (r[q].to != t)
         return false;
     return true;
   }
   // ranges i..j with n cases are a table: enough of them, densely (-Os/-Oz: denser)
+  u32 density() const { return M.size >= 2 ? 60 : M.size ? 50
+                                                         : DENSITY; }
   bool table(const Vec<Cluster>& r, u32 i, u32 j, u64 n) const {
-    u32 minT = M.size ? 6 : MIN_TABLE, dens = M.size >= 2 ? 60 : M.size ? 50
-                                                                        : DENSITY;
+    u32 minT = M.size ? 6 : MIN_TABLE;
     u64 span = (u64)r[j].hi - (u64)r[i].lo;  // exact: hi >= lo
-    return n >= minT && span < (u64)1 << 31 && (span + 1) * dens <= n * 100;
+    return n >= minT && span < (u64)1 << 31 && (span + 1) * density() <= n * 100;
   }
   // the fewest clusters for the ranges: minimal partitions of each suffix
   RIVR_NOINLINE void cluster() {
     u32 m = ranges.n;
-    Vec<u32> best, end;
+    Vec<u32> best, end, same;
+    Vec<u64> rest;  // cases in ranges i..m-1
     best.resize(m + 1);
     end.resize(m + 1);
+    same.resize(m + 1);
+    rest.resize(m + 1);
+    for (u32 i = m; i-- > 0;) {
+      rest[i] = rest[i + 1] + ((u64)ranges[i].hi - (u64)ranges[i].lo) + 1;
+      same[i] = i + 1 < m && ranges[i + 1].to == ranges[i].to ? same[i + 1] : i;
+    }
     for (u32 i = m; i-- > 0;) {
       best[i] = 1 + best[i + 1];
       end[i] = i;
+      // the rest as one cluster: no partition has fewer, the loop's choice too
+      if (i + 1 < m && (bitTest(ranges, i, m - 1, rest[i], &same) || table(ranges, i, m - 1, rest[i]))) {
+        best[i] = 1;
+        end[i] = m - 1;
+        continue;
+      }
       u64 n = ((u64)ranges[i].hi - (u64)ranges[i].lo) + 1;
       for (u32 j = i + 1; j < m; j++) {
         n += ((u64)ranges[j].hi - (u64)ranges[j].lo) + 1;
-        if ((bitTest(ranges, i, j, n) || table(ranges, i, j, n)) && 1 + best[j + 1] < best[i]) {
+        // spans only grow, cases are at most rest[i]: no later j is either
+        u64 span = (u64)ranges[j].hi - (u64)ranges[i].lo;
+        if (span >= M.wordBits && (span >= (u64)1 << 31 || (rest[i] < (u64)1 << 40 && (span + 1) * density() > rest[i] * 100)))
+          break;
+        if ((bitTest(ranges, i, j, n, &same) || table(ranges, i, j, n)) && 1 + best[j + 1] < best[i]) {
           best[i] = 1 + best[j + 1];
           end[i] = j;
         }

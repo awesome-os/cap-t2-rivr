@@ -57,15 +57,20 @@ struct Cur {
     }
 }
 
+// the integer registers whose saves the walk follows (a CFA may be based on one)
+const isize NREG = 32;
+
 // the rules of a frame this unwinder follows (DWARF 4, 6.4.1): the CFA is
 // register reg plus cfa, the return address is saved at the CFA plus ra
 // (saved), in register ra (inreg: a stacked register of IA-64, a window
 // register of SPARC after its save: window) or still in its register; ok
-// false for other rules
+// false for other rules; register c below NREG saved at the CFA plus at[c] (has)
 struct Row {
     usize reg, lo;
     isize cfa, ra;
     bool saved, inreg, window, ok;
+    [NREG]isize at;
+    [NREG]bool has;
 }
 
 // a CIE (DWARF 4, 6.4.1; .eh_frame's, LSB 5.0 "Exception Frames"): its
@@ -86,7 +91,7 @@ fn bool rules(*Cur c, *u8 end, *Cie e, usize pc, *usize loc, *Row r) {
         u8 op = c.byte(), hi = op >> 6;
         usize adv = 0;
         isize reg = -1, off = 0;
-        bool save = false, back = false, inreg = false;
+        bool save = false, back = false, inreg = false, lost = false;
         // advance_loc, offset and restore with their operand in op
         if hi == 1 {
             adv = (op & 0x3f) as usize;
@@ -108,6 +113,7 @@ fn bool rules(*Cur c, *u8 end, *Cie e, usize pc, *usize loc, *Row r) {
             case 6, 7, 8:
                 reg = c.uleb() as isize;
                 back = op == 6;
+                lost = op != 6;
                 if (op != 6 && reg == e.ra)
                     r.saved = false;
             case 9:
@@ -152,6 +158,12 @@ fn bool rules(*Cur c, *u8 end, *Cie e, usize pc, *usize loc, *Row r) {
             r.ra = e.init.ra;
             r.saved = e.init.saved;
             r.inreg = e.init.inreg;
+        }
+        if reg >= 0 && reg < NREG {
+            r.has[reg] = if (back) e.init.has[reg] else save && !inreg;
+            r.at[reg] = if (back) e.init.at[reg] else off;
+            if (lost)
+                r.has[reg] = false;
         }
     }
     false
@@ -327,8 +339,11 @@ fn usize rse(usize a, isize n) {
 // the frames from the caller of the function at (sp, pc) on, until one
 // that no FDE covers or whose rules this unwinder does not follow; on
 // IA-64 the CFA is on the register stack, SPARC's windows are flushed onto
-// the stack: this function's frame (kept)
-fn backtrace(*u8 t, usize sp, usize pc) {
+// the stack: this function's frame (kept). A CFA based on a register (a frame
+// pointer, fp at the throw) takes its value as the frames below restore it
+fn backtrace(*u8 t, usize sp, usize pc, usize fp) {
+    [NREG]usize val;
+    [NREG]bool kept;
     usize bs = register_stack();
     if (bs != 0)
         sp = bs;
@@ -352,7 +367,7 @@ fn backtrace(*u8 t, usize sp, usize pc) {
             else
                 fprintf(stderr, "  #%d 0x%x\n", k, pc);
         }
-        if (!known || !r.saved || (r.reg != e.init.reg && !r.window))
+        if (!known || !r.saved || (r.reg != e.init.reg && (r.inreg && !r.window)))
             return;
         // the caller's: the return address, the stack pointer of its call; on
         // IA-64 the frame's stacked registers below the CFA, its caller's CFA
@@ -371,9 +386,24 @@ fn backtrace(*u8 t, usize sp, usize pc) {
             up = rse(sp, -r.cfa);
             ra = *(rse(up, r.ra - 32) as *usize);
         } else {
-            usize cfa = (sp as isize + r.cfa) as usize;
+            usize base = sp;
+            if r.reg != e.init.reg {
+                if (r.reg < NREG as usize && kept[r.reg])
+                    base = val[r.reg];
+                else if (fp != 0)
+                    base = fp;
+                else
+                    return;
+            }
+            usize cfa = (base as isize + r.cfa) as usize;
             ra = *((cfa as isize + r.ra) as usize as *usize);
             up = (cfa as isize - e.init.cfa - (if (e.init.saved) e.init.ra else 0)) as usize;
+            for (isize c = 0; c < NREG; c += 1) {
+                if r.has[c] {
+                    val[c] = *((cfa as isize + r.at[c]) as usize as *usize);
+                    kept[c] = true;
+                }
+            }
         }
         ra &= ~RA_FLAGS;
         if (ra == pc && up == sp)
@@ -388,7 +418,7 @@ fn backtrace(*u8 t, usize sp, usize pc) {
 pub fn __rv_throw(*u8 msg) {
     fprintf(stderr, "throw: %s\n", msg);
     // after a call: in the body's frame on every target
-    usize sp = stack_pointer(), pc = program_counter();
-    backtrace(eh_frame(), sp, pc);
+    usize sp = stack_pointer(), pc = program_counter(), fp = frame_pointer();
+    backtrace(eh_frame(), sp, pc, fp);
     abort();
 }

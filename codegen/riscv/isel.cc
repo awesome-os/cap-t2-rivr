@@ -127,6 +127,12 @@ RIVR_NOINLINE static bool splatFolded(Inst* s) {
   for (Inst* u : s->users) {
     if (u->op == ::Op::DbgValue)
       continue;
+    // one scalar operand: a user reading the splat twice needs its register
+    u32 reads = 0;
+    for (Inst* a : u->args)
+      reads += a == s;
+    if (reads > 1)
+      return false;
     bool ok = false;
     for (const VxForm& x : vxForms) {
       if (x.op != u->op || x.fl != sfl)
@@ -1171,22 +1177,31 @@ struct Sel : ISel {
   bool isF16Load(Inst* x) {
     return x->op == ::Op::VLoad && x->ty == IT_VF32 && x->size == 2 && x->imm < 2;
   }
+  // x's users besides debug markers are n uses by u
+  static bool onlyBy(Inst* x, Inst* u, u32 n) {
+    u32 k = 0;
+    for (Inst* y : x->users)
+      if (y->op != ::Op::DbgValue) {
+        if (y != u)
+          return false;
+        k++;
+      }
+    return k == n;
+  }
   RIVR_NOINLINE bool widenFma(Inst* fma) {
     if (!(exts & EXT_ZVFH) || fma->op != ::Op::FMA || fma->ty != IT_VF32)
       return false;
     u32 neg = 0;
     Inst *fa = fmaArg(fma, 0, neg), *fb = fmaArg(fma, 1, neg);
     return isF16Load(fa) && isF16Load(fb) && fa->bb == fma->bb && fb->bb == fma->bb &&
-           (fa == fb ? fa->users.n == 2 && fa->users[0] == fma && fa->users[1] == fma
-                     : fa->users.n == 1 && fb->users.n == 1);
+           (fa == fb ? onlyBy(fa, fma, 2) : realUsers(fa) == 1 && realUsers(fb) == 1);
   }
   RIVR_NOINLINE bool widenFmul(Inst* m) {
     if (!(exts & EXT_ZVFH) || m->op != ::Op::FMul || m->ty != IT_VF32)
       return false;
     Inst *fa = m->args[0], *fb = m->args[1];
     return isF16Load(fa) && isF16Load(fb) && fa->bb == m->bb && fb->bb == m->bb &&
-           (fa == fb ? fa->users.n == 2 && fa->users[0] == m && fa->users[1] == m
-                     : fa->users.n == 1 && fb->users.n == 1);
+           (fa == fb ? onlyBy(fa, m, 2) : realUsers(fa) == 1 && realUsers(fb) == 1);
   }
   // vtype of SEW 8 << sew and LMUL 2^l (RVV 1.0: ta/mu and fractional LMUL; 0.7.1: vsew[4:2] | vlmul[1:0])
   RIVR_NOINLINE i64 vtype(u32 sew, i32 l, bool ta = true) const {
@@ -1196,8 +1211,8 @@ struct Sel : ISel {
   }
   // VLoaded only taken by a VLen of the same lanes: vl is already that
   static bool loadedLen(Inst* x) {
-    return x->op == ::Op::VLoaded && x->users.n == 1 && x->users[0]->op == ::Op::VLen && x->users[0]->imm == x->imm &&
-           x->users[0]->bb == x->bb;
+    Inst* u = realUser(x);
+    return x->op == ::Op::VLoaded && realUsers(x) == 1 && u->op == ::Op::VLen && u->imm == x->imm && u->bb == x->bb;
   }
 
   // interleaved structures of imm fields (VLoad, VStore): a strided access
@@ -1646,7 +1661,7 @@ struct Sel : ISel {
       // f16 loads feeding Zvfh vfwmacc.vv stay narrow
       u32 L = lg(laneBytes(i->ty)), s = lg(i->size);
       if (s == L || (vloadNarrow.n && vloadNarrow[i->id]) ||
-          (isF16Load(i) && i->users.n > 0 && (widenFma(i->users[0]) || widenFmul(i->users[0])))) {
+          (isF16Load(i) && realUser(i) && (widenFma(realUser(i)) || widenFmul(realUser(i))))) {
         putI((u16)((i->aux == 1 ? VLE8FF : VLE8) + s), v(i), reg(a), 0);
         break;
       }
@@ -1897,6 +1912,7 @@ struct Sel : ISel {
     case ::Op::Func: break;
     case ::Op::CallRes: putMov(v(i), argReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putMov(v(i), SP); break;
+    case ::Op::Fp: putMov(v(i), S0); break;
     case ::Op::Arg: {
       const ArgLoc& l = paramLoc(i);
       if (!l.stack)
@@ -2814,7 +2830,8 @@ void RISCV::isel(IRModule& m, IRFunc& f, MFunc& mf) {
     s.wideSeg = wideSeg;
     u32 step = 1u << (l + (wideSeg ? 1u : 0u));
     for (u32 r = step; r < 32; r += step)
-      mf.order[RC_VEC].push(V0 + r);
+      if (r != 16 && r != 24)  // the scratch registers
+        mf.order[RC_VEC].push(V0 + r);
   }
   s.run();
   if (s.usesVxrm && mf.blocks.n) {

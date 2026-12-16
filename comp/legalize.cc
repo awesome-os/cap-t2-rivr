@@ -224,7 +224,7 @@ struct Legalizer {
     bool ar = op == Op::ShrA;
     if (amt->op == Op::Const) {
       u32 s = (u32)amt->imm & (2 * H - 1);
-      if (op != Op::Shl && s > 0 && s < H && i->users.n) {
+      if (op != Op::Shl && s > 0 && s < H && hasRealUser(i)) {
         bool narrow = true;
         u64 lim = 1ull << (H - s);
         for (Inst* u : i->users)

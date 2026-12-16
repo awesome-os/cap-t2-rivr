@@ -1,0 +1,115 @@
+// -g --verify-ir: a debug marker killed in expand stayed in its block, since
+// irCleanup took the IR for unchanged (debug markers bump no irEpoch)
+// flags: -g --verify-ir -Wno-unused-variable -Wno-unused-parameter
+// exit: 0
+volatile u64 vseed = 901163;
+
+fn u64 reven(u64 x, i32 d) {
+    if (d <= 0)
+        return x;
+    rodd(x + d as u64, d - 1)
+}
+
+fn u64 rodd(u64 x, i32 d) {
+    if (d <= 0)
+        return ~x;
+    reven(x * 3, d - 1)
+}
+
+struct P0 {
+    bool m0;
+    bool m1;
+    fn u64 mix() {
+        u64 h = 1;
+        h
+    }
+}
+
+fn P0 mk_P0(u64 x) {
+    P0 r;
+    r
+}
+
+P0 gs_0;
+
+struct P2 {
+    i64 m0;
+    [4]u64 m1;
+}
+
+P2 gs_2;
+
+struct P3 {
+    i16 m5;
+}
+
+P3 gs_3;
+const i8 K_i8 = (-2);
+[64]i8 ga_i8_0;
+[128]i8 ga_i8_1;
+[64]u8 ga_u8_0;
+i16 g_i16_0 = 0;
+i16 g_i16_2 = (-4);
+const i16 K_i16 = 236;
+const [64]i16 kt_i16 = [7, 1581, 105, 16058, 13, (-24808), 31, (-3796), (-19673), 32767, (-4),
+    32767, (-32768), (-7183), (-32767), 18139, 5, 11, (-3072), 85, (-87), 581, 7828, (-1), 14,
+    (-4073), 13171, 20257, 19182, 751, (-26178), 32263, 7781, (-15736), 8191, (-14624), (-32767), 4,
+    (-2), 29868, 8, (-8291), (-16478), 25300, (-32767), 13, (-1), 32767, (-18035), 7887, 18392, 15,
+    166, 0, (-26620), 32767, 5059, (-11466), (-1), 32, 393, 5, (-3), 28387];
+u16 g_u16_2 = 49;
+const u16 K_u16 = 0x40;
+i32 g_i32_2 = (-1834876559);
+u32 g_u32_1 = 0xe10e937d;
+[256]u32 ga_u32_1;
+const i64 K_i64 = (-1);
+[32]i64 ga_i64_1;
+const u64 K_u64 = 16;
+[64]u64 ga_u64_0;
+f64 g_f64_2 = 412.0;
+
+fn i32 f16(u16 p0, i64 p1, u32 p2, P0 p3, f64 p4, *u8 p5) {
+    u64 h = 2268866848;
+    isize i16 = 3;
+    L23: for (isize i22 = 0; i22 < 1; i22 += 2) {
+        h = ((h <<< 35) + ((p0 & (if ((bitrev(p2) < p2)) ((i16 as u16) +
+            (((((-115) as i8) <= ga_i8_1[i22]) &&
+            p3.m1) as u16)) else bitrev((if ((((0x25baa640482d as u64) == h) !=
+            p3.m0)) (p3.m0 as u16) else (p0 >> (ga_i8_0[62] & 15)))))) as u64));
+        i8 v24 = (((((K_i8 % (-60)) ^ (p3.m1 as i8)) >>> ((-g_i16_0) & (gs_3.m5 + g_i16_2))) << 0) &
+            bitrev((i22 as i8)));
+        for (isize i25 = 0; i25 < (((((895686265 as i32) ^ g_i32_2) << (ga_u64_0[i22] & 31)) &
+                7) as isize) && i25 < 7; i25 += 1) {
+            P0 s26 = gs_0;
+            for (isize i27 = 0; i27 < 7; i27 += 1) {
+                h = ((48358577379473 as u64) << ((-((abs((-365.0)) as u64) as i8)) & 63));
+                p0 |= (if (((!((((p2 & 4194303) as f64) + (-412.0)) >=
+                    (if (s26.m0) ((K_u16 & 3) as f64) else ((p0 & 1) as f64)))) ||
+                    ((s26.mix() as u16) >= p0))) (p0 & p0) else ((((g_f64_2 - 144.0) >
+                    fma((((i25 as u32) & 65535) as f64), (((220348689 as i32) & 262143) as f64),
+                    ((v24 & 1) as f64))) as u16) << (({
+                    u64 t28 = ((h - 0x4479239) - K_u64);
+                    (t28 & ((h * gs_2.m1[i16]) - h))
+                }) & 15)));
+                h ^= (gs_2.m0 as u64);
+            }
+        }
+    }
+    ((h ^ (h >> 35)) as i32)
+}
+
+fn i64 f37(i16 p0, i64 p1, i16 p2, i64 p3, bool p4) {
+    u64 h = 815;
+    ((h ^ (h >> 28)) as i64)
+}
+
+fn drv0() {
+    u64 x = vseed + 0;
+    u64 r = (f16((g_u16_2 >> 8), f37(K_i16, ga_i64_1[10], gs_3.m5, K_i64, (x <= 7)),
+        (ga_u32_1[10] | g_u32_1), mk_P0(18446744073709551612),
+        (((kt_i16[9] & 7) as f64) * ((kt_i16[49] & 7) as f64)), &ga_u8_0[0]) as u64);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    0
+}

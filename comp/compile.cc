@@ -805,9 +805,10 @@ RIVR_NOINLINE static void configureIRModule(IRModule& M, Target& T, const Compil
   M.abiExt = T.abiExt;
   M.cc = T.cc;
   M.regStack = T.regStack;
+  M.framePtr = T.framePtr;
   M.features = features;
   M.vec = T.vec;
-  if (opt.vecRegs && T.vecSpills())
+  if (opt.vecRegs && (T.vecSpills() || T.scalableSpills()))
     M.vec.regs = opt.vecRegs;
   if (opt.cpu && opt.cpu->vecAlign && !M.vec.align && M.vec.bytes >= opt.cpu->vecAlign) {
     M.vec.align = opt.cpu->vecAlign;
