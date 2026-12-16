@@ -5693,7 +5693,9 @@ struct SLP {
   bool domReady = false, loopsReady = false;
   Vec<Block*> loopHdr;
   Block* curLoopHdr = nullptr;
-  Vec<u8> curLoopIn;
+  Vec<u8> curLoopIn;  // curLoopHdr's loop body, kept while the CFG stays (inHdr, inEpoch)
+  Block* inHdr = nullptr;
+  u64 inEpoch = 0;
 
   void ensureLoops() {
     if (loopsReady)
@@ -7024,8 +7026,9 @@ struct SLP {
       return false;
     ensureLoops();
     curLoopHdr = b->id < loopHdr.n ? loopHdr[b->id] : nullptr;
-    curLoopIn.clear();
-    if (curLoopHdr) {
+    if (curLoopHdr && (curLoopHdr != inHdr || f->cfgEpoch != inEpoch)) {
+      inHdr = curLoopHdr;
+      inEpoch = f->cfgEpoch;
       curLoopIn.assign(f->blocks.n, 0);
       for (Block* p : curLoopHdr->preds)
         if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f->domIdom, curLoopHdr, p)) {
