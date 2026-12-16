@@ -84,6 +84,13 @@ pub fn bool resolve_ipv4(Str host, *u32 out) {
     parse_ipv4(s, out) && *out != 0
 }
 
+fn i64 parse_conn(*u8 s) {
+    i64 v = 0;
+    for (isize i = 0; s[i] >= '0' && s[i] <= '9'; i += 1)
+        v = v * 10 + (s[i] - '0') as i64;
+    v
+}
+
 pub fn i64 tcp_connect(u32 ip, u16 port) {
     i64 cfd = krnl_open("/net/tcp/clone", O_RDWR);
     if (cfd < 0)
@@ -130,7 +137,7 @@ pub fn i64 tcp_connect(u32 ip, u16 port) {
         return -111;
     }
     krnl_close(ctl);
-    i64 dfd = krnl_open(&data_path[0], O_RDWR);
+    i64 dfd = krnl_tcp_open(&data_path[0], parse_conn(&cid[0]));
     krnl_close(cfd);
     dfd
 }
@@ -219,7 +226,7 @@ pub fn i64 tcp_connect_v6(Str ip6, u16 port) {
         return -111;
     }
     krnl_close(ctl);
-    i64 dfd = krnl_open(&data_path[0], O_RDWR);
+    i64 dfd = krnl_tcp_open(&data_path[0], parse_conn(&cid[0]));
     krnl_close(cfd);
     dfd
 }
@@ -263,7 +270,7 @@ pub fn i64 tcp_listen(u32 ip, u16 port) {
         return -98;
     }
     krnl_close(ctl);
-    i64 lfd = krnl_open(&listen_path[0], O_RDONLY);
+    i64 lfd = krnl_tcp_open(&listen_path[0], parse_conn(&cid[0]));
     krnl_close(cfd);
     lfd
 }
@@ -273,15 +280,18 @@ pub fn i64 tcp_accept(i64 lfd) {
         return -9;
     [16]u8 cid;
     i64 n = 0;
-    for (isize tries = 0; tries < 2000; tries += 1) {
+    while n <= 0 || cid[0] < '0' || cid[0] > '9' {
+        PollFd p = { lfd as i32, POLLIN, 0 };
+        i64 r = poll(&p, 1, -1);
+        if (r < 0)
+            return r;
+        if ((p.revents & POLLIN) == 0)
+            return -22;
         krnl_lseek(lfd, 0, 0);
         n = krnl_read(lfd, &cid[0], 15);
-        if (n > 0 && cid[0] >= '0' && cid[0] <= '9')
-            break;
-        krnl_ring_call(KRNL_OP_YIELD, 0, 0, 0, 0);
+        if (n < 0)
+            return n;
     }
-    if (n <= 0 || cid[0] < '0' || cid[0] > '9')
-        return -11;
     isize clen = 0;
     while (clen < n as isize && cid[clen] >= '0' && cid[clen] <= '9')
         clen += 1;
@@ -291,10 +301,25 @@ pub fn i64 tcp_accept(i64 lfd) {
     isize p = append_cstr(&data_path[0], 0, 64, "/net/tcp/");
     p = append_cstr(&data_path[0], p, 64, &cid[0]);
     append_cstr(&data_path[0], p, 64, "/data");
-    krnl_open(&data_path[0], O_RDWR)
+    krnl_tcp_open(&data_path[0], parse_conn(&cid[0]))
 }
 
-pub fn i64 sock_shutdown(i64 fd, i64 how) return 0;
+pub fn i64 sock_shutdown(i64 fd, i64 how) {
+    i64 conn = krnl_tcp_conn(fd);
+    if (conn < 0 || how == SHUT_RD)
+        return 0;
+    [64]u8 path;
+    isize p = append_cstr(&path[0], 0, 64, "/net/tcp/");
+    p = append_u32(&path[0], p, 64, conn as u32);
+    append_cstr(&path[0], p, 64, "/ctl");
+    i64 ctl = krnl_open(&path[0], O_RDWR);
+    if (ctl < 0)
+        return ctl;
+    i64 r = krnl_write(ctl, "shutdown", 8);
+    krnl_close(ctl);
+    if (r < 0) r else 0
+}
+
 pub fn i64 sock_send(i64 fd, *u8 buf, isize len, i64 flags) return krnl_write(fd, buf, len as i64);
 // /net/udp/datagram uses a six-byte address for bind and getsockname.
 // Data records append a big-endian byte count and one IPv4 payload.
