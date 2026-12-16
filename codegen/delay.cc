@@ -131,23 +131,43 @@ struct Filler {
     gen.resize(nb);
     kill.resize(nb);
     live.resize(nb);
-    for (u32 b = 0; b < nb; b++)
-      for (const MInst& m : f.blocks[b].insts) {
-        if ((m.flags & MF_DBG) || m.op == OP_TABLE)
-          continue;
-        info(m, xi);
-        const RegInfo* ri = e.regInfo();
-        for (u32 r : xi.uses) {
-          if (!kill[b].has(r))
-            gen[b].set(r);
-          if (ri && r < NPHYS)
-            for (u32 a : ri->alias[r])
-              if (!kill[b].has(a))
-                gen[b].set(a);
-        }
+    auto step = [&](u32 b, const MInst& m, bool defs) {
+      info(m, xi);
+      const RegInfo* ri = e.regInfo();
+      for (u32 r : xi.uses) {
+        if (!kill[b].has(r))
+          gen[b].set(r);
+        if (ri && r < NPHYS)
+          for (u32 a : ri->alias[r])
+            if (!kill[b].has(a))
+              gen[b].set(a);
+      }
+      if (defs)
         for (u32 r : xi.defs)
           kill[b].set(r);
+    };
+    for (u32 b = 0; b < nb; b++) {
+      Vec<MInst>& in = f.blocks[b].insts;
+      for (u32 k = 0; k < in.n; k++) {
+        const MInst& m = in[k];
+        if ((m.flags & MF_DBG) || m.op == OP_TABLE)
+          continue;
+        // a filled slot runs before its transfer's effects (a call's
+        // clobbers); an annulled one only on the taken path
+        if (m.ds & DS_SLOT) {
+          u32 j = k + 1;
+          while (j < in.n && (in[j].flags & MF_DBG))
+            j++;
+          if (j < in.n) {
+            step(b, in[j], !(m.ds & DS_ANNUL));
+            step(b, m, true);
+            k = j;
+            continue;
+          }
+        }
+        step(b, m, true);
       }
+    }
     for (bool changed = true; changed;) {
       changed = false;
       for (u32 b = nb; b-- > 0;) {
