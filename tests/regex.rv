@@ -1,18 +1,21 @@
-// flags: lib/std/string.rv lib/std/vector.rv lib/std/regex.rv lib/testing.rv
+// flags: lib/std/string.rv lib/std/vector.rv lib/std/regex.rv lib/testing.rv tests/mod/regexapart.rv
 // std.regex: each syntax element, anchors, empty matches, alternation and
 // greediness by priority, groups and their captures, syntax errors, linear
-// time on a pattern exponential for a backtracker, and random patterns
-// checked against a backtracking matcher
+// time on a pattern exponential for a backtracker, groups without a number,
+// flags and line anchors, UTF-8 with random sets of code points, and random
+// patterns checked against a backtracking matcher
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-// bytes with the newline and tab escaped
+// bytes with the newline, the tab and those from 0x80 on escaped
 fn esc(*u8 p, isize n) {
     for (isize i = 0; i < n; i += 1) {
         if (p[i] == '\n')
             put("\\n");
         else if (p[i] == '\t')
             put("\\t");
+        else if (p[i] >= 0x80)
+            printf("\\x%02x", p[i]);
         else
             putc(p[i]);
     }
@@ -60,7 +63,9 @@ fn all(*u8 pat, *u8 text) {
     Str p(pat);
     Str t(text);
     Regex re(p);
-    printf("%s in %s:", pat, text);
+    printf("%s in ", pat);
+    esc(t.p, t.n);
+    putc(':');
     isize from = 0;
     while from <= t.n && re.search(t, from) {
         printf(" %d,%d", re.start(0), re.end(0));
@@ -242,6 +247,163 @@ fn posix() {
     printf("list: error at %d: %s\n", bad.error(), bad.message());
 }
 
+// groups that capture nothing, the flags i, m and s in the pattern and
+// their scope, line anchors and the text's \A and \z
+fn modes() {
+    ReMode i = ReMode.Icase, m = ReMode.Multiline, s = ReMode.Dotall;
+    show("(?:ab)+c", "xababc");
+    show("(?:a|b)(c)", "abc");
+    show("(a)(?:b)(c)", "abc");
+    show("(?:)", "a");
+    show("(?:a", "");
+    show("(?=a)", "");
+    show("(?x)", "");
+    show("(?i", "");
+    show("(?i)*", "");
+    show("(?i)abc", "xABc");
+    show("a(?i)b", "Ab aB");
+    show("(?i:a)b", "aB Ab");
+    show("(a(?i)b)c", "aBC aBc");
+    show("(?i)a(?-i)b", "AB Ab");
+    show("(?i)a|b", "B");
+    show_in(i, "I ", "(?-i)a", "Aa");
+    show("^b$", "a\nb\nc");
+    show("(?m)^b$", "a\nb\nc");
+    show("(?m)^$", "a\n\nb");
+    show("(?m)a$\\n^b", "a\nb");
+    show("(?m)\\Ab", "a\nb");
+    show("(?m)a\\z", "a\na");
+    show("\\Aa\\z", "a");
+    show("[\\A]", "");
+    show_in(m, "M ", "^b$", "a\nb\nc");
+    show_in(m, "M ", "(?-m)^b", "a\nb");
+    show_in(ReMode.Basic | m, "BM ", "^b$", "a\nb\nc");
+    show("a.b", "a\nb");
+    show("(?s)a.b", "a\nb");
+    show_in(s, "S ", "a.(?-s:.)", "a\n\nb a\nb");
+    all("(?m)^", "a\nb\n");
+    all("(?m)$", "a\nb\n");
+    all("(?m)^.", "ab\ncd");
+}
+
+// the UTF-8 sequence of code point c at p, its length
+fn isize enc(*u8 p, isize c) {
+    if c < 0x80 {
+        p[0] = c as u8;
+        return 1;
+    }
+    isize n = if (c < 0x800) 2 else if (c < 0x10000) 3 else 4, pre = 0xf00 >> n;
+    p[0] = (pre | (c >> (6 * (n - 1)))) as u8;
+    for (isize j = 1; j < n; j += 1)
+        p[j] = (0x80 | ((c >> (6 * (n - 1 - j))) & 0x3f)) as u8;
+    n
+}
+
+// a code point of a random magnitude that a set takes as it is: a letter
+// below 0x80, no surrogate
+fn isize rune(*Rand rnd) {
+    isize c = ((rnd.top(21) >> (rnd.top(4) % 15)) % 0x110000) as isize;
+    if (c < 0x80)
+        return 'a' + c % 26;
+    if (c >= 0xd800 && c < 0xe000) c - 0x800 else c
+}
+
+isize u_checks, u_wrong;
+
+// whether code point c matches re as it is in lo..hi, or with neg is not
+fn member(*Regex re, isize c, isize lo, isize hi, bool neg) {
+    if (c < 0 || c > 0x10ffff || (c >= 0xd800 && c < 0xe000))
+        return;
+    [4]u8 b;
+    Str t(&b[0], enc(&b[0], c));
+    if (re.matches(t) != ((c >= lo && c <= hi) != neg))
+        u_wrong += 1;
+    u_checks += 1;
+}
+
+// random sets [lo-hi] and [^lo-hi] of code points against the code points
+// at the ends of the range, of each sequence length and of the surrogates,
+// and random ones
+fn sets() {
+    [14]isize edges = [0, 0x7f, 0x80, 0x7ff, 0x800, 0xfff, 0x1000, 0xd7ff, 0xe000, 0xffff, 0x10000,
+        0xfffff, 0x100000, 0x10ffff];
+    Rand rnd(7);
+    for (isize n = 0; n < 400; n += 1) {
+        isize lo = rune(&rnd), hi = rune(&rnd);
+        if hi < lo {
+            isize t = lo;
+            lo = hi;
+            hi = t;
+        }
+        bool neg = rnd.top(1) == 0;
+        [4]u8 b;
+        String pat;
+        pat.push('[');
+        if (neg)
+            pat.push('^');
+        isize len = enc(&b[0], lo);
+        for (isize i = 0; i < len; i += 1)
+            pat.push(b[i]);
+        pat.push('-');
+        len = enc(&b[0], hi);
+        for (isize i = 0; i < len; i += 1)
+            pat.push(b[i]);
+        pat.push(']');
+        Regex re(pat.view(), ReMode.Utf8);
+        if re.error() >= 0 {
+            u_wrong += 1;
+            continue;
+        }
+        for (isize i = 0; i < countof(edges); i += 1)
+            member(&re, edges[i], lo, hi, neg);
+        for (isize d = -1; d <= 1; d += 1) {
+            member(&re, lo + d, lo, hi, neg);
+            member(&re, hi + d, lo, hi, neg);
+        }
+        for (isize i = 0; i < 40; i += 1)
+            member(&re, rune(&rnd), lo, hi, neg);
+    }
+    printf("sets: %d checks, %d wrong\n", u_checks, u_wrong);
+}
+
+// Utf8: a code point is what a quantifier repeats, . and a set match; the
+// pattern's UTF-8 is checked; bytes that are no code point match neither
+fn utf8() {
+    ReMode u = ReMode.Utf8;
+    show("\xc3\xa9+", "x\xc3\xa9\xc3\xa9");
+    show_in(u, "U ", "\xc3\xa9+", "x\xc3\xa9\xc3\xa9");
+    show(".", "\xc3\xa9");
+    show_in(u, "U ", ".", "\xc3\xa9");
+    show_in(u, "U ", "a.b", "a\xe2\x82\xacb");
+    show_in(u, "U ", "a.b", "a\nb");
+    show_in(u, "U ", "(?s)a.b", "a\nb");
+    show_in(u, "U ", "[\xc3\xa0-\xc3\xbf]+", "x\xc3\xa9\xc3\xa8z");
+    show_in(u, "U ", "[^a]", "a\xc3\xa9");
+    show_in(u, "U ", "[a\xe2\x82\xac]+", "\xe2\x82\xaca\xc3\xa9");
+    show_in(u, "U ", "\\W+", "a\xc3\xa9\xe2\x82\xacb");
+    show_in(u, "U ", "\\w+", "\xc3\xa9ab");
+    show_in(u, "U ", "[^\\D\xc3\xa9]+", "\xc3\xa912a");
+    show_in(u, "U ", "(?i)\xc3\xa9B", "\xc3\x89b\xc3\xa9b");
+    show_in(u, "U ", "(\xc3\xa9|\xe2\x82\xac)*", "\xe2\x82\xac\xc3\xa9");
+    show_in(u, "U ", "\xc3\xa9{2}", "\xc3\xa9\xc3\xa9\xc3\xa9");
+    show_in(u, "U ", "\xc3\xa9", "x\xc3\xa9");
+    show_in(u, "U ", "\xf0\x9f\x98\x80?$", "a\xf0\x9f\x98\x80");
+    show("(?u).", "\xc3\xa9");
+    show_in(u, "U ", "(?-u).", "\xc3\xa9");
+    show_in(u, "U ", "[^\\s\\S]", "a");
+    show_in(u, "U ", "\xc3", "");
+    show_in(u, "U ", "a\xed\xa0\x80", "");
+    show_in(u, "U ", "[\xff]", "");
+    show_in(u, "U ", "\xc0\x80", "");
+    show_in(u, "U ", "\xf4\x90\x80\x80", "");
+    show_in(u, "U ", ".", "\xff");
+    show_in(u, "U ", ".", "\xc0\x80");
+    show_in(u, "U ", "[^a]", "\xed\xa0\x80");
+    show_in(u, "U ", ".", "\xe2\x82");
+    show_in(u, "U ", ".", "\x80\xc3\xa9");
+    sets();
+}
+
 // a?^n a^n against a^n: 2^n ways for a backtracker, n^2 steps here
 fn pathological() {
     isize n = 200;
@@ -269,13 +431,14 @@ fn pathological() {
 
 // random patterns: a tree of these kinds, rendered as a pattern, matched by
 // backtracking (an iteration of * or + that matches nothing ends the loop,
-// as in Perl)
+// as in Perl); groups with or without a number, ^ and $ of the text or of
+// its lines
 enum Kind { Chr, Any, Cls, Bol, Eol, Cat, Alt, Star, Plus, Quest, Grp }
 
 struct Node {
     Kind kind;
     u8 c, set;  // a byte; the set of a, b and \n (bits 1, 2, 4), 8 written \S
-    bool lazy;
+    bool lazy, ncap;
     isize l, r, group;
 }
 
@@ -299,7 +462,7 @@ isize tn;
 // two per group and the match: a group node has a child, so at most MAXN
 [MAXN]isize caps, found;
 isize ngroups, found_end;
-bool full;
+bool full, multi;
 
 fn isize leaf(*Rand rnd) {
     isize k = ntree;
@@ -332,12 +495,19 @@ fn isize mk(Kind kind, isize l, isize r) {
     k
 }
 
+// a group around l, half of them without a number
+fn isize grp(*Rand rnd, isize l) {
+    isize k = mk(Kind.Grp, l, -1);
+    tree[k].ncap = rnd.top(1) == 0;
+    k
+}
+
 // a group around k unless it is a quantifiable atom
-fn isize atom(isize k) {
+fn isize atom(*Rand rnd, isize k) {
     Kind c = tree[k].kind;
     if (c == Kind.Chr || c == Kind.Any || c == Kind.Cls || c == Kind.Grp)
         return k;
-    mk(Kind.Grp, k, -1)
+    grp(rnd, k)
 }
 
 fn isize gen(*Rand rnd, isize depth) {
@@ -351,9 +521,9 @@ fn isize gen(*Rand rnd, isize depth) {
         isize r = gen(rnd, depth - 1);
         // an alternation inside a concatenation needs a group
         if (tree[l].kind == Kind.Alt)
-            l = mk(Kind.Grp, l, -1);
+            l = grp(rnd, l);
         if (tree[r].kind == Kind.Alt)
-            r = mk(Kind.Grp, r, -1);
+            r = grp(rnd, r);
         return mk(Kind.Cat, l, r);
     }
     if x < 10 {
@@ -361,8 +531,8 @@ fn isize gen(*Rand rnd, isize depth) {
         return mk(Kind.Alt, l, gen(rnd, depth - 1));
     }
     if (x < 11)
-        return mk(Kind.Grp, gen(rnd, depth - 1), -1);
-    isize a = atom(gen(rnd, depth - 1));
+        return grp(rnd, gen(rnd, depth - 1));
+    isize a = atom(rnd, gen(rnd, depth - 1));
     Kind q = if (x < 13) Kind.Star else if (x < 15) Kind.Plus else Kind.Quest;
     isize k = mk(q, a, -1);
     tree[k].lazy = rnd.top(2) == 0;
@@ -393,9 +563,13 @@ fn render(*String s, isize k) {
         s.push('|');
         render(s, d.r);
     case Kind.Grp:
-        ngroups += 1;
-        tree[k].group = ngroups;
-        s.push('(');
+        if d.ncap {
+            s.append_c("(?:");
+        } else {
+            ngroups += 1;
+            tree[k].group = ngroups;
+            s.push('(');
+        }
         render(s, d.l);
         s.push(')');
     default:
@@ -451,9 +625,9 @@ fn bool m(isize k, isize pos, *K up) {
     case Kind.Cls:
         return pos < tn && bit(tp[pos]) & d.set != 0 && go(up, pos + 1);
     case Kind.Bol:
-        return pos == 0 && go(up, pos);
+        return (pos == 0 || (multi && tp[pos - 1] == '\n')) && go(up, pos);
     case Kind.Eol:
-        return pos == tn && go(up, pos);
+        return (pos == tn || (multi && tp[pos] == '\n')) && go(up, pos);
     case Kind.Cat:
         K next = { .then = Then.Next, .node = d.r, .up = up };
         return m(d.l, pos, &next);
@@ -469,6 +643,8 @@ fn bool m(isize k, isize pos, *K up) {
             return go(up, pos) || m(d.l, pos, up);
         return m(d.l, pos, up) || go(up, pos);
     default:
+        if (d.ncap)
+            return m(d.l, pos, up);
         isize old = caps[2 * d.group];
         caps[2 * d.group] = pos;
         K close = { .then = Then.Close, .node = k, .up = up };
@@ -510,10 +686,184 @@ fn bool empty_loop(isize k) {
     }
 }
 
+// whether a and b find the same match in t from `from` on, with the same
+// groups, and take the same whole texts; a also finds that t has one or none
+fn bool agree(*Regex a, *Regex b, Str t, isize from) {
+    if (a.contains(t) != b.search(t, 0) || a.start(0) >= 0)
+        return false;
+    if (a.search(t, from) != b.search(t, from))
+        return false;
+    for (isize g = 0; g <= a.groups(); g += 1)
+        if (a.start(g) != b.start(g) || a.end(g) != b.end(g))
+            return false;
+    a.matches(t) == b.matches(t)
+}
+
+// pat in t by DFAs of that room (0: the default) against the Pike VM alone
+fn long(*u8 name, *u8 pat, Str t, isize room) {
+    Str p(pat);
+    Regex a(p);
+    Regex b(p);
+    if (room > 0)
+        a.dfa_room(room);
+    b.dfa_room(0);
+    bool ok = agree(&a, &b, t, 0) && agree(&a, &b, t, t.n / 2) && a.search(t, 0);
+    printf("%s: %s by the %s\n", name, if (ok) "ok" else "wrong", if (a.dfa()) "DFAs" else "VM");
+}
+
+// the n patterns at pats, of syntax m, by the DFAs against the Pike VM
+// alone, on random texts of the bytes of `of`, from their start and from any
+// position
+fn versus(*u8 name, **u8 pats, isize n, *u8 bytes, ReMode m) {
+    Rand rnd(13);
+    Str of(bytes);
+    [64]u8 text;
+    isize wrong = 0;
+    for (isize k = 0; k < n; k += 1) {
+        Str p(pats[k]);
+        Regex re(p, m);
+        Regex vm(p, m);
+        vm.dfa_room(0);
+        for (isize r = 0; r < 1500; r += 1) {
+            isize len = rnd.top(8) as isize % sizeof(text);
+            for (isize i = 0; i < len; i += 1)
+                text[i] = of.p[rnd.top(16) as isize % of.n];
+            Str t(&text[0], len);
+            if (!agree(&re, &vm, t, 0) || !agree(&re, &vm, t, rnd.top(8) as isize % (len + 1)))
+                wrong += 1;
+        }
+    }
+    printf("%s: %d patterns, %d wrong\n", name, n, wrong);
+}
+
+// patterns whose matches have certain bytes and no newline: only the lines
+// with those bytes are scanned; and patterns whose first bytes are searched
+// for, each among those a match has at its place
+fn searches() {
+    ReMode perl;
+    all("[a-z]+ing ", "x\nsing ring \nthing");
+    all("b+@c", "@c\nab@c b@\nbb@cb@c");
+    all("(?m)^a+@$", "a@\naa@ \n@\naaa@");
+    all("(a|b)@@(b+)", "a@b\n\nb@@b a@@\na@@bb");
+    [9]*u8 needles = ["[a-z]+ing ", "b+@c", "(?m)^a+@$", "(a|b)@@(b+)", "a*@b?", "(ab)+@",
+        "@[ab]+@", "a{2,3}b @", "\\w+@\\w+"];
+    versus("needles", &needles[0], countof(needles), "ab@ \ncing", perl);
+
+    all("abc|bca|cab", "xbcab abca\ncabc");
+    all("(?i)ab|ca", "xAB Ca cA");
+    [10]*u8 leads = ["abc|bca|cab", "(?i)ab|ca", "(a|b)c[ab]+", "ab|b", "a(b|c)(a|b)c",
+        "(?m)^(ab|ba)c$", "(abc|acb)+", "a|bcb",
+        // more alternatives than the table keeps apart, and of several lengths
+        "ab|ba|ca|cb|Aa|Ab|Ca|Cb|ac|bcA", "a|bc|cab|Abca|C"];
+    versus("leads", &leads[0], countof(leads), "abc \nAC", perl);
+    [9]*u8 far = ["abc|bca|cab", "(?i)ab|ca", "(a|b)c[ab]+", "ab|b", "a(b|c)(a|b)c", "(abc|acb)+",
+        "a|bcb", "ab|ba|ca|cb|Aa|Ab|Ca|Cb|ac|bcA", "a|bc|cab|Abca|C"];
+    apart("leads apart", &far[0], countof(far), 9);
+    apart("leads near", &far[0], countof(far), 2);
+
+    // groups by one thread where a byte leads on in one way only, by the Pike
+    // VM where not (the last three), or beyond 15 groups
+    [11]*u8 one = ["(a+)(b*)c", "(a|b)*c", "(a)|(b)", "(?:(a)|b)*c", "((a)|(b))+", "(a?)(b?)(c?)",
+        "(a)(b)?(?:(c)|a)*", "(|a)+b", "(a*)(a*)", "(a|ab)(c|bcd)?",
+        "(a)(a)(a)(a)(a)(a)(a)(a)(b)(b)(b)(b)(b)(b)(b)(b)c*"];
+    versus("one pass", &one[0], countof(one), "abc", perl);
+    // with assertions, taken to hold; by the VM where a second way to an
+    // instruction follows one (the last four: the first may have failed)
+    [12]*u8 held = ["^(a+)(b*)$", "(?m)^(a+)(b*)$", "\\b(a+)\\b(c*)", "(a+)\\B(b)", "(a)$|(b)",
+        "(?m)(a*)$(\\n)?(b*)", "(^a|b)(c)?", "\\A(a)|(c)\\z", "(?:\\b()|())a", "(?:^)?(a)(b)?",
+        "(?:\\b|(c))*(a)", "(?m)(?:^()|()$|())b"];
+    versus("one pass, assertions", &held[0], countof(held), "ab c\n", perl);
+}
+
+// the POSIX syntaxes: of the matches at the leftmost start the longest,
+// whatever the order of the alternatives (as regexec; the Perl syntax takes
+// the first), by the DFAs and by the Pike VM
+fn longest() {
+    ReMode e = ReMode.Extended, b = ReMode.Basic;
+    show("a|ab", "ab");
+    show_in(e, "E ", "a|ab", "ab");
+    show_in(e, "E ", "(a|ab)(c|bcd)", "abcd");
+    show_in(e, "E ", "(a*)(ab)*b*", "aabb");
+    show_in(e, "E ", "x(ab|a)(bc|c)?", "xabc");
+    show_in(e, "E ", "a*(ab|b)", "aab");
+    show_in(e, "E ", "ab|abc|a", "xabcd");
+    show_in(e, "E ", "(a|b)*c|(a|ab)*c", "abc");
+    show_in(e, "E ", "a|ab|abc", "abc ab");
+    show_in(b, "B ", "a\\{1,2\\}b*", "aabbb");
+    show_in(b, "B ", "\\(a*\\)\\(ab\\)*", "xaab");
+    [10]*u8 pats = ["a|ab", "(a|ab)(c|bcd)", "(a*)(ab)*b*", "a*(ab|b)", "x(ab|a)(bc|c)?",
+        "(a|b)*c|(a|ab)*c", "ab|abc|a", "(a+|b+)*c", "a{1,2}b|ab+", "(^|c)a+"];
+    versus("longest", &pats[0], countof(pats), "abcx\n", e);
+}
+
+// groups with names: their numbers by name, as those of any group
+fn named() {
+    show("(?<key>\\w+)=(?P<val>\\d+)", "x key=42;");
+    Str p("(?<key>\\w+)(x)=(?P<val_2>\\d+)");
+    Regex re(p);
+    Str key("key");
+    Str val("val_2");
+    Str none("val");
+    Str t("x keyx=42;");
+    printf("names: %d %d %d of %d", re.group(key), re.group(val), re.group(none), re.groups());
+    printf(", %d %d,%d\n", re.search(t, 0) as i32, re.start(re.group(val)), re.end(re.group(val)));
+    show("(?<1a>x)", "");
+    show("(?<a", "");
+    show("(?<>x)", "");
+    show("(?<a-b>x)", "");
+    show("(?P=a)", "");
+    show("(?<=a)b", "");
+}
+
+// \b and \B: at a word's edge or not, by the DFAs (whose states know the
+// byte before) as by the Pike VM
+fn words() {
+    ReMode perl;
+    show("\\bfoo\\b", "a foo.bar food foo");
+    show("a\\b", "a");
+    show("\\ba", "a");
+    show("x\\b y", "x y");
+    show("\\b", "");
+    show("\\B", "");
+    show("\\Bb\\B", "abc b");
+    show("a\\b|\\Bb", "ab");
+    show("[\\b]", "");
+    all("\\b\\w+\\b", "ab cd_1 e");
+    all("\\B.\\B", "abc de");
+    all("\\b", "ab c");
+    all("x*\\b", "xx a");
+    [7]*u8 edges = ["\\bab\\b", "\\b[ab]+\\B", "a\\b|\\Bb", "(a|b)\\b c", "\\Ba+\\b", "x*\\b",
+        "(?m)^\\b[ab]+$"];
+    versus("words", &edges[0], countof(edges), "ab _c\n.x", perl);
+}
+
+// long texts: a DFA of thousands of states, the same with a cache too small
+// to pay (given up), and a cache of three states that starts over as the
+// text goes round
+fn caches() {
+    Rand rnd(11);
+    String text;
+    isize n = 200000, at = 150000, len = 12;
+    for (isize i = 0; i < n; i += 1)
+        text.push('a' + (rnd.top(8) % 2) as u8);
+    Str t = text.view();
+    t.p[at - len - 1] = 'a';
+    t.p[at] = 'c';
+    long("states", "a[ab]{12}c", t, 0);
+    long("small", "a[ab]{12}c", t, 4096);
+
+    String round;
+    for (isize i = 0; i < 20 * 4 * 500; i += 1)
+        round.push('a' + (i / 500 % 4) as u8);
+    round.push('z');
+    long("three", "(a+b+c+d+)+z", round.view(), 48);
+}
+
 // random patterns against random texts: whether and where the leftmost
 // match starts and whole-text matches equal the backtracker's, its end and
 // groups too unless a loop repeats something that can match nothing (an
-// NFA state does not tell whether its iteration was empty)
+// NFA state does not tell whether its iteration was empty); and the DFAs
+// equal the Pike VM alone, from any position
 fn random() {
     Rand rnd(2026);
     isize checks, strict, wrong;
@@ -524,12 +874,21 @@ fn random() {
         String pat;
         render(&pat, root);
         Str pv = pat.view();
-        Regex re(pv);
+        ReMode mode;
+        multi = rnd.top(2) == 0;
+        if (multi)
+            mode = ReMode.Multiline;
+        Regex re(pv, mode);
         if re.error() >= 0 || re.groups() != ngroups {
             printf("bad pattern %s\n", pat.c());
             wrong += 1;
             continue;
         }
+        // the Pike VM alone, and DFAs whose caches hold a few states
+        Regex vm(pv, mode);
+        vm.dfa_room(0);
+        Regex small(pv, mode);
+        small.dfa_room(40);
         bool loose = empty_loop(root);
         for (isize j = 0; j < 4; j += 1) {
             tn = rnd.top(3) as isize;
@@ -557,10 +916,15 @@ fn random() {
             full = true;
             if (re.matches(t) != m(root, 0, null))
                 same = false;
+            isize from = rnd.top(3) as isize % (tn + 1);
+            if (!agree(&re, &vm, t, 0) || !agree(&re, &vm, t, from) || !agree(&small, &vm, t, from))
+                same = false;
             checks += 1;
             if !same {
                 wrong += 1;
                 if wrong <= 5 {
+                    if (multi)
+                        put("(?m)");
                     put(pat.c());
                     put(" ~ ");
                     esc(tp, tn);
@@ -622,6 +986,13 @@ fn main() {
     errors();
     pathological();
     posix();
+    modes();
+    utf8();
+    searches();
+    words();
+    named();
+    longest();
+    caches();
     random();
     plain();
 }

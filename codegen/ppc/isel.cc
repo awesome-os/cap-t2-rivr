@@ -61,6 +61,7 @@ static constexpr VecForm vecForms[] = {
     // integer rows with imm 1 are indexed by lg(laneBytes) in vecPut
     {::Op::Add, VL_INT, VS_BIN, VADDUBM, 1},
     {::Op::UAddSat, VL_8 | VL_16 | VL_32, VS_BIN, VADDUBS, 1},
+    {::Op::UAvg, VL_8 | VL_16, VS_BIN, VAVGUB, 1},
     {::Op::SMin, VL_INT, VS_BIN, VMINSB, 1},
     {::Op::SMax, VL_INT, VS_BIN, VMAXSB, 1},
     {::Op::UMin, VL_INT, VS_BIN, VMINUB, 1},
@@ -184,7 +185,7 @@ struct Sel : ISel {
         }
       }
     }
-    // POWER8 little endian: lane order matters to byte permutes, partial stores,
+    // POWER8 little endian: lane order matters to byte permutes and dots, partial stores,
     // and when narrow accesses mix with full-vector loads (not feeding VUnpack),
     // full-vector stores or VFirst; lanes in memory order then (lxvd2x + xxswapd)
     if (vsx() && !isa3() && !be) {
@@ -193,7 +194,7 @@ struct Sel : ISel {
         for (Inst* i : b->insts) {
           if (i->dead)
             continue;
-          if (i->op == ::Op::VPerm || (i->op == ::Op::VStore && i->aux == 4 && i->size < 16))
+          if (i->op == ::Op::VPerm || i->op == ::Op::VDotB || (i->op == ::Op::VStore && i->aux == 4 && i->size < 16))
             swapLE = true;
           if (i->op == ::Op::VUnpack || narrow(i))
             hasNarrow = true;
@@ -2100,10 +2101,22 @@ struct Sel : ISel {
     // vperm of a and zero by indexes into memory order; little endian (bytes
     // reversed) of zero and a by the complemented control; or'ed with the third
     case ::Op::VPerm: {
-      u32 z = vsplti(2, 0), d = i->args.n > 2 ? newV(RC_VEC) : v(i), ra = reg(a);
-      putR3(VPERM, d, be ? ra : z, be ? z : ra, reg(b));
+      u32 z = vsplti(2, 0), d = i->args.n > 2 ? newV(RC_VEC) : v(i), ra = reg(a), c = reg(b);
+      // little endian: a control that is no load of one is complemented here
+      if (!be && !(b->op == ::Op::VLoad && !narrow(b) && permCtl(b))) {
+        c = newV(RC_VEC);
+        putR(VNOR, c, reg(b), reg(b));
+      }
+      putR3(VPERM, d, be ? ra : z, be ? z : ra, c);
       if (i->args.n > 2)
         putR(VOR, v(i), d, reg(i->args[2]));
+      break;
+    }
+    case ::Op::VDotB: {
+      u32 c = reg(i->args[2]), z = vecZero(), lo = newV(RC_VEC), hi = newV(RC_VEC);
+      putR3(VMSUMUBM, lo, reg(a), c, z);
+      putR3(VMSUMUBM, hi, reg(b), c, z);
+      putR(VPKUWUM, v(i), be ? lo : hi, be ? hi : lo);
       break;
     }
     case ::Op::VNarrow: {
@@ -2421,6 +2434,17 @@ struct Sel : ISel {
         putI(CNTLZW, c, t, 0);
         putI(ADDI, v(i), c, -(i64)(32 - n));
       }
+      break;
+    }
+    case ::Op::Ctz: {
+      u32 n = (u32)i->imm, src = reg(a);
+      if (n < 32 && !i->sign) {
+        // A set bit just above the input makes zero count n.
+        u32 t = newV();
+        putI(n == 16 ? ORIS : ORI, t, src, 1u << (n & 15));
+        src = t;
+      }
+      putI(n == 64 ? CNTTZD : CNTTZW, v(i), src, 0);
       break;
     }
     case ::Op::Popcnt: {

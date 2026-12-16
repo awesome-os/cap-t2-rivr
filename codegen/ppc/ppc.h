@@ -185,6 +185,8 @@ enum Op : u16 {
   VADDUBS,
   VADDUHS,
   VADDUWS,
+  VAVGUB,
+  VAVGUH,
   VMINSB,
   VMINSH,
   VMINSW,
@@ -264,6 +266,7 @@ enum Op : u16 {
   VSUBFP,     // d, a, b (AltiVec f32)
   VMADDFP,    // d, a, c, b: a * c + b
   VMLADDUHM,  // d, a, b, c: a * b + c in 16-bit lanes
+  VMSUMUBM,   // d, a, b, c: the words of c plus their bytes' products of a and b
   VMSUMUHM,   // d, a, b, c: the words of c plus their halves' products of a and b
   VPERM,      // d, a, b, c: the bytes of a:b that c's bytes select
   VSEL,       // d, a, b, c: b where c is set, else a
@@ -275,6 +278,8 @@ enum Op : u16 {
   // addme d = a - 1 + CA; xori d, a, uimm
   CNTLZW,
   CNTLZD,
+  CNTTZW,
+  CNTTZD,
   POPCNTW,
   POPCNTD,
   SUBFC,
@@ -364,7 +369,7 @@ enum Ext : u32 {
   EXT_LDBRX = 1u << 4,    // ldbrx, stdbrx (ISA 2.06, POWER7)
   EXT_FSQRT = 1u << 5,    // fsqrt, fsqrts (POWER4 and later servers, not the e500 family)
   EXT_FPRND = 1u << 6,    // frin, friz, frip, frim (ISA 2.02, POWER5+)
-  EXT_ISA3 = 1u << 7,     // ISA 3.0 (POWER9+): lxv/stxv/lxvx/stxvx, mod*, xxspltib
+  EXT_ISA3 = 1u << 7,     // ISA 3.0 (POWER9+): lxv/stxv/lxvx/stxvx, mod*, cnttz*, xxspltib
   EXT_ISA31 = 1u << 8,    // ISA 3.1 (POWER10): brh, brw, brd, setbc, setbcr
 };
 

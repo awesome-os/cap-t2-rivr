@@ -346,7 +346,7 @@ struct Expander {
       if (!sign)
         return rem ? w(Op::And, a, k((i64)(c - 1))) : w(Op::ShrL, a, k(sh));
       // round toward zero: add |d| - 1 to negative dividends first
-      Inst* bias = w(Op::ShrL, w(Op::ShrA, a, k(W - 1)), k(W - sh));
+      Inst* bias = w(Op::ShrL, sh == 1 ? a : w(Op::ShrA, a, k(W - 1)), k(W - sh));
       Inst* t = w(Op::Add, a, bias);
       if (rem)
         return w(Op::Sub, a, w(Op::And, t, k((i64)(0 - ad))));
@@ -1227,7 +1227,7 @@ struct Expander {
       return w(Op::Xor, e, w(Op::And, w(Op::Xor, t, e), mkMask(false)));
     }
     case Op::MulHU:
-      if (!has(FT_MUL | FT_MULSTEP) && !ownProduct())
+      if (i->ty == IT_W && !has(FT_MUL | FT_MULSTEP) && !ownProduct())
         return mulHU(a, i->args[1]);
       return nullptr;
     case Op::DivS:

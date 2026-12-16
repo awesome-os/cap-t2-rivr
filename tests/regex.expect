@@ -136,7 +136,121 @@ L a.b*( ~ axb a.b*(: 4,9
 LI A.B ~ xa.b: 1,4
 list: 1 1,3 1,2
 list: error at 1: Unmatched ( or \(
-random: 12000 checks, 7292 with groups, 0 wrong
+(?:ab)+c ~ xababc: 1,6
+(?:a|b)(c) ~ abc: 1,3 2,3
+(a)(?:b)(c) ~ abc: 0,3 0,1 2,3
+(?:) ~ a: 0,0
+(?:a: error at 0: Unmatched ( or \(
+(?=a): error at 1: Invalid preceding regular expression
+(?x): error at 1: Invalid preceding regular expression
+(?i: error at 1: Invalid preceding regular expression
+(?i)*: error at 4: Invalid preceding regular expression
+(?i)abc ~ xABc: 1,4
+a(?i)b ~ Ab aB: 3,5
+(?i:a)b ~ aB Ab: 3,5
+(a(?i)b)c ~ aBC aBc: 4,7 4,6
+(?i)a(?-i)b ~ AB Ab: 3,5
+(?i)a|b ~ B: 0,1
+I (?-i)a ~ Aa: 1,2
+^b$ ~ a\nb\nc: no
+(?m)^b$ ~ a\nb\nc: 2,3
+(?m)^$ ~ a\n\nb: 2,2
+(?m)a$\n^b ~ a\nb: 0,3
+(?m)\Ab ~ a\nb: no
+(?m)a\z ~ a\na: 2,3
+\Aa\z ~ a: 0,1
+[\A]: error at 1: unknown escape
+M ^b$ ~ a\nb\nc: 2,3
+M (?-m)^b ~ a\nb: no
+BM ^b$ ~ a\nb\nc: 2,3
+a.b ~ a\nb: no
+(?s)a.b ~ a\nb: 0,3
+S a.(?-s:.) ~ a\n\nb a\nb: 5,8
+(?m)^ in a\nb\n: 0,0 2,2 4,4
+(?m)$ in a\nb\n: 1,1 3,3 4,4
+(?m)^. in ab\ncd: 0,1 3,4
+\xc3\xa9+ ~ x\xc3\xa9\xc3\xa9: 1,3
+U \xc3\xa9+ ~ x\xc3\xa9\xc3\xa9: 1,5
+. ~ \xc3\xa9: 0,1
+U . ~ \xc3\xa9: 0,2
+U a.b ~ a\xe2\x82\xacb: 0,5
+U a.b ~ a\nb: no
+U (?s)a.b ~ a\nb: 0,3
+U [\xc3\xa0-\xc3\xbf]+ ~ x\xc3\xa9\xc3\xa8z: 1,5
+U [^a] ~ a\xc3\xa9: 1,3
+U [a\xe2\x82\xac]+ ~ \xe2\x82\xaca\xc3\xa9: 0,4
+U \W+ ~ a\xc3\xa9\xe2\x82\xacb: 1,6
+U \w+ ~ \xc3\xa9ab: 2,4
+U [^\D\xc3\xa9]+ ~ \xc3\xa912a: 2,4
+U (?i)\xc3\xa9B ~ \xc3\x89b\xc3\xa9b: 3,6
+U (\xc3\xa9|\xe2\x82\xac)* ~ \xe2\x82\xac\xc3\xa9: 0,5 3,5
+U \xc3\xa9{2} ~ \xc3\xa9\xc3\xa9\xc3\xa9: 0,4
+U \xc3\xa9 ~ x\xc3\xa9: 1,3
+U \xf0\x9f\x98\x80?$ ~ a\xf0\x9f\x98\x80: 1,5
+(?u). ~ \xc3\xa9: 0,2
+U (?-u). ~ \xc3\xa9: 0,1
+U [^\s\S] ~ a: no
+U \xc3: error at 0: Invalid UTF-8
+U a\xed\xa0\x80: error at 1: Invalid UTF-8
+U [\xff]: error at 1: Invalid UTF-8
+U \xc0\x80: error at 0: Invalid UTF-8
+U \xf4\x90\x80\x80: error at 0: Invalid UTF-8
+U . ~ \xff: no
+U . ~ \xc0\x80: no
+U [^a] ~ \xed\xa0\x80: no
+U . ~ \xe2\x82: no
+U . ~ \x80\xc3\xa9: 1,3
+sets: 24000 checks, 0 wrong
+[a-z]+ing  in x\nsing ring \nthing: 2,7 7,12
+b+@c in @c\nab@c b@\nbb@cb@c: 4,7 11,15 15,18
+(?m)^a+@$ in a@\naa@ \n@\naaa@: 0,2 10,14
+(a|b)@@(b+) in a@b\n\nb@@b a@@\na@@bb: 5,9 14,19
+needles: 9 patterns, 0 wrong
+abc|bca|cab in xbcab abca\ncabc: 1,4 6,9 11,14
+(?i)ab|ca in xAB Ca cA: 1,3 4,6 7,9
+leads: 10 patterns, 0 wrong
+leads apart: 9 patterns, 0 wrong
+leads near: 9 patterns, 0 wrong
+one pass: 11 patterns, 0 wrong
+one pass, assertions: 12 patterns, 0 wrong
+\bfoo\b ~ a foo.bar food foo: 2,5
+a\b ~ a: 0,1
+\ba ~ a: 0,1
+x\b y ~ x y: 0,3
+\b ~ : no
+\B ~ : 0,0
+\Bb\B ~ abc b: 1,2
+a\b|\Bb ~ ab: 1,2
+[\b]: error at 1: unknown escape
+\b\w+\b in ab cd_1 e: 0,2 3,7 8,9
+\B.\B in abc de: 1,2
+\b in ab c: 0,0 2,2 3,3 4,4
+x*\b in xx a: 0,2 2,2 3,3 4,4
+words: 7 patterns, 0 wrong
+(?<key>\w+)=(?P<val>\d+) ~ x key=42;: 2,8 2,5 6,8
+names: 1 3 -1 of 3, 1 7,9
+(?<1a>x): error at 3: Invalid group name
+(?<a: error at 3: Invalid group name
+(?<>x): error at 1: Invalid preceding regular expression
+(?<a-b>x): error at 3: Invalid group name
+(?P=a): error at 1: Invalid preceding regular expression
+(?<=a)b: error at 1: Invalid preceding regular expression
+a|ab ~ ab: 0,1
+E a|ab ~ ab: 0,2
+E (a|ab)(c|bcd) ~ abcd: 0,4 0,1 1,4
+E (a*)(ab)*b* ~ aabb: 0,4 0,2 -1,-1
+E x(ab|a)(bc|c)? ~ xabc: 0,4 1,3 3,4
+E a*(ab|b) ~ aab: 0,3 2,3
+E ab|abc|a ~ xabcd: 1,4
+E (a|b)*c|(a|ab)*c ~ abc: 0,3 1,2 -1,-1
+E a|ab|abc ~ abc ab: 0,3
+B a\{1,2\}b* ~ aabbb: 0,5
+B \(a*\)\(ab\)* ~ xaab: 0,0 0,0 -1,-1
+longest: 10 patterns, 0 wrong
+states: ok by the DFAs
+small: ok by the VM
+three: ok by the DFAs
+random: 12000 checks, 7165 with groups, 0 wrong
 a\.b ~ axb a.b: 4,7
 \n\t\{x} ~ -\n\t{x}: 1,6
  ~ abc: 0,0

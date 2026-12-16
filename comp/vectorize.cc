@@ -175,7 +175,7 @@ struct VecBase {
   virtual bool fitsVal(Inst* x, u32 bits, bool sign) { return fitsBits(x, bits, sign); }
 
   // whether word x is known to fit in b bits (signed or unsigned)
-  [[gnu::noinline]] static bool fitsBits(Inst* x, u32 b, bool sign) {
+  [[gnu::noinline]] static bool fitsBits(Inst* x, u32 b, bool sign, u32 depth = 4) {
     if (b >= 64)
       return true;
     if (x->op == Op::Const)
@@ -188,10 +188,11 @@ struct VecBase {
       u32 w = (u32)x->imm;
       return w < b ? (x->op == Op::ZExt || sign) : w == b && (x->op == Op::SExt) == sign;
     }
-    if (x->op == Op::And && !sign)
-      for (Inst* a : x->args)
-        if (a->op == Op::Const && a->imm >= 0 && (u64)a->imm < (1ull << b))
-          return true;
+    // logic of operands that fit does; an And clears what one operand lacks
+    if ((x->op == Op::And || x->op == Op::Or || x->op == Op::Xor) && depth) {
+      bool l = fitsBits(x->args[0], b, sign, depth - 1), r = fitsBits(x->args[1], b, sign, depth - 1);
+      return (l && r) || (x->op == Op::And && !sign && (l || r));
+    }
     return false;
   }
   // a compare's operands as the lanes hold them: a 32-bit compare (imm 32)
@@ -937,6 +938,17 @@ struct Vectorizer : VecBase {
   // x as the lanes compute it: whole words, or a value that fits
   bool exact(Inst* x, bool sign) { return 8 * S >= M.wordBits || fits(range(x), 8 * S, sign); }
 
+  // The two adds are wider than the lanes. Only the inputs have to fit.
+  RIVR_NOINLINE Inst* avgSum(Inst* x) {
+    if (!U.avg || S > 2 || mixed || (x->op != Op::ShrL && x->op != Op::ShrA) || !isC(x->args[1]) || x->args[1]->imm != 1)
+      return nullptr;
+    Inst* a = x->args[0];
+    if (a->op != Op::Add || !laneValue(a) || dotDead[a->id] || !isC(a->args[1]) || a->args[1]->imm != 1)
+      return nullptr;
+    Inst* s = a->args[0];
+    return s->op == Op::Add && laneValue(s) && !dotDead[s->id] && exact(s->args[0], false) && exact(s->args[1], false) ? s : nullptr;
+  }
+
   // a lane operation the unit has (rotates also as shifts and or) that
   // computes the scalar code's bits in lanes of S bytes
   RIVR_NOINLINE bool laneOp(Inst* x) {
@@ -985,8 +997,11 @@ struct Vectorizer : VecBase {
     case Op::Not: return !fl && x->ty == IT_W && (c & VC_LOGIC);
     // constant counts below the lane width, as the scalar code defines them
     case Op::Shl: return !fl && x->ty == IT_W && cnt && (c & VC_SHL);
-    case Op::ShrL: return !fl && x->ty == IT_W && cnt && (c & VC_SHRL) && exact(x->args[0], false);
-    case Op::ShrA: return !fl && x->ty == IT_W && cnt && (c & VC_SHRA) && exact(x->args[0], true);
+    case Op::ShrL:
+    case Op::ShrA: {
+      bool sign = x->op == Op::ShrA;
+      return !fl && x->ty == IT_W && cnt && (avgSum(x) || ((c & (sign ? VC_SHRA : VC_SHRL)) && exact(x->args[0], sign)));
+    }
     case Op::RotL:
     case Op::RotR:
       return !fl && x->ty == IT_W && x->imm == bits && x->args[1]->op == Op::Const &&
@@ -1355,14 +1370,13 @@ struct Vectorizer : VecBase {
         return false;
     return true;
   }
-  // stride-2 or stride-4 unsigned byte group consumed solely by a constant-
-  // weighted linear combination in i16 lanes whose pairwise products cannot
-  // saturate vpmaddubsw (either signed i8 coeffs directly, or unsigned u8
-  // coeffs with pixels biased by -128 via xor 0x80)
+  // Constant-weighted byte groups into i16 lanes. Pair sums must not
+  // saturate; four-byte products accumulated in words narrow modulo 2^16.
   RIVR_NOINLINE bool dotbFits(Group& g, u32 gi) {
     if (g.store || g.sz != 1 || (g.st != 2 && g.st != 4) || g.sign)
       return false;
-    if (S != 2 || isVecFloat(lane) || !U.bytes || U.bytes < 16 || !(caps() & VC_DOTB) || mixed)
+    auto dot = g.st == 4 ? U.dot4 : VecUnit::NONE;
+    if (S != 2 || isVecFloat(lane) || U.bytes < 16 || (!dot && !(caps() & VC_DOTB)) || mixed)
       return false;
     Block* bb = g.first->bb;
     Vec<Inst*> loads;
@@ -1411,9 +1425,10 @@ struct Vectorizer : VecBase {
       inTree.clear();
       inTree.resize(f->nextId);
       nodes.clear();
-      i64 coeff[4] = {}, constOff = 0;
+      i64 coeff[countof(g.dotC)] = {};
+      u64 constOff = 0;
       u32 seenLoads = 0, steps = 0;
-      auto parse = [&](auto& self, Inst* x, i64 scale) -> bool {
+      auto parse = [&](auto& self, Inst* x, u64 scale) -> bool {
         if (++steps > 64)
           return false;
         if (x->op == Op::Const) {
@@ -1430,7 +1445,7 @@ struct Vectorizer : VecBase {
             seenLoads++;
           }
           u32 pos = (u32)(mem[mi].disp - g.start);
-          coeff[pos] += scale;
+          coeff[pos] = (i64)((u64)coeff[pos] + scale);
           return true;
         }
         if (!isLin(x))
@@ -1474,14 +1489,14 @@ struct Vectorizer : VecBase {
       if (nonzero < 2)
         continue;
       // check unbiased (signed i8 coeffs) then biased (unsigned u8 coeffs, pixels ^ 0x80)
-      bool unb = true, bia = true;
+      bool unb = dot != VecUnit::U8U8, bia = true;
       for (u32 p = 0; p < g.st; p++) {
         if (coeff[p] < -128 || coeff[p] > 127)
           unb = false;
         if (coeff[p] < 0 || coeff[p] > 255)
           bia = false;
       }
-      for (u32 j = 0; j < g.st; j += 2) {
+      for (u32 j = 0; !dot && j < g.st; j += 2) {
         i64 a = coeff[j], b = coeff[j + 1];
         i64 hi = 255 * (a > 0 ? a : 0) + 255 * (b > 0 ? b : 0);
         i64 lo = 255 * (a < 0 ? a : 0) + 255 * (b < 0 ? b : 0);
@@ -1492,9 +1507,9 @@ struct Vectorizer : VecBase {
       }
       if (!unb && !bia)
         continue;
-      g.dotBias = !unb;
+      g.dotBias = dot != VecUnit::U8U8 && !unb;
       i64 sumC = 0;
-      for (u32 p = 0; p < 4; p++) {
+      for (u32 p = 0; p < countof(g.dotC); p++) {
         i64 c = p < g.st ? coeff[p] : 0;
         g.dotC[p] = (u8)c;
         sumC += c;
@@ -2714,13 +2729,17 @@ struct Vectorizer : VecBase {
       coef[x->id] = (i64)a;
     }
     // the affine values that other lane values, stores or reductions use
-    for (Inst* x : seq)
-      for (Inst* y : x->args)
-        if (!x->dead && !dbg(x) && laneValue(y) && aff[y->id] && !(laneValue(x) && aff[x->id]) && aff[y->id] == 1 &&
+    for (Inst* x : seq) {
+      if (x->dead || dbg(x))
+        continue;
+      Inst* s = role[x->id] == 1 ? avgSum(x) : nullptr;
+      for (Inst* y : (s ? s : x)->args)
+        if (laneValue(y) && aff[y->id] == 1 && !(laneValue(x) && aff[x->id]) &&
             (role[x->id] == 1 || role[x->id] == 5 || x->op == Op::Store || x->op == Op::CondBr || x->op == Op::Switch)) {
           aff[y->id] = 2;
           inds.push(Ind{y, nullptr, nullptr});
         }
+    }
   }
 
   RIVR_NOINLINE bool feasible() {
@@ -2976,7 +2995,20 @@ struct Vectorizer : VecBase {
       Inst* y = x->args[x->args[0]->op == Op::Const && x->args[0]->imm == (1ll << sh) ? 1 : 0];
       return sh ? make(b, Op::Shl, t, vec(y), k(b, sh)) : vec(y);
     }
+    if (x->op == Op::ShrL || x->op == Op::ShrA)
+      if (Inst* sum = avgSum(x))
+        return make(b, Op::UAvg, t, vec(sum->args[0]), vec(sum->args[1]));
     Inst* a = vec(x->args[0]);
+    // (v + (v >> k)) >> (16 - k) = high16(v * (2^k + 1)).
+    // laneOp proved both logical shifts exact at this width.
+    if (U.mulhi16 && t == IT_V16 && x->op == Op::ShrL && x->args[0]->op == Op::Add && a->op == Op::Add && x->args[1]->imm) {
+      u32 k = 16 - (u32)x->args[1]->imm;
+      for (u32 j = 0; j < 2; j++) {
+        Inst *v = a->args[j], *r = a->args[1 - j];
+        if (r->op == Op::ShrL && r->args[0] == v && isC(r->args[1]) && r->args[1]->imm == k)
+          return make(b, Op::MulHU, t, v, splatK(splats[x->id], (1u << k) + 1));
+      }
+    }
     // A NaN converted to a signed 64-bit word has zero low bits on these units.
     if (x->op == Op::FToI && M.wordBits > 8 * S)
       a = mkV(b, Op::And, make(b, Op::FEq, lane, a, a), a);
@@ -3751,7 +3783,7 @@ struct Vectorizer : VecBase {
               d = make(b, Op::VDotB, IT_V16, v0, g.dotVec);
             }
             d->imm = g.st;
-            d->aux = g.dotBias ? 1 : 0;
+            d->aux = U.dot4 == VecUnit::U8U8 && g.st == 4 ? 2 : g.dotBias;
             if (g.dotOff)
               d = make(b, Op::Add, IT_V16, d, g.dotOffVec);
             vmap[x->id] = d;
@@ -3969,8 +4001,12 @@ struct Vectorizer : VecBase {
   }
   RIVR_NOINLINE bool canDeferLoopStores(u32 copies, u32& batch) {
     batch = copies;
-    if (copies <= 1 || hasDep() || groups.n || ralOk)
+    if (copies <= 1 || hasDep() || ralOk)
       return false;
+    // Byte dot groups only read. Their strided ranges passed the alias checks.
+    for (const Group& g : groups)
+      if (!g.dotb)
+        return false;
     u32 nstores = 0;
     for (u32 j = 0; j < mem.n; j++) {
       if (mem[j].op->op == Op::Store) {
@@ -4793,7 +4829,7 @@ struct Vectorizer : VecBase {
 // goes ahead of it while every lane of every condition continues; at a
 // lane that stops, the original loop runs from that lane's index and
 // leaves; where a vector is not safe it runs one iteration and returns.
-// The original loop also runs the first iteration, so all loads of the
+// The original loop normally runs the first iteration, so all loads of the
 // previous index happened (or were read by a vector): vector loads within
 // the page of that element cannot fault where the scalar loop does not.
 // Lanes past the exit only read memory of a page already read. Partial
@@ -4811,9 +4847,11 @@ struct EarlyExit : VecBase {
   };
   Vec<Mem> mem;
   Vec<Inst*> inP;
+  Vec<u8> mask;                  // by id: a compare or logic of compares, its lanes all ones or zero
   static const u32 PAGE = 4096;  // the smallest page of every target
 
-  bool ff;  // first-faulting loads: lane 0 safe is enough
+  bool ff;     // first-faulting loads: lane 0 safe is enough
+  u32 nl = 0;  // lanes of the narrower vectors being emitted (VecUnit::entry), 0 the unit's
   EarlyExit(IRModule& m, IRFunc* fn) : VecBase(m, fn), ff(m.vec.partial && m.vec.ff) {}
 
   bool inLoop(Inst* x) override { return x->bb->id < in.n && in[x->bb->id]; }
@@ -4825,15 +4863,25 @@ struct EarlyExit : VecBase {
     if (a->op != Op::Add || !inLoop(a))
       return false;
     for (u32 k = 0; k < 2; k++) {
-      Inst *t = a->args[k], *b = a->args[1 - k];
-      bool idx = S == 1 ? t == iv
-                        : t->op == Op::Shl && t->args[0] == iv && isC(t->args[1]) && (u64)t->args[1]->imm < 64 &&
-                              (1ull << t->args[1]->imm) == S;
-      if (!idx || !invariant(b))
+      Inst *t = a->args[k], *b = a->args[1 - k], *i = t;
+      if (S != 1) {
+        if (t->op != Op::Shl || !isC(t->args[1]) || (u64)t->args[1]->imm >= 64 || (1ull << t->args[1]->imm) != S)
+          continue;
+        i = t->args[0];
+      }
+      // the index i + c, c elements on
+      Inst* at = i;
+      if (i->op == Op::Add && inLoop(i) && i->args[0] == iv && isC(i->args[1]))
+        i = iv;
+      if (i != iv || !invariant(b))
         continue;
+      if (at != iv)
+        disp = (i64)((u64)disp + (u64)at->args[1]->imm * S);
       role[a->id] = 2;
-      if (t != iv)
+      if (t != iv && t != inc)
         role[t->id] = 2;
+      if (at != iv && at != inc)
+        role[at->id] = 2;
       base = b;
       return true;
     }
@@ -4887,16 +4935,18 @@ struct EarlyExit : VecBase {
       Inst* t = b->term();
       if (!t)
         return false;
-      if (b == L) {
-        if (t->op != Op::Br || t->tgt[0] != H)
-          return false;
+      if (b == L && t->op == Op::Br && t->tgt[0] == H)
         break;
-      }
       if (t->op != Op::CondBr)
         return false;
       u32 k = in[t->tgt[0]->id] ? 0 : 1;
       Block* next = t->tgt[k];
-      if (!in[next->id] || in[t->tgt[1 - k]->id] || next == H || next->preds.n != 1)
+      if (!in[next->id] || in[t->tgt[1 - k]->id])
+        return false;
+      // a latch that leaves or goes on: transform() gives the way back a block
+      if (b == L)
+        break;
+      if (next == H || next->preds.n != 1)
         return false;
       b = next;
     }
@@ -4916,6 +4966,7 @@ struct EarlyExit : VecBase {
     if (!inLoop(inc) || !irMatchConstStep(inc, iv, stride) || stride != 1)
       return false;
     role.assign(f->nextId, 0);
+    mask.assign(f->nextId, 0);
     role[inc->id] = 3;
     // loads fix the lane size
     for (Block* b : chain)
@@ -4976,10 +5027,20 @@ struct EarlyExit : VecBase {
       for (Inst* x : b->insts) {
         if (x->dead || x->op == Op::DbgValue)
           continue;
-        if (role[x->id] == 1)
-          for (Inst* a : x->args)
+        if (role[x->id] == 1) {
+          // a compare is 0 or 1 as a word, all ones or zero in its lanes:
+          // masks combine with masks only, never with numbers
+          u32 masks = 0;
+          for (Inst* a : x->args) {
             if (!operand(a))
               return false;
+            masks += mask[a->id];
+          }
+          bool logic = x->op == Op::And || x->op == Op::Or || x->op == Op::Xor;
+          if (masks && !(logic && masks == x->args.n) && x->op != Op::SExt && x->op != Op::ZExt)
+            return false;
+          mask[x->id] = isCmp(x->op) || masks;
+        }
         for (Inst* u : x->users) {
           if (u->op == Op::DbgValue || !inLoop(u))
             continue;
@@ -4997,11 +5058,11 @@ struct EarlyExit : VecBase {
         }
         if (x->op == Op::CondBr) {
           Inst* c = x->args[0];
-          if (!inLoop(c) || (role[c->id] != 4 && !(isCmp(c->op) && role[c->id] == 1)))
+          if (!inLoop(c) || (role[c->id] != 4 && !mask[c->id]))
             return false;
           if (role[c->id] == 4 && !in[x->tgt[0]->id])
             return false;
-          if (role[c->id] == 1)
+          if (mask[c->id])
             hasCond = true;
         }
       }
@@ -5165,6 +5226,10 @@ struct EarlyExit : VecBase {
   // the loop from block B at index vi, continuing to phi x of block back
   RIVR_NOINLINE void emitLoop(Block* B, Inst* vi, bool aligned, Block* back, Inst* x, i32 al, u32 lanes,
                               const Vec<Inst*>* lims = nullptr) {
+    // a single vector ahead of the aligned loop: the unit's entry width
+    nl = !aligned && al >= 0 && !ff && U.entry && U.entry < U.bytes && U.entry >= S ? U.entry / S : 0;
+    if (nl)
+      lanes = nl;
     u32 unroll = unrollOf(al, aligned);
     u32 step = unroll * lanes;
     // a branch per check: bounds i < n of all lanes, then every array's
@@ -5225,6 +5290,7 @@ struct EarlyExit : VecBase {
     Block* VB = cur;
     Inst* got = nullptr;
     Inst* all = body(VB, vi, got);
+    Inst* o01 = nullptr;
     if (unroll == 4) {
       Inst* a1 = body(VB, mkW(VB, Op::Add, vi, k(VB, lanes)), got);
       Inst* a2 = body(VB, mkW(VB, Op::Add, vi, k(VB, 2 * lanes)), got);
@@ -5242,7 +5308,7 @@ struct EarlyExit : VecBase {
       Inst *v0 = nonNeg(all), *v1 = nonNeg(a1), *v2 = nonNeg(a2), *v3 = nonNeg(a3);
       if (v0 && v1 && v2 && v3 && !all->users.n && !a1->users.n && !a2->users.n && !a3->users.n) {
         Inst* neg1 = all->op == Op::LtS ? all->args[0] : mkV(P, Op::VSplat, k(P, -1));
-        Inst* o01 = mkV(VB, Op::Or, v0, v1);
+        o01 = mkV(VB, Op::Or, v0, v1);
         Inst* o23 = mkV(VB, Op::Or, v2, v3);
         all = mkV(VB, Op::LtS, neg1, make(VB, Op::Or, lane, o01, o23));
       } else {
@@ -5250,6 +5316,7 @@ struct EarlyExit : VecBase {
       }
     }
     Inst* go = mkW(VB, Op::VAll, all);
+    go->imm = nl;
     // down to the aligned index (at least one element on) only when continuing;
     // in an aligned loop, a continuation block lets vn coalesce into vi
     Block* VC = al >= 0 ? blockAfter(VB) : nullptr;
@@ -5257,7 +5324,7 @@ struct EarlyExit : VecBase {
     Inst* vn = mkW(VNext, Op::Add, vi, got ? got : k(VNext, step));
     if (VC) {
       if (!aligned) {
-        Inst* m = misalign(VC, al, vn, U.bytes);
+        Inst* m = misalign(VC, al, vn, lanes * S);
         vn = mkW(VC, Op::Sub, vn, S == 1 ? m : make(VC, Op::ShrL, IT_W, m, k(VC, lg(S))));
       }
       br(VC, back);
@@ -5271,7 +5338,15 @@ struct EarlyExit : VecBase {
       Block* curX = VX;
       for (u32 u = 0; u < unroll; u++) {
         Inst* base = u ? mkW(curX, Op::Add, vi, k(curX, u * lanes)) : vi;
-        Inst* m = body(curX, base, got);
+        // Earlier vectors have no sign bits set, so the prefix OR identifies
+        // the stopping lane of the second and fourth vectors directly.
+        Inst* m;
+        if (o01 && u == 1)
+          m = mkV(curX, Op::LtS, all->args[0], o01);
+        else if (o01 && u == 3)
+          m = all;
+        else
+          m = body(curX, base, got);
         Block* hit = u + 1 < unroll ? blockAfter(curX) : curX;
         Block* nxt = u + 1 < unroll ? blockAfter(hit) : nullptr;
         if (nxt)
@@ -5282,14 +5357,29 @@ struct EarlyExit : VecBase {
         curX = nxt;
       }
     } else {
-      Inst* at = mkW(VX, Op::Add, vi, make(VX, Op::VFirst, IT_W, !ff && U.partial ? body(VX, vi, got) : all));
+      Inst* first = make(VX, Op::VFirst, IT_W, !ff && U.partial && !nl ? body(VX, vi, got) : all);
+      first->imm = nl;
+      Inst* at = mkW(VX, Op::Add, vi, first);
       br(VX, H);
       addArg(iv, at);
     }
+    nl = 0;
   }
 
   RIVR_NOINLINE void transform() {
     loc = H->term()->loc;
+    if (L->term()->op == Op::CondBr) {
+      Vec<u32> lk;
+      for (u32 k = 0; k < H->preds.n; k++)
+        if (H->preds[k] == L)
+          lk.push(k);
+      L = splitEdges(M, f, H, lk, L, loc);
+      chain.push(L);
+      // the dominators' next computation numbers the blocks anew: now,
+      // and the loop's blocks by the new numbers
+      ensureDominators(f);
+      irLoopBody(f, H, L, in);
+    }
     // first-faulting units check one lane, the vector holds the lanes all loads read
     u32 lanes = ff ? 1 : U.bytes / S;
     // a preheader for the splats as the Vectorizer's
@@ -5363,7 +5453,13 @@ struct EarlyExit : VecBase {
     emitLoop(VA, vi, true, VA, vi, al, lanes, &lims);
     u32 a1 = made.n;
     emitLoop(VU, ei, false, E, ei, al, lanes);
-    probe(E, ei, ff || U.xfer ? rent(a0, a1) : 0);
+    // When the only load is unconditional after the bounds checks, lane zero
+    // makes its page safe. Enter the guarded scan without a scalar first step.
+    if (bound && mem.n == 1 && !U.xfer) {
+      addArg(ei, iv->args[0]);
+      moveEdge(f, P, H, E);
+    } else
+      probe(E, ei, ff || U.xfer ? rent(a0, a1) : 0);
   }
 
   // The preheader enters a copy of the scalar chain, a loop of its own that
@@ -5430,7 +5526,7 @@ struct EarlyExit : VecBase {
       vl = mkW(VB, Op::VLen, rem);
       vl->imm = S;
     } else {
-      vl = k(VB, U.bytes / S);
+      vl = k(VB, nl ? nl : U.bytes / S);
     }
     Inst* all = nullptr;
     for (u32 pass = part ? 0 : 1; pass < 2; pass++) {

@@ -707,7 +707,8 @@ void Emitter::run() {
   // -Os: no padding, functions at the instruction alignment
   u32 la = f.size ? 0 : f.loopAlign ? f.loopAlign
                                     : loopAlign(),
-      ll = f.size ? 0 : loopLine(), fw = f.size ? 0 : f.fetch, fb = f.fetchBlock;
+      ll = f.size ? 0 : loopLine(), lops = f.size ? 0 : loopLineOps(),
+      fw = f.size ? 0 : f.fetch, fb = f.fetchBlock;
   u32 lp = f.loopAlign ? f.loopPad : loopPad();
   if (ll > o.textAlign)
     o.textAlign = ll;
@@ -793,17 +794,39 @@ void Emitter::run() {
   // span: an innermost loop's bytes; with a fetch model those fetched per
   // iteration, from the back edge's destination (from bytes past the head)
   // through its delay slot
-  Vec<u32> span, from;
+  Vec<u32> span, from, icnt, bstart;
   span.assign(nb, 0);
   from.assign(nb, 0);
+  icnt.assign(nb, 0);
+  bstart.resize(nb + 1);
   for (u32 b = 0; b < nb; b++) {
-    from[b] = list.n;
+    bstart[b] = from[b] = list.n;
     for (MInst& m : f.blocks[b].insts)
       list.push(&m);
   }
+  bstart[nb] = list.n;
   for (u32 h = 0; h < nb; h++)
-    if (inner[h])
+    if (inner[h]) {
       back[h] += from[last[h]];
+      if (lops)
+        for (u32 i = bstart[h], e = bstart[last[h] + 1]; i < e; i++)
+          if (!(list[i]->flags & MF_DBG) && list[i]->op != OP_TABLE)
+            icnt[h]++;
+    }
+  auto overOps = [&](u32 h, u32 startOff) {
+    u32 prev = ~0u, cnt = 0;
+    for (u32 i = bstart[h], e = bstart[last[h] + 1]; i < e; i++) {
+      if ((list[i]->flags & MF_DBG) || list[i]->op == OP_TABLE)
+        continue;
+      u32 w = (startOff + (off[i] - boff[h])) / ll;
+      if (w != prev) {
+        prev = w;
+        cnt = 1;
+      } else if (++cnt > lops)
+        return true;
+    }
+    return false;
+  };
   from.fill(0);
   off.resize(list.n);
   size.resize(list.n);
@@ -812,6 +835,8 @@ void Emitter::run() {
   Vec<Reloc> dummy;
   buf = &tmp;
   rel = &dummy;
+  constexpr u32 placementRounds = 8;
+  bool moved = false;
   for (u32 round = 0, changed = 1; changed; round++) {
     u32 pos = 0, k = 0;
     base = base0 + carry[nb];
@@ -827,7 +852,7 @@ void Emitter::run() {
       }
       pad[b] += carry[b];
       // the line placement settles in a few rounds, then stays
-      if (inner[b] && round >= 8)
+      if (inner[b] && round >= placementRounds)
         pad[b] = old;
       else if (inner[b] && span[b] && (fw || ll)) {
         u32 q = 0;
@@ -840,10 +865,23 @@ void Emitter::run() {
               q = p;
             }
         }
-        // if that placement crosses an ll boundary (e.g. an 8 KiB page),
-        // advance to the next ll boundary (which is also aligned to fb)
-        if (ll && from[b] + span[b] <= ll && (base + pos + (fw ? q : pad[b])) % ll + from[b] + span[b] > ll)
-          q = ll - (base + pos) % ll;
+        // keep short loops in one ll line; when a loop has more ops than fit
+        // in one op-cache window, shift it so no ll window exceeds lops
+        if (ll) {
+          u32 len = from[b] + span[b];
+          u32 cur = base + pos + (fw ? q : pad[b]);
+          if (lops && icnt[b] > lops) {
+            if (overOps(b, cur)) {
+              u32 step = la ? la : codeAlign();
+              for (u32 d = step; d < ll; d += step)
+                if (!overOps(b, cur + d)) {
+                  q = (cur + d) - (base + pos);
+                  break;
+                }
+            }
+          } else if (len <= ll && cur % ll + len > ll)
+            q = ll - (base + pos) % ll;
+        }
         if (host[b] == b || host[b] == ~0u) {
           if (fw || q > pad[b])
             pad[b] = q;
@@ -856,7 +894,7 @@ void Emitter::run() {
       // a head the code before falls into moves along by padding at its host
       if (u32 g = host[b]; head[b] && g != b && g != ~0u && !((fw || ll) && inner[b])) {
         u32 m = ll > la ? ll : la;
-        if (round < 8 && pad[b] % m) {
+        if (round < placementRounds && pad[b] % m) {
           carry[g] = (carry[g] + pad[b]) % m;
           changed = 1;
         }
@@ -911,6 +949,37 @@ void Emitter::run() {
       if (need > state[i]) {
         state[i] = need;
         changed = 1;
+      }
+    }
+    // Move whole alignment units from a fall-through inner loop to the outer entry.
+    // Keep intervening short loops within their lines and relax branches again.
+    if (!changed && !moved && round + 1 < placementRounds && !fw && la && ll > la) {
+      moved = true;
+      u32 outer = 0;
+      for (u32 h = 1; h < nb; h++) {
+        if (!head[h] || f.blocks[h].rem)
+          continue;
+        if (!inner[h]) {
+          outer = h;
+          continue;
+        }
+        if (!outer || last[outer] < last[h] || host[h] != ~0u || pad[h] < la)
+          continue;
+        u32 shift = pad[h] / la * la;
+        for (u32 j = outer + 1; shift && j < h; j++)
+          if (inner[j]) {
+            if (lops && icnt[j] > lops) {
+              if (overOps(j, base + boff[j] + shift))
+                shift = 0;
+            } else if (span[j] <= ll && (base + boff[j] + shift) % ll + span[j] > ll)
+              shift = 0;
+          }
+        if (shift) {
+          u32 g = host[outer] == ~0u ? outer : host[outer];
+          carry[g] += shift;
+          changed = 1;
+        }
+        outer = 0;
       }
     }
   }

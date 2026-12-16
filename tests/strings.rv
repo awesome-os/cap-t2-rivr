@@ -200,6 +200,11 @@ fn finds() {
         isize f = naive(tail, nv, false);
         if (hv.find(nv, from) != (if (f < 0) -1 else f + min(from, hn)))
             wrong += 1;
+        // a Finder: by the needle's two least common bytes, two-way after
+        // too many places compared in vain
+        Finder fd = finder(nv);
+        if (fd.find(hv, 0) != naive(hv, nv, false) || fd.find(hv, from) != hv.find(nv, from))
+            wrong += 1;
     }
     num(wrong);
 }

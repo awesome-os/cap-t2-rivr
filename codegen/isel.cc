@@ -421,6 +421,31 @@ Inst* ISel::carryUser(Inst* s) {
   return nullptr;
 }
 
+// Both halves of one word product, as legalization makes them for a wide multiply.
+void ISel::pairProducts(Block* b) {
+  for (Inst* hi : b->insts) {
+    if (hi->dead || hi->op != Op::MulHU || hi->ty != IT_W || folded[hi->id])
+      continue;
+    Inst *x = hi->args[0], *y = hi->args[1];
+    if (x->users.n > y->users.n)
+      std::swap(x, y);
+    for (Inst* lo : x->users) {
+      if (lo->dead || lo->bb != b || lo->op != Op::Mul || lo->ty != IT_W || folded[lo->id] || productMate(lo))
+        continue;
+      if (lo->args[lo->args[0] == x ? 1 : 0] != y || absorbed(lo))
+        continue;
+      Inst *first = hi, *second = lo;
+      if (at[lo->id] < at[hi->id])
+        std::swap(first, second);
+      if (!products.n)
+        products.resize(f.nextId);
+      products[first->id] = second;
+      folded[second->id] = F_EXT32;
+      break;
+    }
+  }
+}
+
 static bool peelableOr(Inst* a) {
   if (a->op != Op::Or || !ISel::isC(a->args[1]))
     return false;
@@ -453,11 +478,23 @@ Inst* ISel::peel(Inst* a, i64& d, bool top) {
   return a;
 }
 
-bool ISel::stepped(Inst* a) {
-  for (Inst* u : a->users)
-    if (u->op == Op::Phi)
-      return true;
-  return false;
+// Cache the use properties once even for a base shared by many accesses.
+u8 ISel::addrUses(Inst* a) {
+  if (a->users.n <= 1)
+    return a->users.n && a->users[0]->op == Op::Phi ? A_STEP : 0;
+  if (!addrUse.n)
+    addrUse.assign(f.nextId, 0);
+  u8& flags = addrUse[a->id];
+  if (!flags) {
+    flags = A_SEEN;
+    for (Inst* u : a->users) {
+      if (u->op == Op::Phi)
+        flags |= A_STEP;
+      if (!u->dead && u->op != Op::DbgValue && u->bb != a->bb)
+        flags |= A_CROSS;
+    }
+  }
+  return flags;
 }
 
 ISel::Addr ISel::address(Inst* a, u32 size, bool self) {
@@ -466,7 +503,7 @@ ISel::Addr ISel::address(Inst* a, u32 size, bool self) {
   // an induction step is computed anyway: an access (not self, the sum
   // itself) takes it, so its operand need not live on (and an update
   // form may compute it)
-  a = peel(a, r.disp, self || !stepped(a));
+  a = peel(a, r.disp, self || !(addrUses(a) & A_STEP));
   if (a->op == Op::Slot) {
     r.slot = (i32)a->imm;
     return r;
@@ -479,7 +516,11 @@ ISel::Addr ISel::address(Inst* a, u32 size, bool self) {
     a = peelData(a, r.disp, a == top);
   r.base = a;
   u32 shifts = indexShifts(size);
-  if (!shifts || a->op != Op::Add || condUser(a) || (insAt.n && insAt[a->id]) || (a != top && !onlyAddresses(a)))
+  if (!shifts || a->op != Op::Add || condUser(a) || (insAt.n && insAt[a->id]))
+    return r;
+  // Across branches, fold a shared base and index into the access so the
+  // sum need only be materialized on paths that use it as a value.
+  if (a != top && !onlyAddresses(a) && (a->bb == top->bb || irSoleUser(a->args[0]) || irSoleUser(a->args[1])))
     return r;
   // a sum with a constant left whole (needed elsewhere) is the base
   i64 nd;
@@ -518,6 +559,11 @@ ISel::Addr ISel::address(Inst* a, u32 size, bool self) {
       d = nd;
       x = x->args[0];
     }
+    // Carry one shared address across blocks when neither input is needed
+    // again and the scale already needs a register.
+    if (!s && (x->op == Op::Shl || b->op == Op::Shl) && !fixedAddr(x) && !fixedAddr(b) &&
+        irSoleUser(x) == a && irSoleUser(b) == a && !irSoleUser(a) && (addrUses(a) & A_CROSS))
+      return r;
     if (x->op == Op::Slot || absorbed(x))
       continue;
     if (indexDisp())
@@ -1857,7 +1903,7 @@ RIVR_NOINLINE bool ISel::vecFusedMaskAcc(Inst* e) {
 u32 ISel::table(Block* b) {
   u32 t = tables[b->id];
   MBlock& tb = mf.blocks[t];
-  if (!tb.insts.n)
+  if (!tb.insts.n) {
     for (Block* s : b->succs) {
       MInst m;
       m.op = OP_TABLE;
@@ -1865,6 +1911,11 @@ u32 ISel::table(Block* b) {
       m.aux = t;
       tb.insts.push(m);
     }
+    for (i64 n = b->term()->imm; n > 0; n--) {
+      MInst last = tb.insts.back();
+      tb.insts.push(last);
+    }
+  }
   return t;
 }
 

@@ -89,6 +89,7 @@ enum Op : u16 {
   CMNI,  // a, b (shifted by imm) / a, imm
   MUL,
   MULHU,
+  UMULL,  // lo, hi, a, b
   SDIV,
   UDIV,  // d, a, b (mulhu: umull into a scratch low word)
   MLA,   // d, a, b, c: d = c + a * b
@@ -141,6 +142,7 @@ enum Op : u16 {
   VMOVI,    // d, imm = the 8-bit immediate
   // NEON on q registers; imm = lane size (0 8, 1 16, 2 32 bits)
   NADD,
+  NRHADDU,
   NSUB,
   NMUL,
   NAND,
@@ -177,6 +179,7 @@ enum Op : u16 {
   NSHRU,
   NSHRS,  // d, a; imm = count, aux = lane bits
   NSRI,   // d, d, a: shift right (as NSHRU) and insert
+  NSRAU,  // d, d, a: shift right and accumulate
   NDUP,   // d, core register a
   NDUPS,  // d, the single in a's low half
   NLD1,

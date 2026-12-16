@@ -122,6 +122,7 @@ static constexpr char names[] =
     "fcmgt.v\0"
     "fcmge.v\0"
     "uqadd.v\0"
+    "urhadd.v\0"
     "abs.v\0"
     "smin.v\0"
     "smax.v\0"
@@ -137,9 +138,12 @@ static constexpr char names[] =
     "ushr.v\0"
     "sshr.v\0"
     "sri.v\0"
+    "usra.v\0"
     "dup.v\0"
     "dup.ve\0"
     "zip1.v\0"
+    "uzp1.v\0"
+    "udot.v\0"
     "rev64.v\0"
     "ext.v\0"
     "cmeq.v\0"
@@ -318,6 +322,7 @@ ARM::ARM(bool macos, bool krnl) {
   // the register file, as x86's (spill scratch, ld4/st4's v28-v31 outside them)
   vec.regs = 32;
   vec.seg = 4;  // ld2-ld4, st2-st4 into v28-v31
+  vec.avg = true;
   vec.splatLocal = true;
   vec.unpack = true;
   vec.slp = true;
@@ -477,6 +482,7 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {VFSQRT, scOp(OC_FDIV)},
       {VADD, scOp(OC_VALU)},
       {VUQADD, scOp(OC_VALU)},
+      {VURHADD, scOp(OC_VALU)},
       {VABS, scOp(OC_VALU)},
       {VSMIN, scOp(OC_VALU)},
       {VSMAX, scOp(OC_VALU)},
@@ -493,9 +499,12 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {VUSHR, scOp(OC_VALU)},
       {VSSHR, scOp(OC_VALU)},
       {VSRI, scOp(OC_VALU)},
+      {VUSRA, scOp(OC_VALU)},
       {VDUPR, scOp(OC_VALU)},
       {VDUPE, scOp(OC_VALU)},
       {VZIP1, scOp(OC_VALU)},
+      {VUZP1, scOp(OC_VALU)},
+      {VUDOT, scOp(OC_VMUL)},
       {VREV64, scOp(OC_VALU)},
       {VEXT, scOp(OC_VALU)},
       {VCMEQ, scOp(OC_VALU)},
@@ -785,9 +794,12 @@ bool ARM::enableExt(std::string_view name) {
       {"pmull", 0, FT_CLMUL},
       {"fp16", EXT_FP16, FT_F16},
       {"fhm", EXT_FHM, 0},
+      {"dotprod", EXT_DOTPROD, 0},
       {"mops", EXT_MOPS, FT_REP_MEM | FT_ERMS},
   };
   bool hit = enableExtTable(name, exts, countof(exts));
+  if ((ext & EXT_DOTPROD) && !(ext & EXT_SVE))
+    vec.dot4 = VecUnit::U8U8;
   if (ext & EXT_FP16)
     vec.caps[6] = VC_FLOAT | VC_FSQRT | VC_FMA | VC_FMIN | VC_RED | VC_LOGIC | VC_CMP | VC_LT;
   if (hit && name != "all")
@@ -797,6 +809,8 @@ bool ARM::enableExt(std::string_view name) {
     return false;
   ext |= EXT_SVE | (sve2 ? (u32)EXT_SVE2 : 0u);
   vec.bytes = 0;
+  vec.avg = false;
+  vec.dot4 = VecUnit::NONE;
   vec.reverse = false;
   vec.unpack = false;
   vec.slp = false;
@@ -1443,6 +1457,7 @@ struct A64Emitter : Emitter {
         {VORR, 0x4EA01C00, EF_RD_RN_RM},
         {VEOR, 0x6E201C00, EF_RD_RN_RM},
         {VUQADD, 0x6E200C00, EF_RD_RN_RM_SZ},
+        {VURHADD, 0x6E201400, EF_RD_RN_RM_SZ},
         {VABS, 0x4E20B800, EF_RD_RN_SZ},
         {VSMIN, 0x4E206C00, EF_RD_RN_RM_SZ},
         {VSMAX, 0x4E206400, EF_RD_RN_RM_SZ},
@@ -1452,6 +1467,8 @@ struct A64Emitter : Emitter {
         {VNEG, 0x6E20B800, EF_RD_RN_SZ},
         {VFCVTZS, 0x4EA1B800, EF_RD_RN},
         {VZIP1, 0x4E003800, EF_RD_RN_RM_SZ},
+        {VUZP1, 0x4E001800, EF_RD_RN_RM_SZ},
+        {VUDOT, 0x6E809400, EF_R320},
         {VREV64, 0x4E200800, EF_RD_RN_SZ},
         {VCMEQ, 0x6E208C00, EF_RD_RN_RM_SZ},
         {VCMGT, 0x4E203400, EF_RD_RN_RM_SZ},
@@ -1474,6 +1491,7 @@ struct A64Emitter : Emitter {
         {VUSHR, 0x6F000400, EF_VSHR},
         {VSSHR, 0x4F000400, EF_VSHR},
         {VSRI, 0x6F004400, EF_VSHR},
+        {VUSRA, 0x6F001400, EF_VSHR},
         {VXTN, 0x0E212800, EF_VXTN},
         {VUQXTN, 0x2E214800, EF_VXTN},
         {VFCVTN, 0x0E216800, EF_VXTN},
@@ -1608,7 +1626,7 @@ struct A64Emitter : Emitter {
       case EF_VFP2: w = (m.imm == 3 ? w ^ 0x0060C000u : w | (u32)m.imm << 22) | E(m.r[2]) << 16 | E(m.r[1]) << 5 | E(m.r[0]); break;
       case EF_VFP1: w |= (m.imm == 3 ? 0x00580000u : (u32)m.imm << 22) | E(m.r[1]) << 5 | E(m.r[0]); break;
       case EF_VSHR:
-        w |= (m.op == VSHL ? m.aux + (u32)m.imm : 2 * m.aux - (u32)m.imm) << 16 | E(m.r[m.op == VSRI ? 2 : 1]) << 5 | E(m.r[0]);
+        w |= (m.op == VSHL ? m.aux + (u32)m.imm : 2 * m.aux - (u32)m.imm) << 16 | E(m.r[m.nu]) << 5 | E(m.r[0]);
         break;
       case EF_RAW: break;
       case EF_IMM22: w |= (u32)m.imm << 22; break;

@@ -54,6 +54,14 @@ pub fn isize mem_chr(*u8 p, u8 c, isize n) {
     -1
 }
 
+// the first i < n with a at p[i] and b at q[i], -1 if none (vectorizes)
+pub fn isize mem_pair(*u8 p, *u8 q, isize n, u8 a, u8 b) {
+    for (isize i = 0; i < n; i += 1)
+        if (((p[i] ^ a) | (q[i] ^ b)) == 0)
+            return i;
+    -1
+}
+
 // compare n unsigned bytes at a and b (C's memcmp)
 pub fn i32 mem_cmp(*u8 a, *u8 b, isize n) {
     isize i = 0;
@@ -857,20 +865,54 @@ pub struct StrArena {
     fn *u8 dup(*u8 s) return dup(s, strlen(s) as isize);
 }
 
-// a needle searched for many times: its two-way factorization computed once
+// how common a byte is in text, roughly: the space, the lower case letters
+// in the order of English text (e the most common, z the least), the rest
+const *u8 LETTERS_BY_USE = "zqxjkvbpygfwmucldrhsnioate";
+const isize N_LETTER = 26;
+
+fn isize byte_use(u8 b) {
+    if (b == ' ')
+        return N_LETTER + 1;
+    for (isize i = 0; i < N_LETTER; i += 1)
+        if (LETTERS_BY_USE[i] == b)
+            return i + 1;
+    0
+}
+
+// a needle searched for many times: its two-way factorization computed
+// once, and the places r0 < r1 of its two least common bytes
 pub struct Finder {
     *u8 nd;
-    isize l, ms, p, mem0;
+    isize l, ms, p, mem0, r0, r1;
 
-    // the first position of the needle in h from `from` on, -1 if none (the
-    // empty needle is at `from`, clamped)
+    // The first position of the needle in h from `from` on, -1 if none (the
+    // empty needle is at `from`, clamped). The places with both of its
+    // least common bytes are searched for and compared (W. Mula,
+    // "SIMD-friendly algorithms for substring searching", 2016); once the
+    // bytes compared in vain are more than twice the text passed, two-way
+    // matching goes on: O(n + l) as it
     fn isize find(Str h, isize from) {
         from = max(0, min(from, h.n));
         if (l == 0)
             return from;
         if (l == 1)
             return h.find_byte(nd[0], from);
-        two_way_at(h.p, h.n, nd, l, ms, p, mem0, from, false)
+        isize vain = 0;
+        for (isize pos = from; pos + l <= h.n; pos += 1) {
+            if (vain > 2 * (pos - from) + l)
+                return two_way_at(h.p, h.n, nd, l, ms, p, mem0, pos, false);
+            isize i = mem_pair(&h.p[pos + r0], &h.p[pos + r1], h.n - l + 1 - pos, nd[r0], nd[r1]);
+            if (i < 0)
+                break;
+            pos += i;
+            isize k = 0;
+            while (k < l && h.p[pos + k] == nd[k])
+                k += 1;
+            if (k == l)
+                return pos;
+            vain += k + 1;
+        }
+        -1
     }
 }
 
@@ -880,6 +922,17 @@ pub fn Finder finder(Str o) {
     f.l = o.n;
     if (o.n > 0)
         f.ms, f.p, f.mem0 = factor(o.p, o.n, false);
+    // the least common byte, then the least common of the others (the last
+    // of equals: apart from the first)
+    isize a = 0, b = -1;
+    for (isize i = 1; i < o.n; i += 1)
+        if (byte_use(o.p[i]) < byte_use(o.p[a]))
+            a = i;
+    for (isize i = 0; i < o.n; i += 1)
+        if (i != a && (b < 0 || byte_use(o.p[i]) <= byte_use(o.p[b])))
+            b = i;
+    f.r0 = min(a, max(b, 0));
+    f.r1 = max(a, b);
     f
 }
 

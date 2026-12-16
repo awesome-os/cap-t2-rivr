@@ -26,14 +26,25 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
   machine code buffer --> static ELF / .o / .so (AOT) or executable memory (JIT)
 ```
 
-- **Front end (`front/`)**: C-like declarations, Rust-like precedence, `if`/`switch` expressions, RAII (`defer`, destructors, destructive `move` + local escape checking), single inheritance & virtual dispatch, monomorphized generics & variadics, inline `asm` (raw bytes/words with register constraints & clobbers), clang-style diagnostics, and a built-in formatter (`rivr --format`).
+- **Front end (`front/`)**: C-like declarations, Rust-like precedence, `if`/`switch` expressions, RAII (`defer`, destructors, destructive `move` + local escape checking), single inheritance & virtual dispatch, monomorphized generics & variadics, inline `asm` (raw bytes/words with register constraints & clobbers), clang-style diagnostics (including `-Wnull-dereference`, `-Warray-bounds`, `-Wuse-after-free`, `-Wdangling`, `-Wsizeof-pointer`, `-Wself-assign`, `-Wduplicated-branches`), and a built-in formatter (`rivr --format`).
 - **Optimizer (`comp/`)**: SSA value numbering, constant/algebraic folding, TBAA (`-fstrict-aliasing`, including read-only `TC_RO`), SROA, load/store forwarding, Load PRE, dead store elimination, inlining, bounded specialization across nested calls for integer and boolean constants that control branches (from `-O2`), unused parameter elimination for generated functions, propagation of conditional values through comparisons and shifts, branch-to-select conversion that accounts for dependent selects, argument promotion, loop rotation/unswitching/LICM/IV reduction/LFTR/unrolling (including unswitching invariant comparisons in mixed conditions, eliminating redundant extensions of guarded counters, guarded unit-step countdowns and multi-accumulator reduction splitting), bulk `MemCopy`/`MemSet` idiom lowering, size optimization (`-Os`, `-Oz`), binary SSA IR serialization/loading (`--emit-ir`, `.rvir` input for AOT and `--jit`), generic target-feature expansion & 64-bit legalization, and a loop + early-exit + 2/4-wide SLP vectorizer.
 - **Code generator (`codegen/`)**: shared instruction selection driver, linear-scan register allocator with splitting/coalescing/rematerialization, machine LICM/CSE, shrink-wrapping, sibling tail calls, CPU-model list scheduler, delay-slot filler, ELF/DWARF/unwinder emitter, and JIT (with gdb JIT debug registration).
-- **Standard library & tools (`lib/`, `tests/tools/`)**: freestanding Linux syscall runtime, memory/collections, `fmt`/`printf`, `regex`, `deflate`, `crypto`/`tls`, `net`/`http2`, `uring`, IEEE `math`, and 130 Unix utilities (`sh`, `awk`, `sed`, `grep`, `vi`, `tmux`, `rurl`, `ssh`, `tar`, `gzip`, `make`, `fdisk`, …).
+- **Standard library & tools (`lib/`, `tests/tools/`)**: freestanding Linux syscall runtime, memory/collections, `fmt`/`printf`, `regex` (lazy DFAs with a Pike VM for groups; POSIX, Perl and UTF-8 syntax), `deflate`, `crypto`/`tls`, `net`/`http2`, `uring`, IEEE `math`, and 131 Unix utilities (`sh`, `awk`, `sed`, `grep`, `vi`, `tmux`, `rurl`, `ssh`, `tar`, `gzip`, `make`, `fdisk`, …).
 
 The vectorizer handles unswitched counted loops, private vector accumulators
 across loop branches, adjacent array-row disjointness, descending unit-stride
 accesses (x86-64, AArch64 NEON), and clamped float-to-integer lane conversions.
+For unsigned byte and halfword inputs, the widened expression
+`(a + b + 1) >> 1` can use a single rounded average on SSE2, NEON or
+AltiVec. In alpha blending, NEON can combine a right shift and add.
+SSE2 can replace both shifts and the add with `pmulhuw` when the sum fits.
+Four-byte pixel groups can stay packed for a dot product with constant
+weights on AltiVec (`vmsumubm`), AArch64 NEON (`--cpu +dotprod`, `udot`)
+and x86-64 (`--cpu +avx512vnni`, `vpdpbusd`). The x86 path can bias
+pixels to use unsigned weights above 127 and restore the offset in the sum.
+AVX-512BW combines the low halves of two vectors of 32-bit sums with
+`vpermt2w`. On AVX2, neighboring byte dot products can share one pack and
+store when the input and output ranges are disjoint.
 When deferring all stores in an unrolled vector loop would exceed the register
 budget, it can defer smaller batches so adjacent narrowing stores still pair.
 For independent fixed-width integer loops with one output, the cleanup loop
@@ -45,15 +56,58 @@ loop covers the whole range and its counter is unused afterwards, it
 skips the cleanup loop and its additional overlap checks.
 Scalable vector loops advance a counter used after the loop by the
 number of active lanes, including in the final partial vector.
+Scalar runtime unrolling can reuse the same temporaries for consecutive
+copies and fills with constant-offset addresses, even when unrelated values
+are live across the loop. Guarded strided loops can test the span before
+rounding it to a whole number of unrolled groups.
+Indexed addressing can fold a shared base and index into field accesses
+across branches even when another path needs the computed pointer.
 On x86, different conditional moves can share the same register comparison.
 On x86-64, a 32-bit operation can supply a zero-extended result even when
 other users also read the low bits.
+ARMv7 uses `rbit` for bit reversal and combines it with `clz` to count
+trailing zeros. Power ISA 3.0 uses `cnttzw` and `cnttzd`. On ARM and i386,
+one unsigned multiply supplies both halves of a 32×32-bit product.
+On x86-64 with AVX-512, `vcvtusi2ss` and `vcvtusi2sd` convert an unsigned
+64-bit integer from a register or memory directly to a float.
+For nested loops, the emitter can move alignment padding to the outer loop
+entry so the inner loop stays within a fetch line without executing that
+padding on every outer iteration. On x86-64, inner loops with more than
+12 instructions are shifted so no 64-byte op-cache window exceeds that limit.
+On x86-64, linear scan prefers bases that can encode scaled accesses
+with no displacement byte when the offset is zero.
 SLP discounts shared loads when costing a vector copy. When scalar uses
 are conditional, it can extract words from the vector on the paths that
 need them.
+On x86, an unsigned comparison against the midpoint of the word range
+can test the sign flag directly.
+On AVX-512, packed floating-point arithmetic uses 128 or 256 bits when
+all consumers need only those low lanes. Folded loads keep their exact
+width.
+When packed floating-point arithmetic fits in 128 bits, the allocator
+prefers the low registers so unmasked operations can use shorter VEX
+encodings.
+Byte scans can merge the input vectors before testing their sign bits,
+avoiding separate comparison masks on x86. Once earlier vectors have
+passed, the sign bits of their OR with the next vector identify its
+first failing byte. Reusing these partial results saves two register
+copies on SSE2 and lets AVX2 and AVX-512 fold loads into OR operations.
+Bounded scans with one unconditional load can start with a vector when
+the bounds and page checks pass. SSE2 and AVX2 can reuse the sign mask
+from the branch to locate the first failing byte.
+On AVX-512, the single-vector loop that leads into a scan's aligned
+4×64-byte loop loads 32 bytes (`VecUnit::entry`) and tests that many
+lanes: byte signs by `vpmovmskb` as on AVX2, compares by a narrower
+`kortest`. Short runs avoid the latency of moving a k register's mask and
+loads split across cache lines (utf8 `valid` on mixed text: 835M to 748M
+cycles on Zen 5, AVX2 701M).
+At `-O2` and above, a bounded switch index can address a dense table
+directly. Unused high entries select the default without a separate
+range check. The extra entries share one control-flow edge.
 Scalar passes also combine byte accesses in straight-line `inline` helpers
 before costing, lower single-bit products to masks, fold conditional bit
-toggles into a shifted XOR, propagate exact branch conditions into phi
+toggles into a shifted XOR, discard masks overwritten by later bitwise
+operations, propagate exact branch conditions into phi
 operands, bound guarded unit-step induction variables (through casts and
 signed limit offsets), fold power-of-two and bounded remainder-zero tests,
 carry shifted/masked load expressions across read-only loops, sink stores
@@ -62,14 +116,26 @@ both halves in one register when a copy shifts the word by one field,
 keep local buffers private across noncapturing private calls,
 and lower 32-bit targets' 64-bit (and soft 32-bit) division via Möller–Granlund
 reciprocal multiplication.
+Signed division and remainder by ±2 use the dividend's sign bit directly
+for rounding toward zero. The optimizer folds comparisons on phi values
+when every incoming edge proves the same result. At `-O2` and `-O3`, a
+loop can inline a larger helper with loops of its own when the call is
+its only use and the body fits the inlining budget.
 At `-O2` and above, loop-only integer setup can move past the entry guard
-into the preheader. A left shift cancels a preceding logical right shift
-when the discarded bits are known zero and the left shift is at least as
-large, letting indexed loads and stores use the reduced scale.
+into the preheader. A left shift can cancel a smaller right shift, signed
+or unsigned. If the discarded bits are not known zero, the optimizer masks
+them when the reduced scale folds into an add. A shared address can stay
+in one register across branches when its scale needs a separate shift.
+After eliminating redundant loads, jump threading can bypass repeated
+tests. Duplicating a short return on the only path with a call lets the
+other paths avoid saving and restoring registers.
 Under register pressure, linear scan compares saving a value around calls with
 spilling or evicting other live values, reuses stack slots for saves around
 separate calls, and at `-O2`+ can rematerialize indexed addresses at less
 frequent uses to keep loop invariants in registers.
+When a caller-saved register is otherwise free, linear scan also compares
+the geometric means of total and per-instruction costs before evicting
+a long-lived value to avoid a save around a call.
 
 ## Targets
 
@@ -216,6 +282,7 @@ build/rivr -c -O2 lib.rv -o lib.o            # relocatable object for system lin
 build/rivr -shared -O2 lib.rv -o libx.so     # shared library
 build/rivr -g -O2 prog.rv -o prog            # DWARF debug info (-g never changes generated code)
 build/rivr --format -i prog.rv               # format source per STYLE.md
+build/rivr --emit-ir -o prog.rvir prog.rv    # save binary SSA IR (usable as AOT or --jit input)
 build/rivr --dump-ir -S -O2 prog.rv          # inspect SSA IR and allocated assembly
 build/rivr --verify-ir -O2 prog.rv           # check SSA invariants between passes without changing optimization
 ```
@@ -235,14 +302,14 @@ default `arm` target retains its ARMv7-A and VFPv3 instruction set.
 
 Host x86-64 (`Ryzen 9 9950X3D`, `rivr -O2` vs `gcc 16.1`):
 
-- **SHA-256**: 627.8 MB/s (1.35× `cc -O2`)
-- **Dhrystone**: 176,107 DMIPS (2.58× `gcc -O2`)
-- **Adler-32** (`avx512`): `bytes` 43.2 GB/s (7.85× `gcc -O3`, 7.64× `zlib`), `sums` 60.9 GB/s (1.91× `gcc -O3`)
-- **LINPACK** (`avx2` / `avx512`): 19.3–30.7 GFLOPS (1.04–1.34× `gcc -O3 -march=native`)
-- **SciMark 2.0** (`avx512`): 8,909 MFLOPS composite (1.15× `gcc -O3 -march=native`; `FFT` 7,092 = 1.26×, `sparse` 8,765 = 1.21×)
-- **CoreMark workloads / Richards**: 67,119 iter/s (1.15×) / 17.8–18.1 ms (1.27–1.29× faster than `gcc -O3 -march=native`)
-- **Image (`avx512`) / NN16 (`avx2`/`avx512`) / UTF-8 (`avx512`)**: `blur` 25.8 / `sobel` 21.3 Gpx/s (1.27× / 1.15×) / 1.04–53.3× across all 5 kernels (`relu` 148.2 G/s) / up to 245 GB/s (up to 11.9× `gcc -O3 -march=native`)
-- **Compile time & RSS**: 5,800-line `tests/tools/sh.rv` compiles in ~30 ms at `-O0` and ~330 ms at `-O2` (~35 MB RSS); `tests/tools/rurl.rv` in ~35 ms at `-O0` and ~370 ms at `-O2` (39.5 MB RSS).
+- **SHA-256**: 673.1 MB/s (1.46× `cc -O2`)
+- **Dhrystone**: 178,127 DMIPS (2.63× `gcc -O2`)
+- **Adler-32** (`avx512`): `bytes` 43.1 GB/s (8.16× `gcc -O3`, 7.64× `zlib`), `sums` 61.5 GB/s (1.95× `gcc -O3`)
+- **LINPACK** (`avx2` / `avx512`): 21.2–33.9 GFLOPS (1.16–1.50× `gcc -O3 -march=native`)
+- **SciMark 2.0** (`avx512`): 9,344 MFLOPS composite (1.21× `gcc -O3 -march=native`; `FFT` 7,195, `LU` 23,100 = 1.23×)
+- **CoreMark workloads / Richards**: 70,514 iter/s (1.20×) / 18.0–18.7 ms (1.19–1.24× faster than `gcc -O3 -march=native`)
+- **Image (`avx512`) / NN16 (`avx2`/`avx512`) / UTF-8 (`avx512`)**: `thresh` 84.1 / `blur` 25.3 / `sobel` 21.4 Gpx/s (1.15–1.24×) / 1.03–43.1× across all 5 kernels (`relu` 125.1 G/s) / up to 265 GB/s (`count` 13.2×, `valid-m` 875 MB/s = 1.73× `gcc -O3 -march=native`)
+- **Compile time & RSS**: `tests/tools/sh.rv` compiles in ~30 ms at `-O0` and ~300 ms at `-O2` (~29 MiB RSS); `tests/tools/rurl.rv` in ~40 ms at `-O0` and ~310 ms at `-O2` (~30 MiB RSS).
 
 HP rx2660 (`Itanium 2 9140M`, `ia64`, `rivr -O2` vs `gcc 16.1`):
 
@@ -265,7 +332,7 @@ See [HISTORY.md](HISTORY.md) for detailed per-target benchmarks across x86-64, i
 - `comp/` — SSA IR, optimizer passes, loop/SLP vectorizer, ABI, expansion, legalization, CLI driver
 - `codegen/` — target-independent ISel, regalloc, LICM, scheduler, delay slots, ELF/DWARF/JIT, and per-ISA backends
 - `lib/` — standard library (`std.*`) and per-target Linux syscall layers (`sys/`)
-- `tests/` — compiler/runtime/IR/scheduler/error test suites, benchmark harnesses (`tests/bench/`), and 129 Unix tool ports (`tests/tools/`)
+- `tests/` — compiler/runtime/IR/scheduler/error test suites, benchmark harnesses (`tests/bench/`), and 131 Unix tool ports (`tests/tools/`)
 
 ## Further Reading
 

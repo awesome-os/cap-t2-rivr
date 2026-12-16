@@ -34,7 +34,7 @@ enum Label { None, Mbr, Gpt, Apm, Sun, Sgi }
 
 const isize GPT_NAME_UNITS = 36;
 const isize GPT_ENTRY = 128;
-const isize GPT_MIN_ARRAY = 16384;  // bytes, UEFI 2.10 5.3.2
+const isize GPT_MIN_ARRAY = 16384;              // bytes, UEFI 2.10 5.3.2
 const isize NAME_CAP = GPT_NAME_UNITS * 3 + 1;  // UTF-8 of 36 UTF-16 units
 const isize APM_STR = 32;
 const isize APM_TAIL = 56;  // pmLgDataStart .. pmProcessor, kept as read
@@ -507,7 +507,7 @@ fn fmt_size(u64 sectors, *u8 out, isize cap) {
     u64 b = sectors * d.ss, div = 1;
     *u8 units = "BKMGTPE";
     isize k = 0;
-    while (units[k + 1] != 0 && b / div >= 1024) {
+    while units[k + 1] != 0 && b / div >= 1024 {
         div *= 1024;
         k += 1;
     }
@@ -695,15 +695,14 @@ fn bool parse_number(Str s, u64 lim, *u64 out) {
 fn bool parse_type(Str s, *Part p) {
     *TypeDef t, isize n = types_of(d.label);
     for (isize i = 0; i < n; i += 1) {
-        if !Str(t[i].name).eq(s) {
+        if (!Str(t[i].name).eq(s))
             continue;
-        } else if (d.label == Label.Gpt) {
+        else if (d.label == Label.Gpt)
             parse_guid(Str(t[i].str), &p.tguid[0]);
-        } else if (d.label == Label.Apm) {
+        else if (d.label == Label.Apm)
             set_cstr(&p.tstr[0], countof(p.tstr), Str(t[i].str));
-        } else {
+        else
             p.code = t[i].code;
-        }
         return true;
     }
     u64 v = 0;
@@ -863,7 +862,8 @@ fn bool gpt_load(u64 lba) {
     if (lba != 1)
         warn("the primary GPT is damaged, the backup is used (write repairs it)");
     if (hlast != d.last)
-        warn("the GPT ends at sector %u, the disk's last usable is %u (write moves it)", hlast, d.last);
+        warn("the GPT ends at sector %u, the disk's last usable is %u (write moves it)", hlast,
+            d.last);
     true
 }
 
@@ -902,7 +902,8 @@ fn bool read_apm() {
     d.label = Label.Apm;
     d.apmmap = cnt;
     for (u64 i = 1; i <= cnt && rd(i, b, 1) && be(b, 2) == 0x504d; i += 1) {
-        Part p = { .start = be(&b[8], 4), .size = be(&b[12], 4), .attrs = be(&b[88], 4), .keep = true };
+        Part p = { .start = be(&b[8], 4), .size = be(&b[12], 4), .attrs = be(&b[88], 4),
+            .keep = true };
         copy_field(&p.name[0], &b[16], APM_STR);
         copy_field(&p.tstr[0], &b[48], APM_STR);
         mem_copy(&p.tail[0], &b[APM_TAIL_OFF], APM_TAIL);
@@ -1125,7 +1126,8 @@ fn bool write_apm() {
     Vec<ApmEnt> es;
     apm_entries(&es);
     if (es.len() as u64 > d.apmmap)
-        return err("the partition map has room for %u entries, the layout needs %d", d.apmmap, es.len());
+        return err("the partition map has room for %u entries, the layout needs %d", d.apmmap,
+            es.len());
     *u8 r = d.raw, b = zbuf(1);
     defer free(b);
     mem_set(r, 0, d.ss as isize);
@@ -1293,7 +1295,7 @@ fn bool set_name(*Part p, Str v) {
         [GPT_NAME_UNITS * 2]u8 u;
         if (utf8_to_utf16(v, &u[0], GPT_NAME_UNITS) < 0)
             return err("a GPT name has at most %d UTF-16 units", GPT_NAME_UNITS);
-    } else if (d.label == Label.Apm) {
+    } else if d.label == Label.Apm {
         if (v.n > APM_STR)
             return err("an Apple partition name has at most %d bytes", APM_STR);
     } else {
@@ -1331,7 +1333,8 @@ fn bool create(Label l, *Str a, isize na) {
             return err("'%.*s' is no KEY=VALUE", a[i].n as i32, a[i].p);
         if (k.eq_c("id"))
             id = v;
-        else if (!k.eq_c("entries") || l != Label.Gpt || !parse_number(v, U32_MAX / GPT_ENTRY as u64, &entries))
+        else if (!k.eq_c("entries") || l != Label.Gpt ||
+                !parse_number(v, U32_MAX / GPT_ENTRY as u64, &entries))
             return err("'new %s' takes no '%.*s'", label_name(l), a[i].n as i32, a[i].p);
     }
     if ((l == Label.Sun || l == Label.Sgi) && d.devss != 512)
@@ -1429,14 +1432,14 @@ fn print_part_line(*u8 verb, isize i) {
     [16]u8 sz;
     [GUID_TEXT + 1]u8 tb;
     fmt_size(p.size, &sz[0], countof(sz));
-    printf("%s partition %d: sectors %u-%u (%s), %s\n", verb, number_of(i), p.start, end_of(p), &sz[0],
-        type_desc(p, &tb[0], countof(tb)));
+    printf("%s partition %d: sectors %u-%u (%s), %s\n", verb, number_of(i), p.start, end_of(p),
+        &sz[0], type_desc(p, &tb[0], countof(tb)));
 }
 
 // the slot of a new partition (MBR primaries); -1 and false on errors
 fn isize, bool pick_slot(u64 num, *Part np, *bool logical) {
     isize ext = ext_index(), n = if (d.label == Label.Mbr) 4 else d.parts.len();
-    if (*logical || d.label == Label.Apm) {
+    if *logical || d.label == Label.Apm {
         if (num > 0)
             return -1, err("these partitions are numbered by their position");
         return -1, true;
@@ -1462,8 +1465,8 @@ fn isize, bool pick_slot(u64 num, *Part np, *bool logical) {
 
 // the place of a new partition in the first free range of scope that holds
 // it, a logical's EBR before its start: 1 found, 0 none, -1 error reported
-fn i32 place(isize scope, bool logical, bool has_start, u64 start, bool has_size, u64 size, *u64 s, *u64 eb,
-    *u64 want) {
+fn i32 place(isize scope, bool logical, bool has_start, u64 start, bool has_size, u64 size, *u64 s,
+        *u64 eb, *u64 want) {
     Vec<Range> g;
     gaps(scope, -1, &g);
     for (isize k = 0; k < g.len(); k += 1) {
@@ -1512,29 +1515,29 @@ fn bool cmd_add(*Str a, isize na) {
             v = w;
         }
         bool word = k.n == 0;
-        if (k.eq_c("size") || (word && is_digit(w.at(0)))) {
+        if k.eq_c("size") || (word && is_digit(w.at(0))) {
             has_size = true;
             size, ok = parse_amount(v);
-        } else if (k.eq_c("start")) {
+        } else if k.eq_c("start") {
             has_start = true;
             start, ok = parse_amount(v);
-        } else if (word && v.eq_c("rest")) {
+        } else if word && v.eq_c("rest") {
             has_size = false;
-        } else if (word && v.eq_c("boot")) {
+        } else if word && v.eq_c("boot") {
             np.boot = true;
-        } else if (word && v.eq_c("logical") && d.label == Label.Mbr) {
+        } else if word && v.eq_c("logical") && d.label == Label.Mbr {
             logical = true;
-        } else if (k.eq_c("type") || word) {
+        } else if k.eq_c("type") || word {
             ok = parse_type(v, &np);
             if (!ok)
                 return false;
-        } else if (k.eq_c("name")) {
+        } else if k.eq_c("name") {
             ok = set_name(&np, v);
             if (!ok)
                 return false;
-        } else if (k.eq_c("number")) {
+        } else if k.eq_c("number") {
             ok = parse_number(v, U32_MAX, &num) && num > 0;
-        } else if (k.eq_c("uuid") && d.label == Label.Gpt) {
+        } else if k.eq_c("uuid") && d.label == Label.Gpt {
             ok = parse_guid(v, &np.uguid[0]);
             has_uuid = true;
         } else {
@@ -1558,7 +1561,8 @@ fn bool cmd_add(*Str a, isize na) {
     }
 
     u64 s = 0, eb = 0, want = 0;
-    i32 r = place(if (logical) ext else -1, logical, has_start, start, has_size, size, &s, &eb, &want);
+    i32 r = place(if (logical) ext else -1, logical, has_start, start, has_size, size, &s, &eb,
+        &want);
     if r == 0 && !logical && slot >= 0 && num == 0 && ext >= 0 && !is_ext(&np) {
         r = place(ext, true, has_start, start, has_size, size, &s, &eb, &want);
         logical = r == 1;
@@ -1616,7 +1620,8 @@ fn bool cmd_delete(*Str a, isize na) {
     if (p.fixed)
         return err("partition %d is the partition map itself", number_of(i));
     if (is_ext(p) && d.parts.len() > 4)
-        return err("the extended partition holds partitions 5-%d; delete them first", d.parts.len());
+        return err("the extended partition holds partitions 5-%d; delete them first",
+            d.parts.len());
     print_part_line("deleted", i);
     if p.logical || d.label == Label.Apm {
         for (isize k = i; k + 1 < d.parts.len(); k += 1)
@@ -1653,7 +1658,8 @@ fn bool resize(isize i, Str v) {
     if p.start + ns - 1 > lim {
         [16]u8 sz;
         fmt_size(lim - p.start + 1, &sz[0], countof(sz));
-        return err("partition %d can grow to %u sectors (%s)", number_of(i), lim - p.start + 1, &sz[0]);
+        return err("partition %d can grow to %u sectors (%s)", number_of(i), lim - p.start + 1,
+            &sz[0]);
     }
     for (isize k = 4; is_ext(p) && k < d.parts.len(); k += 1)
         if (end_of(d.parts.at(k)) >= p.start + ns)
@@ -1689,19 +1695,21 @@ fn bool cmd_set(*Str a, isize na) {
             if (is_ext(p) && !is_ext(&t) && d.parts.len() > 4)
                 return err("the extended partition holds logical partitions");
             *p = t;
-        } else if (k.eq_c("name")) {
+        } else if k.eq_c("name") {
             ok = set_name(p, v);
-        } else if (k.eq_c("boot")) {
+        } else if k.eq_c("boot") {
             ok = parse_bool(v, &on) && set_boot(i, on);
-        } else if (k.eq_c("size")) {
+        } else if k.eq_c("size") {
             ok = resize(i, v);
-        } else if (k.eq_c("uuid") && d.label == Label.Gpt) {
+        } else if k.eq_c("uuid") && d.label == Label.Gpt {
             ok = parse_guid(v, &p.uguid[0]) || err("'%.*s' is no GUID", v.n as i32, v.p);
-        } else if (k.eq_c("attrs") && d.label == Label.Gpt) {
-            ok = parse_number(v, U64_MAX, &p.attrs) || err("bad attributes '%.*s'", v.n as i32, v.p);
+        } else if k.eq_c("attrs") && d.label == Label.Gpt {
+            ok = parse_number(v, U64_MAX, &p.attrs) || err("bad attributes '%.*s'", v.n as i32,
+                v.p);
             p.boot = (p.attrs & GPT_LEGACY_BOOT) != 0;
         } else {
-            return err("'set' takes no '%.*s' for %s partitions", k.n as i32, k.p, label_name(d.label));
+            return err("'set' takes no '%.*s' for %s partitions", k.n as i32, k.p,
+                label_name(d.label));
         }
         if (!ok)
             return false;
@@ -1745,8 +1753,8 @@ fn bool cmd_show(*Str a, isize na) {
         }
         fmt_size(p.size, &sz[0], countof(sz));
         *u8 t = type_desc(p, &tb[0], countof(tb));
-        printf("%3d%c %11u %11u %11u %7s  ", number_of(i), if (p.boot) '*' else ' ', p.start, end_of(p),
-            p.size, &sz[0]);
+        printf("%3d%c %11u %11u %11u %7s  ", number_of(i), if (p.boot) '*' else ' ', p.start,
+            end_of(p), p.size, &sz[0]);
         if (names && p.name[0] != 0)
             printf("%-20s  %s\n", t, &p.name[0]);
         else
@@ -1770,14 +1778,15 @@ fn bool cmd_info(*Str a, isize na) {
     [GUID_TEXT + 1]u8 tb;
     fmt_size(p.size, &sz[0], countof(sz));
     printf("partition  %d%s\n", number_of(i), if (p.logical) " (logical)" else "");
-    printf("start      %u\nend        %u\nsectors    %u (%s)\n", p.start, end_of(p), p.size, &sz[0]);
+    printf("start      %u\nend        %u\nsectors    %u (%s)\n", p.start, end_of(p), p.size,
+        &sz[0]);
     printf("type       %s", type_desc(p, &tb[0], countof(tb)));
     if d.label == Label.Gpt {
         fmt_guid(&p.tguid[0], &tb[0]);
         printf(" (%s)\n", &tb[0]);
         fmt_guid(&p.uguid[0], &tb[0]);
         printf("uuid       %s\nattributes 0x%x\nname       %s\n", &tb[0], p.attrs, &p.name[0]);
-    } else if (d.label == Label.Apm) {
+    } else if d.label == Label.Apm {
         printf(" (%s)\nname       %s\nstatus     0x%x\n", &p.tstr[0], &p.name[0], p.attrs);
     } else {
         printf(" (0x%x)\n", p.code);
@@ -1845,8 +1854,10 @@ const []CmdDef CMDS = [
     { "show", "print", "", "the disk and its partitions", CmdId.Show },
     { "info", null, "N", "every field of partition N", CmdId.Info },
     { "free", null, "", "the free ranges", CmdId.Free },
-    { "new", null, "mbr|gpt|apm|sun|sgi [id=ID] [entries=N]", "a new, empty partition table", CmdId.New },
-    { "add", null, "[SIZE|rest] [TYPE] [start=POS] [name=NAME] [number=N] [uuid=GUID] [boot] [logical]",
+    { "new", null, "mbr|gpt|apm|sun|sgi [id=ID] [entries=N]", "a new, empty partition table",
+    CmdId.New },
+    { "add", null,
+    "[SIZE|rest] [TYPE] [start=POS] [name=NAME] [number=N] [uuid=GUID] [boot] [logical]",
     "a partition in the first free range that holds it", CmdId.Add },
     { "delete", "del", "N", "remove partition N", CmdId.Delete },
     { "set", null, "N [type=T] [name=S] [size=SIZE|rest] [boot=on|off] [uuid=GUID] [attrs=X]",

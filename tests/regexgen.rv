@@ -1,0 +1,65 @@
+// flags: lib/std/string.rv lib/std/vector.rv lib/std/regex.rv lib/testing.rv tests/mod/regexgen.rv
+// the patterns re2rv made tables of (tests/mod/regexgen.rv, of
+// tests/mod/regexgen.pats): each by its tables against the same pattern
+// compiled here, on random texts of a few bytes: the leftmost match and its
+// groups from the start and from any position, and the whole text
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+fn bool agree(*Regex a, *Regex b, Str t, isize from) {
+    if (a.search(t, from) != b.search(t, from))
+        return false;
+    for (isize g = 0; g <= a.groups(); g += 1)
+        if (a.start(g) != b.start(g) || a.end(g) != b.end(g))
+            return false;
+    a.matches(t) == b.matches(t)
+}
+
+fn check(*u8 name, Pattern p, *u8 bytes) {
+    Regex made(p);
+    Str source(p.p, p.n);
+    Regex here(source);
+    Str of(bytes);
+    Rand rnd(5);
+    [48]u8 text;
+    isize found = 0, wrong = 0;
+    for (isize k = 0; k < 4000; k += 1) {
+        isize n = rnd.top(8) as isize % sizeof(text);
+        for (isize i = 0; i < n; i += 1)
+            text[i] = of.p[rnd.top(16) as isize % of.n];
+        Str t(&text[0], n);
+        isize from = rnd.top(8) as isize % (n + 1);
+        if (!agree(&made, &here, t, 0) || !agree(&made, &here, t, from))
+            wrong += 1;
+        found += made.search(t, 0) as isize;
+    }
+    printf("%s: %d found, %d wrong\n", name, found, wrong);
+}
+
+fn isize main() {
+    check("ident", ident, "ab_1 .");
+    check("number", number, "0123.a ");
+    check("pair", pair, "ab12= _");
+    check("bline", bline, "ab\n");
+    check("lazy", lazy, "abcx");
+    check("empty", empty, "xy");
+    check("euro", euro, "a\xe2\x82\xac\xc3\xa9\xc3");
+    check("edge", edge, "ab_ .1");
+    check("word", word, "helo ");
+    check("named", named, "ab12= _");
+
+    Regex re(pair);
+    Str t("x key=42;");
+    printf("pair: %d %d,%d %d,%d %d,%d\n", re.search(t, 0) as i32, re.start(0), re.end(0),
+        re.start(1), re.end(1), re.start(2), re.end(2));
+    // the names of groups, of a pattern with tables and of the same compiled here
+    Regex made(named);
+    Str source(named.p, named.n);
+    Regex here(source);
+    [4]*u8 asked = ["key", "unit", "ke", "none"];
+    for (isize i = 0; i < countof(asked); i += 1) {
+        Str name(asked[i]);
+        printf("%s: %d %d\n", asked[i], made.group(name), here.group(name));
+    }
+    0
+}

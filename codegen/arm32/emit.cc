@@ -38,6 +38,7 @@ static constexpr char names[] =
     "cmn\0"
     "mul\0"
     "mulhu\0"
+    "umull\0"
     "sdiv\0"
     "udiv\0"
     "mla\0"
@@ -87,6 +88,7 @@ static constexpr char names[] =
     "vmov.drr\0"
     "vmov.imm\0"
     "vadd.i\0"
+    "vrhadd.u\0"
     "vsub.i\0"
     "vmul.i\0"
     "vand\0"
@@ -123,6 +125,7 @@ static constexpr char names[] =
     "vshr.u\0"
     "vshr.s\0"
     "vsri\0"
+    "vsra.u\0"
     "vdup\0"
     "vdup.32\0"
     "vld1.8\0"
@@ -205,7 +208,7 @@ ARM32::ARM32() {
   shAdd = 0xfffffffe;  // add with a shifted register
   shAddCls = OC_SHIFT;
   features = FT_MUL | FT_ROT32 | FT_BSWAP | FT_MISALIGNED | FT_SELECT | FT_FSQRT | FT_FMINMAX | FT_FMOVE |
-             FT_INDEXED | FT_FDIV | FT_CARRY | FT_CLZ;
+             FT_INDEXED | FT_FDIV | FT_CARRY | FT_CLZ | FT_CTZ | FT_BITREV;
   // ldr/ldrb any shift of the index, ldrh unscaled; immediates of ldrh, ldrd: 8 bits
   addr.index(0);
   addr.shifts[0] = addr.shifts[2] = 0xff;
@@ -248,6 +251,7 @@ ARM32::ARM32() {
 bool ARM32::enableExt(std::string_view name) {
   if (name == "v6") {
     ext |= EXT_V6;
+    features &= ~(FT_CTZ | FT_BITREV);
     return true;
   }
   bool hadNeon = ext & EXT_NEON;
@@ -263,6 +267,7 @@ bool ARM32::enableExt(std::string_view name) {
     halfFromDouble = false;
   if ((ext & EXT_NEON) && !hadNeon) {
     vec.bytes = 16;
+    vec.avg = true;
     vec.regs = 8;
     vec.splatLocal = true;
     for (u32 k = 0; k < 3; k++)
@@ -383,6 +388,7 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
       {MUL, scOp(OC_MUL)},
       {MLA, scOp(OC_MUL)},
       {MLS, scOp(OC_MUL)},
+      {UMULL, scOp(OC_MUL64)},
       {SDIV, scOp(OC_DIV)},
       {UDIV, scOp(OC_DIV)},
       {SEL, scOp(OC_ALU, 1, 0)},
@@ -415,6 +421,7 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
       {VSQRT, scOp(OC_FDIV)},
       {VRINT, scOp(OC_FADD)},
       {NADD, scOp(OC_VALU)},
+      {NRHADDU, scOp(OC_VALU)},
       {NSUB, scOp(OC_VALU)},
       {NADDL, scOp(OC_VALU)},
       {NADDW, scOp(OC_VALU)},
@@ -438,6 +445,7 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
       {NSHRU, scOp(OC_VALU)},
       {NSHRS, scOp(OC_VALU)},
       {NSRI, scOp(OC_VALU)},
+      {NSRAU, scOp(OC_VALU)},
       {NDUP, scOp(OC_VALU)},
       {NDUPS, scOp(OC_VALU)},
       {NMOVL, scOp(OC_VALU)},
@@ -1436,6 +1444,7 @@ struct A32Emitter : Emitter {
         {VABS, 0x0EB00AC0, EF_VDP1},
         {VSQRT, 0x0EB10AC0, EF_VDP1},
         {NADD, 0xF2000800, EF_NQ_SZ},
+        {NRHADDU, 0xF3000100, EF_NQ_SZ},
         {NSUB, 0xF3000800, EF_NQ_SZ},
         {NMUL, 0xF2000910, EF_NQ_SZ},
         {NCEQ, 0xF3000810, EF_NQ_SZ},
@@ -1516,6 +1525,7 @@ struct A32Emitter : Emitter {
         {NSHRU, 0xF3800010, EF_NSH},
         {NSHRS, 0xF2800010, EF_NSH},
         {NSRI, 0xF3800410, EF_NSH},
+        {NSRAU, 0xF3800110, EF_NSH},
         {CMPI, DP_CMP, EF_CMPI},
         {CMNI, DP_CMN, EF_CMPI},
         {VCVTDS, 0x0EB70AC0, EF_VCVT},
@@ -1576,7 +1586,7 @@ struct A32Emitter : Emitter {
       case EF_CARRYR: dpr(base & 15, d, a, b, (u32)m.imm, AL, base >> 4); break;
       case EF_CARRYI: dpi(base & 15, d, a, (u32)armImm((u32)m.imm), AL, base >> 4); break;
       case EF_NSH:
-        nshift(base, d, m.op == NSRI ? b : a, (m.op == NSHL ? m.aux + (u32)m.imm : 2 * m.aux - (u32)m.imm));
+        nshift(base, d, m.nu == 2 ? b : a, (m.op == NSHL ? m.aux + (u32)m.imm : 2 * m.aux - (u32)m.imm));
         break;
       case EF_CMPI: dpi(base, 0, d, (u32)armImm((u32)m.imm), AL, 1); break;
       case EF_VCVT: {
@@ -1602,6 +1612,7 @@ struct A32Emitter : Emitter {
     case CMPR: dpr(DP_CMP, 0, d, a, (u32)m.imm, AL, 1); break;
     // umull into a scratch low word: r12, else lr (r12 is the result only as spill scratch, in a frame)
     case MULHU: w(cc, 0x00800090 | d << 16 | (d == R12 ? LR : R12) << 12 | b << 8 | a); break;
+    case UMULL: w(cc, 0x00800090 | a << 16 | d << 12 | m.r[3] << 8 | b); break;
     // msb = lsb + width - 1; bfc is bfi from r15
     case BFI:
     case BFC: {

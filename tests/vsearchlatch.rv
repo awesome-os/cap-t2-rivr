@@ -1,0 +1,59 @@
+// search loops whose latch leaves (the next byte is the loop's step),
+// entered from a block with another way on (a condition, a loop before):
+// the vector loop's block for the way back is a new one, the loop's blocks
+// are known by their new numbers. Each a function of its own, called
+// through a value
+// modes: ext
+fn isize guarded(*u8 p, isize n, u8 a, u8 b) {
+    if (a != 0)
+        for (isize i = 0; i < n; i += 1)
+            if (((p[i] == a) as u8 & (p[i + 1] == b) as u8) != 0)
+                return i;
+    -1
+}
+
+fn isize after(*u8 p, isize n, u8 a, u8 b) {
+    isize s = 0;
+    while (p[s] == 0)
+        s += 1;
+    for (isize i = s; i < n; i += 1)
+        if (((p[i] == a) as u8 & (p[i + 1] == b) as u8) != 0)
+            return i;
+    -1
+}
+
+fn isize both(*u8 p, isize n, u8 a, u8 b) {
+    isize i = 0;
+    while (p[i] == 0)
+        i += 1;
+    while (i < n && ((p[i] ^ a) | (p[i + 1] ^ b)) != 0)
+        i += 1;
+    i
+}
+
+fn isize plain(*u8 p, isize n, u8 a, u8 b) {
+    isize i = 0;
+    if (a != 0)
+        while (i < n && ((p[i] ^ a) | (p[i + 1] ^ b)) != 0)
+            i += 1;
+    i
+}
+
+fn isize main(isize argc, **u8 argv) {
+    const isize N = 4096;
+    *u8 m = map(2 * N as i64, 3);
+    isize bad = 0;
+    for (isize at = 0; at < 300; at += 1) {
+        // X Y at `at`, an X alone at every seventh place
+        for (isize j = 0; j < N; j += 1)
+            m[j] = if (j == at) 'X' else if (j == at + 1) 'Y' else if (j % 7 == 0) 'X' else '.';
+        for (isize k = 0; k < 4; k += 1) {
+            isize which = (k + argc - 1) % 4;
+            fn isize(*u8, isize, u8, u8) f = if (which == 0) guarded else if (which ==
+                1) after else if (which == 2) both else plain;
+            if (f(m, N - 96, 'X', 'Y') != at)
+                bad += 1;
+        }
+    }
+    if (bad > 0) 1 else 0
+}

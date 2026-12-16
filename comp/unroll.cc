@@ -28,7 +28,7 @@ struct Unroller {
   Inst *down = nullptr, *count = nullptr;  // countdown after the step and on entry, at the tested width
   u32 pk = 0, lk = 0, ops = 0;
   bool cont = true;  // the latch continues on a true condition
-  bool grd = false;  // i0 < n on entry
+  bool grd = false;  // i0 < n on entry and no wrap
   i64 step = 0;
   Op lt = Op::LtS;
   Loc loc;
@@ -36,7 +36,7 @@ struct Unroller {
   Unroller(IRModule& m, IRFunc* fn) : M(m), f(fn) {}
 
   bool dom(Block* a, Block* b) { return irDominates(f->domIdom, a, b); }
-  bool inLoop(Inst* x) { return x->bb->id < in.n && in[x->bb->id]; }
+  bool inLoop(Inst* x) const { return x->bb->id < in.n && in[x->bb->id]; }
   RIVR_NOINLINE bool addrOnly(Inst* x, u32 d = 0) const {
     if (d > 4 || x->ty != IT_W || (x->op != Op::Shl && x->op != Op::Add))
       return false;
@@ -189,6 +189,29 @@ struct Unroller {
           keys.add() = std::move(key);
       }
     return keys.n;
+  }
+
+  // Copies and fills with constant-offset addresses reuse the same temporaries.
+  bool copyOrFill() const {
+    if (body.n != 1)
+      return false;
+    Inst *load = nullptr, *store = nullptr;
+    for (Inst* x : H->insts) {
+      if (x->dead || x == iv || x == inc || x == cmp || x == H->term() ||
+          x->op == Op::Const || x->op == Op::DbgValue || addrOnly(x))
+        continue;
+      if (x->op == Op::Load && !x->vol && !load)
+        load = x;
+      else if (x->op == Op::Store && !x->vol && !store)
+        store = x;
+      else
+        return false;
+    }
+    if (!store)
+      return false;
+    Inst* value = store->args[1];
+    return load ? value == load && store->args[0] != load && irSoleUser(load) == store
+                : value->op == Op::Const || !inLoop(value);
   }
 
   static bool same(Inst* a, Inst* b) { return a == b || (a->op == Op::Const && b->op == Op::Const && a->imm == b->imm); }
@@ -422,8 +445,9 @@ struct Unroller {
 
   RIVR_NOINLINE void transform(u32 K, i32 room, bool exact) {
     loc = L->term()->loc;
+    bool positive = !exact && !down && guarded(iv->args[pk]);
     if (!exact) {
-      grd = !down && guarded(iv->args[pk]) && noWrap();
+      grd = positive && noWrap();
       if (down)
         cmp->op = cont ? Op::Ne : Op::Eq;  // nonnegative even on the last step
     }
@@ -495,8 +519,8 @@ struct Unroller {
         xphis.push(p);
       }
 
-    Block* PE = nullptr;
-    Inst *m = nullptr, *zero = nullptr, *limit = nullptr, *enter = nullptr;
+    Block *PE = nullptr, *setup = nullptr;
+    Inst *iExit = nullptr, *m = nullptr, *zero = nullptr, *limit = nullptr, *enter = nullptr;
     if (!exact) {
       // the entry test, K copies of the loop counted by u up to m, the test
       // for a remainder and its preheader RJ joining both ways into the loop
@@ -504,11 +528,22 @@ struct Unroller {
       while (f->blocks[at] != H)
         at++;
       PE = block(at);
-      // A countdown supplies the remaining trip count directly: enter and repeat while K - 1 < count.
-      m = down ? count : steps(PE, K);
+      setup = PE;
       zero = down ? nullptr : k(PE, 0);
       limit = down ? k(PE, K - 1) : zero;
-      enter = make(PE, Op::LtU, IT_W, limit, m);
+      // The Kth iteration starts at (K - 1) * step. Round only on the long path.
+      if (positive && !grd && !inc->imm && log2u(K) + log2u((u64)step) < M.wordBits) {
+        Inst *init = iv->args[pk], *span = make(PE, Op::Sub, IT_W, n, init);
+        enter = make(PE, Op::LtU, IT_W, k(PE, (K - 1) * step), span);
+        setup = block(at);
+        // Compare the IV for equality even if the last group wraps to the start.
+        Inst* rounded = make(setup, Op::Add, IT_W, span, k(setup, step - 1));
+        Inst* delta = make(setup, Op::And, IT_W, rounded, k(setup, -(i64)K * step));
+        iExit = make(setup, Op::Add, IT_W, init, delta);
+      } else {
+        m = down ? count : steps(PE, K);
+        enter = make(PE, Op::LtU, IT_W, limit, m);
+      }
       Inst* pt = P->term();
       for (u32 q = 0; q < countof(pt->tgt); q++)
         if (pt->tgt[q] == H)
@@ -593,7 +628,7 @@ struct Unroller {
         map[x->id] = exact ? hv[q] : redOp[q] != Op::Const ? accPhis[q][j]
                                                            : (j ? hv[q] : phis0[q]);
       }
-      if (!exact && !j && !down)
+      if (!exact && !j && !down && !iExit)
         u = make(H0, Op::Phi, IT_W);
       for (u32 b = 0; b < body.n; b++)
         for (Inst* x : body[b]->insts) {
@@ -672,14 +707,16 @@ struct Unroller {
       // guarded ascending loops run the remainder tc mod K times, counted by a counter
       // of its own after a test of that count (the guard of counted loops)
       Block *R = block(at), *RJ = block(at), *RH = grd ? block(at) : nullptr;
-      Inst* u1 = down ? nullptr : make(prevL, Op::Add, IT_W, u, k(prevL, 1));
-      Inst* more = down ? make(prevL, Op::LtU, IT_W, limit, mapped(down)) : make(prevL, Op::LtU, IT_W, u1, m);
+      Inst* u1 = u ? make(prevL, Op::Add, IT_W, u, k(prevL, 1)) : nullptr;
+      Inst* more = iExit ? make(prevL, Op::Ne, IT_W, mapped(inc), iExit) : down ? make(prevL, Op::LtU, IT_W, limit, mapped(down))
+                                                                                : make(prevL, Op::LtU, IT_W, u1, m);
       condbr(prevL, more, H0, R);
-      condbr(PE, enter, H0, RJ);
+      condbr(PE, enter, setup == PE ? H0 : setup, RJ);
+      if (setup != PE)
+        br(setup, H0);
       // closed-form exit value of the counted IV after m unrolled iterations
-      Inst* iExit = nullptr;
       u32 sh = step > 1 ? log2u(K) + log2u((u64)step) : 0;
-      if (!down && !inc->imm && sh < M.wordBits) {
+      if (!iExit && !down && !inc->imm && sh < M.wordBits) {
         Inst* delta = step == 1 ? make(R, Op::And, IT_W, tc, k(R, -(i64)K))
                                 : make(R, Op::Shl, IT_W, m, k(R, sh));
         iExit = make(R, Op::Add, IT_W, iv->args[pk], delta);
@@ -694,7 +731,7 @@ struct Unroller {
         condbr(R, mapped(cmp), XE, RJ);
       if (u)
         for (Block* p : H0->preds)
-          addArg(u, p == PE ? zero : u1);
+          addArg(u, p == setup ? zero : u1);
       // a loop value after the loop from PE (only where i0 < n fails: never)
       Vec<Inst*> none;
       for (Inst* v : outs) {
@@ -715,13 +752,13 @@ struct Unroller {
           Inst* id = identityConst(PE, x->ty, redOp[q]);
           for (u32 j = 0; j < K; j++)
             for (Block* p : H0->preds)
-              addArg(accPhis[q][j], p == PE ? (j ? id : init) : accFin[q][j]);
+              addArg(accPhis[q][j], p == setup ? (j ? id : init) : accFin[q][j]);
           fin = combineTree(R, redOp[q], x->ty, accFin[q]);
           redComb[x->args[lk]->id] = fin;
         } else {
           fin = mapped(x->args[lk]);
           for (Block* p : H0->preds)
-            addArg(phis0[q], p == PE ? init : fin);
+            addArg(phis0[q], p == setup ? init : fin);
           if (x == iv && iExit)
             fin = iExit;
         }
@@ -844,20 +881,21 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
       }
     }
     u32 rs = u.streams();
-    i32 room = (i32)m.addr.intRegs - loopValues(f, u.in, (m.features & FT_INDEXED) != 0, !exact);
+    bool indexed = (m.features & FT_INDEXED) != 0;
+    i32 regs = (i32)m.addr.intRegs;
+    i32 room = regs - loopValues(f, u.in, indexed, !exact);
     if (rs) {
       while (K >= 2 && (i32)((K - 1) * rs) > room)
         K /= 2;
       if (K < 2)
         continue;
-    } else if (room < (exact || m.addr.intRegs < 8 ? -2 : 0)) {
+    } else if (exact && room < -2) {
       u32 shiftPhis = 0;
-      if (exact)
-        for (Inst* p : u.H->insts)
-          if (!p->dead && p->op == Op::Phi) {
-            Inst* bk = p->args[u.lk];
-            shiftPhis += bk && !bk->dead && bk->bb == u.H && bk->op == Op::Phi && bk != p;
-          }
+      for (Inst* p : u.H->insts)
+        if (!p->dead && p->op == Op::Phi) {
+          Inst* bk = p->args[u.lk];
+          shiftPhis += bk && !bk->dead && bk->bb == u.H && bk->op == Op::Phi && bk != p;
+        }
       if (shiftPhis < 3)
         continue;
       while (K > 4)
@@ -866,6 +904,9 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
         K /= 2;
       if (K < 2)
         continue;
+    } else if (!exact && room < (regs < 8 ? -2 : 0) &&
+               (!u.copyOrFill() || loopValues(f, u.in, indexed, false) >= regs)) {
+      continue;
     }
     bool doExact = exact && ctc >= K && !(ctc % K);
     if (!doExact && u.ops > UNROLL_BODY)

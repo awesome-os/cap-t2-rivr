@@ -63,7 +63,7 @@ enum class Op : u8 {
   // multi-way branches, their targets are the block's successors in order:
   // Switch(v, c1, ..., cn) goes to succs[k] for v == ck, else succs[0]
   // (constants ck, until the generic expansion); JumpTable(i) to succs[i]
-  // for 0 <= i < succs.n (bounds checked before)
+  // for 0 <= i < succs.n, with imm extra copies of the last entry
   Switch,
   JumpTable,
   // counted loops (FT_CLOOP): CountSet(n) sets the loop count register,
@@ -104,7 +104,7 @@ enum class Op : u8 {
   // targets below 64 bits
   Ext64,
   Trunc64,  // integer to a wider IR integer type ty (sign), and to a narrower one
-  MulHU,    // high word of the unsigned word product
+  MulHU,    // high half of the unsigned word or lane product
   MulHS,    // high word of the signed word product
   Select,   // args[0] nonzero ? args[1] : args[2], words
   CallRes,  // result piece imm (1 and up) of the preceding call
@@ -127,7 +127,8 @@ enum class Op : u8 {
   // operand type, VAll(m) is 1 when every lane of m is nonzero, VFirst(m)
   // the index of m's first
   // zero lane (only defined when there is one; on partial units, lanes are
-  // the active ones, and without a zero lane VFirst is their number);
+  // the active ones, and without a zero lane VFirst is their number); imm
+  // n > 0: of m's first n lanes only (vectors of VecUnit::entry bytes);
   // VLanes is the lanes of imm bytes of a whole vector (units with exact);
   // VRed(v, vl[, acc]) the reduction of v's vl lanes by the operation imm (Add,
   // Xor, Or, And, FAdd) into a word or float, modulo the lanes' width (units
@@ -168,9 +169,9 @@ enum class Op : u8 {
   // lanes into one of S byte lanes (a low half, b high half); aux 1: lanes
   // fit signed 8 * S bits
   VNarrow,
-  // VDotB(v0[, v1], coeff) (VC_DOTB): weighted byte dot-product of interleaved
+  // VDotB(v0[, v1], coeff): weighted byte dot-product of interleaved
   // structures of imm (2 or 4) bytes into i16 lanes; aux 0: v unsigned, coeff
-  // signed; aux 1: coeff unsigned, v signed (biased by 0x80)
+  // signed; aux 1: coeff unsigned, v signed (biased by 0x80); aux 2: both unsigned
   VDotB,
   VReverse,  // reverse all lanes of a full fixed-width vector
   VExtract,  // element imm of the vector viewed as size-byte lanes, zero extended
@@ -212,6 +213,7 @@ enum class Op : u8 {
   // inline assembly (M.asms[imm]): raw machine bytes with explicit register
   // inputs (args), outputs (result + CallRes), and clobbers
   Asm,
+  UAvg,  // unsigned rounded average of byte or halfword lanes, (a + b + 1) >> 1
   COUNT,
 };
 
@@ -741,10 +743,16 @@ struct VecUnit {
   u8 cvtBits = 0;            // VC_CVT: IToF rounds correctly only integers of these signed bits (0 all)
   u8 perm = 0;               // byte permutes within blocks of perm bytes (VPerm, VLoad and VStore aux 4)
   bool reverse = false;      // VReverse of full fixed-width vectors
+  bool avg = false;          // UAvg on 8- and 16-bit lanes
+  bool mulhi16 = false;      // MulHU on 16-bit lanes
+  enum Dot4 : u8 { NONE,
+                   U8S8,
+                   U8U8 } dot4 = NONE;  // four products accumulated in a word
   bool permPart = false;     // VStore aux 4 of fewer bytes than a block
   bool slp = false;          // 2-wide f64 SLP (VPack, VSwap, 2-lane VLoad/VStore)
   bool permMem = false;      // VPerm reads a constant control from memory (no register)
   bool earlyUnroll = false;  // unroll fixed-width EarlyExit loops 4x
+  u8 entry = 0;              // bytes of an EarlyExit loop's single vectors ahead of its aligned loop, 0 = bytes
   u32 width(u8 ty) const { return isVecFloat(ty) && fpBytes ? (u32)fpBytes : bytes; }
   u32 maxBytes() const { return fpBytes > bytes ? (u32)fpBytes : bytes; }
 };

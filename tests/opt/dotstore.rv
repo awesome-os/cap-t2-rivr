@@ -1,0 +1,46 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: ext
+// ir-target: x86-64
+// ir-flags: --cpu +avx2
+// ir: vdotb.4
+// Only the cleanup loop narrows a single vector.
+// asm: phaddw
+// asm-count: 1 vextracti128
+
+pub fn weighted(*u8 out, *u8 src, isize n) {
+    for (isize i = 0; i < n; i += 1) {
+        u32 r = src[4 * i] as u32, g = src[4 * i + 1] as u32, b = src[4 * i + 2] as u32;
+        out[i] = ((54 * r + 183 * g + 19 * b + 128) >> 8) as u8;
+    }
+}
+
+const isize N = 131;
+[6 * N]u8 data, expected;
+
+fn isize main() {
+    auto f = weighted;
+    *volatile u8 ref = &expected[0];
+    [6]isize offsets = [0, N - 1, N, N + 4, N + 64, 5 * N];
+    for (isize n = 0; n <= N; n += 1) {
+        for (isize k = 0; k < countof(offsets); k += 1) {
+            for (isize i = 0; i < countof(data); i += 1) {
+                data[i] = (i * 73 + n) as u8;
+                ref[i] = data[i];
+            }
+
+            isize dst = offsets[k];
+            f(&data[dst], &data[N], n);
+            for (isize i = 0; i < n; i += 1) {
+                isize j = N + 4 * i;
+                u32 r = ref[j] as u32, g = ref[j + 1] as u32, b = ref[j + 2] as u32;
+                ref[dst + i] = ((54 * r + 183 * g + 19 * b + 128) >> 8) as u8;
+            }
+            for (isize i = 0; i < countof(data); i += 1)
+                if (data[i] != expected[i])
+                    return 1;
+        }
+    }
+    0
+}

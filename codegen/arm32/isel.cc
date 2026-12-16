@@ -27,6 +27,7 @@ static i32 vfpImm(u64 bits, bool dbl) {
 const u8 VL_W = VL_8 | VL_16 | VL_32;
 static const VecForm neonForms[] = {
     {::Op::Add, VL_W, VS_BIN, NADD},
+    {::Op::UAvg, VL_8 | VL_16, VS_BIN, NRHADDU},
     {::Op::Sub, VL_W, VS_BIN, NSUB},
     {::Op::Mul, VL_W, VS_BIN, NMUL},
     {::Op::And, VL_W, VS_BIN, NAND},
@@ -1104,6 +1105,13 @@ struct Sel : ISel {
   RIVR_NOINLINE void vinst(Inst* i) {
     if (vskip.n && vskip[i->id])
       return;
+    if (Inst* sh = neonSra(i, vskip)) {
+      if (sh != i) {
+        putMov(v(i), reg(sh->args[0]), false);
+        putRI(NSRAU, v(i), v(i), v(i), sh->args[1]->imm).aux = 8 * laneBytes(i->ty);
+      }
+      return;
+    }
     if (vecMulAcc(i) || notMask(i))
       return;
     if (vnarrow.n && vnarrow[i->id] == 2) {
@@ -1292,6 +1300,11 @@ struct Sel : ISel {
     cb->insts.back().imm = r.width | r.lsb << 8;
   }
 
+  void foldMore(Block* b) override {
+    if (M.level)
+      pairProducts(b);
+  }
+
   void inst(Inst* i) override {
     if (vskip.n && vskip[i->id])
       return;
@@ -1303,6 +1316,17 @@ struct Sel : ISel {
     Inst* b = i->args.n > 1 ? i->args[1] : nullptr;
     u32 lsb, w;
     bool sgn;
+    if (Inst* p = productMate(i)) {
+      bool low = i->op == ::Op::Mul;
+      u32 ra = reg(a), rb = reg(b);
+      MInst& m = putP(UMULL);
+      m.nd = m.nu = 2;
+      m.r[0] = v(low ? i : p);
+      m.r[1] = v(low ? p : i);
+      m.r[2] = ra;
+      m.r[3] = rb;
+      return;
+    }
     if (!(T.ext & EXT_V6) && bitField(i, 32, x, lsb, w, sgn)) {
       putI(sgn ? SBFX : UBFX, v(i), reg(x), w | lsb << 8);
       return;
@@ -1544,6 +1568,22 @@ struct Sel : ISel {
     }
     case ::Op::Neg: putI(RSBI, v(i), reg(a), 0); break;
     case ::Op::Not: putI(MVNR, v(i), reg(a), 0); break;
+    case ::Op::BitRev:
+    case ::Op::Ctz: {
+      bool count = i->op == ::Op::Ctz;
+      u32 n = (u32)i->imm, src = reg(a), rev = count || n < 32 ? newV() : v(i);
+      if (count && n < 32 && !i->sign) {
+        u32 t = newV();
+        putI(ORRI, t, src, 1u << n);
+        src = t;
+      }
+      putI(RBIT, rev, src);
+      if (count)
+        putI(CLZ, v(i), rev);
+      else if (n < 32)
+        putI(LSRI, v(i), rev, 32 - n);
+      break;
+    }
     case ::Op::Clz: {
       // a narrower field goes to the top, with a one below it so that 0 counts its width
       u32 n = (u32)i->imm, ra = reg(a);

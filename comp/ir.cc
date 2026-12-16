@@ -127,7 +127,8 @@ static constexpr char opNames[] =
     "subc\0"
     "memcopy\0"
     "memset\0"
-    "asm\0";
+    "asm\0"
+    "uavg\0";
 static_assert(countStrs(opNames) == (u32)Op::COUNT, "opNames out of sync");
 
 const char* opName(Op o) { return nthStr(opNames, (int)o); }
@@ -1555,7 +1556,8 @@ void irPrint(IRModule& m, FILE* out, const Vec<u8>* only) {
             fprintf(out, ".s");
           break;
         case Op::VDotB:
-          fprintf(out, ".%lld%s", (long long)i->imm, i->aux ? ".b" : "");
+          fprintf(out, ".%lld%s", (long long)i->imm, i->aux == 2 ? ".u" : i->aux ? ".b"
+                                                                                 : "");
           break;
         case Op::FMA:
           if (i->aux)
@@ -1622,6 +1624,8 @@ void irPrint(IRModule& m, FILE* out, const Vec<u8>* only) {
         if (i->op == Op::Switch || i->op == Op::JumpTable)
           for (u32 k = 0; k < i->bb->succs.n; k++)
             fprintf(out, "%sb%u", k ? ", " : " -> ", i->bb->succs[k]->id);
+        if (i->op == Op::JumpTable && i->imm)
+          fprintf(out, " (+%lld)", (long long)i->imm);
         fputc('\n', out);
       }
     }
@@ -2099,8 +2103,12 @@ Block* decided(Inst* t, i64 v) {
         return t->bb->succs[k];
     return t->bb->succs[0];
   }
-  if (t->op == Op::JumpTable)
-    return v >= 0 && (u64)v < t->bb->succs.n ? t->bb->succs[(u32)v] : nullptr;
+  if (t->op == Op::JumpTable) {
+    u32 n = t->bb->succs.n;
+    if (v < 0 || (u64)v >= n + (u64)t->imm)
+      return nullptr;
+    return t->bb->succs[std::min((u32)v, n - 1)];
+  }
   return t->tgt[0];
 }
 

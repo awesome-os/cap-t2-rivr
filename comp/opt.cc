@@ -1444,17 +1444,26 @@ RIVR_NOINLINE bool Opt::simplifyPhi(Inst* i) {
     }
   }
   if (isVecTy(i->ty) && i->args.n >= 2) {
+    // Merge the bytes before testing their signs, so VFirst can use the
+    // same sign bits as the VAll tests on the incoming paths.
+    Inst* lhs = i->args[0]->op == Op::LtS ? i->args[0]->args[0] : nullptr;
+    Inst* use = lhs ? irSoleUser(i) : nullptr;
+    bool signs = use && use->op == Op::VFirst && M.vec.bytes && i->ty == IT_V8 &&
+                 lhs->op == Op::VSplat && lhs->bb != i->bb && isK(lhs->args[0], -1);
     bool allNot = true;
-    for (Inst* a : i->args)
+    for (Inst* a : i->args) {
       allNot &= a->op == Op::Not && a->bb != i->bb && a->args[0]->ty == i->ty;
-    if (allNot) {
+      signs &= a->op == Op::LtS && a->bb != i->bb && a->args[0] == lhs;
+    }
+    if (allNot || signs) {
       Inst* np = insertAt(i->bb, 0, Op::Phi, i->ty, i->loc);
       for (Inst* a : i->args)
-        addArg(np, a->args[0]);
+        addArg(np, a->args[signs ? 1 : 0]);
       u32 k = 0;
       while (i->bb->insts[k]->op == Op::Phi)
         k++;
-      Inst* nn = insertAt(i->bb, k, Op::Not, i->ty, i->loc, np);
+      Inst* nn = signs ? insertAt(i->bb, k, Op::LtS, i->ty, i->loc, lhs, np)
+                       : insertAt(i->bb, k, Op::Not, i->ty, i->loc, np);
       replace(i, nn);
       return true;
     }
@@ -1749,6 +1758,9 @@ bool Opt::simplifyInst(Inst* i) {
         return mutate2K(i, Op::Shl, a, log2u((u64)b->imm));
       break;
     case Op::And:
+      // An outer mask discards all the bits set by the inner OR.
+      if (i->ty == IT_W && isC(b) && a->op == Op::Or && isC(a->args[1]) && !(a->args[1]->imm & b->imm))
+        return mutate2(i, Op::And, a->args[0], b);
       // (-x) & 2^k -> x << k (or x when k == 0) for 1-bit x
       if (i->ty == IT_W && isC(b) && a->op == Op::Neg && a->ty == IT_W && bounds(a->args[0]).isBool()) {
         u64 u = (u64)b->imm & wmask;
@@ -1764,6 +1776,9 @@ bool Opt::simplifyInst(Inst* i) {
     case Op::Or:
       if (i->ty != IT_W)
         break;
+      // A following OR restores every bit the AND could clear.
+      if (isC(b) && a->op == Op::And && isC(a->args[1]) && !(bounds(a->args[0]).uMask() & ~(u64)(a->args[1]->imm | b->imm)))
+        return mutate2(i, Op::Or, a->args[0], b);
       // (x << c1) | (x >>u c2) -> rotl_w(x, c1) for w = 32 or 64 (c1 + c2 == w)
       if (!expanded) {
         auto strip32 = [](Inst* v) {
@@ -1856,12 +1871,20 @@ bool Opt::simplifyInst(Inst* i) {
       // (x << c1) << c2 -> x << (c1 + c2)
       if (a->op == Op::Shl && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm + (u64)b->imm < W)
         return mutate2K(i, Op::Shl, a->args[0], a->args[1]->imm + b->imm);
-      // Cancel an exact right shift against a left shift, leaving the address scale.
-      if (a->op == Op::ShrL && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm <= (u64)b->imm &&
+      // The left shift discards any sign fill. Mask the lost low bits only
+      // when the smaller scale now folds into an add.
+      if ((a->op == Op::ShrL || a->op == Op::ShrA) && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm <= (u64)b->imm &&
           irRealUsers(a, 2) == 1) {
-        u32 n = (u32)a->args[1]->imm;
-        if (n && (knownZeroBits(a->args[0], W) & lowMask(n)) == lowMask(n))
-          return mutate2K(i, Op::Shl, a->args[0], b->imm - n);
+        u32 n = (u32)a->args[1]->imm, m = (u32)b->imm;
+        Inst* x = a->args[0];
+        if (n && (knownZeroBits(x, W) & lowMask(n)) == lowMask(n))
+          return mutate2K(i, Op::Shl, x, m - n);
+        Inst* u = irSoleUser(i);
+        if (n && n < 32 && u && u->op == Op::Add && (M.shAdd >> (m - n) & 1) && !(M.shAdd >> m & 1)) {
+          Inst* k = constBefore(i, (i64)~lowMask(n), IT_W);
+          Inst* masked = insertAt(i->bb, indexOf(i->bb, i), Op::And, IT_W, i->loc, x, k);
+          return mutate2K(i, Op::Shl, masked, m - n);
+        }
       }
       break;
     case Op::ShrL:
@@ -2537,6 +2560,9 @@ RIVR_NOINLINE void Opt::foldSwitch(Block* b, Inst* t) {
 
 // s's operations if it is a side from B to J that may run unconditionally
 RIVR_NOINLINE static bool ifcSafe(Inst* i) {
+  // VFirst stays behind its guard: the branch has the sign bits it needs
+  if (i->op == Op::VFirst)
+    return false;
   return i->op != Op::Phi && isPure(i) && i->op != Op::Load && i->op != Op::VLoad && !isVecTy(i->ty) &&
          i->op != Op::DivS && i->op != Op::DivU && i->op != Op::RemS && i->op != Op::RemU;
 }
@@ -5212,6 +5238,33 @@ void Opt::thread() {
       domDirty = false;
     }
   };
+  // A guard and a latch may both constrain the same loop phi. Translate
+  // the comparison on every incoming edge, with linear total work.
+  u32 phiEdges = f->blocks.n;
+  auto phiDecides = [&](Inst* q, i64& result) {
+    if (!isCmp(q->op) || q->args.n != 2 || q->args[0]->ty != IT_W)
+      return false;
+    Inst *x = q->args[0], *y = q->args[1];
+    if (x->op != Op::Phi && y->op != Op::Phi)
+      return false;
+    needDom();
+    if (x->op != Op::Phi || (y->op == Op::Phi && dominates(x->bb, y->bb)))
+      std::swap(x, y);
+    Block* h = x->bb;
+    if (!h->preds.n || h->preds.n > phiEdges || order[q->bb->id] < 0)
+      return false;
+    // The other value must already be available on entry or itself a phi.
+    if (!isC(y) && (y->bb == h ? y->op != Op::Phi : !dominates(y->bb, h)))
+      return false;
+    phiEdges -= h->preds.n;
+    for (u32 k = 0; k < h->preds.n; k++) {
+      i64 v;
+      if (order[h->preds[k]->id] < 0 || !edgeDecides(h, k, q, v) || (k && v != result))
+        return false;
+      result = v;
+    }
+    return true;
+  };
   struct ThreadPlan {
     Block *T, *p, *S;
   };
@@ -5221,6 +5274,11 @@ void Opt::thread() {
     Inst* t = T->term();
     if (!t || t->op != Op::CondBr || t->tgt[0] == t->tgt[1] || T == f->blocks[0])
       continue;
+    i64 result = 0;
+    if (phiDecides(t->args[0], result)) {
+      toConst(t->args[0], result, IT_W);
+      continue;
+    }
     bool ok = true;
     u32 ops = 0, maxOps = M.size >= 2 ? 0 : M.size ? 1
                                                    : 4;
@@ -5296,9 +5354,43 @@ void Opt::thread() {
     domDirty = true;
 }
 
+// Give the only calling block its own short return so the frame can
+// be shrink-wrapped around it (Mueller and Whalley, PLDI 1992).
+void Opt::splitCallExit() {
+  if (f->blocks.n < 3)
+    return;
+  Block* p = nullptr;
+  for (Block* b : f->blocks)
+    for (Inst* i : b->insts)
+      if (!i->dead && isCall(i->op)) {
+        if (p && p != b)
+          return;
+        p = b;
+      }
+  Block* t = p ? jumpsTo(p) : nullptr;
+  if (!t || p == f->blocks[0] || p->preds.n != 1 || t->preds.n < 2 || !returns(t))
+    return;
+  u32 ops = 0;
+  for (Inst* i : t->insts) {
+    if (i->dead || i->op == Op::Phi || i->op == Op::DbgValue || i->op == Op::Const || i->op == Op::Ret)
+      continue;
+    if (++ops > 4 || (!numberable(i) && i->op != Op::Load && i->op != Op::Store))
+      return;
+  }
+  for (u32 k = 0; k < t->preds.n; k++)
+    if (t->preds[k] == p) {
+      threadEdge(t, k, nullptr);
+      irCleanup(f, false);
+      return;
+    }
+}
+
+// With no successor, copy the return directly into its jumping predecessor.
 void Opt::threadEdge(Block* T, u32 k, Block* S) {
   Block* p = T->preds[k];
-  Block* Tp = f->newBlock(true, false);
+  Block* Tp = S ? f->newBlock(true, false) : p;
+  if (!S)
+    kill(p->term());
   if (!++stamp) {
     seenAt.fill(0);
     fedAt.fill(0);
@@ -5318,7 +5410,7 @@ void Opt::threadEdge(Block* T, u32 k, Block* S) {
     }
   auto mapped = [&](Inst* a) { return has(a->id) && a->bb == T ? map[a->id] : a; };
   for (Inst* i : T->insts) {
-    if (i->dead || i->op == Op::Phi || i == T->term())
+    if (i->dead || i->op == Op::Phi || (S && i == T->term()))
       continue;
     Inst* c = f->newInst(i->op, i->ty, Tp, i->loc);
     irCopyMeta(c, i);
@@ -5328,6 +5420,10 @@ void Opt::threadEdge(Block* T, u32 k, Block* S) {
     Tp->insts.push(c);
     seenAt[i->id] = mark;
     map[i->id] = c;
+  }
+  if (!S) {
+    removeEdge(f, p, T);
+    return;
   }
   Inst* j = f->newInst(Op::Br, IT_VOID, Tp, T->term()->loc);
   j->tgt[0] = S;
@@ -8063,6 +8159,13 @@ void Opt::run() {
       irCleanup(f, false);
     if (M.size < 2 && (changed || stable) && loadPRE(!changed)) {
       irCleanup(f, false);
+      // A load phi can make a repeated branch decidable on one edge.
+      if (!lean()) {
+        changed = false;
+        thread();
+        if (changed)
+          irCleanup(f, false);
+      }
       tidy();
     }
     if (!lean() && sinkLoopStores()) {
@@ -8271,6 +8374,8 @@ void tidyExpanded(IRModule& m, IRFunc* f, u32 level) {
   if (!f->cleanCyclic)
     irCleanup(f, true);
   o.layout();
+  if (!o.lean())
+    o.splitCallExit();
   o.sinkCompares();
   o.setZeroAbove();
   o.trimScratch();
