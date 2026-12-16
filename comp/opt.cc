@@ -2291,6 +2291,9 @@ RIVR_NOINLINE void Opt::place(Block* b, u32 lo, u32 from, u32 to) {
     at[old[p]->id] = 0;
     b->insts[j++] = old[p];
   }
+  trimScratchVec(nd);
+  trimScratchVec(at);
+  trimScratchVec(old);
 }
 
 // the most leaves of b[lo..k] live at once, from definition to use: the
@@ -5296,6 +5299,9 @@ void Opt::dominatingConditions() {
   trimScratchVec(dfs);
   trimScratchVec(depthStart);
   trimScratchVec(eqs);
+  trimScratchVec(swFrom);
+  trimScratchVec(swHits);
+  trimScratchVec(swHit);
   if (eqSlot.cap > 65536)
     eqSlot.reset();
   if (factCnt.cap > 65536)

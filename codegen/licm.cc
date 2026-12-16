@@ -192,9 +192,11 @@ struct Licm {
     };
     for (u32 s : f.blocks[b].succs) {
       for (u32 k = lv.inOff[s]; k < lv.inOff[s + 1]; k++)
-        set(lv.in[k], true);
+        if (v[lv.in[k]].canon == lv.in[k] + VREG0)
+          set(lv.in[k], true);
       for (u32 x : added[s])
-        set(x, true);
+        if (v[x].canon == x + VREG0)
+          set(x, true);
     }
     Vec<MInst>& is = f.blocks[b].insts;
     for (u32 k = is.n; k-- > 0;) {
