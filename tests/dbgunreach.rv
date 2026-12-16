@@ -1,0 +1,127 @@
+// irCleanup took the instructions of blocks no path reaches out without
+// the debug markers that stay: a marker kept a dead constant (-g --verify-ir)
+// flags: -O3 --vec-regs 2 -g --verify-ir -Wno-unused-variable -Wno-unused-parameter -Wno-tautological-compare
+// exit: 0
+volatile u64 vseed = 910905;
+u64 gsum, gd;
+
+fn note(i64 id, u64 v) {
+    gsum = ((gsum ^ v) * 1099511628211);
+}
+
+struct P0 {
+    u16 m0;
+    [8]f32 m1;
+    i8 m3;
+    u8 m6;
+}
+
+struct P1 {
+    P0 m2;
+}
+
+P1 gs_1;
+
+struct P2 {
+    i32 m0;
+    P0 m2;
+}
+
+P2 gs_2;
+i8 g_i8_0 = 0;
+i8 g_i8_1 = 0;
+[64]i8 ga_i8_0;
+[32]i8 ga_i8_1;
+u8 g_u8_0 = 0;
+[64]u8 ga_u8_0;
+[16]u8 ga_u8_1;
+[64]i16 ga_i16_0;
+[256]i16 ga_i16_1;
+const [16]i16 kt_i16 = [(-17721), (-13394), 69, (-985), (-32767), 28, (-16225), 371, (-32768), (-4),
+    10611, 32767, (-7936), (-2455), (-2), (-30524)];
+[64]u16 ga_u16_0;
+[32]u16 ga_u16_1;
+bool g_bool_0 = true;
+
+fn init0() {
+    u64 x = vseed ^ 0;
+    for (isize i = 0; i < 64; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_i8_0[i] = (x >> 33) as i8;
+    }
+    for (isize i = 0; i < 32; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_i8_1[i] = (x >> 33) as i8;
+    }
+    g_i8_0 = 0;
+    g_i8_1 = 0;
+    for (isize i = 0; i < 64; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_u8_0[i] = (x >> 33) as u8;
+    }
+    for (isize i = 0; i < 16; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_u8_1[i] = (x >> 33) as u8;
+    }
+    g_u8_0 = 0;
+    for (isize i = 0; i < 64; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_i16_0[i] = (x >> 33) as i16;
+    }
+    for (isize i = 0; i < 256; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_i16_1[i] = (x >> 33) as i16;
+    }
+    for (isize i = 0; i < 64; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_u16_0[i] = (x >> 33) as u16;
+    }
+    for (isize i = 0; i < 32; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_u16_1[i] = (x >> 33) as u16;
+    }
+}
+
+fn reinit() {
+    init0();
+}
+
+fn u64 gstate() {
+    u64 r = gsum;
+    r
+}
+
+pub fn u8 f2(*P2 p0) {
+    u64 h = 6;
+    isize i1 = 4;
+    while (i1 > 0)
+        i1 -= 1;
+    for (isize i11 = 0; i11 < ((kt_i16[i1] & 7) as isize) && i11 < 5; i11 += 1) {
+        if ((((45474 as u16) > ga_u16_1[i11]) == (p0.m2.m3 >= ga_i8_1[i1])) !=
+                ((6 as u16) == p0.m2.m0)) != ((p0.m2.m1[3] < (65.0 as f32)) ==
+                (((8191 as u16) <= 0xfffc) && g_bool_0)) {
+            h ^= (p0.m0 as u64);
+            switch ((p0.m2.m6 ^ ((6 as u8) * gs_1.m2.m6)) & 15) {
+            case 0, 3:
+                {
+                    [16]i8 a12;
+                    for (isize i13 = 0; i13 < 16; i13 += 1)
+                        a12[i13] = ((i13 as i8) * (-13));
+                }
+            }
+        }
+    }
+    (h as u8)
+}
+
+fn drv0() {
+    reinit();
+    u64 r = (f2(&gs_2) as u64);
+    note(2, r * 31 + gstate());
+}
+
+fn isize main(isize argc, **u8 argv) {
+    init0();
+    drv0();
+    0
+}

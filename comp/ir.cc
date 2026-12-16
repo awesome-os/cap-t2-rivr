@@ -1025,6 +1025,13 @@ void irCleanup(IRFunc* f, bool cyclicDce) {
               if (a->bb->reachable)
                 removeUser(a, i);
             i->args.reset();
+            // debug markers that stay lose the value (only they can use one
+            // of a block no path reaches)
+            for (u32 q = i->users.n; q-- > 0;) {
+              Inst* u = i->users[q];
+              if (u->op == Op::DbgValue && !u->dead && u->bb->reachable)
+                clearDbg(u);
+            }
             i->users.reset();
             i->dead = true;
           }
