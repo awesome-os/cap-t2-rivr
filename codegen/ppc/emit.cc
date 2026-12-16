@@ -1672,8 +1672,8 @@ void PPC::emitStart(Obj& o, u32 mainIdx, u8 mainTy, bool args) {
     } else {
       put(dform(14, 30, 0, 0));  // li r30, 0
     }
-    // Align r1 to 64 bytes (rlwinm for 32-bit, rldicr r1, r1, 0, 57 for 64-bit), allocate & zero 1344-byte abi::IoRing
-    put(w32 ? 0x54210032u : 0x78210064u);
+    // Align r1 to 64 bytes, allocate & zero 1344-byte abi::IoRing
+    put(w32 ? rlwinm(R1, R1, 0, 0, 25) : rld(1, R1, R1, 0, 57));  // clrrwi/clrrdi r1, r1, 6
     static constexpr u32 krnlExit[] = {
         dform(14, R1, R1, -1344),
         dform(14, 5, 0, 0),

@@ -35,7 +35,8 @@ pub const u8 KRNL_OP_PROTECT = 33;
 pub const u8 KRNL_OP_DUP2 = 49;
 pub const u8 KRNL_OP_FTRUNCATE = 52;
 pub const u8 KRNL_OP_ISATTY = 53;
-pub const u32 KRNL_OPEN_EXISTING = 128;
+pub const u8 KRNL_OP_FILE_STATUS = 59;
+pub const u8 KRNL_OP_FILE_POSITION = 60;
 
 // krnl abi::SqeFlags & spawn flags
 pub const u8 KRNL_SQE_SHM = 1;
@@ -57,6 +58,10 @@ pub const u32 KRNL_OPEN_EXCLUSIVE = 32;
 pub const u32 KRNL_CREATE_MODE = 64;
 pub const u32 KRNL_CREATE_MODE_SHIFT = 8;
 pub const u32 KRNL_STAT_NOFOLLOW = 1;
+
+// krnl abi::PositionOp
+const u32 KRNL_POSITION_HOLD = 1;
+const u32 KRNL_POSITION_SET = 2;
 
 // krnl abi::ErrCode
 pub const i64 KRNL_ERR_INVAL = -1;
@@ -111,11 +116,9 @@ const i64 KRNL_SHM_BYTES = 65536;
 const i64 KRNL_SHM_SMALL = 4096;
 const i64 KRNL_HALF_PAGE = KRNL_SHM_SMALL / 2;
 
-[KRNL_FDS]u64 g_krnl_fd_off;
-[KRNL_FDS]bool g_krnl_pipe_reader;
 [KRNL_FDS]bool g_krnl_udp;
 [KRNL_FDS]i32 g_krnl_tcp;  // conversation number + 1
-[KRNL_FDS]u64 g_krnl_fd_size;
+[KRNL_FDS]u8 g_krnl_fd_append;  // 0 not asked, 1 no, 2 yes
 [KRNL_FDS]bool g_krnl_fd_sized;
 [KRNL_FDS]i64 g_krnl_fd_chunk;
 [KRNL_FDS]i64 g_krnl_fd_wchunk;
@@ -241,8 +244,7 @@ pub fn i64 krnl_open(*u8 path, i64 flags, i64 mode = 0o644) {
     if (fd == KRNL_ERR_EXISTS)
         return -17;
     if fd >= 0 && fd < KRNL_FDS {
-        g_krnl_fd_off[fd] = 0;
-        g_krnl_fd_size[fd] = 0;
+        g_krnl_fd_append[fd] = if ((kf & KRNL_OPEN_APPEND) != 0) 2 else 1;
         g_krnl_fd_sized[fd] = false;
         g_krnl_fd_chunk[fd] = KRNL_SHM_SMALL;
         g_krnl_fd_wchunk[fd] = KRNL_SHM_BYTES;
@@ -252,7 +254,6 @@ pub fn i64 krnl_open(*u8 path, i64 flags, i64 mode = 0o644) {
             sr = krnl_ring_call(KRNL_OP_STAT, 0, path as usize as u64, krnl_cstrlen(path), 0, 0,
                 (&st) as usize as u64);
         if sr == 0 && st.kind == 1 {
-            g_krnl_fd_size[fd] = st.size as u64;
             g_krnl_fd_sized[fd] = true;
             g_krnl_fd_chunk[fd] = KRNL_SHM_BYTES;
         }
@@ -268,8 +269,6 @@ pub fn i64 krnl_ftruncate(i64 fd, i64 len) {
     i64 r = KRNL_ERR_AGAIN;
     while (r == KRNL_ERR_AGAIN)
         r = krnl_ring_call(KRNL_OP_FTRUNCATE, fd as u32, 0, 0, 0, len as u64);
-    if (r == 0)
-        g_krnl_fd_size[fd] = len as u64;
     if (r == KRNL_ERR_INVAL)
         return -22;
     if (r == -6)
@@ -278,19 +277,27 @@ pub fn i64 krnl_ftruncate(i64 fd, i64 len) {
 }
 
 pub fn i64 krnl_pipe(*i32 fds) {
-    i64 rc = krnl_ring_call(KRNL_OP_PIPE, 0, fds as usize as u64, 8, 0);
-    if (rc >= 0 && fds[0] >= 0 && fds[0] as i64 < KRNL_FDS)
-        g_krnl_pipe_reader[fds[0]] = true;
-    rc
+    krnl_ring_call(KRNL_OP_PIPE, 0, fds as usize as u64, 8, 0)
+}
+
+pub fn i64 krnl_dup2(i64 oldfd, i64 newfd) {
+    i64 r = krnl_ring_call(KRNL_OP_DUP2, oldfd as u32, 0, 0, newfd as u32);
+    if r >= 0 && oldfd >= 0 && oldfd < KRNL_FDS && newfd < KRNL_FDS {
+        g_krnl_udp[newfd] = g_krnl_udp[oldfd];
+        g_krnl_tcp[newfd] = g_krnl_tcp[oldfd];
+        g_krnl_fd_append[newfd] = g_krnl_fd_append[oldfd];
+        g_krnl_fd_sized[newfd] = g_krnl_fd_sized[oldfd];
+        g_krnl_fd_chunk[newfd] = g_krnl_fd_chunk[oldfd];
+        g_krnl_fd_wchunk[newfd] = g_krnl_fd_wchunk[oldfd];
+    }
+    r
 }
 
 pub fn i64 krnl_close(i64 fd) {
     if fd >= 0 && fd < KRNL_FDS {
-        g_krnl_pipe_reader[fd] = false;
         g_krnl_udp[fd] = false;
         g_krnl_tcp[fd] = 0;
-        g_krnl_fd_off[fd] = 0;
-        g_krnl_fd_size[fd] = 0;
+        g_krnl_fd_append[fd] = 0;
         g_krnl_fd_sized[fd] = false;
         g_krnl_fd_chunk[fd] = 0;
         g_krnl_fd_wchunk[fd] = 0;
@@ -298,19 +305,46 @@ pub fn i64 krnl_close(i64 fd) {
     krnl_ring_call(KRNL_OP_CLOSE, fd as u32, 0, 0, 0)
 }
 
+// The kernel keeps the position of an open file for all who have it; pipes and terminals have none.
+fn i64 krnl_position(i64 fd, u32 op, *u64 at) {
+    i64 r = KRNL_ERR_AGAIN;
+    while (r == KRNL_ERR_AGAIN)
+        r = krnl_ring_call(KRNL_OP_FILE_POSITION, fd as u32, at as usize as u64, 8, op);
+    r
+}
+
+// Size of an open file, or other where there is none.
+fn u64 krnl_fd_size(i64 fd, u64 other) {
+    KrnlStatInfo st;
+    i64 r = KRNL_ERR_AGAIN;
+    while (r == KRNL_ERR_AGAIN)
+        r = krnl_ring_call(KRNL_OP_STAT, fd as u32, 0, 0, 0, 0, (&st) as usize as u64);
+    if (r == 0 && st.kind == 1) st.size as u64 else other
+}
+
+fn bool krnl_appends(i64 fd) {
+    if g_krnl_fd_append[fd] == 0 {
+        i64 status = krnl_ring_call(KRNL_OP_FILE_STATUS, fd as u32, 0, 0, 0);
+        g_krnl_fd_append[fd] = if (status > 0 && (status as u32 & KRNL_OPEN_APPEND) != 0) 2 else 1;
+    }
+    g_krnl_fd_append[fd] == 2
+}
+
 pub fn i64 krnl_lseek(i64 fd, i64 off, i64 whence) {
     if (fd < 0 || fd >= KRNL_FDS)
         return -9;
-    if whence == 0 {
-        g_krnl_fd_off[fd] = if (off > 0) off as u64 else 0;
-        return g_krnl_fd_off[fd] as i64;
-    }
-    if whence == 1 {
-        i64 cur = (g_krnl_fd_off[fd] as i64) + off;
-        g_krnl_fd_off[fd] = if (cur > 0) cur as u64 else 0;
-        return g_krnl_fd_off[fd] as i64;
-    }
-    -22
+    if (whence < 0 || whence > 2)
+        return -22;
+    u64 at = 0;
+    i64 r = krnl_position(fd, KRNL_POSITION_HOLD, &at);
+    if (r != 0)
+        return if (r == KRNL_ERR_BADFD) -9 else -29;
+    i64 base = if (whence == 0) 0 else if (whence == 1) at as i64 else krnl_fd_size(fd, at) as i64;
+    i64 to = base + off;
+    if (to >= 0)
+        at = to as u64;
+    krnl_position(fd, KRNL_POSITION_SET, &at);
+    if (to < 0) -22 else to
 }
 
 // Keep keystrokes received alongside the terminal's cursor position report.
@@ -402,24 +436,31 @@ fn krnl_copy(*u8 dst, *u8 src, i64 n) {
 }
 
 pub fn i64 krnl_read(i64 fd, *u8 buf, i64 n) {
+    u64 at = 0;
+    if (n <= 0 || fd == g_krnl_cons_fd || krnl_position(fd, KRNL_POSITION_HOLD, &at) != 0)
+        return krnl_read_at(fd, buf, n, 0);
+    i64 r = krnl_read_at(fd, buf, n, at);
+    if (r > 0)
+        at += r as u64;
+    krnl_position(fd, KRNL_POSITION_SET, &at);
+    r
+}
+
+fn i64 krnl_read_at(i64 fd, *u8 buf, i64 n, u64 at) {
     if (n <= 0)
         return 0;
     if (fd < 0 || fd >= KRNL_FDS)
         return -9;
     if (fd == g_krnl_cons_fd && cons_len > 0)
         return cons_take(buf, n);
-    u64 foff = g_krnl_fd_off[fd];
+    u64 foff = at;
     // Try inline read first at offset 0 (works for pipes, /proc/*, console)
     if foff == 0 && !g_krnl_fd_sized[fd] && !g_krnl_udp[fd] {
         i64 r = KRNL_ERR_AGAIN;
         while (r == KRNL_ERR_AGAIN)
             r = krnl_ring_call(KRNL_OP_READ, fd as u32, buf as usize as u64, n as u32, 0);
-        if r != KRNL_ERR_INVAL {
-            // Pipes always use inline reads, including after the first chunk.
-            if (r > 0 && fd != 0 && !g_krnl_pipe_reader[fd])
-                g_krnl_fd_off[fd] += r as u64;
+        if (r != KRNL_ERR_INVAL)
             return r;
-        }
     }
     // cons-srv uses file_offset 1 for IRQ-driven input, as in the krnl shell.
     if (fd == g_krnl_cons_fd)
@@ -434,13 +475,6 @@ pub fn i64 krnl_read(i64 fd, *u8 buf, i64 n) {
         i64 chunk = n - done;
         if (chunk > max_chunk)
             chunk = max_chunk;
-        if g_krnl_fd_sized[fd] {
-            if (foff >= g_krnl_fd_size[fd])
-                break;
-            u64 rem = g_krnl_fd_size[fd] - foff;
-            if ((chunk as u64) > rem)
-                chunk = rem as i64;
-        }
         i64 r = KRNL_ERR_AGAIN;
         while (r == KRNL_ERR_AGAIN)
             r = krnl_ring_call_flags(KRNL_OP_READ, KRNL_SQE_SHM | KRNL_SQE_WAIT_REPLY, fd as u32, 0,
@@ -461,8 +495,6 @@ pub fn i64 krnl_read(i64 fd, *u8 buf, i64 n) {
         krnl_copy(&buf[done], g_krnl_shm_buf, r);
         done += r;
         foff += r as u64;
-        if (fd != g_krnl_cons_fd)
-            g_krnl_fd_off[fd] = foff;
         if (!g_krnl_fd_sized[fd] || r < chunk)
             break;
     }
@@ -472,8 +504,20 @@ pub fn i64 krnl_read(i64 fd, *u8 buf, i64 n) {
 pub fn i64 krnl_write(i64 fd, *u8 buf, i64 n) {
     if (n <= 0)
         return 0;
+    u64 at = 0;
+    if (fd < 0 || fd >= KRNL_FDS || fd == g_krnl_cons_fd ||
+            krnl_position(fd, KRNL_POSITION_HOLD, &at) != 0)
+        return krnl_write_at(fd, buf, n, 0, false);
+    i64 r = krnl_write_at(fd, buf, n, at, true);
+    if (r > 0)
+        at = if (krnl_appends(fd)) krnl_fd_size(fd, at + r as u64) else at + r as u64;
+    krnl_position(fd, KRNL_POSITION_SET, &at);
+    r
+}
+
+fn i64 krnl_write_at(i64 fd, *u8 buf, i64 n, u64 at, bool is_file) {
     i64 h = fd;
-    bool is_std = (fd == 1 || fd == 2 || fd == g_krnl_cons_fd);
+    bool is_std = !is_file && (fd == 1 || fd == 2 || fd == g_krnl_cons_fd);
     // For stdout/stderr, try direct fd first (supports pipes!); fall back to /dev/cons on EBADF.
     if is_std {
         i64 off = 0;
@@ -508,11 +552,10 @@ pub fn i64 krnl_write(i64 fd, *u8 buf, i64 n) {
             if (chunk > max_chunk)
                 chunk = max_chunk;
             krnl_copy(g_krnl_shm_buf, &buf[off], chunk);
-            u64 foff = g_krnl_fd_off[fd];
             i64 r = KRNL_ERR_AGAIN;
             while (r == KRNL_ERR_AGAIN)
                 r = krnl_ring_call_flags(KRNL_OP_WRITE, KRNL_SQE_SHM | KRNL_SQE_WAIT_REPLY,
-                    fd as u32, 0, chunk as u32, 0, 0, g_krnl_shm_id as u64, foff);
+                    fd as u32, 0, chunk as u32, 0, 0, g_krnl_shm_id as u64, at + off as u64);
             if r == KRNL_ERR_INVAL && max_chunk > KRNL_HALF_PAGE {
                 g_krnl_fd_wchunk[fd] = KRNL_HALF_PAGE;
                 max_chunk = KRNL_HALF_PAGE;
@@ -522,11 +565,7 @@ pub fn i64 krnl_write(i64 fd, *u8 buf, i64 n) {
                 return if (off > 0) off else r;
             if (r == 0)
                 return if (off > 0) off else -5;
-            i64 wrote = r;
-            g_krnl_fd_off[fd] += wrote as u64;
-            if (g_krnl_fd_sized[fd] && g_krnl_fd_off[fd] > g_krnl_fd_size[fd])
-                g_krnl_fd_size[fd] = g_krnl_fd_off[fd];
-            off += wrote;
+            off += r;
         }
         return off;
     }
