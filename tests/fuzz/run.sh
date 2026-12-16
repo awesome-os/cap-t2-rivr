@@ -17,7 +17,11 @@
 #                 level or with a sanitizer), BUILD FAIL where it fails
 #   EMI DIFF      output that blocks no run reaches change (EMI=PERCENT of the
 #                 statements get one, rvgen --dead; configurations matching the
-#                 pattern EMICFG, default all)
+#                 pattern EMICFG, default all), or with EMIKIND=opaque output
+#                 that EMI percent of the integer expressions XORed with
+#                 volatile zeros change (rvgen --opaque: no folding through them),
+#                 with EMIKIND=wrap that EMI percent of the statements in a
+#                 branch always taken change (rvgen --wrap)
 # and the program stays in tmp/fuzz/SEED (p.rv, per configuration the image,
 # the messages and the output; fN.rv is the program calling only the first
 # function whose result differs). tests/fuzz/reduce.sh makes such a program
@@ -54,7 +58,7 @@ seed=$2; shift 2
 d=$OUT/$seed
 rm -rf $d; mkdir -p $d
 build/rvgen --seed $seed "$@" $GEN > $d/p.rv || exit 1
-[ -n "$EMI" ] && { build/rvgen --seed $seed "$@" $GEN --dead $EMI > $d/e.rv || exit 1; }
+[ -n "$EMI" ] && { build/rvgen --seed $seed "$@" $GEN --${EMIKIND:-dead} $EMI > $d/e.rv || exit 1; }
 vflag=--verify-ir; [ "$VERIFY" = 0 ] && vflag=
 
 # the image $2 of source $1 for the configuration (t, o), by the compiler $3;

@@ -75,6 +75,9 @@ struct Opt {
   int only = -1;      // main calls this function alone, the program is the same otherwise
   int profile = 0;    // P_NARROW, P_WIDE, P_VEC: what the programs have more of
   int dead = 0;       // percent of statements that an unreached block precedes (--dead)
+  int exhaust = 0;    // functions of narrow integers over all their inputs (--exhaust)
+  int opaque = 0;     // percent of integer expressions the compiler cannot fold (--opaque)
+  int wrap = 0;       // percent of statements in a branch always taken (--wrap)
   bool floats = true, calls = true, vectors = true, classes = true, generics = true, loops = true, switches = true;
 };
 static Opt O;
@@ -494,7 +497,17 @@ static Str genSpecial(int d) {
   return "op" + dec(R.below(NOPS)) + "(" + genInt(U64, d - 1, true) + ", " + genInt(U64, d - 1, true) + ")";
 }
 
+// --opaque: an expression XORed with a volatile zero of its type, the same value
+// that no fold sees through; its choices come from E, the program stays the seed's
+static Str genInt0(Ty t, int d, bool bare);
 static Str genInt(Ty t, int d, bool bare) {
+  Str s = genInt0(t, d, bare);
+  if (O.opaque && cur && !inDead && E.chance((unsigned)O.opaque))
+    s = "(" + s + " ^ vz_" + tyName[t] + ")";
+  return s;
+}
+
+static Str genInt0(Ty t, int d, bool bare) {
   if (d <= 0 || R.chance(18))
     return leafInt(t, d, bare);
   const char* T = tyName[t];
@@ -583,6 +596,8 @@ static Str genInt(Ty t, int d, bool bare) {
     case 3:
       return w > 8 ? "bswap(" + a + ")" : "bitrev(" + a + ")";
     case 4:
+      if (w >= 32 && !isSigned(t) && R.chance(50))
+        return "clmul(" + a + ", " + genInt(t, d - 1, true) + ")";
       return "bitrev(" + a + ")";
     case 5:
       return "min(" + a + ", " + genInt(t, d - 1, true) + ")";
@@ -770,11 +785,29 @@ static void deadBlock(int ind, int d) {
   switches = keepSwitches;
 }
 
+// --wrap: a statement that declares nothing inside if (vlive) { ... }, a branch
+// always taken that the compiler cannot know; choices from E as --opaque's
+static void wrapStmt(size_t at, int ind) {
+  Str body = out.substr(at), in;
+  for (size_t p = 0; p < body.size();) {
+    size_t e = body.find('\n', p);
+    in += "    " + body.substr(p, e - p + 1);
+    p = e + 1;
+  }
+  out.resize(at);
+  emit(ind, "if (vlive) {");
+  out += in;
+  emit(ind, "}");
+}
+
 static void genBlock(int ind, int n, int d) {
   size_t mark = L.size();
   while (n-- > 0) {
     deadBlock(ind, d);
+    size_t at = out.size(), vars = L.size();
     genStmt(ind, d);
+    if (O.wrap && !inDead && L.size() == vars && out.size() > at && E.chance((unsigned)O.wrap))
+      wrapStmt(at, ind);
   }
   L.resize(mark);
 }
@@ -1051,8 +1084,203 @@ static void genSwitch(int ind, int d) {
   emit(ind, "}");
 }
 
+// loops of the shapes the optimizer recognizes: copies and fills (MemCopy,
+// MemSet), a state machine (jump threading of a DFA), bitwise CRC steps, runs
+// of statements over consecutive elements (rerolling); each a block of its own
+static void genIdiom(int ind) {
+  Ty t = randInt();
+  Str T = tyName[t], i = newName("i");
+  int n = 8 << R.below(4);
+  emit(ind, "{");
+  switch (R.below(9)) {
+  case 0: {
+    Str s = newName("a"), dst = newName("a");
+    int off = (int)R.below(4), k = (int)R.below((unsigned)n);
+    emit(ind + 1, "[" + dec(n) + "]" + T + " " + s + ", " + dst + ";");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+    emit(ind + 2, s + "[" + i + "] = ((" + i + " as " + T + ") * " + litInt(t) + ") ^ " + genInt(t, 2, false) + ";");
+    emit(ind + 1, "for (isize " + i + " = " + dec(off) + "; " + i + " < " + dec(n) + "; " + i + " += 1)");
+    emit(ind + 2, dst + "[" + i + " - " + dec(off) + "] = " + s + "[" + i + "];");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(k) + "; " + i + " += 1)");
+    emit(ind + 2, dst + "[" + i + "] = " + litInt(t, false) + ";");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+    emit(ind + 2, "h = ((h <<< 5) + (" + dst + "[" + i + "] as u64));");
+    break;
+  }
+  case 1: {
+    // the next state constant on each path through the loop's body
+    Str st = newName("st"), k = newName("k");
+    int ns = 3 + (int)R.below(4);
+    emit(ind + 1, "u32 " + st + " = (" + genInt(U32, 2, false) + ") % " + dec(ns) + ";");
+    emit(ind + 1, "for (isize " + k + " = 0; " + k + " < " + dec(4 + R.below(20)) + "; " + k + " += 1) {");
+    emit(ind + 2, "switch " + st + " {");
+    for (int c = 0; c < ns; c++) {
+      emit(ind + 2, "case " + dec(c) + ": {");
+      emit(ind + 3, "h = ((h * " + dec(3 + 2 * R.below(8)) + ") + " + dec(R.below(100)) + ");");
+      if (R.chance(50))
+        emit(ind + 3, st + " = " + dec(R.below((unsigned)ns)) + ";");
+      else
+        emit(ind + 3, st + " = if ((h & " + dec(1 << R.below(4)) + ") != 0) " + dec(R.below((unsigned)ns)) + " else " + dec(R.below((unsigned)ns)) + ";");
+      emit(ind + 2, "}");
+    }
+    emit(ind + 2, "default:");
+    emit(ind + 3, st + " = 0;");
+    emit(ind + 2, "}");
+    emit(ind + 1, "}");
+    emit(ind + 1, "h ^= " + st + " as u64;");
+    break;
+  }
+  case 2: {
+    // a reflected CRC-32 (IEEE or Castagnoli) of bytes, bit by bit: a select, a mask or branches
+    Str c = newName("c"), p = newName("a"), b = newName("b"), poly = R.chance(50) ? "0xedb88320" : "0x82f63b78";
+    emit(ind + 1, "[" + dec(n) + "]u8 " + p + ";");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+    emit(ind + 2, p + "[" + i + "] = ((" + i + " as u8) * " + litInt(U8) + ") ^ " + genInt(U8, 2, false) + ";");
+    emit(ind + 1, "u32 " + c + " = " + genInt(U32, 2, false) + ";");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1) {");
+    emit(ind + 2, c + " ^= " + p + "[" + i + "] as u32;");
+    emit(ind + 2, "for (i32 " + b + " = 0; " + b + " < 8; " + b + " += 1)");
+    switch (R.below(3)) {
+    case 0:
+      emit(ind + 3, c + " = (" + c + " >> 1) ^ (if ((" + c + " & 1) != 0) " + poly + " else 0);");
+      break;
+    case 1:
+      emit(ind + 3, c + " = (" + c + " >> 1) ^ ((0 - (" + c + " & 1)) & " + poly + ");");
+      break;
+    default:
+      emit(ind + 3, "if ((" + c + " & 1) != 0)");
+      emit(ind + 4, c + " = (" + c + " >> 1) ^ " + poly + ";");
+      emit(ind + 3, "else");
+      emit(ind + 4, c + " >>= 1;");
+    }
+    emit(ind + 1, "}");
+    emit(ind + 1, "h ^= " + c + " as u64;");
+    break;
+  }
+  case 3: {
+    // a loop unrolled by hand: K copies of a body per step, a runtime bound
+    Str a = newName("a"), r = newName("r"), m = newName("m");
+    int K = 2 << R.below(3);
+    emit(ind + 1, "[" + dec(n) + "]" + T + " " + a + ";");
+    emit(ind + 1, T + " " + r + " = " + genInt(t, 1, false) + ";");
+    emit(ind + 1, "isize " + m + " = ((" + genInt(I32, 2, false) + ") as isize & " + dec(n / K > 1 ? n / K - 1 : 1) + ") * " + dec(K) + ";");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + m + "; " + i + " += " + dec(K) + ") {");
+    Str x = litInt(t, false), y = litInt(t, false);
+    for (int j = 0; j < K; j++) {
+      Str at = i + " + " + dec(j);
+      emit(ind + 2, a + "[" + at + "] = ((" + at + ") as " + T + ") * " + x + " + " + y + ";");
+      emit(ind + 2, r + " = " + r + " ^ " + a + "[" + at + "];");
+    }
+    emit(ind + 1, "}");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+    emit(ind + 2, "h = ((h * 31) + (" + a + "[" + i + "] as u64));");
+    emit(ind + 1, "h ^= " + r + " as u64;");
+    break;
+  }
+  case 4:
+  case 5: {
+    // permutations: reversed, pairs swapped, two arrays interleaved and taken apart
+    Str s = newName("a"), u = newName("a"), z = newName("a");
+    emit(ind + 1, "[" + dec(n) + "]" + T + " " + s + ", " + u + ";");
+    emit(ind + 1, "[" + dec(2 * n) + "]" + T + " " + z + ";");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+    emit(ind + 2, s + "[" + i + "] = ((" + i + " as " + T + ") * " + litInt(t) + ") ^ " + genInt(t, 2, false) + ";");
+    if (R.chance(50)) {
+      emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+      emit(ind + 2, u + "[" + i + "] = " + s + "[" + dec(n - 1) + " - " + i + "];");
+    } else {
+      emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 2) {");
+      emit(ind + 2, u + "[" + i + "] = " + s + "[" + i + " + 1];");
+      emit(ind + 2, u + "[" + i + " + 1] = " + s + "[" + i + "];");
+      emit(ind + 1, "}");
+    }
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1) {");
+    emit(ind + 2, z + "[2 * " + i + "] = " + s + "[" + i + "];");
+    emit(ind + 2, z + "[2 * " + i + " + 1] = " + u + "[" + i + "] + " + litInt(t, false) + ";");
+    emit(ind + 1, "}");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+    emit(ind + 2, s + "[" + i + "] = " + z + "[2 * " + i + " + 1] - " + z + "[2 * " + i + "];");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+    emit(ind + 2, "h = ((h <<< 7) ^ (" + s + "[" + i + "] as u64) ^ (" + z + "[" + i + "] as u64));");
+    break;
+  }
+  case 6:
+    if (O.floats) {
+      // half floats: small integers, exact in every precision
+      Str a = newName("a"), b = newName("a");
+      emit(ind + 1, "[" + dec(n) + "]f16 " + a + ";");
+      emit(ind + 1, "[" + dec(n) + "]f32 " + b + ";");
+      emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+      emit(ind + 2, a + "[" + i + "] = (((" + i + " ^ " + dec(R.below(256)) + ") & 255) as f16);");
+      emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+      emit(ind + 2, b + "[" + i + "] = (" + a + "[" + i + "] as f32) * 2.0 + (" + a + "[" + dec(n - 1) + " - " + i + "] as f32);");
+      emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(n) + "; " + i + " += 1)");
+      emit(ind + 2, "h = ((h * 31) + (" + b + "[" + i + "] as u64));");
+      break;
+    }
+    [[fallthrough]];
+  case 7: {
+    // straight lines over four elements, their sources permuted (SLP shuffles)
+    // through global arrays: locals become scalars before the SLP vectorizer
+    bool fl = O.floats && R.chance(30);
+    Ty et = fl ? F64 : R.chance(50) ? U32
+                                    : I32;
+    Str ET = tyName[et], s, dst;
+    for (const GArr& g : gArray[et])
+      if (!g.konst && g.len >= 4)
+        (s.empty() ? s : dst.empty() ? dst
+                                     : s) = g.name;
+    // (the globals' values: four stored here would reach the loads as unlike scalars)
+    if (dst.empty()) {
+      s = newName("a"), dst = newName("a");
+      emit(ind + 1, "[4]" + ET + " " + s + ", " + dst + ";");
+      for (int j = 0; j < 4; j++)
+        emit(ind + 1, s + "[" + dec(j) + "] = " + (fl ? "((" + genInt(U8, 1, false) + ") as f64)" : "((" + genInt(U32, 1, false) + ") as " + ET + ")") + ";");
+    }
+    int p[4] = {0, 1, 2, 3};
+    for (int j = 3; j > 0; j--) {
+      int k = (int)R.below((unsigned)j + 1), x = p[j];
+      p[j] = p[k];
+      p[k] = x;
+    }
+    Str op = fl ? " + " : (R.chance(50) ? " + " : " ^ "), c = fl ? dec(1 + R.below(8)) + ".0" : dec(R.below(1000));
+    // four values stored in order, then again permuted: the vector of the first
+    // bundle shuffled
+    Str tv = newName("t");
+    for (int j = 0; j < 4; j++)
+      emit(ind + 1, ET + " " + tv + dec(j) + " = " + s + "[" + dec(j) + "]" + op + c + ";");
+    for (int j = 0; j < 4; j++)
+      emit(ind + 1, dst + "[" + dec(j) + "] = " + tv + dec(j) + ";");
+    for (int j = 0; j < 4; j++)
+      emit(ind + 1, s + "[" + dec(j) + "] = " + tv + dec(p[j]) + (fl ? " + 1.0" : " ^ 5") + ";");
+    for (int j = 0; j < 4; j++)
+      emit(ind + 1, "h = ((h * 31) + (" + dst + "[" + dec(j) + "] as u64));");
+    break;
+  }
+  default: {
+    // a strided stream through an array (prefetching at -O3)
+    Str a = newName("a"), s = newName("r");
+    int m = 64 << R.below(3), st = 2 << R.below(3);
+    emit(ind + 1, "[" + dec(m) + "]u64 " + a + ";");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(m) + "; " + i + " += 1)");
+    emit(ind + 2, a + "[" + i + "] = ((" + i + " as u64) * " + litInt(U64) + ") ^ " + genInt(U64, 2, false) + ";");
+    emit(ind + 1, "u64 " + s + " = 0;");
+    emit(ind + 1, "for (isize " + i + " = 0; " + i + " < " + dec(m) + "; " + i + " += " + dec(st) + ")");
+    emit(ind + 2, s + " += " + a + "[" + i + "] * " + dec(3 + 2 * R.below(8)) + ";");
+    emit(ind + 1, "h ^= " + s + ";");
+    n = m;
+  }
+  }
+  emit(ind, "}");
+  cost += mult * 4 * n;
+}
+
 static void genStmt(int ind, int d) {
   cost += mult;
+  if (d > 0 && O.loops && !curPure && room() > 8 * mult * 64 && R.chance(6)) {
+    genIdiom(ind);
+    return;
+  }
   unsigned r = R.below(100);
   bool nest = d > 0 && room() > 4 * mult;
   // vec: more of the loops over arrays that the vectorizer takes
@@ -1369,6 +1597,10 @@ static void genPrelude() {
       s += (i ? ", A" : "A") + dec(i);
     emit(0, s + " }\n");
   }
+  if (O.wrap)
+    out += "volatile bool vlive = true;\n";
+  for (int t = 0; O.opaque && t < NINT; t++)
+    out += "volatile " + Str(tyName[t]) + " vz_" + tyName[t] + ";\n";
   out += "volatile u64 vseed = " + dec(O.seed) + ";\nu64 gsum, gd;\nbool verbose;\n" + Str(O.dead ? "volatile bool vdead;\n" : "") + "\n"
                                                                                                                                      "fn note(i64 id, u64 v) {\n    gsum = ((gsum ^ v) * 1099511628211);\n    if (verbose)\n"
                                                                                                                                      "        printf(\"f%d %u\\n\", id, v);\n}\n\n";
@@ -1611,13 +1843,377 @@ static void genDrivers() {
   flush();
 }
 
+// --exhaust: functions of two integers run over all their inputs of 8 and 16
+// bits, wider ones over boundary values (see genExhaust); rvgen evaluates each
+// expression as well, so the program checks itself
+enum XOp { X_A,
+           X_B,
+           X_LIT,
+           X_CONV,
+           X_NOT,
+           X_NEG,
+           X_ABS,
+           X_POP,
+           X_CLZ,
+           X_CTZ,
+           X_REV,
+           X_SWAP,
+           X_ADD,
+           X_SUB,
+           X_MUL,
+           X_AND,
+           X_OR,
+           X_XOR,
+           X_MIN,
+           X_MAX,
+           X_SHL,
+           X_SHR,
+           X_ROTL,
+           X_ROTR,
+           X_DIV,
+           X_REM,
+           X_CMP,
+           X_SEL,
+           X_CLMUL,
+           NXOP };
+struct XNode {
+  XOp op;
+  Ty t, s;         // the result's type, the operands' (counts, conversions, compares)
+  uint64_t k;      // a literal's bits, a constant count or divisor, the compare (0..5)
+  int a, b, c, e;  // operands; a select's compare of a and b, then c else e
+};
+static std::vector<XNode> X;
+static Ty xTy[2];
+static bool xVec;  // only what vector units have: no counts, swaps, divisions, variable shifts
+
+static uint64_t maskOf(Ty t) {
+  return bitsOf(t) == 64 ? ~0ull : (1ull << bitsOf(t)) - 1;
+}
+static int64_t sext(uint64_t v, Ty t) {
+  int w = bitsOf(t);
+  return w == 64 ? (int64_t)v : (int64_t)(v << (64 - w)) >> (64 - w);
+}
+static uint64_t conv(uint64_t v, Ty from, Ty to) {
+  return (isSigned(from) ? (uint64_t)sext(v, from) : v) & maskOf(to);
+}
+static Ty xNarrow() {
+  return (Ty)R.below(U16 + 1);
+}
+static Ty xAny() {
+  return R.chance(70) ? xNarrow() : (Ty)(I32 + R.below(4));
+}
+
+static int xGen(Ty t, int d) {
+  XNode n = {X_LIT, t, t, 0, -1, -1, -1, -1};
+  unsigned r = d <= 0 ? R.below(3) : 3 + R.below(NXOP - 3);
+  n.op = r < 3 ? (r == 2 && R.chance(50) ? X_LIT : R.chance(50) ? X_A
+                                                                : X_B)
+               : (XOp)r;
+  int w = bitsOf(t);
+  if ((n.op == X_NEG || n.op == X_ABS) && !isSigned(t))
+    n.op = X_NOT;
+  if (n.op == X_CLMUL && (xVec || (t != U32 && t != U64)))
+    n.op = X_XOR;
+  if (xVec && ((n.op >= X_POP && n.op <= X_SWAP) || n.op == X_DIV || n.op == X_REM))
+    n.op = (XOp)(X_ADD + R.below(X_MAX - X_ADD + 1));
+  if (n.op == X_SWAP && w == 8)
+    n.op = X_REV;
+  switch (n.op) {
+  case X_A:
+  case X_B:
+    n.s = xTy[n.op - X_A];
+    break;
+  case X_LIT:
+    n.k = R.next() & maskOf(t);
+    if (R.chance(50))
+      n.k = ((uint64_t)R.below(17) - (R.chance(30) ? 8 : 0)) & maskOf(t);
+    break;
+  case X_CONV:
+  case X_POP:
+  case X_CLZ:
+  case X_CTZ:
+    n.s = xAny();
+    n.a = xGen(n.s, d - 1);
+    break;
+  case X_NOT:
+  case X_NEG:
+  case X_ABS:
+  case X_REV:
+  case X_SWAP:
+    n.a = xGen(t, d - 1);
+    break;
+  case X_SHL:
+  case X_SHR:
+  case X_ROTL:
+  case X_ROTR:
+    // counts within the width: a constant or a masked expression
+    n.a = xGen(t, d - 1);
+    n.s = xNarrow();
+    if (xVec || R.chance(40))
+      n.k = R.below(w);
+    else
+      n.b = xGen(n.s, d - 1);
+    break;
+  case X_DIV:
+  case X_REM:
+    // never by zero nor MIN / -1: a nonzero constant (not -1) or a positive divisor
+    n.a = xGen(t, d - 1);
+    if (R.chance(50)) {
+      do
+        n.k = (R.chance(50) ? R.below(40) : R.next()) & maskOf(t);
+      while (!n.k || (isSigned(t) && n.k == maskOf(t)));
+    } else
+      n.b = xGen(t, d - 1);
+    break;
+  case X_CMP:
+    n.s = xAny();
+    n.k = R.below(6);
+    n.a = xGen(n.s, d - 1);
+    n.b = xGen(n.s, d - 1);
+    break;
+  case X_SEL:
+    n.s = xAny();
+    n.k = R.below(6);
+    n.a = xGen(n.s, d - 1);
+    n.b = xGen(n.s, d - 1);
+    n.c = xGen(t, d - 1);
+    n.e = xGen(t, d - 1);
+    break;
+  default:
+    n.a = xGen(t, d - 1);
+    n.b = xGen(t, d - 1);
+  }
+  X.push_back(n);
+  return (int)X.size() - 1;
+}
+
+static Str xLit(uint64_t k, Ty t) {
+  Str T = tyName[t];
+  if (t == I64 && k == 1ull << 63)
+    return "(((-9223372036854775807) as i64) - (1 as i64))";
+  if (isSigned(t) && k >> (bitsOf(t) - 1))
+    return "((-" + dec((~k & maskOf(t)) + 1) + ") as " + T + ")";
+  if (k >> 63)
+    return "(~(" + dec(~k) + " as u64))";
+  return "(" + dec(k) + " as " + T + ")";
+}
+
+static const char* const xCmp[6] = {" == ", " != ", " < ", " <= ", " > ", " >= "};
+
+static Str xStr(int i) {
+  const XNode& n = X[i];
+  Str T = tyName[n.t], S = tyName[n.s];
+  Str w = dec(bitsOf(n.t) - 1);
+  auto a = [&]() { return xStr(n.a); };
+  auto b = [&]() { return xStr(n.b); };
+  auto count = [&]() { return n.b < 0 ? dec(n.k) : "((" + b() + " & " + w + ") as " + S + ")"; };
+  switch (n.op) {
+  case X_A:
+  case X_B: {
+    Str p = n.op == X_A ? "a" : "b";
+    return n.s == n.t ? p : "(" + p + " as " + T + ")";
+  }
+  case X_LIT: return xLit(n.k, n.t);
+  case X_CONV: return "(" + a() + " as " + T + ")";
+  case X_NOT: return "(~" + a() + ")";
+  case X_NEG: return "(-" + a() + ")";
+  case X_ABS: return "abs(" + a() + ")";
+  case X_POP: return "(popcount(" + a() + ") as " + T + ")";
+  case X_CLZ: return "(clz(" + a() + ") as " + T + ")";
+  case X_CTZ: return "(ctz((" + a() + " | 1)) as " + T + ")";
+  case X_REV: return "bitrev(" + a() + ")";
+  case X_SWAP: return "bswap(" + a() + ")";
+  case X_MIN: return "min(" + a() + ", " + b() + ")";
+  case X_MAX: return "max(" + a() + ", " + b() + ")";
+  case X_SHL: return "(" + a() + " << " + count() + ")";
+  case X_SHR: return "(" + a() + " >> " + count() + ")";
+  case X_ROTL: return "(" + a() + " <<< " + count() + ")";
+  case X_ROTR: return "(" + a() + " >>> " + count() + ")";
+  case X_DIV:
+  case X_REM: {
+    Str op = n.op == X_DIV ? " / " : " % ";
+    if (n.b < 0)
+      return "(" + a() + op + xLit(n.k, n.t) + ")";
+    if (!isSigned(n.t))
+      return "(" + a() + op + "(" + b() + " | 1))";
+    return "(" + a() + op + "((" + b() + " & " + dec((1ull << (bitsOf(n.t) - 2)) - 1) + ") | 1))";
+  }
+  case X_CMP: return "((" + a() + xCmp[n.k] + b() + ") as " + T + ")";
+  case X_SEL: return "(if (" + a() + xCmp[n.k] + b() + ") " + xStr(n.c) + " else " + xStr(n.e) + ")";
+  case X_CLMUL: return "clmul(" + a() + ", " + b() + ")";
+  default: {
+    static const char* const ops[] = {" + ", " - ", " * ", " & ", " | ", " ^ "};
+    return "(" + a() + ops[n.op - X_ADD] + b() + ")";
+  }
+  }
+}
+
+static bool xLess(uint64_t x, uint64_t y, Ty t) {
+  return isSigned(t) ? sext(x, t) < sext(y, t) : x < y;
+}
+static bool xCompare(uint64_t x, uint64_t y, Ty t, uint64_t k) {
+  switch (k) {
+  case 0: return x == y;
+  case 1: return x != y;
+  case 2: return xLess(x, y, t);
+  case 3: return !xLess(y, x, t);
+  case 4: return xLess(y, x, t);
+  default: return !xLess(x, y, t);
+  }
+}
+
+static uint64_t xEval(int i, const uint64_t* in) {
+  const XNode& n = X[i];
+  Ty t = n.t;
+  int w = bitsOf(t);
+  uint64_t m = maskOf(t), x = n.a >= 0 ? xEval(n.a, in) : 0, y = 0;
+  auto count = [&]() { return n.b < 0 ? n.k : xEval(n.b, in) & (uint64_t)(w - 1); };
+  switch (n.op) {
+  case X_A:
+  case X_B: return conv(in[n.op - X_A], n.s, t);
+  case X_LIT: return n.k;
+  case X_CONV: return conv(x, n.s, t);
+  case X_NOT: return ~x & m;
+  case X_NEG: return (0 - x) & m;
+  case X_ABS: return (sext(x, t) < 0 ? 0 - x : x) & m;
+  case X_POP: return (uint64_t)__builtin_popcountll(x) & m;
+  case X_CLZ: return (uint64_t)(x ? __builtin_clzll(x) - (64 - bitsOf(n.s)) : bitsOf(n.s)) & m;
+  case X_CTZ: return (uint64_t)__builtin_ctzll(x | 1) & m;
+  case X_REV: {
+    uint64_t r = 0;
+    for (int k = 0; k < w; k++)
+      r |= (x >> k & 1) << (w - 1 - k);
+    return r;
+  }
+  case X_SWAP: {
+    uint64_t r = 0;
+    for (int k = 0; k < w / 8; k++)
+      r |= (x >> (8 * k) & 255) << (w - 8 - 8 * k);
+    return r;
+  }
+  case X_SHL: return (x << count()) & m;
+  case X_SHR: return isSigned(t) ? (uint64_t)(sext(x, t) >> count()) & m : x >> count();
+  case X_ROTL:
+  case X_ROTR: {
+    uint64_t c = count() % (uint64_t)w;
+    if (n.op == X_ROTR)
+      c = (w - c) % w;
+    return c ? (x << c | x >> (w - c)) & m : x;
+  }
+  case X_DIV:
+  case X_REM:
+    y = n.b < 0 ? n.k : (xEval(n.b, in) & (isSigned(t) ? (1ull << (w - 2)) - 1 : m)) | 1;
+    if (isSigned(t)) {
+      int64_t p = sext(x, t), q = sext(y, t);
+      return (uint64_t)(n.op == X_DIV ? p / q : p % q) & m;
+    }
+    return n.op == X_DIV ? x / y : x % y;
+  case X_CMP: return xCompare(x, xEval(n.b, in), n.s, n.k);
+  case X_SEL: return xEval(xCompare(x, xEval(n.b, in), n.s, n.k) ? n.c : n.e, in);
+  case X_CLMUL: {
+    uint64_t r = 0;
+    for (y = xEval(n.b, in); y; y &= y - 1)
+      r ^= x << __builtin_ctzll(y);
+    return r & m;
+  }
+  default:
+    y = xEval(n.b, in);
+    switch (n.op) {
+    case X_ADD: return (x + y) & m;
+    case X_SUB: return (x - y) & m;
+    case X_MUL: return (x * y) & m;
+    case X_AND: return x & y;
+    case X_OR: return x | y;
+    case X_XOR: return x ^ y;
+    case X_MIN: return xLess(x, y, t) ? x : y;
+    default: return xLess(x, y, t) ? y : x;
+    }
+  }
+}
+
+static void genExhaust(int count) {
+  // inputs: all values of 8 and 16 bits, EDGE (16) or WIDE (64) boundary values
+  static const uint64_t edge[16] = {0, 1, 2, 3, 7, 8, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff, 0x5555555555555555, 0xaaaaaaaaaaaaaaaa, ~1ull};
+  static const uint64_t fixed[] = {0, 1, 2, 3, 0x1f, 0x20, 0x21, 0x3f, 0x40, 0x7f, 0x80, 0x81, 0xff, 0x100, 0x7fff, 0x8000, 0x8001, 0xffff, 0x10000,
+                                   0x7fffffff, 0x80000000, 0x80000001, 0xffffffff, 0x100000000, 0xffffffff00000000, 0x7fffffffffffffff,
+                                   0x8000000000000000, 0x8000000000000001, ~0ull, ~1ull, 0x5555555555555555, 0xaaaaaaaaaaaaaaaa,
+                                   0x0123456789abcdef, 0xfedcba9876543210, 0xffff0000, 0xdeadbeef};
+  const int NWIDE = 64;
+  uint64_t wide[NWIDE];
+  for (int k = 0; k < NWIDE; k++)
+    wide[k] = k < (int)(sizeof fixed / sizeof fixed[0]) ? fixed[k] : R.next() >> R.below(64);
+  emit(0, "//" + Str(" generated by tests/fuzz/rvgen.cc") + cmdline);
+  emit(0, "import std;");
+  emit(0, "");
+  Str e = "const [16]u64 EDGE = [", w = "const [" + dec(NWIDE) + "]u64 WIDE = [";
+  for (int k = 0; k < 16; k++)
+    e += (k ? ", " : "") + hex(edge[k]);
+  for (int k = 0; k < NWIDE; k++)
+    w += (k ? ", " : "") + hex(wide[k]);
+  emit(0, e + "];");
+  emit(0, w + "];");
+  Str body;
+  for (int f = 0; f < count; f++) {
+    X.clear();
+    auto pick = []() { return R.chance(60) ? xNarrow() : (Ty)(I32 + R.below(4)); };
+    xTy[0] = pick(), xTy[1] = pick();
+    xVec = R.chance(50);
+    Ty t = pick();
+    int root = xGen(t, O.depth);
+    emit(0, "");
+    emit(0, "fn " + Str(tyName[t]) + " e" + dec(f) + "(" + tyName[xTy[0]] + " a, " + tyName[xTy[1]] + " b) return " + xStr(root) + ";");
+    // a: all its values up to 16 bits, else WIDE; b: all of 8 or 16 bits up to 2^20
+    // pairs, else EDGE after all of 16 bits of a, else WIDE
+    enum { ALL,
+           EDGE,
+           WIDE };
+    int ka = bitsOf(xTy[0]) <= 16 ? ALL : WIDE;
+    uint64_t na = ka == ALL ? 1ull << bitsOf(xTy[0]) : NWIDE, h = 14695981039346656037ull;
+    int kb = bitsOf(xTy[1]) <= 16 && na << bitsOf(xTy[1]) <= 1u << 20 ? ALL : na >= 65536 ? EDGE
+                                                                                          : WIDE;
+    uint64_t nb = kb == ALL ? 1ull << bitsOf(xTy[1]) : kb == EDGE ? 16
+                                                                  : NWIDE;
+    auto val = [&](int k, uint64_t i) { return k == ALL ? i : k == EDGE ? edge[i]
+                                                                        : wide[i]; };
+    for (uint64_t i = 0; i < na; i++)
+      for (uint64_t j = 0; j < nb; j++) {
+        uint64_t in[2] = {conv(val(ka, i), U64, xTy[0]), conv(val(kb, j), U64, xTy[1])};
+        h = (h ^ conv(xEval(root, in), t, U64)) * 1099511628211ull;
+      }
+    // a row of results first: a loop the vectorizer takes, lanes of narrow types
+    auto arg = [&](int k, const char* i, Ty ty) {
+      Str s = k == ALL ? i : Str(k == EDGE ? "EDGE[" : "WIDE[") + i + "]";
+      return "(" + s + " as " + tyName[ty] + ")";
+    };
+    body += "    {\n        u64 h = 14695981039346656037;\n        [" + dec(nb) + "]" + tyName[t] + " r;\n";
+    body += "        for (isize i = 0; i < " + dec(na) + "; i += 1) {\n";
+    body += "            for (isize j = 0; j < " + dec(nb) + "; j += 1)\n";
+    body += "                r[j] = e" + dec(f) + "(" + arg(ka, "i", xTy[0]) + ", " + arg(kb, "j", xTy[1]) + ");\n";
+    body += "            for (isize j = 0; j < " + dec(nb) + "; j += 1)\n";
+    body += "                h = (h ^ (r[j] as u64)) * 1099511628211;\n        }\n";
+    body += "        if (h != " + dec(h) + ") {\n            printf(\"e" + dec(f) + " %u\\n\", h);\n            bad += 1;\n        }\n    }\n";
+  }
+  emit(0, "");
+  emit(0, "fn isize main() {");
+  emit(1, "isize bad = 0;");
+  out += body;
+  emit(1, "bad");
+  emit(0, "}");
+  flush();
+}
+
 static void usage() {
   fprintf(stderr, "usage: rvgen [--seed N] [--funcs N] [--stmts N] [--depth N] [--budget N] [--structs N]\n"
                   "             [--globals N] [--deep-expr N] [--deep-nest N] [--big-switch N] [--big-array N]\n"
                   "             [--isolate 0|1] [--only FUNCTION] [--profile narrow|wide|vec] [--dead PERCENT]\n"
+                  "             [--exhaust FUNCTIONS] [--opaque PERCENT] [--wrap PERCENT]\n"
                   "             [--without floats,calls,vectors,classes,generics,loops,switches]\n"
                   "writes a random rivr program to stdout; --dead: the same program with blocks\n"
-                  "that are never reached before PERCENT of its statements\n");
+                  "that are never reached before PERCENT of its statements; --exhaust: functions of\n"
+                  "narrow integers over all their inputs, checked against values rvgen computes;\n"
+                  "--opaque: the same program with PERCENT of its integer expressions XORed with\n"
+                  "volatile zeros (the same values, no folding through them); --wrap: PERCENT of\n"
+                  "its statements in a branch always taken (if (vlive))\n");
   exit(2);
 }
 
@@ -1657,6 +2253,12 @@ int main(int argc, char** argv) {
       O.only = (int)n;
     else if (a == "--dead")
       O.dead = (int)n;
+    else if (a == "--exhaust")
+      O.exhaust = (int)n;
+    else if (a == "--opaque")
+      O.opaque = (int)n;
+    else if (a == "--wrap")
+      O.wrap = (int)n;
     else if (a == "--profile") {
       O.profile = v == "narrow" ? P_NARROW : v == "wide" ? P_WIDE
                                          : v == "vec"    ? P_VEC
@@ -1693,6 +2295,10 @@ int main(int argc, char** argv) {
     O.budget = 4 * O.stmts;
   R.s = O.seed * 0x2545f4914f6cdd1dull + 1;
   E.s = O.seed * 0x9e3779b97f4a7c15ull + 7;
+  if (O.exhaust) {
+    genExhaust(O.exhaust);
+    return 0;
+  }
   genPrelude();
   genStructs();
   genGlobals();
