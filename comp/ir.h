@@ -882,6 +882,7 @@ inline bool isPure(Inst* i) { return isPure(i->op) && !i->vol && !((i->op == Op:
 const char* opName(Op o);
 void addArg(Inst* i, Inst* a);
 void removeUser(Inst* v, Inst* user);
+void removeDeadUsers(Inst* v);
 void replaceAllUses(Inst* old, Inst* nw);
 void clearDbg(Inst* u);
 // a block of its own, after `after` in f's blocks (null: last), for the edges into b

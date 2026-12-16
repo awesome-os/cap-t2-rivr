@@ -568,6 +568,22 @@ RIVR_NOINLINE void removeUser(Inst* v, Inst* user) {
     }
 }
 
+// removes v's dead users in one pass (removeUser of each is quadratic for
+// many), the others keep their order
+void removeDeadUsers(Inst* v) {
+  u32 w = 0;
+  for (Inst* u : v->users) {
+    if (!u->dead) {
+      v->users[w++] = u;
+      continue;
+    }
+    bump(u);
+    if (isMemOrAddrOp(u->op) || isMemOrAddrOp(v->op))
+      memEpoch++;
+  }
+  v->users.n = w;
+}
+
 void replaceAllUses(Inst* old, Inst* nw) {
   if (old == nw)
     return;
