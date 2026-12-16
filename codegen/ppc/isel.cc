@@ -1792,7 +1792,7 @@ struct Sel : ISel {
     atSlot(putI(ADDI, addr, R1, 0), 0, sl);
     putS(stOp, addr, vec, 0);
     for (u32 j = 0; j < n; j++)
-      atSlot(putI(LWZ, dst[j], R1, j * 4), 0, sl);
+      atSlot(putI(LWZ, dst[j], R1, 0), j * 4, sl);
   }
 
   RIVR_NOINLINE void vred(Inst* i, Inst* a, u8 t) {

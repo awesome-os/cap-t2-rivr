@@ -1,0 +1,20 @@
+// a sum of 32-bit lanes into a 64-bit word without VSX (AltiVec on ppc64):
+// the four words came back from the spill slot all from its first word
+// modes: cpu
+// exit: 0
+[64]u16 g;
+
+fn u64 sum(isize n) {
+    u64 t = 0;
+    for (isize i = 0; i < n; i += 1)
+        t += (g[i] as u64);
+    t
+}
+
+fn isize main(isize argc, **u8 argv) {
+    for (isize i = 0; i < 64; i += 1)
+        g[i] = (1 << (i & 15)) as u16;
+    if (sum(4 + argc - 1) != 0xf || sum(16 + argc - 1) != 0xffff)
+        return 1;
+    0
+}
