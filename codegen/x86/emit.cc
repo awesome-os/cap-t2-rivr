@@ -3859,14 +3859,16 @@ void X86::emitStart(Obj& o, u32 mainIdx, u8 mainTy, bool args) {
 }
 
 void X86::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
+  // i386 addresses are modulo 2^32: an address with a large constant added
+  // (folded pointer arithmetic) wraps as the program's own sums do
   if (r.kind == REL_ABS32) {
-    if (S >> 32)
+    if ((S >> 32) && !m32)
       fatal("relocation out of range");
     setN(&o.text[r.off], S, 4, bigEndian);
     return;
   }
   i64 d = (i64)(S - P);
-  if (!fits32(d))
+  if (!fits32(d) && !m32)
     fatal("relocation out of range");
   u32 v = (u32)d;
   setN(&o.text[r.off], v, 4, bigEndian);
