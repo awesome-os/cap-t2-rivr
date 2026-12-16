@@ -1254,7 +1254,7 @@ static void genIdiom(int ind) {
     for (int j = 0; j < 4; j++)
       emit(ind + 1, s + "[" + dec(j) + "] = " + tv + dec(p[j]) + (fl ? " + 1.0" : " ^ 5") + ";");
     for (int j = 0; j < 4; j++)
-      emit(ind + 1, "h = ((h * 31) + (" + dst + "[" + dec(j) + "] as u64));");
+      emit(ind + 1, "h = ((h * 31) + " + asU64(dst + "[" + dec(j) + "]", et) + ");");
     break;
   }
   default: {
