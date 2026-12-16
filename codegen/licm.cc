@@ -42,7 +42,9 @@ struct LicmScratch {
   Vec<u32> us, ds, touched;
   Vec<VReg> v;
   Vec<u8> in;
-  Vec<u64> liveIn, live, inLoop, gen, kill;
+  Vec<u64> live, inLoop;
+  LiveSets lv;  // vregs live into each block, and those hoisting added
+  Vec<Vec<u32>> added;
   Vec<Pair<u32, u32>> cand;
   Vec<u32> order;
   Vec<u32> nd, blk, first, last, cost, depth;
@@ -54,6 +56,7 @@ struct LicmScratch {
 
   RIVR_NOINLINE void trimScratch() {
     trimNestedVecRaw(preds.raw(), sizeof(u32), 64, 4096);
+    trimNestedVecRaw(added.raw(), sizeof(u32), 64, 4096);
     static constexpr TrimSlot slots[] = {
         TRIM_SLOT(LicmScratch, idom),
         TRIM_SLOT(LicmScratch, place),
@@ -64,11 +67,12 @@ struct LicmScratch {
         TRIM_SLOT(LicmScratch, touched),
         TRIM_SLOT(LicmScratch, v),
         TRIM_SLOT(LicmScratch, in),
-        TRIM_SLOT(LicmScratch, liveIn),
+        TRIM_SLOT(LicmScratch, lv.inOff),
+        TRIM_SLOT(LicmScratch, lv.in),
+        TRIM_SLOT(LicmScratch, lv.outOff),
+        TRIM_SLOT(LicmScratch, lv.out),
         TRIM_SLOT(LicmScratch, live),
         TRIM_SLOT(LicmScratch, inLoop),
-        TRIM_SLOT(LicmScratch, gen),
-        TRIM_SLOT(LicmScratch, kill),
         TRIM_SLOT(LicmScratch, cand),
         TRIM_SLOT(LicmScratch, order),
         TRIM_SLOT(LicmScratch, nd),
@@ -112,25 +116,43 @@ struct Licm {
   RegSet defd;
   Vec<VReg>& v;
   Vec<u8>& in;
-  Vec<u64>& liveIn;
   Vec<u64>& live;
   Vec<u64>& inLoop;
-  Vec<u64>& gen;
-  Vec<u64>& kill;
+  LiveSets& lv;
+  Vec<Vec<u32>>& added;
   Vec<Pair<u32, u32>>& cand;
 
   Licm(MFunc& fn, Target& t, LicmScratch& s)
       : f(fn), T(t), sc(s), nb(fn.blocks.n), nv(fn.nvregs - VREG0), W((nv + 63) / 64), idom(s.idom), place(s.place),
         domIn(s.domIn), domOut(s.domOut), preds(s.preds), us(s.us), ds(s.ds), touched(s.touched), v(s.v), in(s.in),
-        liveIn(s.liveIn), live(s.live), inLoop(s.inLoop), gen(s.gen), kill(s.kill), cand(s.cand) {
+        live(s.live), inLoop(s.inLoop), lv(s.lv), added(s.added), cand(s.cand) {
     idom.clear();
-    liveIn.clear();
+    lv.inOff.clear();
   }
 
   RIVR_NOINLINE void ops(const MInst& m) {
     us.clear();
     ds.clear();
     instOperands(T, f, m, us, ds, clob);
+  }
+  // the vregs live into each block: computed, plus those hoisting made live
+  RIVR_NOINLINE void liveness() {
+    vregLiveness(f, T, lv);
+    added.resize(nb);
+    for (u32 b = 0; b < nb; b++)
+      added[b].clear();
+  }
+  bool liveIn(u32 b, u32 x) {
+    if (lv.liveIn(b, x))
+      return true;
+    for (u32 y : added[b])
+      if (y == x)
+        return true;
+    return false;
+  }
+  void addLive(u32 b, u32 x) {
+    if (!liveIn(b, x))
+      added[b].push(x);
   }
   MInst& at(u32 c) { return f.blocks[cand[c].first].insts[cand[c].second]; }
   // one-instruction chains of the same operation, operands and class
@@ -168,10 +190,12 @@ struct Licm {
           cnt[f.vclass[x]] += on ? 1 : -1;
       }
     };
-    for (u32 s : f.blocks[b].succs)
-      for (u32 w = 0; w < W; w++)
-        for (u64 x = liveIn[s * W + w]; x; x &= x - 1)
-          set(w * 64 + __builtin_ctzll(x), true);
+    for (u32 s : f.blocks[b].succs) {
+      for (u32 k = lv.inOff[s]; k < lv.inOff[s + 1]; k++)
+        set(lv.in[k], true);
+      for (u32 x : added[s])
+        set(x, true);
+    }
     Vec<MInst>& is = f.blocks[b].insts;
     for (u32 k = is.n; k-- > 0;) {
       if (is[k].flags & MF_DBG)
@@ -277,7 +301,7 @@ struct Licm {
     }
     // a vreg moves when all its definitions are here and no value enters
     for (u32 r : touched)
-      v[r].ok &= v[r].nIn == v[r].ndef && !(liveIn[h * W + (r >> 6)] >> (r & 63) & 1);
+      v[r].ok &= v[r].nIn == v[r].ndef && !liveIn(h, r);
     auto resetTouched = [&]() {
       for (u32 r : touched)
         v[r].nIn = v[r].reads = v[r].mreads = v[r].cost = v[r].ok = v[r].mark = v[r].touched = 0;
@@ -370,8 +394,9 @@ struct Licm {
         }
         moved.push(is[k]);
         for (u32 d : ds)
-          for (u32 l : body)
-            liveIn[l * W + ((d - VREG0) >> 6)] |= (u64)(v[d - VREG0].reads > v[d - VREG0].mreads) << ((d - VREG0) & 63);
+          if (v[d - VREG0].reads > v[d - VREG0].mreads)
+            for (u32 l : body)
+              addLive(l, d - VREG0);
       }
       is.resize(w);
     }
@@ -388,11 +413,8 @@ struct Licm {
           gone.push(m.r[0] - VREG0);
       for (u32 b = 0; b < f.blocks.n; b++)
         for (u32 r : gone)
-          if (liveIn[b * W + (r >> 6)] >> (r & 63) & 1) {
-            u32 k = rep(r + VREG0) - VREG0;
-            liveIn[b * W + (r >> 6)] &= ~(1ull << (r & 63));
-            liveIn[b * W + (k >> 6)] |= 1ull << (k & 63);
-          }
+          if (liveIn(b, r))
+            addLive(b, rep(r + VREG0) - VREG0);
     }
     // before the preheader's jump, at its source position
     for (MInst& m : moved) {
@@ -522,13 +544,8 @@ struct Licm {
     }
     if (single)
       preUse.assign(nv, 0);
-    bool needLive = !single && (!liveIn.n || hoisted);
-    if (needLive) {
-      gen.assign(nb * W, 0);
-      kill.assign(nb * W, 0);
-    }
+    bool needLive = !single && (!lv.inOff.n || hoisted);
     for (u32 b = 0; b < nb; b++) {
-      u64 *g = needLive ? gen.p + b * W : nullptr, *ki = needLive ? kill.p + b * W : nullptr;
       Vec<MInst>& is = f.blocks[b].insts;
       for (u32 k = 0; k < is.n; k++) {
         if (is[k].flags & MF_DBG)
@@ -539,8 +556,6 @@ struct Licm {
         for (u32 u : us)
           if (isVreg(u)) {
             u32 x = u - VREG0;
-            if (needLive && !(ki[x >> 6] >> (x & 63) & 1))
-              g[x >> 6] |= 1ull << (x & 63);
             if (single && !nd[x])
               preUse[x] = 1;
             if (!self(u) && nd[x] && blk[x] == b)
@@ -552,8 +567,6 @@ struct Licm {
             continue;
           }
           u32 x = d - VREG0;
-          if (needLive)
-            ki[x >> 6] |= 1ull << (x & 63);
           if (!nd[x]++) {
             blk[x] = b;
             first[x] = k;
@@ -573,9 +586,9 @@ struct Licm {
       if (!idom.n)
         blockDominators(f, idom, &place);
       if (needLive)
-        solveLiveness(f, W, gen, kill, liveIn);
+        liveness();
     }
-    auto liveAt = [&](u32 b, u32 x) -> u64 { return single ? preUse[x] : (liveIn[b * W + (x >> 6)] >> (x & 63) & 1); };
+    auto liveAt = [&](u32 b, u32 x) -> u64 { return single ? preUse[x] : liveIn(b, x); };
     // one value wherever read: defined once, or a chain, before its reads
     auto once = [&](u32 x) { return nd[x] && (nd[x] == 1 || !bad[x]) && !liveAt(blk[x], x) && !liveAt(0, x); };
     Vec<u32>& depth = sc.depth;
@@ -716,30 +729,19 @@ struct Licm {
     v.assign(nv, VReg{});
     for (u32 x = 0; x < nv; x++)
       v[x].canon = x + VREG0;
-    gen.assign(nb * W, 0);
-    kill.assign(nb * W, 0);
-    for (u32 b = 0; b < nb; b++) {
-      u64 *g = gen.p + b * W, *ki = kill.p + b * W;
+    for (u32 b = 0; b < nb; b++)
       for (MInst& m : f.blocks[b].insts) {
         if (m.flags & MF_DBG)
           continue;
         ops(m);
         for (u32 u : us)
-          if (isVreg(u)) {
-            u32 x = u - VREG0;
-            v[x].used = true;
-            if (!(ki[x >> 6] >> (x & 63) & 1))
-              g[x >> 6] |= 1ull << (x & 63);
-          }
+          if (isVreg(u))
+            v[u - VREG0].used = true;
         for (u32 d : ds)
-          if (isVreg(d)) {
-            u32 x = d - VREG0;
-            v[x].ndef++;
-            ki[x >> 6] |= 1ull << (x & 63);
-          }
+          if (isVreg(d))
+            v[d - VREG0].ndef++;
       }
-    }
-    solveLiveness(f, W, gen, kill, liveIn);
+    liveness();
     live.resize(W);
     // innermost first: an inner loop's body is a part of the outer one's
     Vec<u32>& order = sc.order;
