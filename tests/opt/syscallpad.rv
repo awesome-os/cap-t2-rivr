@@ -1,0 +1,10 @@
+// a system call where the runtime implements it (Windows) calls the runtime's
+// function, its missing word arguments 0 defined before the call (--verify-ir)
+// ir-target: x86-64-windows
+// ir-flags: --verify-ir
+// ir: call
+pub fn i64 put(*u8 p, i64 n) return write(1, p, n);
+
+fn isize main() {
+    put("ok\n", 3) as isize - 3
+}

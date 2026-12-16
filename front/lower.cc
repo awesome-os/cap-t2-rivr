@@ -1591,7 +1591,15 @@ struct Lower {
         Inst* a = rval(e->args[k]);
         callBuf.push(a->ty == IT_F32 || a->ty == IT_F64 ? a : toWord(a));
       }
-      Inst* c = emit(Op::Syscall);
+      // freestanding: a call of the runtime's function of word parameters,
+      // missing arguments 0 (before the call that reads them)
+      Func* g = imp ? nullptr : sysFn(e->loc);
+      if (g) {
+        while (callBuf.n - base < g->params.n)
+          callBuf.push(cnst(0));
+        callBuf.resize(base + g->params.n);
+      }
+      Inst* c = emit(g ? Op::Call : Op::Syscall);
       if (imp) {
         u32 k = 0;
         while (k < M.imports.n && M.imports[k] != e->args[0]->sym)
@@ -1599,15 +1607,8 @@ struct Lower {
         if (k == M.imports.n)
           M.imports.push(e->args[0]->sym);
         c->imm = k;
-      } else if (Func* g = sysFn(e->loc)) {
-        // freestanding: a call of the runtime's function of word parameters,
-        // missing arguments 0
-        while (callBuf.n - base < g->params.n)
-          callBuf.push(cnst(0));
-        callBuf.resize(base + g->params.n);
-        c->op = Op::Call;
+      } else if (g)
         c->imm = g->index;
-      }
       for (u32 k = base; k < callBuf.n; k++)
         addArg(c, callBuf[k]);
       callBuf.resize(base);
