@@ -128,7 +128,8 @@ static constexpr char opNames[] =
     "memcopy\0"
     "memset\0"
     "asm\0"
-    "uavg\0";
+    "uavg\0"
+    "fp\0";
 static_assert(countStrs(opNames) == (u32)Op::COUNT, "opNames out of sync");
 
 const char* opName(Op o) { return nthStr(opNames, (int)o); }

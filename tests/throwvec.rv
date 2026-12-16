@@ -1,0 +1,120 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// throw beneath a frame whose CFA is based on s0 (RISC-V V spills in slots
+// sized at run time, vecspillcall's program): the backtrace takes s0 as the
+// frames below restore it and goes on to the caller
+// exit: 134
+// stderr: throw: vector frame
+// stderr: drv0+
+// stderr: main+
+// modes: ext
+import std;
+volatile u64 vseed = 2024;
+u64 gsum, gd;
+bool verbose;
+
+fn note(i64 id, u64 v) {
+    if (verbose)
+        printf("f%d %u\n", id, v);
+}
+
+fn u64 op0(u64 a, u64 b) return a + b;
+fn u64 op1(u64 a, u64 b) return a ^ b;
+fn u64 op2(u64 a, u64 b) return a * (b | 1);
+fn u64 op3(u64 a, u64 b) return (a <<< 7) - b;
+fn u64 op4(u64 a, u64 b) return a & ~b;
+fn u64 op5(u64 a, u64 b) return (a >> 3) | (b << 5);
+fn u64 op6(u64 a, u64 b) return max(a, b);
+fn u64 op7(u64 a, u64 b) return a - (b * 31);
+const [8]fn u64(u64, u64) optab = [op0, op1, op2, op3, op4, op5, op6, op7];
+
+fn T gsel<T>(T a, T b, bool c) {
+    if (c) a else b
+}
+
+struct P2 {
+    i8 m1;
+}
+
+P2 gs_2;
+
+struct P3 {
+    i64 m1;
+    i32 m2;
+}
+
+fn P3 mk_P3(u64 x) {
+    P3 r;
+    r
+}
+
+P3 gs_3;
+i8 g_i8_2 = (-13);
+u8 g_u8_2 = 0;
+const u8 K_u8 = 131;
+i16 g_i16_2 = 0;
+[64]u16 ga_u16_0;
+[64]u32 ga_u32_0;
+const [64]u32 kt_u32 = [2055674870, 1, 4294967295, 0x6f6139d, 1533148, 25, 4084159130, 0x3d843,
+    0xfffffffe, 130723, 0x3dd79158, 3, 0xffd26a3c, 228876973, 2147483647, 1967, 3, 2325250,
+    0x900a0522, 0x7, 713605974, 14862, 1895735869, 0xfffffffd, 485604566, 0x78a91623, 0, 242,
+    45762393, 7588391, 1, 15, 223376115, 515103355, 1, 2097152, 2589452093, 4, 0x1a7e0b, 4294967295,
+    4294967292, 0x7ff, 0xfffffffc, 511076381, 1231543179, 5, 0x85245205, 24352, 0x9ae3017,
+    4200891938, 5, 2147483647, 436185, 0xc5d44d65, 4294967292, 1875764041, 0x80000001, 18, 5813, 88,
+    2147483648, 0xb81a53c9, 0x80000000, 2936712389];
+u64 g_u64_1 = 0;
+[256]f64 ga_f64_1;
+bool g_bool_0 = false;
+bool g_bool_1 = false;
+
+fn init3() {
+    u64 x = vseed ^ 3;
+    gs_3 = mk_P3(x + 3);
+}
+
+fn reinit() {
+    if (vseed == 2024)
+        throw "vector frame";
+    init3();
+}
+
+fn u64 gstate() {
+    u64 r = gsum;
+    r
+}
+
+fn i32 f0(i8 p0, u64 p1, u8 p2, i64 p3, P3 p4) {
+    u64 h = 7586409943664;
+    (h as i32)
+}
+
+fn i64, i16 f29(P3 p0, f64 p1, u8 p2, u32 p3) {
+    u64 h = 9223372036854775807;
+    p0 = mk_P3(optab[(((14 as i8) ^ g_i8_2) & 7)](((130716094 as u64) | g_u64_1),
+        gsel<u64>(0x8000000000000001, 0x32, g_bool_0)));
+    for (isize i25 = 0; i25 < (((popcount(ga_u16_0[11]) as u16) & 7) as isize) &&
+            i25 < 7; i25 += 1) {}
+    return (h as i64), (h as i16);
+}
+
+fn i64 f34(i16 p0, *u32 p1) {
+    u64 h = 15613425;
+    auto r2, r3 = f29(gs_3, ga_f64_1[67], ((15 as u8) | 91), (p1[5] + kt_u32[20]));
+    h ^= (r2 as u64) ^ (r3 as u64);
+    (h as i64)
+}
+
+fn drv0() {
+    u64 r = (f0((gs_2.m1 | g_i8_2), (g_bool_1 as u64), (K_u8 - g_u8_2), f34(g_i16_2, &ga_u32_0[0]),
+        gs_3) as u64);
+    note(7, r * 31 + gstate());
+    reinit();
+    note(11, r * 31 + gstate());
+    printf("d0 %u %d %d\n", gsum, gs_3.m1, gs_3.m2);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    fn () d = drv0;
+    d();
+    0
+}

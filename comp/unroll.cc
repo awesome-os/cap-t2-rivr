@@ -119,6 +119,7 @@ struct Unroller {
         case Op::Ret:
         case Op::Sp:
         case Op::Pc:
+        case Op::Fp:
         case Op::Bsp:
         case Op::BuildError: return false;
         default: break;

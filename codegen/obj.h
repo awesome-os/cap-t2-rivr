@@ -184,6 +184,7 @@ struct ObjTarget {
   // function values are descriptors (entry, gp), in data by elfFptrWord
   bool funcDesc = false;
   bool regStack = false;  // registers to flush for an unwinder (IA-64 stack, SPARC windows): register_stack()
+  bool framePtr = false;  // CFAs may be based on a frame pointer (RISC-V s0 below vector spills): frame_pointer()
   u32 elfFptrWord = 0;
   u32 fdescEntry = 0;  // offset of (entry, gp) in a descriptor (PA-RISC 64-bit: 16)
   u8 elfOsabi = 0;     // EI_OSABI (PA-RISC: ELFOSABI_GNU, which BFD needs to tell Linux from HP-UX)

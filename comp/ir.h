@@ -214,6 +214,7 @@ enum class Op : u8 {
   // inputs (args), outputs (result + CallRes), and clobbers
   Asm,
   UAvg,  // unsigned rounded average of byte or halfword lanes, (a + b + 1) >> 1
+  Fp,    // as Sp, the frame pointer of a target that bases CFAs on it (IRModule::framePtr: RISC-V s0)
   COUNT,
 };
 
@@ -840,6 +841,7 @@ struct IRModule {
   Vec<Sym> imports;                 // pe: the functions system calls name, "dll!function"
   i32 ehFrame = -1;                 // the global of the frame table (eh_frame()), -1 none
   bool regStack = false;            // IA-64 register stack or SPARC windows: Op::Bsp flushes them
+  bool framePtr = false;            // Op::Fp reads the frame pointer (frame_pointer(), else 0)
   bool balance = false;             // sums as balanced trees (wide in-order issue)
   u8 unroll = 0;                    // runtime unrolling of small loops by up to this factor (--unroll)
   i8 mainCalled = -1;               // -1 unknown, 0 main never called/addressed, 1 called/addressed

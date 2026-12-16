@@ -740,6 +740,7 @@ RISCV::RISCV(bool krnl) {
   dwarfSP = SP;
   dwarfRA = RA;
   elfMachine = 243;  // EM_RISCV
+  framePtr = true;   // s0 below vector spills (finalize)
   abiExt = ABI_EXT_SEXT32;
   cc = CC_LP64D;
   features = FT_MUL | FT_DIV | FT_REM | FT_FSQRT | FT_FMA | FT_FMOVE | FT_FDIV | FT_MULHS;  // RV64G (C: baseExts); Zbb adds rotates and byte reversal

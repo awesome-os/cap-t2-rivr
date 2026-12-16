@@ -391,6 +391,9 @@ struct Lower {
     // flushes the register stack or windows; the backing store (IA-64) or 0
     if (e->builtin == BI_REGISTER_STACK)
       return M.regStack ? emit(Op::Bsp) : cnst(0);
+    // the frame pointer where CFAs may be based on it, else 0
+    if (e->builtin == BI_FRAME_POINTER)
+      return M.framePtr ? emit(Op::Fp) : cnst(0);
     if (e->builtin == BI_PREFETCH) {
       Inst* addr = rval(e->args[0]);
       Inst* rw = e->args.n > 1 ? rval(e->args[1]) : nullptr;
