@@ -114,12 +114,34 @@ const i64 KRNL_HALF_PAGE = KRNL_SHM_SMALL / 2;
 [KRNL_FDS]u64 g_krnl_fd_off;
 [KRNL_FDS]bool g_krnl_pipe_reader;
 [KRNL_FDS]bool g_krnl_udp;
+[KRNL_FDS]i32 g_krnl_tcp; // conversation number + 1
 [KRNL_FDS]u64 g_krnl_fd_size;
 [KRNL_FDS]bool g_krnl_fd_sized;
 [KRNL_FDS]i64 g_krnl_fd_chunk;
 [KRNL_FDS]i64 g_krnl_fd_wchunk;
 
 pub fn bool krnl_is_udp(i64 fd) return fd >= 0 && fd < KRNL_FDS && g_krnl_udp[fd];
+
+// Number of the /net/tcp conversation behind a data file, or -1.
+pub fn i64 krnl_tcp_conn(i64 fd) return if (fd >= 0 && fd < KRNL_FDS) (g_krnl_tcp[fd] - 1) as i64 else -1;
+
+pub fn i64 krnl_tcp_open(*u8 data_path, i64 conn) {
+    i64 fd = krnl_open(data_path, O_RDWR);
+    if (fd >= 0 && fd < KRNL_FDS)
+        g_krnl_tcp[fd] = (conn + 1) as i32;
+    fd
+}
+
+// A read of no bytes answers 1 when data or the end of the stream can be read.
+pub fn i64 krnl_tcp_readable(i64 fd) {
+    if (!krnl_ensure_shm())
+        return -5;
+    i64 r = KRNL_ERR_AGAIN;
+    while (r == KRNL_ERR_AGAIN)
+        r = krnl_ring_call_flags(KRNL_OP_READ, KRNL_SQE_SHM | KRNL_SQE_WAIT_REPLY, fd as u32, 0,
+            0, 0, 0, g_krnl_shm_id as u64, 0);
+    r
+}
 
 pub fn i64 krnl_udp_socket() {
     i64 fd = krnl_open("/net/udp/datagram", O_RDWR);
@@ -265,6 +287,7 @@ pub fn i64 krnl_close(i64 fd) {
     if fd >= 0 && fd < KRNL_FDS {
         g_krnl_pipe_reader[fd] = false;
         g_krnl_udp[fd] = false;
+        g_krnl_tcp[fd] = 0;
         g_krnl_fd_off[fd] = 0;
         g_krnl_fd_size[fd] = 0;
         g_krnl_fd_sized[fd] = false;
