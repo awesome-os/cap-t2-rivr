@@ -2223,19 +2223,73 @@ RIVR_NOINLINE bool Opt::factor(Op out, Vec<Inst*>& ls, Block* b, u32& j, const L
   return any;
 }
 
-// the new operations [from, to) each right after its operands, not before the tree's first
+// the new operations [from, to) each right after its latest operand, not before
+// the tree's first: a list ordered by labels (Bender, Cole, Demaine, Farach-Colton
+// and Zito, "Two Simplified Algorithms for Maintaining Order in a List", ESA 2002)
 RIVR_NOINLINE void Opt::place(Block* b, u32 lo, u32 from, u32 to) {
-  for (u32 j = from; j < to; j++) {
-    Inst* x = b->insts[j];
-    u32 at = lo;
-    for (u32 p = lo; p < j; p++)
-      for (Inst* a : x->args)
-        if (b->insts[p] == a)
-          at = p + 1;
-    if (at < j) {
-      memmove(b->insts.p + at + 1, b->insts.p + at, (size_t)(j - at) * sizeof(Inst*));
-      b->insts[at] = x;
+  struct Node {
+    u32 next, prev;
+    u64 label;
+  };
+  static Vec<Node> nd;
+  static Vec<u32> at;  // by id: the node + 1 of an instruction in the list
+  const u64 U = 1ull << 62;
+  u32 n = to - lo, head = n;
+  nd.resize(n + 1);
+  if (at.n < f->nextId)
+    at.resize(f->nextId);
+  nd[head] = Node{head, head, 0};
+  auto link = [&](u32 a, u32 x) {
+    nd[x].prev = a;
+    nd[x].next = nd[a].next;
+    nd[nd[a].next].prev = x;
+    nd[a].next = x;
+  };
+  for (u32 k = 0; k < from - lo; k++) {
+    nd[k].label = (k + 1) * (U / (n + 1));
+    link(nd[head].prev, k);
+    at[b->insts[lo + k]->id] = k + 1;
+  }
+  for (u32 k = from - lo; k < n; k++) {
+    Inst* x = b->insts[lo + k];
+    u32 a = head;
+    for (Inst* y : x->args)
+      if (y->id < at.n && at[y->id] && nd[at[y->id] - 1].label > nd[a].label)
+        a = at[y->id] - 1;
+    u64 nl = nd[a].next == head ? U : nd[nd[a].next].label;
+    link(a, k);
+    if (nl - nd[a].label >= 2) {
+      nd[k].label = nd[a].label + (nl - nd[a].label) / 2;
+    } else {
+      // the smallest aligned window around a of 2^i labels holding at most 2^i / 1.5^i nodes, spread evenly
+      double t = 1;
+      for (u64 w = 2;; w <<= 1) {
+        t *= 1.5;
+        u64 base = nd[a].label & ~(w - 1);
+        u32 first = k, cnt = 1;
+        for (u32 p = nd[k].prev; p != head && nd[p].label >= base; p = nd[p].prev, cnt++)
+          first = p;
+        for (u32 q = nd[k].next; q != head && nd[q].label < base + w; q = nd[q].next)
+          cnt++;
+        if (cnt * t > (double)w)
+          continue;
+        u64 b0 = base ? base : 1, step = (base + w - b0) / cnt;  // 0 is the head's
+        u32 p = first;
+        for (u32 j = 0; j < cnt; j++, p = nd[p].next)
+          nd[p].label = b0 + j * step;
+        break;
+      }
     }
+    at[x->id] = k + 1;
+  }
+  static Vec<Inst*> old;
+  old.clear();
+  for (u32 k = 0; k < n; k++)
+    old.push(b->insts[lo + k]);
+  u32 j = lo;
+  for (u32 p = nd[head].next; p != head; p = nd[p].next) {
+    at[old[p]->id] = 0;
+    b->insts[j++] = old[p];
   }
 }
 
