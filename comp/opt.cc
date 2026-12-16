@@ -4916,6 +4916,31 @@ void Opt::dominatingConditions() {
   }
   i32* eqSlotP = eqSlot.p;
   u32* factCntP = factCnt.p;
+  // by block: the switch it is a case of (SW_SHARED: of several), how many
+  // of its cases and the last (searching each switch per case is quadratic)
+  const u32 SW_NONE = ~0u, SW_SHARED = ~1u;
+  static Vec<u32> swFrom, swHits, swHit;
+  u32 maxBlk = 0;
+  for (Block* b : f->blocks)
+    maxBlk = b->id + 1 > maxBlk ? b->id + 1 : maxBlk;
+  swFrom.assign(maxBlk, SW_NONE);
+  swHits.resize(maxBlk);
+  swHit.resize(maxBlk);
+  for (Block* p : f->blocks) {
+    Inst* t = p->term();
+    if (!t || t->op != Op::Switch)
+      continue;
+    for (u32 si = 1; si < p->succs.n && si < t->args.n; si++) {
+      u32 s = p->succs[si]->id;
+      if (swFrom[s] == SW_NONE) {
+        swFrom[s] = p->id;
+        swHits[s] = 0;
+      } else if (swFrom[s] != p->id)
+        swFrom[s] = SW_SHARED;
+      swHits[s]++;
+      swHit[s] = si;
+    }
+  }
   auto pushEq = [&](Block* b, Inst* x, i64 v) {
     // by the users that are no debug markers (-g must not change the code)
     u32 nu = 0;
@@ -4997,11 +5022,15 @@ void Opt::dominatingConditions() {
       } else if (q && q->op == Op::Switch && q->args.n > 1 && q->args[0]->ty == IT_W && !isC(q->args[0]) &&
                  p->succs.n && p->succs[0] != b) {
         u32 hits = 0, hit = 0;
-        for (u32 si = 1; si < p->succs.n && si < q->args.n; si++)
-          if (p->succs[si] == b) {
-            hits++;
-            hit = si;
-          }
+        if (b->id < swFrom.n && swFrom[b->id] == p->id) {
+          hits = swHits[b->id];
+          hit = swHit[b->id];
+        } else if (b->id >= swFrom.n || swFrom[b->id] == SW_SHARED)
+          for (u32 si = 1; si < p->succs.n && si < q->args.n; si++)
+            if (p->succs[si] == b) {
+              hits++;
+              hit = si;
+            }
         if (hits == 1 && isC(q->args[hit]))
           pushEq(b, q->args[0], q->args[hit]->imm);
       }
@@ -6664,11 +6693,21 @@ double Opt::branchProb(Block* b) {
     auto guard = [&](Block* x) {
       if (postdominates(x, b))
         return false;
+      auto use = [&](Inst* u) { return u->op != Op::Phi && u->op != Op::DbgValue && !isCmp(u->op) && !isFCmp(u->op); };
+      // by v's users or x's instructions, the fewer (a switch's value has thousands)
       auto used = [&](Inst* v) {
         if (isC(v))
           return false;
+        if (v->users.n > x->insts.n) {
+          for (Inst* u : x->insts)
+            if (use(u))
+              for (Inst* a : u->args)
+                if (a == v)
+                  return true;
+          return false;
+        }
         for (Inst* u : v->users)
-          if (u->bb == x && u->op != Op::Phi && u->op != Op::DbgValue && !isCmp(u->op) && !isFCmp(u->op))
+          if (u->bb == x && use(u))
             return true;
         return false;
       };
