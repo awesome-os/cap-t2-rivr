@@ -1,8 +1,9 @@
 // a branch taken only where the index is -1335732565 reads kt_u32 there:
-// i386 position independent code refused that address's PC-relative
+// i386 and hppa position independent code refused that address's PC-relative
 // relocation, which wraps modulo 2^32 as the program's own sums do
 // flags: -Wno-unused-variable -Wno-array-bounds
 // flags-i386: --pic
+// flags-hppa: --pic
 // exit: 0
 struct V0 {
     u64 k;
