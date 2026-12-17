@@ -2518,6 +2518,15 @@ struct Vectorizer : VecBase {
     }
     return n;
   }
+  // the largest trip count a range bounds (false: none)
+  RIVR_NOINLINE bool tripBound(i64& t) {
+    Range a = initRange(16), b = range(n);
+    return a.ok && b.ok && !__builtin_sub_overflow(b.hi, a.lo, &t);
+  }
+  bool fewTrips(i64 m) {
+    i64 t;
+    return tripBound(t) && t < m;
+  }
   RIVR_NOINLINE bool profitable() {
     u64 sc = 2, vc = 2, L = (vbytes() ? vbytes() : 16) / S, K = rolled;
     for (Inst* x : seq) {
@@ -2531,11 +2540,14 @@ struct Vectorizer : VecBase {
     // not in lanes (VRed, the move to a word, the add)
     if (!U.bytes)
       vc += 1 + (flushAt ? 0 : 3 * (u64)reds.n);
-    // the largest trip count a range bounds: the checks before the loop count
-    Range a = initRange(16), b = range(n);
+    // a bounded trip count: the checks before the loop count
     i64 t;
-    if (a.ok && b.ok && !__builtin_sub_overflow(b.hi, a.lo, &t) && t < (i64)(64 * L)) {
+    if (tripBound(t) && t < (i64)(64 * L)) {
       if (t < 0)
+        return false;
+      // units of aligned accesses only: the alignment checks and their versions
+      // cost more than one vector step saves (the T4240: motion search)
+      if (U.align && !U.alignOpt && t < 2 * (i64)L)
         return false;
       u64 setup = 4 + 6 * (u64)nchecks + nsplats, steps = (u64)t / L;
       return setup + steps * vc + ((u64)t - steps * L) * sc < (u64)t * sc;
@@ -2833,7 +2845,8 @@ struct Vectorizer : VecBase {
     bool gain = !U.alignOpt;
     for (u32 j : al)
       gain |= aligned(mem[j]) != 0;
-    peel = al.n && even && gain && U.bytes ? lead : ~0u;
+    // no peel where the trip count leaves no vector step after the longest one
+    peel = al.n && even && gain && U.bytes && !fewTrips(2 * (i64)(vbytes() / S) - 1) ? lead : ~0u;
     // realignment: a store peeled where there is one, the loads' checks last
     for (u32 j : al)
       if (U.realign && peel != ~0u && mem[j].op->op == Op::Store && mem[peel].op->op != Op::Store)

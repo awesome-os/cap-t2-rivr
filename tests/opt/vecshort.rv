@@ -1,0 +1,45 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// a loop of one vector step at most on a unit of aligned accesses only
+// (AltiVec): its alignment checks, versions and peel cost more than the
+// step saves, so it stays scalar (a block's rows of a motion search)
+// ir-target: ppc64be
+// ir-flags: -O3 --cpu e6500
+// asm-not: vabsdub
+// asm-not: vmsumubm
+
+const isize W = 64;
+
+[W * 20]u8 a;
+[W * 20]u8 b;
+
+fn u32 sad16(*u8 p, *u8 q, isize stride) {
+    u32 s = 0;
+    for (isize y = 0; y < 16; y += 1) {
+        for (isize x = 0; x < 16; x += 1) {
+            i32 d = p[y * stride + x] as i32 - q[y * stride + x] as i32;
+            s += (if (d < 0) -d else d) as u32;
+        }
+    }
+    s
+}
+
+fn isize main() {
+    for (isize i = 0; i < W * 20; i += 1) {
+        a[i] = ((i * 131) % 256) as u8;
+        b[i] = ((i * 77 + 3) % 256) as u8;
+    }
+    isize bad = 0;
+    for (isize o = 0; o < 16; o += 1) {
+        i64 e = 0;
+        for (isize y = 0; y < 16; y += 1) {
+            for (isize x = 15; x >= 0; x -= 1) {
+                i64 d = a[o + y * W + x] as i64 - b[3 + y * W + x] as i64;
+                e += if (d < 0) -d else d;
+            }
+        }
+        bad += (sad16(&a[o], &b[3], W) as i64 != e) as isize;
+    }
+    bad
+}
