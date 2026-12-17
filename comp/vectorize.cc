@@ -515,6 +515,7 @@ struct Vectorizer : VecBase {
   u32 nld = 0;         // the alignment checks of loads that may realign, from here on
   bool ral = false;    // the vector loops being emitted realign them
   bool ralOk = false;  // registers for their streams
+  u32 ralCtl = 0;      // of them the first ralCtl keep their control, the others compute it each step
   // realigned loads need no congruence (until registers for them lack); the
   // first ncarry streams carry their vector, the others load both each step
   bool ralFree = true;
@@ -3060,20 +3061,27 @@ struct Vectorizer : VecBase {
     u32 need = dotOnly() ? peak + splatsNeeded + ones : peak + splatsNeeded + 2 + reds.n + (flushAt ? 1 : 0);
     // realignment: per stream its control, unpacked ones their whole vector,
     // as many as fit their carried vector (Stream)
-    u32 ns = 0, nreg = 0;
+    u32 ns = 0, nwhole = 0;
     for (u32 j = 0; j < mem.n; j++) {
       bool first = realignable(j);
       for (u32 e = 0; e < j && first; e++)
         first = !realignable(e) || !sameAt(streamOf(e), streamOf(j));
       ns += first;
-      nreg += first ? (parts(j) > 1 ? 2 : 1) : 0;
+      nwhole += first && parts(j) > 1;
     }
     if (!U.bytes && need + inds.n > U.regs)
       inds.clear();
-    ralOk = ns && need + nreg <= U.regs;
+    // controls in registers first (each saves its step a VAlignCtl), those
+    // that do not fit from each step's address (one load unit operation, as
+    // the reload of a spilled one; a temporary), then carried vectors
+    u32 avail = need + nwhole < U.regs ? U.regs - need - nwhole : 0;
+    ralCtl = avail >= ns ? ns : avail ? avail - 1
+                                      : 0;
+    ralOk = ns && avail;
     if (ralOk) {
-      ncarry = U.regs - need - nreg < ns ? U.regs - need - nreg : ns;
-      need += nreg + ncarry;
+      u32 rest = avail - ralCtl - (ralCtl < ns);
+      ncarry = rest < ns ? rest : ns;
+      need += nwhole + ralCtl + (ralCtl < ns) + ncarry;
     } else if (ns) {
       // the loads then need congruence
       ralFree = false;
@@ -3496,7 +3504,7 @@ struct Vectorizer : VecBase {
       for (const Stream& s : streams)
         dup |= sameAt(s.m, m);
       if (!dup)
-        streams.push(Stream{m, make(G, Op::VAlignCtl, IT_V8, addr(G, m, i)), nullptr, nullptr, nullptr, nullptr, nullptr,
+        streams.push(Stream{m, streams.n < ralCtl ? make(G, Op::VAlignCtl, IT_V8, addr(G, m, i)) : nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                             parts(j) > 1 ? laneType(m.sz) : lane, parts(j), streams.n < ncarry});
     }
   }
@@ -3542,7 +3550,7 @@ struct Vectorizer : VecBase {
       lo->tc = tc;
     }
     s->at = a;
-    s->v = make(b, Op::VRealign, ty, lo, hi, s->ctl);
+    s->v = make(b, Op::VRealign, ty, lo, hi, s->ctl ? s->ctl : make(b, Op::VAlignCtl, IT_V8, a));
     s->prev = hi;
     return s->v;
   }
