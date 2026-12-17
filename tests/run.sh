@@ -766,6 +766,10 @@ part_obj() {
 		if cmp -s $OUT/libc-c.out $OUT/libc-c.want; then pass=$((pass+1)); else
 			echo "FAIL $TARGET $OPT C with the system's headers"; diff $OUT/libc-c.want $OUT/libc-c.out | sed 's/^/  /'; fail=$((fail+1))
 		fi
+		# C from stdin (-x c -)
+		if printf '_Float16 x;\nint f(void) { return 42; }\n' | $RIVR -c --target $TARGET $OPT -x c - -o $OUT/stdin.o; then pass=$((pass+1)); else
+			echo "FAIL $TARGET $OPT C from stdin"; fail=$((fail+1))
+		fi
 	fi
 	$RIVR -c -g --target $TARGET $OPT lib/sys/$TARGET.rv lib/std.rv tests/debug.rv -o $OUT/debug-obj.o \
 		&& $(obj_ld $TARGET) -static -o $OUT/debug-obj $OUT/debug-obj.o

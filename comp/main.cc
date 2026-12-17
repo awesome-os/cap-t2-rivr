@@ -20,7 +20,10 @@ static void usage() {
           "  -I DIR        look for imports (import a.b; is a/b.rv) in DIR, after the\n"
           "                importing file's directory and before the default lib/;\n"
           "                for C sources the headers\n"
-          "  -D NAME[=V]   C sources: define a macro (1 without V)\n"
+          "  -D NAME[=V]   C sources: define a macro (1 without V); -U NAME undefines one\n"
+          "  -include FILE C sources: pre-include FILE before each input\n"
+          "  -x c          treat inputs (including '-' for stdin) as C sources\n"
+          "  -std=STD      C dialect (c89/c99/c11/c17/c23, gnu*)\n"
           "  -c            relocatable ELF object (default FILE.o of the first input);\n"
           "                all functions are exported, main is optional\n"
           "  -shared       shared object of position-independent code (default FILE.so):\n"
@@ -196,6 +199,9 @@ int main(int argc, char** argv) {
       {"-ffp-contract=off", CK_BOOL, 0, 0, (u16)offsetof(Cli, opt.contract)},
       {"-ffast-math", CK_BOOL, 1, 0, (u16)offsetof(Cli, opt.fast)},
       {"-fno-fast-math", CK_BOOL, 0, 0, (u16)offsetof(Cli, opt.fast)},
+      {"-fno-inline", CK_BOOL, 1, 0, (u16)offsetof(Cli, opt.noInline)},
+      {"-fno-tree-vectorize", CK_BOOL, 1, 0, (u16)offsetof(Cli, opt.noLoopVec)},
+      {"-fno-tree-slp-vectorize", CK_BOOL, 1, 0, (u16)offsetof(Cli, opt.noSlp)},
       {"-o", CK_STR, 0, 0, (u16)offsetof(Cli, out)},
       {"--soname", CK_STR, 0, 0, (u16)offsetof(Cli, soname)},
       {"--win-manifest", CK_STR, 0, 0, (u16)offsetof(Cli, manifest)},
@@ -254,6 +260,30 @@ int main(int argc, char** argv) {
       opt.importDirs.push(argv[i] + 2);
     else if (a.substr(0, 2) == "-D")
       opt.defines.push(a.size() > 2 ? argv[i] + 2 : need("-D"));
+    else if (a.substr(0, 2) == "-U") {
+      StrBuf u;
+      u.put('-').put(a.size() > 2 ? argv[i] + 2 : need("-U"));
+      opt.defines.push(S(u.intern()));
+    } else if (a == "-include")
+      opt.includes.push(need("-include"));
+    else if (a == "-x") {
+      std::string_view lang = need("-x");
+      if (lang == "c")
+        opt.forceC = true;
+      else if (lang == "none")
+        opt.forceC = false;
+      else
+        fatal("unsupported language '%.*s' for -x", (int)lang.size(), lang.data());
+    } else if (a == "-")
+      inputs.push("-");
+    else if (a.size() > 5 && a.substr(0, 5) == "-std=") {
+      std::string_view s = svSub(a, 5);
+      if (s != "c89" && s != "c90" && s != "iso9899:1990" && s != "gnu89" && s != "gnu90" &&
+          s != "c99" && s != "iso9899:1999" && s != "gnu99" && s != "c11" && s != "iso9899:2011" &&
+          s != "gnu11" && s != "c17" && s != "c18" && s != "gnu17" && s != "gnu18" && s != "c23" && s != "gnu23")
+        fatal("unsupported C standard '%.*s'", (int)s.size(), s.data());
+    } else if (a == "-fno-asynchronous-unwind-tables" || a == "-fno-signed-zeros" || a == "-fno-trapping-math")
+      continue;
     else if (a == "--image-base") {
       base = parseU64(need("--image-base"), 0, "--image-base");
       haveBase = true;
@@ -441,6 +471,8 @@ int main(int argc, char** argv) {
       irPath.put(out);
     else {
       std::string_view in = inputs[0];
+      if (in == "-")
+        in = "a";
       if (size_t sl = in.rfind('/'); sl != std::string_view::npos)
         in.remove_prefix(sl + 1);
       if (size_t dot = in.rfind('.'); dot != std::string_view::npos && dot && (svSub(in, dot) == ".rv" || svSub(in, dot) == ".c"))
@@ -475,6 +507,8 @@ int main(int argc, char** argv) {
       path.put(out);
     else {
       std::string_view in = inputs[0];
+      if (in == "-")
+        in = "a";
       if (size_t sl = in.rfind('/'); sl != std::string_view::npos)
         in.remove_prefix(sl + 1);
       if (size_t dot = in.rfind('.'); dot != std::string_view::npos && dot && (svSub(in, dot) == ".rv" || svSub(in, dot) == ".c"))

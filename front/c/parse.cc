@@ -3016,10 +3016,11 @@ struct CParser {
   }
 
   // --- files ---
-  void file(const char* path, std::string_view defs, const Vec<const char*>& dirs) {
+  void file(const char* path, std::string_view defs, const Vec<const char*>& dirs,
+            const Vec<const char*>& includes) {
     toks.clear();
     at = 0;
-    cPreprocess(path, defs, dirs, toks);
+    cPreprocess(path, defs, dirs, includes, toks);
     u32 mark = enter();
     while (at < toks.n)
       if (!accept(T_SEMI))
@@ -3065,16 +3066,20 @@ struct CParser {
 
 }  // namespace
 
-void cCompile(const Vec<const char*>& paths, const Target& T, const Vec<const char*>& dirs, const Vec<const char*>& defines,
-              bool object, Module& m) {
+void cCompile(const Vec<const char*>& paths, const Target& T, const Vec<const char*>& dirs,
+              const Vec<const char*>& defines, const Vec<const char*>& includes, bool object, Module& m) {
   CParser p(T, m, object);
   StrBuf d;
   cPredefine(T, d);
   for (std::string_view x : defines) {
+    if (x.size() > 1 && x[0] == '-') {
+      d.put("- ").put(x.substr(1)).put('\n');
+      continue;
+    }
     size_t eq = x.find('=');
     d.put(x.substr(0, eq)).put(' ').put(eq == std::string_view::npos ? std::string_view("1") : x.substr(eq + 1)).put('\n');
   }
   for (const char* path : paths)
-    p.file(path, d.sv(), dirs);
+    p.file(path, d.sv(), dirs, includes);
   p.finishAll();
 }

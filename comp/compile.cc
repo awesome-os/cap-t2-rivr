@@ -28,7 +28,8 @@ static char* dupStr(const char* p, size_t n) {
 }
 
 char* readFile(const char* path, u32& len) {
-  FILE* f = fopen(path, "rb");
+  bool isStdin = std::string_view(path) == "-";
+  FILE* f = isStdin ? stdin : fopen(path, "rb");
   if (!f)
     fatal("cannot open '%s'", path);
   Vec<char> buf;
@@ -40,7 +41,8 @@ char* readFile(const char* path, u32& len) {
     memcpy(buf.p + o, tmp, n);
   }
   bool err = ferror(f) != 0;
-  fclose(f);
+  if (!isStdin)
+    fclose(f);
   if (err)
     fatal("cannot read '%s'", path);
   len = buf.n;
@@ -820,6 +822,10 @@ RIVR_NOINLINE static void configureIRModule(IRModule& M, Target& T, const Compil
   M.vec = T.vec;
   if (opt.vecRegs && (T.vecSpills() || T.scalableSpills()))
     M.vec.regs = opt.vecRegs;
+  if (opt.noLoopVec)
+    M.vec.regs = 0;
+  if (opt.noSlp)
+    M.vec.slp = false;
   if (opt.cpu && opt.cpu->vecAlign && !M.vec.align && M.vec.bytes >= opt.cpu->vecAlign) {
     M.vec.align = opt.cpu->vecAlign;
     M.vec.alignOpt = true;
@@ -1363,7 +1369,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
     for (const char* path : inputs) {
       if (isIRFile(path))
         fatal("cannot combine a binary IR file with other inputs");
-      if (std::string_view p = path; p.size() > 2 && svSub(p, p.size() - 2) == ".c") {
+      if (std::string_view p = path; opt.forceC || p == "-" || (p.size() > 2 && svSub(p, p.size() - 2) == ".c")) {
         cFiles.push(path);
         continue;
       }
@@ -1394,7 +1400,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
       const char* host = hostTarget();
       if (host && std::string_view(host) == T.name)
         dirs.push("/usr/include");
-      cCompile(cFiles, T, dirs, opt.defines, lib, m);
+      cCompile(cFiles, T, dirs, opt.defines, opt.includes, lib, m);
       exitOnErrors();
     }
 
@@ -1427,7 +1433,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
       if (!live[k])
         releaseBody(M.funcs[k]);
   }
-  if (opt.optLevel) {
+  if (opt.optLevel && !opt.noInline) {
     u32 firstNew = M.funcs.n;
     inlineCalls(M, !lib, !opt.dumpIr);
     promoteArgs(M, firstNew);

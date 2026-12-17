@@ -919,7 +919,8 @@ u32 cEscape(const char*& p) {
   return v;
 }
 
-void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>& dirs, Vec<CTok>& out) {
+void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>& dirs,
+                 const Vec<const char*>& includes, Vec<CTok>& out) {
   PP pp(dirs);
   Lexer lx(defs.data(), (u32)defs.size(), 0);
   Vec<CTok> line;
@@ -930,9 +931,21 @@ void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>
       line.push(t);
       more = lx.next(t);
     } while (more && !t.nl);
-    pp.defineLine(line, line[0].loc);
+    if (line[0].k == T_MINUS && line.n >= 2) {
+      if (line[1].s < pp.macros.n)
+        pp.macros[line[1].s] = nullptr;
+    } else
+      pp.defineLine(line, line[0].loc);
   }
   pp.include(path, Loc());
+  // srcs is a stack: push -include headers in reverse so includes[0] runs first
+  for (u32 k = includes.n; k-- > 0;) {
+    const char* inc = includes[k];
+    const char* found = pp.exists(inc) ? inc : pp.find(inc, true, path, false);
+    if (!found)
+      cError(Loc(), "cannot find header '%s'", inc);
+    pp.include(found, Loc());
+  }
   for (t = pp.next(); t.k != T_EOF; t = pp.next())
     out.push(t);
 }

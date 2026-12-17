@@ -12,11 +12,15 @@ struct CompileOptions {
   // -O1 without the transformations that copy code, -O2 with them, -O3
   // larger budgets and prefetching
   u32 optLevel = 0;
-  u8 optSize = 0;        // 1: -Os (small code), 2: -Oz (smallest code)
-  bool contract = true;  // -ffp-contract=fast (off: false)
-  i8 assoc = -1;         // -f[no-]associative-math; -1: from -O3 on, or -ffast-math
-  bool fast = false;     // -ffast-math
-  i8 strictAlias = -1;   // -f[no-]strict-aliasing; -1: from -O2 on
+  u8 optSize = 0;          // 1: -Os (small code), 2: -Oz (smallest code)
+  bool contract = true;    // -ffp-contract=fast (off: false)
+  i8 assoc = -1;           // -f[no-]associative-math; -1: from -O3 on, or -ffast-math
+  bool fast = false;       // -ffast-math
+  bool noInline = false;   // -fno-inline
+  bool noLoopVec = false;  // -fno-tree-vectorize
+  bool noSlp = false;      // -fno-tree-slp-vectorize
+  bool forceC = false;     // -x c
+  i8 strictAlias = -1;     // -f[no-]strict-aliasing; -1: from -O2 on
   bool debug = false;
   bool startStub = true;  // _start for executables, the JIT calls main itself
   bool object = false;    // relocatable object: all functions, main optional
@@ -27,7 +31,8 @@ struct CompileOptions {
   u64 noFeatures = 0;             // target features to replace by generic code
   bool freeAtExit = false;        // destroy what compile() allocates (leak checkers)
   Vec<const char*> importDirs;    // -I: where imports are looked for after the importer's directory
-  Vec<const char*> defines;       // -D: macros of C sources, NAME or NAME=VALUE
+  Vec<const char*> defines;       // -D/-U: macros of C sources (NAME[=VALUE], or -NAME to undef)
+  Vec<const char*> includes;      // -include: headers pre-included before each C source
   const CpuModel* cpu = nullptr;  // --cpu: the list scheduler's model
   bool schedStats = false;        // print the model's cycle estimates of each function
   i32 unroll = -1;                // --unroll: runtime unrolling factor, -1: 4
