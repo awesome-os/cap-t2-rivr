@@ -841,10 +841,12 @@ MInst PPC::addIndex(u32 d, u32 base, u32 index, u32 shift) {
 // AltiVec may flush denormals. POWER8's VMX and VSX: misaligned accesses,
 // 64-bit lanes, 32-bit multiplication, f32 and f64 with division. Both:
 // integer lane compares, extending loads and truncating stores (VC_WIDEN).
-// The 32-bit target has only AltiVec.
+// The 32-bit target has AltiVec, isel and popcntw.
 bool PPC::enableExt(std::string_view name) {
   static constexpr ExtEntry exts32[] = {
       {"altivec", EXT_ALTIVEC, 0},
+      {"isel", EXT_ISEL, FT_SELECT},
+      {"popcntd", 0, FT_POPCNT},
       {"prefetch", 0, FT_PREFETCH},
   };
   static constexpr ExtEntry exts64[] = {

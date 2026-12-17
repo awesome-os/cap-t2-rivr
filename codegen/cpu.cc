@@ -1138,7 +1138,8 @@ static const OpCost i860c[OC_COUNT] = {
 // AltiVec or isel; the e5500 isel, popcntd and ldbrx (e5500RM tables 3-7, 3-12), no fsqrt or
 // ISA 2.06 conversions (table 3-1), the e6500 those and AltiVec (E6500RM
 // tables 3-1 and 3-12), both big endian only (little endian is a page attribute,
-// E6500RM 5.5.4.4, that AltiVec ignores, AltiVec PEM 3.1.2); the Cell PPE fsqrt and AltiVec, as
+// E6500RM 5.5.4.4, that AltiVec ignores, AltiVec PEM 3.1.2), also for 32-bit
+// code (e5500RM 3.2); the Cell PPE fsqrt and AltiVec, as
 // the 970, ldbrx only microcoded (Cell BE Programming Handbook A.2, table
 // A-4); POWER6 fsqrt and its VMX unit (GCC's -mcpu=power6 leaves AltiVec off: no win there); POWER8 ISA 2.07
 // frin, friz, frip, frim (FPRND, ISA 2.02) only POWER6 and POWER8 of these
@@ -1177,6 +1178,8 @@ static const CpuModel models[] = {
     {"power6", "ppc64 ppc64be", "fsqrt,altivec,fprnd", false, 5, 0, false, p6s, 0, 0, 0, false, false, 0},
     {"e5500", "ppc64be", "isel,popcntd,ldbrx", true, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"e6500", "ppc64be", "isel,popcntd,ldbrx,altivec", true, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e5500", "ppc ppc-krnl", "isel,popcntd", true, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e6500", "ppc ppc-krnl", "isel,popcntd,altivec", true, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"cell", "ppc64 ppc64be", "fsqrt,altivec", false, 2, 3, false, cell, 8, 4, 0, true, true, 0},
     {"power8", "ppc64 ppc64be", "fsqrt,isel,fpcvt,popcntd,ldbrx,vsx,fprnd", true, 8, 0, true, p8, 0, 0, 0, false, false, 0},
     {"power10", "ppc64 ppc64be", "fsqrt,isel,fpcvt,popcntd,ldbrx,vsx,fprnd,isa3,isa31", true, 8, 0, false, p10, 0, 0, 0, false, false, 0},

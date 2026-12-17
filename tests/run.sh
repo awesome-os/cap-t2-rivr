@@ -181,7 +181,9 @@ runner_named() {
 # has no Pentium Pro, the Pentium II has its cmov; Opteron_G4 is Bulldozer
 # (with bmi1=on: qemu 11.1 decodes lzcnt only with BMI1, decode_0FBD, though
 # the APM ties it to ABM, which the model has; rivr emits no BMI1 for it);
-# no Cell either, the 970 has its AltiVec and fsqrt without isel; without
+# no Cell either, the 970 has its AltiVec and fsqrt without isel; the
+# 32-bit e5500 runs on qemu's e500mc without popcntw (which it lacks), the
+# e6500 on the 7400 without popcntw and isel; without
 # ALL one mainstream model per instruction set (x86-64: the Atom, which
 # peels vector loops for alignment)
 cpu_models() {
@@ -203,7 +205,7 @@ cpu_models() {
 	case $1 in
 	x86-64) echo "atom/ bulldozer/ x86-64-v2/ x86-64-v3/ x86-64-v4/" ;;
 	i386) echo "i486/ i586/pentium i686/pentium2 k6/athlon atom/n270 bulldozer/Opteron_G4,bmi1=on" ;;
-	ppc) echo "603/603 7400/7400" ;;
+	ppc) echo "603/603 7400/7400 e5500-popcntd/e500mc e6500-popcntd-isel/7400" ;;
 	ppc64) echo "power4/ cell/ power8/power8 power10/power10" ;;
 	ppc64be) echo "power4/power5+ 970/970 power6/power7 e5500/ e6500/e6500 cell/970 power8/power8 power10/power10" ;;
 	mips|mipsel) echo "r4000/ r5000/ mips32/ mips32r2/ r10000/" ;;
@@ -231,7 +233,8 @@ has_pic() {
 # the ext mode's extensions: all that qemu runs (sparc64: no CBcond, which
 # qemu lacks; niagara4 and +cbcond are only compiled, tests/opt/cbcond.rv;
 # sparc: V8 on the MB86904, V8+ in the cpu mode and the vector variants)
-ext_all() { case $1 in sparc) echo v8 ;; sparc64) echo vis3,fmaf ;; *) echo all ;; esac; }
+# ppc: the 7400's (qemu's e500mc, which has isel, lacks AltiVec and popcntw)
+ext_all() { case $1 in ppc) echo altivec,prefetch ;; sparc) echo v8 ;; sparc64) echo vis3,fmaf ;; *) echo all ;; esac; }
 has_ext() {
 	case $1 in rv64|arm64|ppc|ppc64|ppc64be|x86-64|i386|arm|alpha|mips|mipsel|mips64|mips64el|sparc|sparc64|hppa) return 0 ;; *) return 1 ;; esac
 }

@@ -2497,7 +2497,7 @@ struct Sel : ISel {
       u32 n = (u32)i->imm, ra = reg(a);
       if (n == 64) {
         putI(POPCNTD, v(i), ra, 0);
-      } else if (a->zeroAbove && a->zeroAbove <= n) {
+      } else if ((w32 && n == 32) || (a->zeroAbove && a->zeroAbove <= n)) {
         putI(POPCNTW, v(i), ra, 0);
       } else {
         // popcntw counts both 32-bit halves independently, so zero-extend through clrlwi first
