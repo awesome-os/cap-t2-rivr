@@ -433,7 +433,8 @@ struct Vectorizer : VecBase {
   // fixed width: lane values affine in the counter (aff 1, coefficient
   // coef), those that others use (aff 2) as induction variables: their
   // vector in the body being emitted and the splat they step by
-  Vec<u8> aff;
+  // (scalable: wholeAff, in loops of whole vectors only)
+  Vec<u8> aff, wholeAff;
   Vec<i64> coef;
   struct Ind {
     Inst* x;
@@ -2680,7 +2681,7 @@ struct Vectorizer : VecBase {
     return true;
   }
 
-  // fixed width: lane values a * iv + b (a constant, b invariant), of the
+  // lane values a * iv + b (a constant, b invariant), of the
   // counter by sums, differences, negations, constant products, left shifts
   // and extensions that are the lanes; those with other users become vector
   // induction variables stepped by a * lanes (strength reduction, Allen,
@@ -2689,7 +2690,8 @@ struct Vectorizer : VecBase {
     aff.assign(f->nextId, 0);
     coef.resize(f->nextId);
     inds.clear();
-    if (!U.bytes || !ivLane)
+    wholeAff.clear();
+    if (!ivLane)
       return;
     aff[iv->id] = 1;
     coef[iv->id] = 1;
@@ -2744,6 +2746,10 @@ struct Vectorizer : VecBase {
           aff[y->id] = 2;
           inds.push(Ind{y, nullptr, nullptr});
         }
+    }
+    if (!U.bytes) {
+      std::swap(aff, wholeAff);
+      aff.assign(f->nextId, 0);
     }
   }
 
@@ -2943,6 +2949,8 @@ struct Vectorizer : VecBase {
       ns += first;
       nreg += first ? (parts(j) > 1 ? 2 : 1) : 0;
     }
+    if (!U.bytes && need + inds.n > U.regs)
+      inds.clear();
     ralOk = ns && need + nreg <= U.regs;
     if (ralOk) {
       ncarry = U.regs - need - nreg < ns ? U.regs - need - nreg : ns;
@@ -3733,6 +3741,19 @@ struct Vectorizer : VecBase {
         d.step = mkV(G, Op::VSplat, k(G, (i64)((u64)coef[d.x->id] * L)));
     }
   }
+  // whole scalable vectors: the same from VIota in b, the steps a * lanes
+  RIVR_NOINLINE void wholeInductions(Block* b, Inst* i, Inst* lanes) {
+    std::swap(aff, wholeAff);
+    curB = b;
+    vmap[iv->id] = mkV(b, Op::VIota, i, lanes);
+    for (Inst* x : seq)
+      if (!x->dead && x != iv && laneValue(x) && aff[x->id])
+        vmap[x->id] = lane1(b, x);
+    for (Ind& d : inds) {
+      d.cur = vmap[d.x->id];
+      d.step = mkV(b, Op::VSplat, mkW(b, Op::Mul, lanes, k(b, coef[d.x->id])));
+    }
+  }
   // the vector of lane value x in block b
   RIVR_NOINLINE Inst* lane1(Block* b, Inst* x) {
     if (x == step)
@@ -3750,7 +3771,7 @@ struct Vectorizer : VecBase {
     curB = b;
     curIdx = idx;
     curVl = vl;
-    if (!U.bytes)
+    if (!U.bytes && !aff[iv->id])
       vmap[iv->id] = nullptr;
     sval.fill(nullptr);
     for (u32 r = 0; r < R.n; r++) {
@@ -4219,8 +4240,6 @@ struct Vectorizer : VecBase {
     }
     if (x.fl)
       setupFlushChunk(x);
-    else if (x.pre != x.b)
-      br(x.pre, x.b);
     // the accumulators through the loop and its exit, c per reduction:
     // copy j adds to accumulator j % c, those after the first start from
     // the identity
@@ -4236,14 +4255,22 @@ struct Vectorizer : VecBase {
     // fixed width: the induction variables for each copy, copy j < c at j
     // steps from the start, the others c steps after copy j - c
     Vec<Inst*> mul, val;
+    Vec<Ind> later;  // partial vectors make their counters' lanes
+    if (x.whole && inds.n)
+      wholeInductions(x.pre, i, x.lv);
+    else if (!U.bytes)
+      std::swap(inds, later);
     for (Ind& d : inds) {
       x.din.push(d.cur);
       x.dph.push(mkV(x.b, Op::Phi));
       mul.push(nullptr);
       mul.push(d.step);
       for (u32 j = 2; j <= x.c; j++)
-        mul.push(mkV(G, Op::VSplat, k(G, (i64)((u64)coef[d.x->id] * (lanes * j)))));
+        mul.push(x.whole ? mkV(x.pre, Op::VSplat, mkW(x.pre, Op::Mul, x.lv, k(x.pre, (i64)((u64)coef[d.x->id] * j))))
+                         : mkV(G, Op::VSplat, k(G, (i64)((u64)coef[d.x->id] * (lanes * j)))));
     }
+    if (!x.fl && x.pre != x.b)
+      br(x.pre, x.b);
     if (copies) {
       x.vl = x.whole ? vlen(x.b) : k(x.b, lanes);
       u32 batch = copies;
@@ -4307,6 +4334,10 @@ struct Vectorizer : VecBase {
     }
     Inst* e = exactEnd ? x.end : mkW(x.exit, Op::Phi, i, x.vi1);
     wireLoopExitPhis(x);
+    if (x.whole && inds.n)
+      std::swap(aff, wholeAff);
+    else if (!U.bytes)
+      std::swap(inds, later);
     inVecLoop = false;
     cur = x.exit;
     i = e;
@@ -4377,8 +4408,10 @@ struct Vectorizer : VecBase {
       r.acc = vr ? ident(r) : use(r.phi->args[1 - pb], G);
       r.wide = pl ? r.phi : use(r.phi->args[1 - pb], cur);
     }
-    if (inds.n)
+    if (U.bytes && inds.n)
       inductions(i);
+    else if (flushAt)
+      inds.clear();
     // scalable: whole vectors when accumulating in lanes or 2x unrolled on
     // single-group units (SVE), then partial vectors for the tail
     if (!U.bytes) {

@@ -744,6 +744,9 @@ bool RISCV::enableExt(std::string_view name) {
     ext |= EXT_V;
     vec.bytes = vec.align = 0;
     vec.partial = true;
+    vec.splatLocal = true;
+    // the C906: vfmacc takes as long as vfmul and vfadd.vf
+    vec.splatAdd = ext & EXT_XTHEADVECTOR;
     vec.ff = true;
     vec.slp = !(ext & EXT_XTHEADVECTOR);
     vec.regs = 31;
@@ -1721,7 +1724,7 @@ struct RvEmitter : Emitter {
       if (m.op == VFMACC_VV || m.op == VFMACC_VF || m.op == VFWMACC_VV) {
         static const u32 form[] = {0, 3, 2, 1};
         vs2 = m.r[3] & 31;
-        f6 += form[m.imm & 3];
+        f6 += form[m.imm & 3] - (m.aux ? 4 : 0);  // vfmadd and its negated forms
       } else if (m.op == VMACC_VV || m.op == VMACC_VX || m.op == VNMSAC_VV || m.op == VNMSAC_VX ||
                  m.op == VWMACCU_VV || m.op == VWMACCU_VX || m.op == VWMACC_VV || m.op == VWMACC_VX) {
         vs2 = m.r[3] & 31;

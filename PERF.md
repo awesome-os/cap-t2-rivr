@@ -458,17 +458,18 @@ image, nn16) do not compare equal levels, the others do:
 
 | C906 (`rv64`) | rivr `-O2` | rivr `-O2 --cpu c906` | gcc `-O2` | gcc `-O3` |
 |---|---:|---:|---:|---:|
-| SHA-256 (MB/s) | 16.8 | 21.8 (1.57x) | 13.8 | — |
-| UTF-8 ascii / count / lead (MB/s) | 244 / 276 / 1109 | 2055 / 2447 / 1203 | 164 / 123 / 139 | 164 / 123 / 944 |
-| UTF-8 latin1 / valid-a / valid-m | 336 / 196 / 82 | 831 / 2023 / 86 | 188 / 164 / 70 | 192 / 164 / 78 |
-| Adler-32 bytes / sums (MB/s) | 277 / 151 | 851 / 457 | 195 / 99 | 196 / 99 (zlib 303) |
-| image rgba-y / planar-y / ycbcr / blend | 55 / 54 / 27 / 49 | 71 / 120 / 56 / 110 | 51 / 45 / 27 / 47 | 51 / 45 / 27 / 47 |
-| image adds / thresh / blur / sobel | 108 / 151 / 36 / 25 | 569 / 1204 / 111 / 158 | 67 / 140 / 36 / 25 | 72 / 140 / 36 / 26 |
-| LINPACK 100 / 100-u / 500 / 500-u | 117 / 121 / 153 / 149 | 127 / 122 / 155 / 152 | 119 / 108 / 136 / 125 | 115 / 108 / 138 / 124 |
-| SciMark FFT / SOR / MC / sparse / LU | 140 / 261 / 51 / 90 / 109 | 144 / 284 / 72 / 138 / 124 | 123 / 273 / 50 / 112 / 103 | 123 / 258 / 50 / 112 / 106 |
-| CoreMark workloads (iter/s) | 3139 | 3659 | 2462 | 2601 |
-| Richards (ms, lower is better) | 426.3 | 416.4 | 435.9 | 388.1 |
-| nn16 matvec / matmul / relu / gelu / sm | 50 / 49 / 31 / 6 / 4 | 455 / 487 / 1957 / 8 / 7 | 22 / 22 / 18 / 3 / 2 | 22 / 22 / 18 / 3 / 2 |
+| SHA-256 (MB/s) | 16.8 | 21.7 (1.57x) | 13.8 | — |
+| UTF-8 ascii / count / lead (MB/s) | 244 / 276 / 1109 | 2054 / 2464 / 1193 | 164 / 123 / 139 | 164 / 123 / 949 |
+| UTF-8 latin1 / valid-a / valid-m | 336 / 196 / 82 | 834 / 2029 / 86 | 192 / 164 / 70 | 193 / 164 / 79 |
+| Adler-32 bytes / sums (MB/s) | 277 / 151 | 853 / 793 | 195 / 99 | 195 / 99 (zlib 303) |
+| image rgba-y / planar-y / ycbcr / blend | 55 / 54 / 27 / 49 | 239 / 120 / 56 / 110 | 51 / 45 / 27 / 47 | 51 / 45 / 27 / 47 |
+| image adds / thresh / blur / sobel | 108 / 151 / 36 / 25 | 572 / 1208 / 110 / 157 | 66 / 140 / 35 / 25 | 71 / 140 / 36 / 26 |
+| LINPACK 100 / 100-u / 500 / 500-u | 117 / 121 / 153 / 149 | 128 / 123 / 155 / 152 | 119 / 108 / 137 / 126 | 119 / 108 / 139 / 125 |
+| SciMark FFT / SOR / MC / sparse / LU | 140 / 261 / 51 / 90 / 109 | 144 / 285 / 72 / 135 / 120 | 122 / 274 / 50 / 113 / 102 | 123 / 260 / 50 / 113 / 106 |
+| CoreMark workloads (iter/s) | 3139 | 3655 | 2459 | 2597 |
+| Richards (ms, lower is better) | 426.3 | 416.6 | 432.6 | 383.7 |
+| nn16 matvec / matmul / relu (MFLOPS, Melem/s) | 50 / 49 / 31 | 231 / 487 / 1958 | 22 / 22 / 18 | 22 / 22 / 18 |
+| nn16 gelu / softmax (Melem/s) | — | 49 / 30 (scalar 9 / 6) | 5 / 3 | 5 / 3 |
 
 Samples spread by about 10% on this board; Dhrystone's by 15-38% (not
 listed). The vector unit (RVV 0.7.1, VLEN 128) has lanes of at most 32 bits,
@@ -476,8 +477,9 @@ integers and f16/f32: `vsetvli` with 64-bit elements sets `vill`, and
 widening from 32 to 64 bits is an illegal instruction. `+zve32f` keeps to
 that; exact sums of 32-bit lanes add their halves. That kernel keeps the
 vector registers over preemption by other vector processes, signal handlers
-with vector code, system calls and page faults. 146 test programs built with
-`--cpu c906` give their expected output there.
+with vector code, system calls and page faults. 216 of 218 test programs built
+with `--cpu c906` give their expected output there (not `stdfs` and
+`stdfsproc`, by the board's environment).
 
 What closed the gaps (cycles at 1.008 GHz, timed loops; no performance
 counters there):
@@ -502,8 +504,25 @@ counters there):
 - SHA-256 16.8 to 21.8 MB/s: rotates, and misaligned loads in hardware (one
   cycle more where they cross 8 bytes), so a big-endian word is `lwu` and
   `th.revw`. Loops of known trip counts unroll (the rounds' register moves).
-Open: Richards 0.93x of gcc `-O3`; `valid-m` 0.97x of the scalar code (89);
-Adler-32 `sums` 457 against 486 with the `generic` schedule; scalar byte loops
+- `rgba-y` 71 to 239 Mpixel/s: three strided loads over the same lines take 4.8
+  cycles a pixel in the cache but 14.7 over 4 MB, one load of whole pixels,
+  narrowed and masked, 3.8 and 4.2 (several strided streams defeat the
+  prefetcher). Loaded as bytes: a wider element traps at a misaligned address.
+- `sums` 457 to 793 MB/s: the counter's lanes step by one addition in loops of
+  whole vectors (strength reduction, as fixed width units had), 4 vector
+  operations a step instead of 6, also for RVV 1.0 and SVE.
+- `gelu` 8 to 49, `softmax` 7 to 30 Melem/s: the exponential is an f32 polynomial
+  sufficient for half precision, without a table or f64, so it runs in lanes on
+  every unit with f32; gelu is within 1 ulp of f16 for all inputs (2 before).
+  `nn16k.c` has the same algorithm: rows of `gelu` and `softmax` before this do
+  not compare with later ones. A product plus a splat stays `vfmul` and
+  `vfadd.vf`, as `vfmacc` takes as long as both.
+- `matvec` was 455 before the board was restarted, with the same machine code:
+  3.9 cycles an element in the cache, 8.7 now (then 4.4) over its 128 KB
+  matrix. Why the prefetcher no longer covers it is not known.
+Open: Richards 0.92x of gcc `-O3`; `valid-m` 0.97x of the scalar code (89);
+no reductions of float maxima (`softmax`'s first loop); `ycbcr` still has three
+strided loads of 3-byte pixels; scalar byte loops
 of unknown trip counts run at 0.6 to 0.7x of their unrolled form (count 164
 against 276 MB/s), which the model gives up for short rows as sparse's; cache
 misses not measured.

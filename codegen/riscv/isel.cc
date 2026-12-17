@@ -1340,8 +1340,9 @@ struct Sel : ISel {
   RIVR_NOINLINE void segLoad(Inst* i) {
     u32 L = lg(laneBytes(i->ty)), s = lg(i->size), bytes = (u32)i->imm * i->size;
     // unit-stride load + shift/mask for power-of-2 interleaved unsigned structures
-    // of 2, 4 or 8 bytes when W = lg(bytes) is L or L + 1 (0 vsetvli switches)
-    if (!xthead() && (bytes == 2 || bytes == 4 || bytes == 8)) {
+    // of 2, 4 or 8 bytes when W = lg(bytes) is L or L + 1 (0 vsetvli switches;
+    // XTheadVector: as bytes, the C906 traps on misaligned wider elements)
+    if (bytes == 2 || bytes == 4 || (bytes == 8 && !xthead())) {
       u32 W = lg(bytes);
       bool allU = true;
       for (Inst* f : i->users)
@@ -1349,15 +1350,45 @@ struct Sel : ISel {
           allU = false;
       if (allU && (W == L || (W == L + 1 && wideSeg))) {
         u32 vw = newV(RC_VEC), mask = 0;
-        putI((u16)(VLE8 + W), vw, reg(i->args[0]), 0);
-        u32 bits = 8u * i->size, loadBits = 8u << W;
+        if (xthead()) {
+          u32 n = newV();
+          putI(SLLI, n, reg(i->args[1]), W);
+          putI(VSETVLI, ZERO, n, vtype(0, (i32)(lmul + W - L)));
+        }
+        putI((u16)(xthead() ? VLE8 : VLE8 + W), vw, reg(i->args[0]), 0);
+        if (xthead())
+          revtype(i, L, (i32)lmul);
+        u32 bits = 8u * i->size, loadBits = 8u << W, half[2] = {}, inHalf[2] = {};
+        for (Inst* f : i->users)
+          if (f->op == ::Op::VField)
+            inHalf[(u32)f->imm * 2 >= (u32)i->imm]++;
         for (Inst* f : i->users) {
           if (f->op != ::Op::VField)
             continue;
           u32 k = (u32)f->imm, sh = k * bits, vd = v(f);
           bool needMask = loadBits - sh > bits;
-          u32 src = vw;
-          if (W == L + 1) {
+          u32 src = vw, h = sh >= loadBits / 2;
+          if (W == L + 1 && inHalf[h] > 1) {
+            // fields of one half: narrowed once
+            if (!half[h]) {
+              half[h] = newV(RC_VEC);
+              u32 from = h * loadBits / 2;
+              if (from < 32) {
+                putI(VNSRL_WI, half[h], vw, (i64)from);
+              } else {
+                u32 rs = newV();
+                putI(ADDI, rs, ZERO, (i64)from);
+                putR(VNSRL_WX, half[h], vw, rs);
+              }
+            }
+            src = half[h];
+            sh -= h * loadBits / 2;
+            needMask = loadBits / 2 - sh > bits;
+            if (sh) {
+              putI(VSRL_VI, vd, src, (i64)sh);
+              src = vd;
+            }
+          } else if (W == L + 1) {
             if (sh < 32) {
               putI(VNSRL_WI, vd, vw, (i64)sh);
             } else {
@@ -1382,8 +1413,8 @@ struct Sel : ISel {
               li(cb->insts, mask, (i64)((1ull << bits) - 1), zbs(), zba());
             }
             putR(VAND_VX, vd, src, mask);
-          } else if (src == vw) {
-            putI(VMV1R_V, vd, vw, (1 << lmul) - 1);
+          } else if (src != vd) {
+            putI(VMV1R_V, vd, src, (1 << lmul) - 1);
           }
         }
         return;
@@ -1903,7 +1934,8 @@ struct Sel : ISel {
       putI(VFIRST_M, v(i), V0, 0);
       break;
     // the whole register group, whatever vl is
-    // the addend copied into d: vfmacc d, a, b (or a negated form)
+    // the addend copied into d: vfmacc d, a, b (or a negated form); a factor
+    // that ends here: vfmadd d, a, c
     case ::Op::FMA: {
       u32 neg = 0;
       Inst *fa = fmaArg(i, 0, neg), *fb = fmaArg(i, 1, neg), *fc = fmaArg(i, 2, neg);
@@ -1921,12 +1953,19 @@ struct Sel : ISel {
       bool vf = splat(fa) || splat(fb);
       if (vf && !splat(fa))
         std::swap(fa, fb);
+      auto ends = [&](Inst* x) { return x->bb == i->bb && x->op != ::Op::Phi && x->op != ::Op::VSplat && realUsers(x) == 1; };
+      bool madd = !ends(fc) && (ends(fb) || (!vf && ends(fa)));
+      if (madd && !ends(fb))
+        std::swap(fa, fb);
       u32 ra = reg(vf ? fa->args[0] : fa), rb = reg(fb), rc = reg(fc);
+      if (madd)
+        std::swap(rb, rc);
       putI(VMV1R_V, v(i), rc, (1 << lmul) - 1);
       MInst& m = putR(vf ? VFMACC_VF : VFMACC_VV, v(i), v(i), ra);
       m.nu = 3;
       m.r[3] = rb;
       m.imm = neg;
+      m.aux = madd;
       break;
     }
     case ::Op::VStore: {
@@ -2983,9 +3022,9 @@ void RISCV::isel(IRModule& m, IRFunc& f, MFunc& mf) {
           u8 vt = i->op == ::Op::VLoad ? i->ty : i->args[1]->ty;
           if (laneBytes(vt) <= 2 && cap > 1)
             cap = 1;
-          if (!s.xthead() && i->op == ::Op::VLoad) {
+          if (i->op == ::Op::VLoad) {
             u32 bytes = (u32)i->imm * i->size;
-            if ((bytes == 2 || bytes == 4 || bytes == 8) && Sel::lg(bytes) == Sel::lg(laneBytes(vt)) + 1) {
+            if ((bytes == 2 || bytes == 4 || (bytes == 8 && !s.xthead())) && Sel::lg(bytes) == Sel::lg(laneBytes(vt)) + 1) {
               bool allU = true;
               for (Inst* u : i->users)
                 if (u->op == ::Op::VField && u->sign)

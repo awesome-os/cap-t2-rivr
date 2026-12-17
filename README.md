@@ -335,9 +335,9 @@ SiFive P550 (EIC7700X, `rv64 --cpu p550`, `rivr -O2` vs `gcc 14.2`):
 
 T-Head C906 (Allwinner D1, `rv64 --cpu c906`, vs `gcc 13.1 -mcpu=thead-c906`, which has no XTheadVector: scalar code):
 
-- **Scalar, equal level**: SHA-256 1.57×, CoreMark 1.49×, sparse 1.23×, Monte Carlo 1.44×, SOR 1.04×, Richards 1.05× `gcc -O2` (0.93× `-O3`)
-- **UTF-8 / Adler-32 (RVV 0.7.1)**: `ascii` 2,055 MB/s (12.5×), `lead` 1,203 MB/s (1.27× `-O3`), `valid-m` 86 MB/s (1.23×); `bytes` 851 MB/s (4.4×)
-- **Image / NN16 (RVV 0.7.1)**: 1.4× (`rgba-y`) to 8.6× (`thresh`); half precision in lanes: `matvec` 455 MFLOPS (9× rivr without it)
+- **Scalar, equal level**: SHA-256 1.57×, CoreMark 1.49×, sparse 1.19×, Monte Carlo 1.44×, SOR 1.04×, Richards 1.04× `gcc -O2` (0.92× `-O3`)
+- **UTF-8 / Adler-32 (RVV 0.7.1)**: `ascii` 2,054 MB/s (12.5×), `lead` 1,193 MB/s (1.26× `-O3`), `valid-m` 86 MB/s (1.23×); `bytes` 853 MB/s (4.4×), `sums` 793 MB/s (8.0×)
+- **Image / NN16 (RVV 0.7.1)**: 2.1× (`ycbcr`) to 8.6× (`thresh`), `rgba-y` 4.7×; half precision in lanes: `matmul` 487 MFLOPS, `gelu` 49 and `softmax` 30 Melem/s (5× rivr without vectors)
 
 See [HISTORY.md](HISTORY.md) for detailed per-target benchmarks across x86-64, i386, AArch64, RISC-V, PowerPC, IA-64, Alpha, SPARC, PA-RISC, MIPS, m68k, SH-4, i860, and Blackfin.
 

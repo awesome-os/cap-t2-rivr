@@ -25,5 +25,20 @@ fn isize main() {
                 return 1;
         }
     }
+    // against the double library functions, a few ulps of 11 bits
+    for (isize i = 0; i < N; i += 1)
+        z[i] = ((i - 11) as f64 * 0.4375) as f16;
+    gelu(&y[0], &z[0], N);
+    softmax(&a[0], &z[0], N);
+    f64 sum = 0;
+    for (isize i = 0; i < N; i += 1)
+        sum += exp(z[i] as f64);
+    for (isize i = 0; i < N; i += 1) {
+        f64 v = z[i] as f64, g = v / (1.0 + exp(-1.5957691216057308 * (v + 0.044715 * v * v * v))),
+            s = exp(v) / sum;
+        if (fabs(y[i] as f64 - g) > fabs(g) * 0.002 + 0.0000001 ||
+                fabs(a[i] as f64 - s) > s * 0.002)
+            return 2;
+    }
     0
 }

@@ -3129,7 +3129,7 @@ void Opt::contract() {
         if (!m)
           continue;
         Inst *x = m->args[0], *y = m->args[1], *c = i->args[1 - j];
-        if (carried(i, c))
+        if (carried(i, c) || (M.vec.splatAdd && c->op == Op::VSplat))
           break;
         if (neg != (sub && j == 1)) {
           if (isC(y) || y->op == Op::FNeg)

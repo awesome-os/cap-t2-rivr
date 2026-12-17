@@ -1,9 +1,8 @@
 // rivr - a neural network layer in half precision: f16 weights and
 // activations, f32 accumulation; matrix-vector and matrix-matrix products,
-// ReLU, GELU (tanh approximation) and softmax (expf and tanhf of math.rv)
+// ReLU, GELU (tanh approximation) and softmax
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-// needs: lib/math.rv
 
 // y = W x of the m x n row-major W
 pub fn matvec(*f16 y, *f16 w, *f16 x, isize m, isize n) {
@@ -34,11 +33,32 @@ pub fn relu(*f16 y, *f16 x, isize n) {
         y[i] = if (x[i] > 0 as f16) x[i] else 0 as f16;
 }
 
-// 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3)))
+// e^x for half precision results, in f32 without a table, so that it runs in
+// lanes: (e^(x/64))^64 of x clamped to +-32 (e^-32 is 0 beside 1), a minimax
+// polynomial (Remez) on [-1/2, 1/2]; within 2^-17 relative
+fn f32 exp16(f32 x) {
+    f32 c = if (x < -32.0) -32.0 else x;
+    c = if (c > 32.0) 32.0 else c;
+    f32 z = c * 0.015625;
+    f32 p = 0.00142682198 * z + 0.00843272253;
+    p = p * z + 0.0416576445;
+    p = p * z + 0.166652373;
+    p = p * z + 0.500000449;
+    p = p * z + 1.00000051;
+    p = p * z + 1.0;
+    p *= p;
+    p *= p;
+    p *= p;
+    p *= p;
+    p *= p;
+    p * p
+}
+
+// 0.5 x (1 + tanh(u)) = x / (1 + e^(-2 u)), u = sqrt(2 / pi) (x + 0.044715 x^3)
 pub fn gelu(*f16 y, *f16 x, isize n) {
     for (isize i = 0; i < n; i += 1) {
-        f32 v = x[i] as f32, t = tanhf(0.7978845608 * (v + 0.044715 * v * v * v));
-        y[i] = (0.5 * v * (1.0 + t)) as f16;
+        f32 v = x[i] as f32;
+        y[i] = (v / (1.0 + exp16(-1.5957691216 * (v + 0.044715 * v * v * v)))) as f16;
     }
 }
 
@@ -50,8 +70,8 @@ pub fn softmax(*f16 y, *f16 x, isize n) {
             mx = x[i] as f32;
     f32 s = 0;
     for (isize i = 0; i < n; i += 1)
-        s += expf(x[i] as f32 - mx);
+        s += exp16(x[i] as f32 - mx);
     f32 r = 1.0 / s;
     for (isize i = 0; i < n; i += 1)
-        y[i] = (expf(x[i] as f32 - mx) * r) as f16;
+        y[i] = (exp16(x[i] as f32 - mx) * r) as f16;
 }

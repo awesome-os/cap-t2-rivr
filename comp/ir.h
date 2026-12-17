@@ -757,6 +757,7 @@ struct VecUnit {
   u8 seg = 0;                // structure loads and stores of 2 .. seg fields (VLoad imm, VField)
   bool segUsed = false;      // they read only the fields VField takes
   bool splatLocal = false;   // VSplat may stand in a vector loop (vl and predicates unchanged)
+  bool splatAdd = false;     // a product plus a splat stays two operations: the sum takes the scalar
   bool realign = false;      // misaligned loads from aligned ones (VLoad aux 3, VAlignCtl, VRealign)
   bool unpack = false;       // realigned whole vectors of narrower elements, unpacked (VUnpack)
   u8 xfer = 0;               // instructions' worth of a word from vector lanes (VAll, VFirst, VLoaded)
