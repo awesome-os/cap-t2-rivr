@@ -327,10 +327,9 @@ void trimNestedVecRaw(VecRaw* v, size_t innerSz, u32 maxOuter, u32 maxInnerBytes
       a[i].n = 0;
 }
 
-void trimVecTable(void* base, const TrimSlot* slots, u32 n, u32 maxBytes) {
-  u8* p = (u8*)base;
+void trimVecs(const TrimVec* vs, u32 n, u32 maxBytes) {
   for (u32 i = 0; i < n; i++)
-    trimVecRaw((VecRaw*)(p + slots[i].off), slots[i].sz, maxBytes);
+    trimVecRaw(vs[i].v, vs[i].sz, maxBytes);
 }
 
 void putN(Vec<u8>& b, u64 v, u32 bytes, bool be) {

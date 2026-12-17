@@ -98,12 +98,14 @@ void vecInsertRaw(VecRaw* v, u32 i, const void* elem, size_t sz);
 void vecEraseRaw(VecRaw* v, u32 i, size_t sz);
 void trimVecRaw(VecRaw* v, size_t sz, u32 maxBytes = 16384);
 void trimNestedVecRaw(VecRaw* v, size_t innerSz, u32 maxOuter = 64, u32 maxInnerBytes = 4096);
-struct TrimSlot {
-  u16 off, sz;
+// scratch vectors to trim (trimVecs): each with its element size
+struct TrimVec {
+  VecRaw* v;
+  u32 sz;
 };
-void trimVecTable(void* base, const TrimSlot* slots, u32 n, u32 maxBytes = 16384);
-#define TRIM_SLOT(S, f) \
-  TrimSlot { (u16) offsetof(S, f), (u16)sizeof(((S*)0)->f[0]) }
+void trimVecs(const TrimVec* vs, u32 n, u32 maxBytes = 16384);
+#define TRIM_VEC(f) \
+  TrimVec { (f).raw(), (u32)sizeof((f)[0]) }
 
 // growable array; T must be trivially relocatable (PODs, pointers, Vec),
 // which excludes std::string
