@@ -3,7 +3,8 @@
 // misaligned vector loads by realignment (AltiVec): arrays not congruent
 // modulo 16 bytes at every offset, lengths 0 to 40; bytes, a 3-tap
 // stencil, halves, a reduction without stores, f32 with a load and store
-// of one array, structures packed in the lanes; the whole destination
+// of one array, structures packed in the lanes, bytes widened to halves
+// and words (unpacked in both byte orders); the whole destination
 // buffers hashed, so a store past an array shows
 // flags: -ffp-contract=off
 // modes: ext
@@ -39,6 +40,16 @@ fn saxpy(*f32 y, *f32 x, f32 a, isize n) {
 fn pack(*u32 o, *u8 p, isize n) {
     for (isize i = 0; i < n; i += 1)
         o[i] = (p[4 * i] as u32 + (p[4 * i + 2] as u32 << 9)) ^ 0x1234;
+}
+
+fn widen(*u16 o, *u8 p, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = p[i] as u16 + 1;
+}
+
+fn widen4(*u32 o, *u8 p, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = p[i] as u32 * 3;
 }
 
 const isize NB = 128, NW = 64;
@@ -95,6 +106,11 @@ fn main() {
                 saxpy(&fy[d / 4], &fx[s / 4], -2.25, n);
                 h = h * 31 + hash_f32(&fy[0], NW);
                 pack(&wo[d / 4], &pp[s], n);
+                h = h * 31 + hash(&wo[0], NW);
+                fill(n, d);
+                widen(&ho[d / 2], &ba[s], n);
+                h = h * 31 + hash(&ho[0], NW);
+                widen4(&wo[d / 4], &bb[t], n);
                 h = h * 31 + hash(&wo[0], NW);
             }
         }

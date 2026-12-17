@@ -1687,7 +1687,8 @@ struct Sel : ISel {
   u32 unpackBlock = ~0u;
   Vec<UnpackKey> unpacks;
   // VUnpack: part j's elements of x, one half per level (big endian the
-  // high one for a clear bit, little endian the low one)
+  // high one for a clear bit, little endian the low one: lvx; POWER8's first
+  // level the other one of doublewords lxvd2x left unswapped)
   RIVR_NOINLINE void unpack(Inst* i, u32 x) {
     u32 bid = (u32)(cb - &mf.blocks[0]);
     if (unpackBlock != bid) {
@@ -1697,7 +1698,7 @@ struct Sel : ISel {
     u32 L = lg(laneBytes(i->ty)), s = lg(i->size), z = i->sign ? 0 : vsplti(2, 0);
     for (u32 l = s; l < L; l++) {
       bool bit = (u64)i->imm >> (L - 1 - l) & 1;
-      bool hi = (be != bit) ^ (!be && !isa3() && (!swapLE || unswappedSrc(i->args[0])) && l == s);
+      bool hi = (be != bit) ^ (vsx() && !be && !isa3() && (!swapLE || unswappedSrc(i->args[0])) && l == s);
       if (l + 1 < L) {
         bool hit = false;
         for (const UnpackKey& u : unpacks)
