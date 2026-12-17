@@ -6394,16 +6394,24 @@ void Opt::splitPhis(const Vec<u8>& dem) {
       if (!p->dead && p->ty == IT_W)
         phis.push(p);
     }
+  // each instruction's mask once per phi (selects that share operands were
+  // walked exponentially often); the pass adds and rewires instructions
+  Vec<u32> memo;
   for (Inst* p : phis) {
+    memo.assign(f->nextId, ~0u);
     // only an extension among its operands gains: counters have none
     auto extMask = [&](Inst* a, auto& self) -> u32 {
+      if (memo[a->id] != ~0u)
+        return memo[a->id];
+      u32 m = 0;
       if (a->op == Op::SExt || a->op == Op::ZExt) {
         for (u32 k = 0; k < countof(widths); k++)
           if ((u32)a->imm == widths[k])
-            return 1u << (k * 2 + (a->op == Op::ZExt ? 1u : 0u));
-        return 0;
+            m = 1u << (k * 2 + (a->op == Op::ZExt ? 1u : 0u));
+      } else if (a->op == Op::Select) {
+        m = self(a->args[1], self) | self(a->args[2], self);
       }
-      return a->op == Op::Select ? (self(a->args[1], self) | self(a->args[2], self)) : 0;
+      return memo[a->id] = m;
     };
     u32 mask = 0;
     for (Inst* a : p->args)
