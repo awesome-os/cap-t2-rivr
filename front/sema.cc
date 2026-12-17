@@ -1524,6 +1524,11 @@ void Sema::run() {
     v->mut = s->mut;
     v->decl = s;
     v->pub = s->pub;
+    for (const auto& gs : m.globalSections)
+      if (gs.first == s) {
+        v->section = gs.second;
+        break;
+      }
     v->mem = v->global = v->read = true;
     if (Var* prev = declare(globalBySym, s->name, v)) {
       redefined(v, prev, nullptr);
@@ -1741,7 +1746,7 @@ Sema::Sema(Module& mod) : m(mod) {
   primBySym.resize(strtab.size());
   for (u32 k = 0; k < countof(prims); k++)
     primBySym[ps[k]] = types.*(prims[k].t);
-  static const char* const names[BI_COUNT] = {"", "syscall", "sqrt", "abs", "min", "max", "fma", "clz", "ctz", "popcount", "bswap", "bitrev", "umulh", "smulh", "clmul", "clmulh", "crc32", "crc32c", "prefetch", "fround", "bitcast", "build_error", "stack_pointer", "program_counter", "eh_frame", "register_stack", "frame_pointer"};
+  static const char* const names[BI_COUNT] = {"", "syscall", "sqrt", "abs", "min", "max", "fma", "clz", "ctz", "popcount", "bswap", "bitrev", "umulh", "smulh", "clmul", "clmulh", "crc32", "crc32c", "prefetch", "fround", "bitcast", "build_error", "stack_pointer", "program_counter", "eh_frame", "register_stack", "frame_pointer", "atomic_add", "atomic_and", "atomic_or", "atomic_xor", "atomic_xchg", "atomic_cmpxchg"};
   for (u32 k = 0; k < BI_COUNT; k++)
     symBuiltin[k] = strtab.intern(names[k]);
   builtinBySym.assign(strtab.size(), 0);

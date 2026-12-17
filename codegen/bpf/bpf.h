@@ -135,6 +135,11 @@ enum Op : u16 {
   SELECTCCI,
   // Helper / syscall call: imm = helper id, aux = arg mask
   CALL_HELPER,
+  // RFC 9669 BPF_ATOMIC (0xc3 / 0xdb): coff = subOp (ADD/OR/AND/XOR/XCHG [| FETCH])
+  ATOMIC32,
+  ATOMIC64,
+  ATOMIC_CMPXCHG32,
+  ATOMIC_CMPXCHG64,
   // Pseudo instructions
   P_MV,
   P_J,

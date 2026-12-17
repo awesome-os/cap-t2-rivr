@@ -996,6 +996,7 @@ RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptio
   }
   T.emit(mf, o);
   o.funcs[f->index].local = !f->exported;
+  o.funcs[f->index].section = f->section;
   islands(T, o, false);
 }
 
@@ -1174,9 +1175,10 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
   u32 nexport = 0;
   if (lib)
     for (u32 gi = 0; gi < M.globals.n; gi++)
-      if (M.globals[gi].exported) {
+      if (M.globals[gi].exported || M.globals[gi].section) {
         use(gi);
-        nexport++;
+        if (M.globals[gi].exported)
+          nexport++;
       }
   // the MIPS GOT: its reserved words and the words of all exported data after them
   if (o.got >= 0)
@@ -1207,6 +1209,7 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
     Global& g = M.globals[gi];
     o.dataSec.push(keep[gi] ? g.sect : (u8)Global::NONE);
     o.dataName.push(g.name);
+    o.dataSection.push(g.section);
     o.dataExport.push(g.exported);
     if (!keep[gi]) {
       o.dataOff.push(0);

@@ -97,6 +97,7 @@ struct ObjFunc {
   static constexpr bool relocatable = true;
   static constexpr bool zeroInit = true;
   Sym name = 0;
+  Sym section = 0;
   u32 off = 0, size = 0;
   bool emitted = false;
   bool local = false;  // not exported from an object, like built-in helpers
@@ -144,6 +145,7 @@ struct Obj {
   Vec<u64> dataOff, dataSize;
   Vec<u8> dataExport;
   Vec<Sym> dataName;
+  Vec<Sym> dataSection;
   Vec<LineRow> lines;
   Vec<i64> fdesc;                // per function: its descriptor in relro, -1 none
   i32 got = -1;                  // ObjTarget::mipsDynamic: the global of the GOT's reserved words, its entries after

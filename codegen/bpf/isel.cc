@@ -423,7 +423,7 @@ struct Sel : ISel {
       fatal("bpf(+kernel): function call with more than 5 arguments not allowed by verifier");
     u32 addr = newV();
     putI(P_MV, addr, R10);
-    put2i(ADD64I, addr, -131072 + l.off);
+    put2i(ADD64I, addr, -131072 + 8 + l.off);
     putS(STXDW, addr, val, 0);
   }
   void abiMoveArg(const ArgLoc& l, u32 val, u8, bool) override { putI(P_MV, R1 + l.reg, val); }
@@ -470,7 +470,7 @@ struct Sel : ISel {
       }
       if (exts & EXT_KERNEL)
         fatal("bpf(+kernel): function parameter beyond 5 registers not allowed by verifier");
-      MInst m = mI(LDXDW, v(i), R10, l.off);
+      MInst m = mI(LDXDW, v(i), R10, 8 + l.off);
       m.base = 1;
       put(m);
       break;
@@ -583,6 +583,41 @@ struct Sel : ISel {
       call(i);
       break;
     case ::Op::Syscall: selectSyscall(i); break;
+    case ::Op::AtomicRmw: {
+      bool fetch = i->users.n != 0 || i->imm == 0xe0;
+      MInst m;
+      m.op = i->size == 4 ? ATOMIC32 : ATOMIC64;
+      m.coff = (i32)(i->imm | (fetch ? 1 : 0));
+      m.flags = MF_VOL;
+      if (fetch) {
+        u32 d = v(i);
+        copyTo(d, i->args[1]);
+        m.nd = 1;
+        m.nu = 1;
+        m.r[0] = d;
+        m.r[1] = d;
+        addBase(m, i->args[0], i->size);
+      } else {
+        u32 rv = reg(i->args[1]);
+        addBase(m, i->args[0], i->size);
+        m.r[m.nd + m.nu++] = rv;
+      }
+      put(m);
+      break;
+    }
+    case ::Op::AtomicCmpXchg: {
+      u32 des = reg(i->args[2]);
+      copyTo(R0, i->args[1]);
+      MInst m;
+      m.op = i->size == 4 ? ATOMIC_CMPXCHG32 : ATOMIC_CMPXCHG64;
+      m.flags = MF_VOL;
+      addBase(m, i->args[0], i->size);
+      m.r[m.nd + m.nu++] = des;
+      put(m);
+      if (i->users.n)
+        putI(P_MV, v(i), R0);
+      break;
+    }
     case ::Op::Br: putBr(P_J, i->tgt[0]->id); break;
     case ::Op::CondBr: condBr(i); break;
     case ::Op::JumpTable: {

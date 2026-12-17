@@ -70,6 +70,7 @@ struct Seg {
 
 struct VM {
   bool be = false;
+  const char* exePath = nullptr;
   std::vector<Seg> segs;
   static constexpr u64 FRAME_SZ = 131072;
   static constexpr u64 MAX_DEPTH = 4096;
@@ -121,10 +122,12 @@ struct VM {
     }
   }
 
-  i64 helper(i32 id, u64 r1, u64 r2, u64 r3, u64 r4, u64) {
+  i64 helper(i32 id, u64 r1, u64 r2, u64 r3, u64 r4, u64 r5) {
     switch (id) {
     case 56: {  // NR_OPENAT
       const char* p = (const char*)map(r2, 1);
+      if (exePath && strcmp(p, "/proc/self/exe") == 0)
+        p = exePath;
       int dfd = (int)r1 == -100 ? AT_FDCWD : (int)r1;
       int fd = openat(dfd, p, (int)r3, (mode_t)r4);
       return fd < 0 ? -errno : fd;
@@ -152,12 +155,17 @@ struct VM {
       return 1;
     case 215:  // NR_MUNMAP
       return 0;
-    case 222: {  // NR_MMAP
+    case 222: {  // NR_MMAP (r1=addr, r2=len, r3=prot, r4=flags, r5=fd)
       u64 sz = (r2 + 4095) & ~4095ull;
       if (heapBrk + sz > HEAP_SIZE)
         return -12;  // ENOMEM
       u64 a = HEAP_BASE + heapBrk;
       memset(&heap[heapBrk], 0, (size_t)sz);
+      if ((i32)r5 >= 0) {
+        ssize_t n = pread((int)r5, &heap[heapBrk], (size_t)r2, 0);
+        if (n < 0)
+          return -errno;
+      }
       heapBrk += sz;
       return (i64)a;
     }
@@ -195,7 +203,8 @@ struct VM {
       u64 r6, r7, r8, r9, r10;
     };
     std::vector<Frame> callStack;
-    r[10] = STACK_BASE + FRAME_SZ * MAX_DEPTH;
+    r[10] = STACK_BASE + STACK_SIZE - FRAME_SZ;
+    store(r[10], 8, 0);
     u64 pc = entry;
 
     auto szOf = [](u8 opc) -> u32 {
@@ -370,6 +379,7 @@ struct VM {
             }
             callStack.push_back(Frame{pc, r[6], r[7], r[8], r[9], r[10]});
             r[10] -= FRAME_SZ;
+            store(r[10], 8, pc);
             pc = (u64)((i64)pc + (i64)imm * 8);
           } else {
             r[0] = (u64)helper(imm, r[1], r[2], r[3], r[4], r[5]);
@@ -383,6 +393,7 @@ struct VM {
           }
           callStack.push_back(Frame{pc, r[6], r[7], r[8], r[9], r[10]});
           r[10] -= FRAME_SZ;
+          store(r[10], 8, pc);
           pc = r[dst];
           continue;
         }
@@ -476,6 +487,7 @@ int main(int argc, char** argv) {
   }
   VM vm;
   vm.be = img[5] == 2;
+  vm.exePath = argv[a];
   u16 mach = rd16(&img[18], vm.be);
   if (mach != 247) {
     fprintf(stderr, "bpfrun: not EM_BPF (e_machine=%u)\n", mach);

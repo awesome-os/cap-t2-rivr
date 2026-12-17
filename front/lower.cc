@@ -394,6 +394,30 @@ struct Lower {
     // the frame pointer where CFAs may be based on it, else 0
     if (e->builtin == BI_FRAME_POINTER)
       return M.framePtr ? emit(Op::Fp) : cnst(0);
+    if (e->builtin >= BI_ATOMIC_ADD && e->builtin <= BI_ATOMIC_CMPXCHG) {
+      Inst* ptr = rval(e->args[0]);
+      u8 sz = (u8)(e->ty->plain()->bits / 8);
+      u8 rty = ity(e->ty->plain());
+      if (e->builtin == BI_ATOMIC_CMPXCHG) {
+        Inst* exp = rval(e->args[1]);
+        Inst* des = rval(e->args[2]);
+        Inst* r = emit(Op::AtomicCmpXchg, ptr, exp);
+        addArg(r, des);
+        r->ty = rty;
+        r->size = sz;
+        return r;
+      }
+      Inst* val = rval(e->args[1]);
+      Inst* r = emit(Op::AtomicRmw, ptr, val);
+      r->ty = rty;
+      r->size = sz;
+      r->imm = e->builtin == BI_ATOMIC_ADD   ? 0x00
+               : e->builtin == BI_ATOMIC_OR  ? 0x40
+               : e->builtin == BI_ATOMIC_AND ? 0x50
+               : e->builtin == BI_ATOMIC_XOR ? 0xa0
+                                             : 0xe0;  // XCHG
+      return r;
+    }
     if (e->builtin == BI_PREFETCH) {
       Inst* addr = rval(e->args[0]);
       Inst* rw = e->args.n > 1 ? rval(e->args[1]) : nullptr;
@@ -1134,6 +1158,7 @@ struct Lower {
       {
         Global& g = M.globals[id];
         g.name = v->name;
+        g.section = v->section;
         g.align = v->ty->align();
         g.exported = v->pub;
         g.size = sz;
@@ -2570,6 +2595,7 @@ struct Lower {
     fn = fnc;
     f = M.A.make<IRFunc>();
     f->name = fn->name;
+    f->section = fn->section;
     f->loc = curLoc = fn->loc;
     f->index = fn->index;
     f->cConv = fn->cConv;
@@ -2731,6 +2757,7 @@ void lowerModule(Module& m, IRModule& M) {
     if (!fn->checked) {
       IRFunc* stub = M.A.make<IRFunc>();
       stub->name = fn->name;
+      stub->section = fn->section;
       stub->loc = fn->loc;
       stub->index = fn->index;
       stub->exported = fn->pub;

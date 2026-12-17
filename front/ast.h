@@ -129,6 +129,12 @@ enum Builtin : u8 { BI_NONE,
                     BI_EH_FRAME,
                     BI_REGISTER_STACK,
                     BI_FRAME_POINTER,
+                    BI_ATOMIC_ADD,
+                    BI_ATOMIC_AND,
+                    BI_ATOMIC_OR,
+                    BI_ATOMIC_XOR,
+                    BI_ATOMIC_XCHG,
+                    BI_ATOMIC_CMPXCHG,
                     BI_COUNT };
 enum class EK : u8 { Int,
                      Float,
@@ -376,6 +382,7 @@ struct Var {
   Stmt* decl = nullptr;   // a global's declaration, checked on first use
   u8 state = 0;           // global: 0 unchecked, 1 in progress, 2 done
   bool pub = false;       // global: exported, visible in every file
+  Sym section = 0;        // custom ELF section name, 0 = default
   Var* nextSame = nullptr;
 };
 
@@ -408,6 +415,7 @@ struct Func {
   bool checked = false;
   bool inlineHint = false;   // 'inline fn'
   bool cConv = false;        // 'fn cdecl'
+  Sym section = 0;           // custom ELF section name, 0 = default
   bool pub = false;          // exported, visible in every file
   Func* nextSame = nullptr;  // other functions of the name, in other files
   Vec<Var*> vars;
@@ -448,6 +456,7 @@ struct Module {
   Vec<StructDecl*> structs;
   Vec<EnumDecl*> enums;
   Vec<Stmt*> globals;  // top-level declarations (SK::Let)
+  Vec<Pair<Stmt*, Sym>> globalSections;
   Vec<Generic*> generics;
 };
 

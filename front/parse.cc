@@ -1714,8 +1714,29 @@ struct Parser {
           skipToFn();
         continue;
       }
+      // optional section("name") attribute (before or after pub)
+      auto parseSection = [&]() -> Sym {
+        if (is(T_IDENT) && std::string_view(S(cur().sym)) == "section" && at(i + 1).k == T_LPAREN) {
+          i += 2;
+          Sym sec = 0;
+          if (is(T_STR)) {
+            sec = cur().sym;
+            i++;
+          } else {
+            err(cur().loc, "expected string literal in section(\"...\")");
+          }
+          expect(T_RPAREN);
+          return sec;
+        }
+        return 0;
+      };
+      Sym sec = parseSection();
       // pub: exported and visible in all files
       bool pub = accept(T_PUB);
+      if (!sec)
+        sec = parseSection();
+      if (sec)
+        pub = true;
       if (pub && !is(T_STRUCT) && !is(T_UNION) && !is(T_ENUM) && !flagsEnum() && !is(T_FN) && !(is(T_INLINE) && at(i + 1).k == T_FN) && !is(T_CONST) && !is(T_AUTO) && !startsDecl()) {
         err(cur().loc, "'pub' must be followed by a function, type or global, found %s", desc(cur()));
         skipToFn();
@@ -1740,8 +1761,11 @@ struct Parser {
       if (is(T_CONST) || is(T_AUTO) || startsDecl()) {
         u32 from = m.globals.n;
         addStmt(m.globals, decl(true));
-        for (u32 k = from; k < m.globals.n; k++)
+        for (u32 k = from; k < m.globals.n; k++) {
           m.globals[k]->pub = pub;
+          if (sec)
+            m.globalSections.push(makePair(m.globals[k], sec));
+        }
         if (panic)
           skipToFn();
         continue;
@@ -1753,6 +1777,7 @@ struct Parser {
       }
       Func* f = func();
       f->pub = pub;
+      f->section = sec;
       f->index = m.funcs.n;
       m.funcs.push(f);
       if (panic)

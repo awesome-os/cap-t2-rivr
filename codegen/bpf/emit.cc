@@ -94,6 +94,10 @@ static constexpr char names[] =
     "selectcc\0"
     "selectcci\0"
     "call_helper\0"
+    "atomic32\0"
+    "atomic64\0"
+    "atomic_cmpxchg32\0"
+    "atomic_cmpxchg64\0"
     "mov\0"
     "ja\0"
     "call\0"
@@ -113,7 +117,9 @@ BPF::BPF(bool be) {
   elfAbsWord = 1;  // R_BPF_64_64
   elfAbs32 = 2;    // R_BPF_64_ABS32
   dwarfSP = R10;
-  dwarfRA = R10;
+  dwarfRA = 11;
+  cfaEntry = 131072;
+  raOnStack = true;
   cc = CC_BPF;
   abiExt = ABI_EXT_NONE;
   softFloat = true;
@@ -147,6 +153,9 @@ void BPF::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobber
         uses.push(regs[k]);
     defs.push(R0);
     clobber = true;
+  } else if (m.op == ATOMIC_CMPXCHG32 || m.op == ATOMIC_CMPXCHG64) {
+    uses.push(R0);
+    defs.push(R0);
   }
 }
 
@@ -565,6 +574,17 @@ struct BpfEmitter : Emitter {
       break;
     case CALL_HELPER:
       insn(BPF_JMP | 0x80, 0, 0, 0, (i32)m.imm);
+      break;
+    case ATOMIC32:
+    case ATOMIC64: {
+      u32 base = m.nd ? m.r[2] : m.r[0];
+      u32 val = m.nd ? m.r[0] : m.r[1];
+      insn((u8)(BPF_STX | 0xc0 | (m.op == ATOMIC32 ? BPF_W : BPF_DW)), base, val, (i16)m.imm, m.coff);
+      break;
+    }
+    case ATOMIC_CMPXCHG32:
+    case ATOMIC_CMPXCHG64:
+      insn((u8)(BPF_STX | 0xc0 | (m.op == ATOMIC_CMPXCHG32 ? BPF_W : BPF_DW)), m.r[0], m.r[1], (i16)m.imm, 0xf1);
       break;
     case P_RET:
       insn(BPF_JMP | 0x90, 0, 0, 0, 0);

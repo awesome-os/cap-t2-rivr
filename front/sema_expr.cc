@@ -681,6 +681,32 @@ Type* Sema::call(Expr* e, Type* ex) {
       e->builtin = bi;
       return bi == BI_EH_FRAME ? types.ptr(types.tu8) : types.tusize;
     }
+    if (bi >= BI_ATOMIC_ADD && bi <= BI_ATOMIC_CMPXCHG) {
+      u32 need = bi == BI_ATOMIC_CMPXCHG ? 3 : 2;
+      if (e->args.n != need) {
+        errorAt(e->loc, "'%s' takes %u arguments, %u given", S(e->sym), need, e->args.n);
+        for (Expr* a : e->args)
+          expr(a, nullptr);
+        return types.terr;
+      }
+      Type* pt = value(e->args[0], nullptr);
+      if (bad(pt))
+        return types.terr;
+      Type* p = pt->plain();
+      if (p->kind != Type::Ptr || !p->elem->plain()->isInt() ||
+          (p->elem->plain()->bits != 32 && p->elem->plain()->bits != 64)) {
+        errorAt(e->args[0]->loc, "'%s' expects pointer to 32- or 64-bit integer, found '%s'", S(e->sym), typeName(pt));
+        return types.terr;
+      }
+      Type* et = p->elem->plain();
+      for (u32 k = 1; k < need; k++) {
+        Type* vt = value(e->args[k], et);
+        if (!bad(vt) && !same(e->args[k]->loc, vt, et))
+          return types.terr;
+      }
+      e->builtin = bi;
+      return et;
+    }
     if (bi >= BI_SQRT && bi <= BI_FROUND)
       return builtin(e, (Builtin)bi, ex);
   }
