@@ -319,10 +319,9 @@ static const OpCost p6s[OC_COUNT] = {
     {7, 1, 1, P6_FP},
 };
 
-// e5500: its manual (e5500RM) needs an NXP account and was not read; the
-// E6500RM (rev. 0) lists no change of the execution units from the e5500 but
-// mfocrf (table 1-3), so its table 10-4, upper ends: two simple units, the
-// complex one multiplies and divides, one LSU, FPU and branch unit, two per cycle
+// e5500: the e5500RM (rev. 4) table 10-4 and 10.4.2, upper ends: two simple
+// units, the complex one multiplies (mulld 7 every 4, mulli 5 every 2) and
+// divides, one LSU, FPU and branch unit, two per cycle
 enum { E55_SFX = 3,
        E55_CFX = 4,
        E55_LSU = 8,
@@ -346,6 +345,7 @@ static const OpCost e55[OC_COUNT] = {
     {},
     {},
     {},
+    {5, 2, 1, E55_CFX},
 };
 
 // e6500: the E6500RM (rev. 0) table 10-4, the e5500's units and an AltiVec
@@ -1135,10 +1135,10 @@ static const OpCost i860c[OC_COUNT] = {
 // (with FMA), F16C, BMI1, BMI2, LZCNT, MOVBE, v4 AVX-512 (F, BW, DQ) and those;
 // no prefetching and no loop alignment, as plain x86-64.
 // POWER4 has fsqrt (POWER4 Redbook 2.3.9; 970FX User's Manual 2.2.1.2), no
-// AltiVec or isel; the e5500 isel, no fsqrt or ISA 2.06 conversions (table
-// 3-1 of the e500mc manual, its 32-bit predecessor; its ldbrx unknown: the
-// e5500RM not read), the e6500 those and AltiVec (E6500RM table 3-1), and
-// ldbrx (table 3-12; not implied here); the Cell PPE fsqrt and AltiVec, as
+// AltiVec or isel; the e5500 isel, popcntd and ldbrx (e5500RM tables 3-7, 3-12), no fsqrt or
+// ISA 2.06 conversions (table 3-1), the e6500 those and AltiVec (E6500RM
+// tables 3-1 and 3-12), both big endian only (little endian is a page attribute,
+// E6500RM 5.5.4.4, that AltiVec ignores, AltiVec PEM 3.1.2); the Cell PPE fsqrt and AltiVec, as
 // the 970, ldbrx only microcoded (Cell BE Programming Handbook A.2, table
 // A-4); POWER6 fsqrt and its VMX unit (GCC's -mcpu=power6 leaves AltiVec off: no win there); POWER8 ISA 2.07
 // frin, friz, frip, frim (FPRND, ISA 2.02) only POWER6 and POWER8 of these
@@ -1175,8 +1175,8 @@ static const CpuModel models[] = {
     {"power4", "ppc64 ppc64be", "fsqrt", true, 5, 0, false, p4, 0, 0, 0, false, false, 0, 32, 32, 0, 0, false, 0, false, 5, 6, 4, 20},
     {"970", "ppc64 ppc64be ppc64-krnl", "fsqrt,altivec", true, 5, 0, false, g5, 0, 0, 0, false, false, 0, 32, 32, 0, 0, false, 0, false, 5, 6, 4, 20},
     {"power6", "ppc64 ppc64be", "fsqrt,altivec,fprnd", false, 5, 0, false, p6s, 0, 0, 0, false, false, 0},
-    {"e5500", "ppc64 ppc64be", "isel", true, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
-    {"e6500", "ppc64 ppc64be", "isel,altivec", true, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e5500", "ppc64be", "isel,popcntd,ldbrx", true, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e6500", "ppc64be", "isel,popcntd,ldbrx,altivec", true, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"cell", "ppc64 ppc64be", "fsqrt,altivec", false, 2, 3, false, cell, 8, 4, 0, true, true, 0},
     {"power8", "ppc64 ppc64be", "fsqrt,isel,fpcvt,popcntd,ldbrx,vsx,fprnd", true, 8, 0, true, p8, 0, 0, 0, false, false, 0},
     {"power10", "ppc64 ppc64be", "fsqrt,isel,fpcvt,popcntd,ldbrx,vsx,fprnd,isa3,isa31", true, 8, 0, false, p10, 0, 0, 0, false, false, 0},
