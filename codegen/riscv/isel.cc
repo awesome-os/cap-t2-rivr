@@ -1249,6 +1249,12 @@ struct Sel : ISel {
       return (i64)(sew << 2 | (u32)l);
     return (i64)((ta ? 0x40u : 0x00u) | sew << 3 | (u32)(l >= 0 ? l : 8 + l));
   }
+  // another SEW and LMUL of the same ratio with vl kept: for lanes loaded or
+  // stored by i; 0.7.1 takes the length again, zero, zero is its maximum
+  RIVR_NOINLINE void revtype(Inst* i, u32 sew, i32 l) {
+    putI(VSETVLI, ZERO, xthead() ? reg(i->args[i->op == ::Op::VStore ? 2 : 1]) : (u32)ZERO, vtype(sew, l));
+  }
+  bool halves = false;  // XTheadVector: f16 elements in f32 lanes
   // VLoaded only taken by a VLen of the same lanes: vl is already that
   static bool loadedLen(Inst* x) {
     Inst* u = realUser(x);
@@ -1602,9 +1608,9 @@ struct Sel : ISel {
     }
     if (widenFmul(i)) {
       u32 ra = reg(a), rb = reg(b);
-      putI(VSETVLI, ZERO, ZERO, vtype(1, (i32)lmul - 1));
+      revtype(a, 1, (i32)lmul - 1);
       putR(VFWMUL_VV, v(i), ra, rb);
-      putI(VSETVLI, ZERO, ZERO, vtype(2, (i32)lmul));
+      revtype(a, 2, (i32)lmul);
       return;
     }
     if (cb != slpBlk) {
@@ -1703,7 +1709,7 @@ struct Sel : ISel {
       }
       {
         // vl only set for loads, stores and VLoaded: rd t1, a physical def so it stays
-        bool read = false;
+        bool read = halves;
         for (Inst* u : i->users)
           read |= u->op != ::Op::VLoad && u->op != ::Op::VStore && u->op != ::Op::VLoaded;
         // AVL of at least 2 * VLMAX: rs1 zero, VLMAX (RVV 1.0 6.3)
@@ -1722,12 +1728,17 @@ struct Sel : ISel {
       // narrower elements (EEW of the load, EMUL a fraction) extended;
       // f16 loads feeding Zvfh vfwmacc.vv stay narrow
       u32 L = lg(laneBytes(i->ty)), s = lg(i->size);
+      bool half = xthead() && isF16Load(i);  // under SEW 16, as its loads take SEW
+      if (half)
+        revtype(i, 1, (i32)lmul - 1);
       if (s == L || (vloadNarrow.n && vloadNarrow[i->id]) ||
           (isF16Load(i) && realUser(i) && (widenFma(realUser(i)) || widenFmul(realUser(i))))) {
         putI((u16)((i->aux == 1 ? VLE8FF : VLE8) + s), v(i), reg(a), 0);
+        if (half)
+          revtype(i, 2, (i32)lmul);
         break;
       }
-      if (xthead()) {
+      if (xthead() && !half) {
         putI((u16)(VLE8 + s), v(i), reg(a), i->sign ? 1 : 0);
         break;
       }
@@ -1735,9 +1746,9 @@ struct Sel : ISel {
       putI((u16)(VLE8 + s), t, reg(a), 0);
       // f16 elements: widened under SEW 16 (Zvfhmin)
       if (isVecFloat(i->ty)) {
-        putI(VSETVLI, ZERO, ZERO, vtype(1, (i32)lmul - 1));
+        revtype(i, 1, (i32)lmul - 1);
         putI(VFWCVT_F_F, v(i), t, 0);
-        putI(VSETVLI, ZERO, ZERO, vtype(L, (i32)lmul));
+        revtype(i, L, (i32)lmul);
         break;
       }
       putI((u16)((i->sign ? VSEXT_VF2 : VZEXT_VF2) + L - s - 1), v(i), t, 0);
@@ -1838,12 +1849,12 @@ struct Sel : ISel {
       if (widenFma(i)) {
         u32 ra = reg(fa), rb = reg(fb), rc = reg(fc);
         putI(VMV1R_V, v(i), rc, (1 << lmul) - 1);
-        putI(VSETVLI, ZERO, ZERO, vtype(1, (i32)lmul - 1));
+        revtype(fa, 1, (i32)lmul - 1);
         MInst& m = putR(VFWMACC_VV, v(i), v(i), ra);
         m.nu = 3;
         m.r[3] = rb;
         m.imm = neg;
-        putI(VSETVLI, ZERO, ZERO, vtype(2, (i32)lmul));
+        revtype(fa, 2, (i32)lmul);
         break;
       }
       bool vf = splat(fa) || splat(fb);
@@ -1889,9 +1900,10 @@ struct Sel : ISel {
       // narrower elements: RVV 0.7.1 truncates in the store; 1.0 narrows by
       // vnsrl.wi (or vnclipu.wi for unsigned saturation) under half the SEW
       // and LMUL (vsetvli x0, x0 keeps vl)
-      if (!xthead()) {
+      bool half = xthead() && isVecFloat(b->ty) && L > s;
+      if (!xthead() || half) {
         for (u32 w = L; w > s; w--) {
-          putI(VSETVLI, ZERO, ZERO, vtype(w - 1, (i32)lmul - (i32)(L - w + 1)));
+          revtype(i, w - 1, (i32)lmul - (i32)(L - w + 1));
           u32 t = newV(RC_VEC);
           if (isVecFloat(b->ty))
             putI(VFNCVT_F_F, t, rv, 0);
@@ -1901,8 +1913,8 @@ struct Sel : ISel {
         }
       }
       putS((u16)(VSE8 + s), ra, rv, 0);
-      if (!xthead() && L > s)
-        putI(VSETVLI, ZERO, ZERO, vtype(L, (i32)lmul));
+      if ((!xthead() || half) && L > s)
+        revtype(i, L, (i32)lmul);
       break;
     }
     // vid.v under the body's vl and vtype, plus x
@@ -2723,7 +2735,7 @@ RIVR_NOINLINE void elimRedundantVsetvli(MFunc& mf, bool preAlloc) {
       }
   }
   struct VlState {
-    u8 kind = 0;  // 0 unvisited, 1 VLMAX(vt), 2 unknown, 3 constAVL(vt, avl), 4 vtypeOnly(vt)
+    u8 kind = 0;  // 0 unvisited, 1 VLMAX(vt), 2 unknown, 3 constAVL(vt, avl), 4 vtypeOnly(vt), 5 vsetvli zero, avl, vt changes nothing
     u32 vt = 0;
     i64 avl = 0;
   };
@@ -2735,7 +2747,7 @@ RIVR_NOINLINE void elimRedundantVsetvli(MFunc& mf, bool preAlloc) {
       return a;
     if (a.kind == 2 || b.kind == 2 || a.vt != b.vt)
       return {2, 0, 0};
-    if (a.kind == b.kind && (a.kind != 3 || a.avl == b.avl))
+    if (a.kind == b.kind && ((a.kind != 3 && a.kind != 5) || a.avl == b.avl))
       return a;
     return {4, a.vt, 0};
   };
@@ -2774,14 +2786,16 @@ RIVR_NOINLINE void elimRedundantVsetvli(MFunc& mf, bool preAlloc) {
         st = {3, vt, avl};
         return red;
       }
+      if (rd == ZERO && st.kind == 5 && st.vt == vt && st.avl == (i64)rs1)
+        return true;
       if (vlReg && rs1 == vlReg && (vlSt.kind == 1 || vlSt.kind == 3) && vt == vlSt.vt)
         st = vlSt;
       else
-        st = {4, vt, 0};
+        st = {5, vt, (i64)(rd == ZERO ? rs1 : rd)};
       return false;
     }
     if (m.op >= VLE8FF && m.op <= VLE64FF) {
-      if (st.kind == 1 || st.kind == 3)
+      if (st.kind && st.kind != 2)
         st = {4, st.vt, 0};
       vlReg = 0;
       return false;
@@ -2791,10 +2805,12 @@ RIVR_NOINLINE void elimRedundantVsetvli(MFunc& mf, bool preAlloc) {
       vlReg = 0;
       return false;
     }
-    if (vlReg)
-      for (u32 d = 0; d < m.nd; d++)
-        if (m.r[d] == vlReg)
-          vlReg = 0;
+    for (u32 d = 0; d < m.nd; d++) {
+      if (vlReg && m.r[d] == vlReg)
+        vlReg = 0;
+      if (st.kind == 5 && m.r[d] == (u32)st.avl)
+        st = {4, st.vt, 0};
+    }
     return false;
   };
   for (bool ch = true; ch;) {
@@ -2857,6 +2873,8 @@ void RISCV::isel(IRModule& m, IRFunc& f, MFunc& mf) {
           continue;
         if (i->op == ::Op::VLen)
           hasVLen = true;
+        if (s.xthead() && i->size == 2 && (s.isF16Load(i) || (i->op == ::Op::VStore && i->args[1]->ty == IT_VF32)))
+          s.halves = true;
         if ((i->op == ::Op::VLoad || i->op == ::Op::VStore) && i->imm >= 2) {
           u8 vt = i->op == ::Op::VLoad ? i->ty : i->args[1]->ty;
           if (laneBytes(vt) <= 2 && cap > 1)
@@ -2878,6 +2896,8 @@ void RISCV::isel(IRModule& m, IRFunc& f, MFunc& mf) {
       }
     if (!hasVLen)
       cap = 0;
+    else if (s.halves && !cap)
+      cap = 1;
     if (wideSeg && need <= 15) {
       if (cap > 2)
         cap = 2;

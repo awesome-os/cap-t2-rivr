@@ -8189,7 +8189,7 @@ void Opt::run() {
   }
   if (!lean() && (M.features & FT_VEC) && M.vec.regs)
     setZeroAbove();
-  bool dirty = !lean() && vectorize(M, f);
+  bool dirty = !lean() && vectorize();
   postVec = true;
   if (!lean() && (M.features & FT_FSELECT)) {
     changed = false;
@@ -8343,8 +8343,10 @@ void Opt::run() {
     irCleanup(f, false);
   if (!f->cleanCyclic)
     irCleanup(f, true);
-  if (M.level >= 2)
+  if (M.level >= 2) {
     earlyCallTargets();
+    phiUsesFirst();
+  }
   setZeroAbove();
 }
 
@@ -8485,6 +8487,8 @@ void tidyExpanded(IRModule& m, IRFunc* f, u32 level) {
     if (m.balance && !m.size && o.balanceSums())
       irCleanup(f, false);
     if (o.placeSteps())
+      irCleanup(f, false);
+    if (!m.size && o.remainderPointers())
       irCleanup(f, false);
     o.preheaders();
     if (o.hoistInvariants())

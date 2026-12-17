@@ -451,30 +451,49 @@ emulated.
 
 On a T-Head C906 (Allwinner D1, MangoPi MQ Pro, one in-order core, Linux
 6.1-rc3 with vector patches), gcc 13.1, whose default is RV64GC as rivr's
-baseline and which has no XTheadVector (its rows are scalar code):
+baseline and which has no XTheadVector (its rows are scalar code without
+half precision; `--cpu c906` has both, so its vector and nn16 rows do not
+compare equal levels):
 
-| C906 (`rv64`) | rivr `-O2` | rivr `+xtheadvector+zve32f` | gcc `-O2` | gcc `-O3` native |
+| C906 (`rv64`) | rivr `-O2` | rivr `-O2 --cpu c906` | gcc `-O2` | gcc `-O3` native |
 |---|---:|---:|---:|---:|
-| SHA-256 (MB/s) | 16.7 (1.52x) | — | 11.0 | — |
-| UTF-8 ascii / count / lead (MB/s) | 244 / 276 / 1118 | 2037 / 2426 / 1184 | 164 / 123 / 139 | 164 / 123 / 940 |
-| UTF-8 latin1 / valid-a / valid-m | 337 / 195 / 82 | 826 / 2037 / 67 | 192 / 164 / 70 | 193 / 164 / 79 |
-| Adler-32 bytes / sums (MB/s) | 276 / 151 | 853 / 486 | 195 / 99 | 196 / 99 (zlib 302) |
-| image rgba-y / planar-y / ycbcr / blend | 57 / 54 / 27 / 49 | 69 / 120 / 58 / 110 | 49 / 43 / 25 / 47 | 49 / 43 / 25 / 47 |
-| image adds / thresh / blur / sobel | 108 / 151 / 36 / 25 | 568 / 1217 / 112 / 120 | 67 / 140 / 36 / 25 | 67 / 140 / 36 / 25 |
-| LINPACK 100 / 100-u / 500 / 500-u | 119 / 121 / 152 / 150 | 120 / 121 / 151 / 149 | 119 / 107 / 138 / 124 | 119 / 108 / 136 / 124 |
-| SciMark FFT / SOR / MC / sparse / LU | 141 / 207 / 51 / 88 / 110 | 139 / 207 / 51 / 89 / 107 | 123 / 274 / 45 / 113 / 105 | 122 / 260 / 45 / 113 / 106 |
-| CoreMark workloads (iter/s) | 3148 | 3142 | 2397 | 2513 |
-| Richards (ms, lower is better) | 432.7 | 425.4 | 434.2 | 433.6 |
-| nn16 matvec / matmul / relu / gelu / sm | 50 / 49 / 31 / 6 / 4 | 49 / 49 / 1930 / 6 / 4 | 22 / 22 / 18 / 3 / 2 | 22 / 22 / 18 / 3 / 2 |
+| SHA-256 (MB/s) | 16.8 (1.53x) | — | 11.0 | — |
+| UTF-8 ascii / count / lead (MB/s) | 244 / 276 / 1109 | 2048 / 2421 / 1184 | 164 / 123 / 139 | 164 / 123 / 935 |
+| UTF-8 latin1 / valid-a / valid-m | 336 / 196 / 82 | 820 / 1983 / 78 | 192 / 164 / 70 | 192 / 164 / 79 |
+| Adler-32 bytes / sums (MB/s) | 277 / 151 | 849 / 456 | 196 / 99 | 196 / 99 (zlib 303) |
+| image rgba-y / planar-y / ycbcr / blend | 55 / 54 / 27 / 49 | 71 / 120 / 56 / 110 | 51 / 43 / 25 / 47 | 51 / 43 / 25 / 47 |
+| image adds / thresh / blur / sobel | 108 / 151 / 36 / 25 | 572 / 1204 / 111 / 157 | 72 / 140 / 36 / 26 | 72 / 140 / 36 / 26 |
+| LINPACK 100 / 100-u / 500 / 500-u | 117 / 121 / 153 / 149 | 128 / 123 / 155 / 151 | 119 / 108 / 136 / 124 | 119 / 108 / 136 / 124 |
+| SciMark FFT / SOR / MC / sparse / LU | 140 / 261 / 51 / 90 / 109 | 143 / 282 / 53 / 108 / 117 | 123 / 272 / 45 / 115 / 106 | 123 / 258 / 45 / 115 / 106 |
+| CoreMark workloads (iter/s) | 3139 | 3212 | 2397 | 2516 |
+| Richards (ms, lower is better) | 426.3 | 423.8 | 433.5 | 436.4 |
+| nn16 matvec / matmul / relu / gelu / sm | 50 / 49 / 31 / 6 / 4 | 456 / 486 / 1965 / 8 / 6 | 22 / 22 / 18 / 3 / 2 | 22 / 22 / 18 / 3 / 2 |
 
-The vector unit (RVV 0.7.1, VLEN 128) has lanes of at most 32 bits, integers
-and f16/f32: `vsetvli` with 64-bit elements sets `vill`, and widening from 32
-to 64 bits is an illegal instruction. `+zve32f` keeps to that; exact sums of
-32-bit lanes add their halves. All 32 test programs with vector code run on
-it. That kernel keeps the vector registers over preemption by other vector
-processes, signal handlers with vector code, system calls and page faults.
-Open: SOR 0.76x and sparse 0.78x of gcc `-O2`; `valid-m` slower with vectors
-(67 against 82). Dhrystone's samples spread by 18% (not listed).
+Samples spread by about 10% on this board; Dhrystone's by 15-38% (not
+listed). The vector unit (RVV 0.7.1, VLEN 128) has lanes of at most 32 bits,
+integers and f16/f32: `vsetvli` with 64-bit elements sets `vill`, and
+widening from 32 to 64 bits is an illegal instruction. `+zve32f` keeps to
+that; exact sums of 32-bit lanes add their halves. That kernel keeps the
+vector registers over preemption by other vector processes, signal handlers
+with vector code, system calls and page faults. 145 test programs built with
+`--cpu c906` give their expected output there.
+
+What closed the gaps (cycles at 1.008 GHz, timed loops; no performance
+counters there):
+- SOR 29.6 to 21.6 an element (gcc 22.6): a register written again waits for
+  its earlier result, so FP registers are spread over all, and a loop value
+  loaded for the next pass no longer needs a copy.
+- sparse (rows of 5): the remainder goes on with the unrolled loop's
+  pointers, and the model unrolls no loops of unknown trip counts (85 to 108
+  MFLOPS, LINPACK the same).
+- nn16: f16 conversions, products and sums in lanes; matvec 39.9 to 4.7 an
+  element, 1.6 at `-O3`. The ordered sum of `-O2` costs 3 a lane.
+- valid-m 67 to 78 MB/s: the search's scalar steps leave the loop directly
+  instead of through the original step, the first two without set-up, and a
+  vector attempt waits for 26 of them.
+Open: sparse 0.94x of gcc; `valid-m` 0.95x of the scalar code, mostly with
+random run lengths (a branch miss is about 6 cycles); Adler-32 `sums` 456
+against 486 with the `generic` schedule; cache misses not measured.
 
 On the same SpacemiT K3 (`spacemit,x100`, 8 cores, 2.4 GHz, `PIN=1`, RVA23 +
 `zfh` + `zvfh` + `zvbb`), master `20a26b6` (GCC 16.1.0 reference rows from

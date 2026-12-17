@@ -705,7 +705,7 @@ bool RISCV::enableExt(std::string_view name) {
     for (u32 k = 0; k < 4; k++)
       vec.caps[k] = VC_INT | VC_MUL | VC_CMP | VC_LT | VC_LTU | VC_USAT | VC_SMIN | VC_UMIN | VC_RED | VC_IOTA | (k ? (u32)VC_WIDEN : 0u);
     vec.caps[4] = vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMA | VC_RED | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT |
-                                (ext & EXT_XTHEADVECTOR ? 0u : (u32)(VC_CVT | VC_OREDF));
+                                VC_OREDF | (ext & EXT_XTHEADVECTOR ? 0u : (u32)VC_CVT);
   }
   // vector rotates
   if (all || name == "zvbb") {
@@ -715,9 +715,13 @@ bool RISCV::enableExt(std::string_view name) {
   }
   if (ext & EXT_ZVE32F)
     vec.caps[3] = vec.caps[5] = 0;
-  if ((ext & EXT_V) && !(ext & EXT_XTHEADVECTOR) && (ext & EXT_ZVFHMIN))
+  if ((ext & EXT_V) && (ext & EXT_ZVFHMIN)) {
     vec.caps[4] |= VC_HALF;
-  if ((ext & EXT_V) && !(ext & EXT_XTHEADVECTOR) && (ext & EXT_ZVFH))
+    // XTheadVector: no LMUL below 1 for the f16 half, f32 groups of 2 or more
+    if (ext & EXT_XTHEADVECTOR)
+      vec.halfRegs = 15;
+  }
+  if ((ext & EXT_V) && (ext & EXT_ZVFH))
     vec.caps[6] = VC_FLOAT | VC_FSQRT | VC_FMA | VC_RED | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT;
   // compressed instructions: the emitter shortens what has a 16-bit form
   if (all || name == "c") {
@@ -1080,6 +1084,8 @@ void RISCV::afterAlloc(MFunc& f) {
   auto readsVtype = [xth](u16 op) {
     if (op == OP_ASM)
       return true;
+    if (xth && op == CSRR_VL)
+      return true;
     if (op < VLE8 || op > VSSE64 || op == CSRR_VL || op == CSRWI_VXRM)
       return false;
     if (!xth && (op == VMV1R_V || (op >= VLE8 && op <= VSE64) || (op >= VLSE8 && op <= VSSE64)))
@@ -1089,6 +1095,7 @@ void RISCV::afterAlloc(MFunc& f) {
   auto killsVtype = [](u16 op) { return op == VSETVLI || op == P_CALL || op == P_CALLR || op == P_TAIL || op == P_RET || op == ECALL || op == OP_ASM; };
 
   // backward cross-block: drop vsetvli zero, zero, vtype when vtype is dead
+  // (XTheadVector: every later one sets vl as well)
   u32 nb = f.blocks.n;
   Vec<u8> use, kill, in, out;
   use.resize(nb);
@@ -1135,7 +1142,7 @@ void RISCV::afterAlloc(MFunc& f) {
       if (m.flags & MF_DBG)
         continue;
       if (m.op == VSETVLI) {
-        if (m.r[0] == ZERO && m.r[1] == ZERO && !live)
+        if (m.r[0] == ZERO && (m.r[1] == ZERO || xth) && !live)
           drop[j] = 1;
         live = 0;
       } else if (readsVtype(m.op)) {
@@ -1654,13 +1661,15 @@ struct RvEmitter : Emitter {
           f6 = 0x16;
         } else if (m.op == VMV_X_S || m.op == VFMV_F_S) {
           f6 = 0x0C;
+        } else if (m.op == VFSQRT_V || m.op == VFWCVT_F_F || m.op == VFNCVT_F_F) {
+          f6 += 0x10;
         }
       }
       b32(f6 << 26 | 1u << 25 | (m.r[1] & 31) << 20 | rs1 << 15 | (u32)in.f3 << 12 | (m.r[0] & 31) << 7 | 0x57);
       break;
     }
     case F_VU: {
-      u32 f6 = xthead && m.op == VMV_S_X ? 0x0Du : (u32)in.f7;
+      u32 f6 = xthead && (m.op == VMV_S_X || m.op == VFMV_S_F) ? 0x0Du : (u32)in.f7;
       b32(f6 << 26 | 1u << 25 | (m.r[1] & 31) << 15 | (u32)in.f3 << 12 | (m.r[0] & 31) << 7 | 0x57);
       break;
     }

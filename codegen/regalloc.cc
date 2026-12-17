@@ -1842,7 +1842,7 @@ void Allocator::linearScan() {
                 isScr |= r == ri.scratch[c][k];
               bool save = ri.calleeSaved.has(r) || (f.window.has(r) && !windowUsed) || isScr;
               // RegInfo::spread first, then the least recently used
-              bool p = ri.spread.has(r);
+              bool p = ri.spread.has(r) || (c == RC_FP && T.spreadFP);
               if ((used.has(r) || !save) && (lru < 0 || p > lruPref || (p == lruPref && u < at))) {
                 lru = (i32)r;
                 at = u;

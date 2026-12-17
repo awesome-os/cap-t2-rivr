@@ -697,7 +697,7 @@ part_ext() {
 		# opt/vapprox: -ffast-math estimates of division and square root;
 		# vecspill: vector values spilled to the stack; opt/vperm: structures
 		# permuted (pshufb, vperm); opt/emms: emms after MMX code
-		for vt in vector vec16 sum32 vsearch utf8 realign vecspill opt/neon opt/vfloat opt/vapprox opt/vperm opt/emms opt/avx1vec; do
+		for vt in vector vec16 sum32 vsearch leadin utf8 realign vecspill opt/neon opt/vfloat opt/vapprox opt/vperm opt/emms opt/avx1vec; do
 			tally run_test tests/$vt.rv ${vt#opt/}-$k
 		done
 		[ -n "$cpu" ] && unset QEMU_CPU

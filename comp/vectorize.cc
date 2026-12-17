@@ -22,8 +22,7 @@
 // alignment (a CPU model that only prefers it: unaligned vector loops);
 // congruent ones run scalar steps up to it first. Search loops that
 // leave on lane conditions get a vector loop ahead of them (EarlyExit).
-#include "fold.h"
-#include "scev.h"
+#include "opt.h"
 
 #ifndef RIVR_NOINLINE
 #if defined(__GNUC__) && !defined(__clang__)
@@ -4868,7 +4867,8 @@ struct EarlyExit : VecBase {
 
   bool ff;     // first-faulting loads: lane 0 safe is enough
   u32 nl = 0;  // lanes of the narrower vectors being emitted (VecUnit::entry), 0 the unit's
-  EarlyExit(IRModule& m, IRFunc* fn) : VecBase(m, fn), ff(m.vec.partial && m.vec.ff) {}
+  Opt& o;      // for its SSA repair
+  EarlyExit(Opt& op, IRModule& m, IRFunc* fn) : VecBase(m, fn), ff(m.vec.partial && m.vec.ff), o(op) {}
 
   bool inLoop(Inst* x) override { return x->bb->id < in.n && in[x->bb->id]; }
   bool invariant(Inst* x) { return !inLoop(x) || constLike(x); }
@@ -5478,56 +5478,147 @@ struct EarlyExit : VecBase {
       probe(E, ei, ff || U.xfer ? rent(a0, a1) : 0);
   }
 
-  // The preheader enters a copy of the scalar chain, a loop of its own that
-  // runs at most kc steps (the rent) before the vector loop E; where the
-  // copy would leave, the original step at its index does instead. Without
-  // a cost for words from lanes, attempts on fixed units are cheap: none
+  // The preheader enters copies of the scalar chain: the first PEEL steps as
+  // they are, for runs that end at once, then a loop that runs up to kc
+  // steps (the rent) before the vector loop E; they leave to the loop's exits,
+  // the SSA repair joins the values used there. Without a cost for words
+  // from lanes, attempts on fixed units are cheap: none
+  static const u32 PEEL = 2;
   RIVR_NOINLINE void probe(Block* E, Inst* ei, u32 kc) {
+    if (!kc)
+      return;
     u32 pk = 0;
     while (H->preds[pk] != P)
       pk++;
-    Inst* j0 = iv->args[pk];
-    if (!kc)
-      return;
-    Inst* lim = mkW(P, Op::Add, j0, k(P, kc));
-    Vec<Block*> copy;
-    for (u32 c = 0; c <= chain.n; c++)
-      copy.push(f->newBlock());
-    // X: where the copy would leave, the original step at the same index
-    Block* X = copy.back();
-    moveEdge(f, P, H, copy[0]);
-    Inst* j = mkW(copy[0], Op::Phi, j0);
-    Vec<Inst*> map;
-    map.resize(f->nextId);
-    map[iv->id] = j;
-    auto mapped = [&](Inst* a) { return a->id < map.n && map[a->id] ? map[a->id] : a; };
-    for (u32 c = 0; c < chain.n; c++) {
-      Block *b = chain[c], *d = copy[c];
+    Inst* j = iv->args[pk];
+    // the chain's first test i < n: one bound for both, min(n, lim)
+    Inst* t0 = H->term()->op == Op::CondBr ? H->term()->args[0] : nullptr;
+    bool one = t0 && role[t0->id] == 4 && t0->args[0] == iv && !t0->imm && t0->users.n == 1 && in[H->term()->tgt[0]->id];
+    Inst *n = one ? inv(t0->args[1]) : nullptr, *lim = nullptr;
+    u32 peel = kc > 2 * PEEL ? PEEL : 0;
+    bool all = false;
+    Block* head = nullptr;
+    Vec<Inst*> map, outs, defs;  // outs: the loop's values used after it, defs their copies by step
+    Vec<Block*> copy, at;
+    for (Block* b : chain)
       for (Inst* x : b->insts) {
-        if (x->dead || x->op == Op::Phi || x->op == Op::DbgValue || x == b->term())
+        bool out = false;
+        for (Inst* u : x->users)
+          out |= !inLoop(u);
+        if (out)
+          outs.push(x);
+      }
+    for (u32 p = 0; p <= peel; p++) {
+      bool loop = p == peel;
+      copy.clear();
+      for (u32 c = 0; c < chain.n; c++)
+        copy.push(f->newBlock());
+      Block* S = loop && p ? f->newBlock() : copy[0];
+      if (!p)
+        moveEdge(f, P, H, S);
+      else
+        br(head, S);
+      if (loop) {
+        Block* sb = p ? S : P;
+        lim = mkW(sb, Op::Add, j, k(sb, kc - p));
+        // without a minimum: fewer elements than steps are one vector attempt
+        all = one && p && !(M.features & FT_MINMAX);
+        if (all) {
+          condbr(S, mkW(S, t0->op, lim, n), copy[0], E);
+          addArg(ei, j);
+        } else {
+          if (one)
+            lim = mkW(sb, t0->op == Op::LtS ? Op::SMin : Op::UMin, lim, n);
+          if (p)
+            br(S, copy[0]);
+        }
+        j = mkW(copy[0], Op::Phi, j);
+      }
+      map.clear();
+      map.resize(f->nextId);
+      map[iv->id] = j;
+      auto mapped = [&](Inst* a) { return a->id < map.n && map[a->id] ? map[a->id] : a; };
+      // the new edge to the exit T beside chain block b's
+      auto leave = [&](Block* b, Block* T) {
+        u32 q = 0;
+        while (T->preds[q] != b)
+          q++;
+        for (Inst* x : T->insts)
+          if (x->op == Op::Phi)
+            addArg(x, mapped(x->args[q]));
+      };
+      for (u32 c = 0; c < chain.n; c++) {
+        Block *b = chain[c], *d = copy[c];
+        for (Inst* x : b->insts) {
+          if (x->dead || x->op == Op::Phi || x->op == Op::DbgValue || x == b->term() || (loop && one && x == t0))
+            continue;
+          Inst* y = make(d, x->op, x->ty);
+          y->imm = x->imm;
+          irCopyMeta(y, x);
+          y->loc = x->loc;
+          for (Inst* a : x->args)
+            addArg(y, mapped(a));
+          map.resize(f->nextId);
+          map[x->id] = y;
+        }
+        if (b == L) {
+          Inst* jn = mapped(inc);
+          if (!loop) {
+            head = d;
+          } else if (one) {
+            br(d, copy[0]);
+            addArg(j, jn);
+          } else {
+            condbr(d, mkW(d, Op::LtS, jn, lim), copy[0], E);
+            addArg(j, jn);
+            addArg(ei, jn);
+          }
+          break;
+        }
+        if (loop && all && b == H) {
+          condbr(d, mkW(d, t0->op, j, lim), copy[1], E);
+          addArg(ei, j);
           continue;
-        Inst* y = make(d, x->op, x->ty);
-        y->imm = x->imm;
-        irCopyMeta(y, x);
-        y->loc = x->loc;
-        for (Inst* a : x->args)
-          addArg(y, mapped(a));
-        map.resize(f->nextId);
-        map[x->id] = y;
+        }
+        if (loop && one && b == H) {
+          Block* Z = f->newBlock();  // the steps or the elements are used up
+          condbr(d, mkW(d, t0->op, j, lim), copy[1], Z);
+          condbr(Z, mkW(Z, t0->op, j, n), E, b->term()->tgt[1]);
+          leave(b, b->term()->tgt[1]);
+          addArg(ei, j);
+          continue;
+        }
+        Inst* t = b->term();
+        bool on = in[t->tgt[0]->id];
+        Block* T = t->tgt[on];
+        condbr(d, mapped(t->args[0]), on ? copy[c + 1] : T, on ? T : copy[c + 1]);
+        leave(b, T);
       }
-      if (b == L) {
-        Inst* jn = mapped(inc);
-        condbr(d, mkW(d, Op::LtS, jn, lim), copy[0], E);
-        addArg(j, jn);
-        addArg(ei, jn);
-        break;
+      for (Inst* x : outs) {
+        u32 c = 0;
+        while (chain[c] != x->bb)
+          c++;
+        at.push(copy[c]);
+        defs.push(mapped(x));
       }
-      Inst* t = b->term();
-      bool on = in[t->tgt[0]->id];
-      condbr(d, mapped(t->args[0]), on ? copy[c + 1] : X, on ? X : copy[c + 1]);
+      if (!loop)
+        j = mapped(inc);
     }
-    br(X, H);
-    addArg(iv, j);
+    Opt::Repair rep(o);
+    Vec<u8> skip;
+    for (u32 q = 0; q < outs.n; q++) {
+      rep.reset(outs[q]->ty);
+      if (!skip.n) {
+        skip.assign(f->blocks.n, 0);
+        for (Block* b : chain)
+          skip[b->id] = 1;
+      }
+      rep.dead = outs[q];
+      rep.define(outs[q]->bb, outs[q]);
+      for (u32 p = q; p < defs.n; p += outs.n)
+        rep.define(at[p], defs[p]);
+      rep.rewrite(outs[q], &skip);
+    }
   }
 
   // the vector body in block b for elements idx..: loads, lane operations,
@@ -5602,7 +5693,21 @@ struct EarlyExit : VecBase {
 
 }  // namespace
 
-bool vectorize(IRModule& m, IRFunc* f) {
+bool Opt::vectorize() {
+  u32 regs = M.vec.regs;
+  if (M.vec.halfRegs)
+    for (Block* b : f->blocks)
+      for (Inst* i : b->insts)
+        if (!i->dead && ((i->op == Op::Load && i->ty == IT_F16) || (i->op == Op::Store && i->args[1]->ty == IT_F16)))
+          M.vec.regs = M.vec.halfRegs;
+  bool any = vectorizeLoops();
+  M.vec.regs = regs;
+  return any;
+}
+
+bool Opt::vectorizeLoops() {
+  IRModule& m = M;
+  Opt& o = *this;
   if (!(m.features & FT_VEC) || !m.vec.regs)
     return false;
   bool anyMultiPred = false;
@@ -5672,7 +5777,7 @@ bool vectorize(IRModule& m, IRFunc* f) {
         if (!hasBackEdge(h))
           continue;
       }
-      EarlyExit e(m, f);
+      EarlyExit e(o, m, f);
       if (e.analyze(h, f->domOrder, f->domIdom)) {
         e.transform();
         any = earlyAny = true;

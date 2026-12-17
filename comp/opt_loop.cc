@@ -1606,6 +1606,175 @@ RIVR_NOINLINE Block* Opt::splitEdge(Block* S, u32 k) {
   return E;
 }
 
+// x = a + (b << k)
+static bool scaledSum(Inst* x, Inst*& a, Inst*& b, u32& k) {
+  if (x->op != Op::Add)
+    return false;
+  for (u32 q = 0; q < 2; q++) {
+    Inst* s = x->args[1 - q];
+    if (s->op == Op::Shl && s->args[1]->op == Op::Const) {
+      a = x->args[q];
+      b = s->args[0];
+      k = (u32)s->args[1]->imm;
+      return true;
+    }
+  }
+  return false;
+}
+
+// After an unrolled loop the remainder starts at E = phi(i0, i0 + passes * d)
+// and addresses base + (E << k): where the loop's own pointer has that value
+// at its exit, the join takes it and the start, and E goes.
+//   S (from PE): p0 = base + (i0 << k);  H: p = phi(p0, p + (d << k)), passes
+//   times by its exit test;  R: from H's latch;  J: from PE and R
+bool Opt::remainderPointers() {
+  struct Ptr {
+    Inst *add, *init, *next;
+  };
+  // the split edges' empty blocks are looked through
+  auto empty = [](Block* b) { return b->insts.n == 1 && b->preds.n == 1 && b->succs.n == 1; };
+  auto from = [&](Block* b) { return empty(b) ? b->preds[0] : b; };
+  auto toEnd = [&](Inst* i, Block* B, Block* to) {
+    B->insts.erase(indexOf(B, i));
+    moveToEnd(i, to);
+  };
+  bool any = false;
+  Vec<Ptr> ptrs;
+  auto constAdd = [](Inst* x, Inst* p, i64& c) {
+    if (x->op != Op::Add || x->args[0] != p || x->args[1]->op != Op::Const)
+      return false;
+    c = x->args[1]->imm;
+    return true;
+  };
+  for (u32 bi = 0; bi < f->blocks.n; bi++) {
+    Block* J = f->blocks[bi];
+    if (J->preds.n != 2)
+      continue;
+    for (u32 e = 0; e < J->insts.n && J->insts[e]->op == Op::Phi; e++) {
+      Inst* E = J->insts[e];
+      if (E->ty != IT_W || E->dead)
+        continue;
+      for (u32 side = 0; side < 2; side++) {
+        Block *R = J->preds[side], *PE = from(J->preds[1 - side]);
+        if (R->preds.n != 1)
+          continue;
+        Block* L = R->preds[0];
+        Inst* t = L->term();
+        if (t->op != Op::CondBr || t->tgt[0] == t->tgt[1])
+          continue;
+        u32 in = t->tgt[0] == R;  // the edge that stays in the loop
+        Block* H = empty(t->tgt[in]) ? t->tgt[in]->succs[0] : t->tgt[in];
+        if (H->preds.n != 2 || (from(H->preds[0]) != L && from(H->preds[1]) != L))
+          continue;
+        u32 lk = from(H->preds[1]) == L;
+        Block* S = H->preds[1 - lk];
+        if (from(S) == L || (S != PE && (S->preds.n != 1 || S->preds[0] != PE)))
+          continue;
+        // E's advance: tc & -d in tc >> log2(d) passes, or passes << log2(d)
+        Inst *i0 = E->args[1 - side], *D = E->args[side], *m = nullptr, *tc = nullptr;
+        if (!isK(i0, 0)) {
+          if (D->op != Op::Add || (D->args[0] != i0 && D->args[1] != i0))
+            continue;
+          D = D->args[D->args[0] == i0];
+        }
+        if (D->args.n != 2 || !isC(D->args[1]))
+          continue;
+        i64 d = 0, v = D->args[1]->imm;
+        if (D->op == Op::And && v < 0 && !(-v & (-v - 1)))
+          d = -v, tc = D->args[0];
+        else if (D->op == Op::Shl && v > 0 && v < 32)
+          d = 1ll << v, m = D->args[0];
+        else
+          continue;
+        auto passes = [&](Inst* x) {
+          return m ? x == m : x->op == Op::ShrL && x->args[0] == tc && isC(x->args[1]) && (u64)x->args[1]->imm < 32 && 1ll << x->args[1]->imm == d;
+        };
+        // the exit test: x != x0 + (passes << s), x stepping by 1 << s
+        Inst* c = t->args[0];
+        i64 ran = 0;
+        if (c->args.n == 2)
+          for (Inst* q : H->insts) {
+            if (q->op != Op::Phi)
+              break;
+            i64 st;
+            Inst *x = q->args[lk], *q0 = q->args[1 - lk], *a, *b;
+            u32 s;
+            if (!constAdd(x, q, st))
+              continue;
+            Inst* end = c->args[0] == x ? c->args[1] : c->args[1] == x ? c->args[0]
+                                                                       : nullptr;
+            if (end && (c->op == (in ? Op::Eq : Op::Ne)) && scaledSum(end, a, b, s) &&
+                a == q0 && passes(b) && s < 63 && st == 1ll << s)
+              ran = st;
+          }
+        if (!ran)
+          continue;
+        // every use of E is an address the loop has a pointer for; one of at
+        // least the test's step is exact also where the arithmetic wraps
+        ptrs.clear();
+        bool ok = true;
+        auto match = [&](Inst* add, u32 k) {
+          for (Inst* q : H->insts) {
+            if (q->op != Op::Phi)
+              break;
+            i64 st;
+            Inst *q0 = q->args[1 - lk], *a = nullptr, *b = nullptr, *base = nullptr;
+            u32 s = 0;
+            if (q->ty != IT_W || !constAdd(q->args[lk], q, st) || st != d << k || st < ran)
+              continue;
+            if (isK(i0, 0))
+              base = q0;
+            else if (k ? scaledSum(q0, a, b, s) && b == i0 && s == k : q0->op == Op::Add && q0->args[1] == i0)
+              base = k ? a : q0->args[0];
+            if (!base || (q0->bb == S && S != PE && (q0->op != Op::Add || base->bb == S)))
+              continue;
+            Inst* o = add->args[0] == base ? add->args[1] : add->args[1] == base ? add->args[0]
+                                                                                 : nullptr;
+            if (o && (o == E || (o->op == Op::Shl && o->args[0] == E))) {
+              ptrs.push(Ptr{add, q0, q->args[lk]});
+              return true;
+            }
+          }
+          return false;
+        };
+        for (Inst* u : E->users) {
+          if (u->op == Op::DbgValue)
+            continue;
+          if (u->op == Op::Shl && u->args[0] == E && isC(u->args[1]) && (u64)u->args[1]->imm < 8)
+            for (Inst* w : u->users)
+              ok = ok && (w->op == Op::DbgValue || (w->op == Op::Add && match(w, (u32)u->args[1]->imm)));
+          else
+            ok = ok && u->op == Op::Add && match(u, 0);
+        }
+        if (!ok || !ptrs.n)
+          continue;
+        for (Ptr& p : ptrs) {
+          if (p.init->bb == S && S != PE) {
+            for (Inst* a : p.init->args)
+              if (a->bb == S) {
+                for (Inst* z : a->args)
+                  if (z->bb == S)
+                    toEnd(z, S, PE);
+                toEnd(a, S, PE);
+              }
+            toEnd(p.init, S, PE);
+          }
+          Inst* j = insertAt(J, 0, Op::Phi, IT_W, E->loc);
+          e++;
+          for (Block* q : J->preds)
+            addArg(j, q == R ? p.next : p.init);
+          replace(p.add, j);
+        }
+        any = true;
+        break;
+      }
+    }
+  }
+  if (any)
+    memEpoch++;
+  return any;
+}
+
 bool Opt::splitCritical() {
   bool any = false;
   Vec<Block*> blocks;

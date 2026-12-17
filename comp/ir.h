@@ -741,6 +741,7 @@ struct VecUnit {
   bool ff = false;           // first-faulting loads (VLoad aux 1, VLoaded)
   bool exact = false;        // VLen is min(rem, lanes) exactly (a step of whole vectors is VLanes)
   u32 regs = 0;              // vector registers for one loop's values
+  u32 halfRegs = 0;          // those in functions with f16 elements, 0: the same
   u32 align = 0;             // vector accesses need this alignment, 0 for any
   bool alignOpt = false;     // align only for speed (CPU model): unaligned accesses work
   u32 caps[VEC_TYPES] = {};  // VecCap bits by type - IT_V8
@@ -1010,8 +1011,6 @@ void irPrint(IRModule& m, FILE* out, const Vec<u8>* only = nullptr);
 // verifies SSA invariants on f (fatals on violation)
 void irVerify(const IRModule& m, IRFunc* f, const char* stage);
 void legalize(IRModule& m, IRFunc* f);
-// element-wise loops to scalable vector loops (-O1, FT_VEC)
-bool vectorize(IRModule& m, IRFunc* f);
 bool slpVectorize(IRModule& m, IRFunc* f);
 // small counted loops of unknown trip counts unrolled with a remainder loop (comp/unroll.cc)
 bool unrollRuntime(IRModule& m, IRFunc* f);

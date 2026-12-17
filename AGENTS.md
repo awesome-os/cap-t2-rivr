@@ -100,7 +100,8 @@ settled: follow them, do not re-ask. README.md describes the current state.
   (the FX-6100); x86-64 also `x86-64-v2`, `x86-64-v3`, `x86-64-v4` (the
   psABI levels as core classes); AArch64 `armv8.2`, `armv9`; PowerPC `603`,
   `7400`, `power4`, `970`, `power6`, `e5500`, `e6500`, `cell`, `power8`,
-  `power10`; MIPS `r4000`, `r10000`; RISC-V `generic`, `rva23`; 32-bit ARM
+  `power10`; MIPS `r4000`, `r10000`; RISC-V `generic`, `c906`,
+  `p550`, `rva22`, `rva23`; 32-bit ARM
   `armv7` (the Cortex-A9); SPARC `ultrasparc` (the III's costs),
   `ultrasparc3`, `niagara4` (the T4, with VIS 3 and CBcond; untested on
   hardware so far); Alpha `ev5` (the 21164 and 21164A), `ev6` (the 21264).
@@ -118,10 +119,12 @@ settled: follow them, do not re-ask. README.md describes the current state.
 - MIPS keeps no default model: the speculative out-of-order `r10000` (its
   scheduling and loop placement) applies only with `--cpu r10000`; the first
   MIPS IV CPUs were in-order.
-- RISC-V's two models are such classes: `generic` an in-order dual-issue
+- RISC-V's models are such classes: `generic` an in-order dual-issue
   core and rv64's default schedule without `--cpu` (costs only, no
-  extensions), `rva23` an out-of-order four-wide core with the RVA23U64
-  extensions. rv64's baseline is RV64GC (as gcc's and the Linux distributions');
+  extensions), `c906` an in-order single-issue core with the RVV 0.7.1 unit
+  (XTheadVector, lanes of at most 32 bits), `p550` an out-of-order
+  three-wide core without vectors, `rva23` an out-of-order four-wide core
+  with the RVA23U64 extensions. rv64's baseline is RV64GC (as gcc's and the Linux distributions');
   `--cpu -EXT` removes an extension (`-c`: RV64G), `+EXT` adds one.
 - SIMD: generic vector detection (the loop vectorizer) and vector IR,
   designed for modern scalable vectors (RISC-V V, Arm SVE) first, and

@@ -834,6 +834,51 @@ RIVR_NOINLINE bool Opt::slotPrivateAt(u32 s, Block* b) {
   return idx < slotReachBits.n && !(slotReachBits[idx] >> (bit & 63) & 1);
 }
 
+// A loop's value loaded for its next pass: the uses of this pass's value move
+// before the load where they can, so both share a register without a copy.
+void Opt::phiUsesFirst() {
+  Vec<u32> at;  // by id: the position in b after its load, 0: before it
+  Vec<Inst*> out;
+  for (Block* b : f->blocks)
+    for (u32 q = 0; q < b->insts.n && b->insts[q]->op == Op::Phi; q++) {
+      Inst* p = b->insts[q];
+      Inst* d = nullptr;
+      for (Inst* a : p->args)
+        if (a->op == Op::Load && a->bb == b)
+          d = a;
+      if (!d || d->vol)
+        continue;
+      u32 x = indexOf(b, d);
+      at.assign(f->nextId, 0);
+      for (u32 k = x; k < b->insts.n; k++)
+        at[b->insts[k]->id] = k;
+      bool ok = true, any = false;
+      for (Inst* u : p->users) {
+        if (u->op == Op::DbgValue || (u->bb == b && u->op != Op::Phi && !at[u->id]))
+          continue;
+        ok &= u->bb == b && isPure(u) && u->op != Op::Load && u->op != Op::VLoad && u->op != Op::Phi;
+        for (Inst* a : u->args)
+          ok &= a->bb != b || a->op == Op::Phi || !at[a->id];
+        any = true;
+      }
+      if (!ok || !any)
+        continue;
+      out.clear();
+      for (u32 pass = 0; pass < 2; pass++)
+        for (u32 k = x; k < b->insts.n; k++) {
+          Inst* i = b->insts[k];
+          bool use = false;
+          for (Inst* a : i->args)
+            use |= a == p;
+          if ((use && i->op != Op::DbgValue) == !pass)
+            out.push(i);
+        }
+      for (u32 k = 0; k < out.n; k++)
+        b->insts[x + k] = out[k];
+      memEpoch++;
+    }
+}
+
 // An indirect call's target is loaded before unrelated work of its block:
 // a mispredicted call waits for the target, so its loads issue first.
 void Opt::earlyCallTargets() {

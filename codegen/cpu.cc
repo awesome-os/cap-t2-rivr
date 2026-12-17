@@ -825,6 +825,35 @@ static const OpCost rvio[OC_COUNT] = {
     {},
 };
 
+// T-Head C906, measured on the Allwinner D1: one operation a cycle, in order;
+// loads 2, FP loads 4; mul 3, FP multiply and fma 4, fadd.d 5 (fadd.s 4), one
+// a cycle; a register written again waits for its earlier result (spread);
+// divisions end early by their operands; vector operations take
+// 2 cycles per register (VLEN 128), results about 3 later; csrr vl after a
+// first-faulting load waits for it
+enum { T6_X = 1,
+       T6_DIV = 2,
+       T6_FDIV = 4 };
+static const OpCost c906[OC_COUNT] = {
+    {},
+    {1, 1, 1, T6_X},
+    {1, 1, 1, T6_X},
+    {3, 1, 1, T6_X},
+    {3, 1, 1, T6_X},
+    {20, 20, 1, T6_DIV},
+    {35, 35, 1, T6_DIV},
+    {2, 1, 1, T6_X},
+    {4, 1, 1, T6_X},
+    {1, 1, 1, T6_X},
+    {1, 1, 1, T6_X},
+    {5, 1, 1, T6_X},
+    {4, 1, 1, T6_X},
+    {32, 32, 1, T6_FDIV},
+    {3, 1, 1, T6_X},
+    {3, 1, 1, T6_X},
+    {3, 1, 1, T6_X},
+};
+
 // RISC-V rva23: an out-of-order core whose vector unit issues in order, the
 // SpacemiT X100 (K3), measured there (tests/bench/rvlat.cc; no public timing
 // manual): four a cycle, three ALUs 1; mulw 2, mul 3, one a cycle; div 4 every
@@ -1169,6 +1198,7 @@ static const CpuModel models[] = {
     {"ev5", "alpha", "prefetch", false, 4, 0, false, ev5, 0, 0, 0, false, false, 0},
     {"ev6", "alpha", "fix,mvi,prefetch", true, 4, 0, false, ev6, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"generic", "rv64 rv64-krnl", "", false, 2, 1, false, rvio, 8, 6, 0, false, false, 0},
+    {"c906", "rv64 rv64-krnl", "c,zfh,xtheadvector,zve32f,zvfh", false, 1, 0, false, c906, 8, 6, 0, false, false, 64, 0, 0, 0, 0, false, 0, CT_WAW_FP | CT_NO_UNROLL},
     {"p550", "rv64 rv64-krnl", "c,zba,zbb", true, 3, 0, false, p550, 8, 6, 0, false, false, 0, 0, 0, 0, 0, false, 0, CT_SPREAD},
     {"rva22", "rv64 rv64-krnl", "c,zba,zbb,zbs,zicbop,zicclsm,zfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
     {"rva23", "rv64 rv64-krnl", "c,zcb,zba,zbb,zbs,zicond,zicbop,zicclsm,zfa,zfhmin,v,zvbb,zvfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},

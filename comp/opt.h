@@ -498,6 +498,7 @@ struct Opt : OptEpochs {
   bool rotate(Block* H);
   Block* splitEdge(Block* S, u32 k);
   bool splitCritical();
+  bool remainderPointers();
   static bool passes(Inst* v, Inst* x, u32 depth = 0);
   bool separateNested(Block* H);
   bool rotateLoops();
@@ -537,6 +538,7 @@ struct Opt : OptEpochs {
   }
   void slotEscapeAnalysis();
   void earlyCallTargets();
+  void phiUsesFirst();
   bool transientUse(Inst* u, u32 s);
   bool slotPrivateAt(u32 s, Block* b);
   bool privateObject(Inst* obj);
@@ -809,6 +811,9 @@ struct Opt : OptEpochs {
   void cloneLoop(const Vec<Block*>& body, Block* H, u32 pk, Block* P2, Vec<Block*>& cb);
   void versionLoop(const Loop& L, const Vec<Block*>& body, Inst* c, Block*& P1, Block*& P2, Vec<Block*>& cb);
   bool unswitchLoops(i32& budget, bool early);
+  // element-wise loops to scalable vector loops (-O1, FT_VEC)
+  bool vectorize();
+  bool vectorizeLoops();
 
   struct Promo {
     Inst* X;

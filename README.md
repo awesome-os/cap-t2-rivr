@@ -333,10 +333,11 @@ SiFive P550 (EIC7700X, `rv64 --cpu p550`, `rivr -O2` vs `gcc 14.2`):
 - **UTF-8 / Adler-32**: `lead` 8.8 GB/s (1.84× `gcc -O3`, on doublewords without V), `valid-m` 212 MB/s (1.04×), `sums` 924 MB/s (1.72×)
 - **SciMark / LINPACK / NN16**: composite 1.13× / 1.02–1.10× / 1.5–3.4× `gcc -O3`; image 0.98× (`ycbcr`) to 1.47×, Richards 0.97× `gcc -O2` (1.00× without `--cpu`)
 
-T-Head C906 (Allwinner D1, `rv64 --cpu +xtheadvector+zve32f`, RVV 0.7.1, vs scalar `gcc 13.1 -O3`):
+T-Head C906 (Allwinner D1, `rv64 --cpu c906`, RVV 0.7.1, vs scalar `gcc 13.1`, which has no XTheadVector):
 
-- **UTF-8 / Adler-32**: `ascii` 2,037 MB/s (12.4×), `lead` 1,184 MB/s (1.26×), `valid-m` 0.85×; `bytes` 853 MB/s (4.4×)
-- **Image**: 1.41× (`rgba-y`) to 8.7× (`thresh`); scalar: SHA-256 1.52×, CoreMark 1.25×, SOR 0.76× and sparse 0.78× `gcc -O2`
+- **UTF-8 / Adler-32**: `ascii` 2,048 MB/s (12.5×), `lead` 1,184 MB/s (1.27× `-O3`), `valid-m` 78 MB/s (1.11× `-O2`, 0.99× `-O3`); `bytes` 849 MB/s (4.3×)
+- **Image / NN16**: 1.4× (`rgba-y`) to 8.6× (`thresh`); half precision in lanes: `matvec` 456 MFLOPS (9× rivr without it)
+- **Scalar**: SHA-256 1.53×, CoreMark 1.34×, SOR 1.04×, sparse 0.94×, Richards 1.02× `gcc -O2`
 
 See [HISTORY.md](HISTORY.md) for detailed per-target benchmarks across x86-64, i386, AArch64, RISC-V, PowerPC, IA-64, Alpha, SPARC, PA-RISC, MIPS, m68k, SH-4, i860, and Blackfin.
 
