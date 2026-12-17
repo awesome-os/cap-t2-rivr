@@ -348,9 +348,10 @@ static const OpCost e55[OC_COUNT] = {
     {5, 2, 1, E55_CFX},
 };
 
-// e6500: the E6500RM (rev. 0) table 10-4, the e5500's units and an AltiVec
-// unit (simple 1, complex 4, float 6); mulld 4-7 every 2-4 (10.4.2.2; 5
-// every 2 here), fdiv 35 every 31 (35 here)
+// e6500: the E6500RM (rev. 0) table 10-4, the e5500's units and AltiVec's
+// (simple 1, complex 4, float 6, permute 2: 1 here; per cycle one of the first
+// three and a permute, 10.4.3); mulld 4-7 every 2-4 (5 every 2 here), mulli 5
+// every 2 (table 10-2: 4 every 1), fdiv 35 every 31 (35 here)
 enum { E65_VEC = 64 };
 static const OpCost e65[OC_COUNT] = {
     {},
@@ -370,6 +371,7 @@ static const OpCost e65[OC_COUNT] = {
     {1, 1, 1, E65_VEC},
     {4, 1, 1, E65_VEC},
     {6, 1, 1, E65_VEC},
+    {5, 2, 1, E55_CFX},
 };
 
 // Cell BE PPE: the Cell BE Programming Handbook (v1.11, 2008), tables A-1
