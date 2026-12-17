@@ -1,0 +1,54 @@
+// eBPF atomics, JSET, folded select, unsigned 32-bit MOV32I, and section("...")
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// only: bpf bpfeb
+// ir-target: bpf
+// asm: atomic64
+// asm: atomic32
+// asm: atomic_cmpxchg64
+// asm: atomic_cmpxchg32
+
+section("license")[4]u8 LICENSE = ['G', 'P', 'L', 0];
+section(".maps")[64]u8 MAP_BUF;
+
+u64 g64 = 10;
+u32 g32 = 100;
+
+fn i64 choose(i64 x, i64 y, i64 a, i64 b) {
+    if (x < y) a else b
+}
+
+fn i64 bit_test(u64 x, u64 mask) {
+    if ((x & mask) != 0)
+        return 7;
+    3
+}
+
+fn u64 hi_u32() {
+    0xdeadbeef as u64
+}
+
+fn isize main() {
+    u64 o1 = atomic_add(&g64, 5 as u64);
+    u64 o2 = atomic_or(&g64, 0x10 as u64);
+    u64 o3 = atomic_and(&g64, 0x17 as u64);
+    u64 o4 = atomic_xor(&g64, 0x03 as u64);
+    u64 o5 = atomic_xchg(&g64, 42 as u64);
+    u64 o6 = atomic_cmpxchg(&g64, 99 as u64, 77 as u64);
+    u64 o7 = atomic_cmpxchg(&g64, 42 as u64, 77 as u64);
+    if (o1 != 10 || o2 != 15 || o3 != 31 || o4 != 23 || o5 != 20 || o6 != 42 || o7 != 42 ||
+            g64 != 77)
+        return 1;
+    u32 a1 = atomic_add(&g32, 23 as u32);
+    u32 a2 = atomic_xchg(&g32, 50 as u32);
+    u32 a3 = atomic_cmpxchg(&g32, 50 as u32, 88 as u32);
+    if (a1 != 100 || a2 != 123 || a3 != 50 || g32 != 88)
+        return 2;
+    if (choose(3, 5, 11, 22) != 11 || choose(9, 5, 11, 22) != 22)
+        return 3;
+    if (bit_test(0x100, 0x100) != 7 || bit_test(0x100, 0x010) != 3)
+        return 4;
+    if (hi_u32() != 0xdeadbeef)
+        return 5;
+    0
+}

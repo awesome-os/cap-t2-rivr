@@ -302,7 +302,7 @@ void addSymbols(ElfFile& e, const Obj& o, u16 textIdx, const u16* secIdx, u64 te
   for (u32 i = 0; i < o.funcs.n; i++)
     if (o.funcs[i].emitted && o.funcs[i].local) {
       u16 si = (fSecOv && (*fSecOv)[i]) ? (*fSecOv)[i] : textIdx;
-      u64 va = (fSecOv && (*fSecOv)[i]) ? (*fOffOv)[i] : textVA + o.funcs[i].off;
+      u64 va = fOffOv ? (*fOffOv)[i] : textVA + o.funcs[i].off;
       funcSym[i] = e.localC(S(o.funcs[i].name), STT_FUNC, si, va, o.funcs[i].size, o.funcs[i].other);
     }
 }
@@ -324,7 +324,7 @@ void addGlobals(ElfFile& e, const Obj& o, u16 textIdx, const u16* secIdx, u64 te
   for (u32 i = 0; i < o.funcs.n; i++)
     if (o.funcs[i].emitted && !o.funcs[i].local) {
       u16 si = (fSecOv && (*fSecOv)[i]) ? (*fSecOv)[i] : textIdx;
-      u64 va = (fSecOv && (*fSecOv)[i]) ? (*fOffOv)[i] : textVA + o.funcs[i].off;
+      u64 va = fOffOv ? (*fOffOv)[i] : textVA + o.funcs[i].off;
       funcSym[i] = e.globalIndex(e.globalC(S(o.funcs[i].name), STB_GLOBAL, STT_FUNC, si, va,
                                            o.funcs[i].size, (u8)(funcOther | o.funcs[i].other)));
     }
@@ -424,6 +424,8 @@ void buildElf(Vec<u8>& out, Obj& o, ObjTarget& T, const Layout& L, bool debug) {
 // Build Linux kernel .BTF and .BTF.ext sections for EM_BPF relocatable objects.
 static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const Vec<u32>& fOffOv,
                      const Vec<u32>& customCodeSyms, const Vec<u16>& customCodeIdx,
+                     const Vec<u16>& dSecOv, const Vec<u64>& dOffOv,
+                     const Vec<u32>& customDataSyms, const Vec<u16>& customDataIdx,
                      Vec<u8>& btfOut, Vec<u8>& extOut) {
   Out types{Vec<u8>(), T.bigEndian, true};
   Vec<u8> strs;
@@ -440,10 +442,46 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
     types.u32_(((kind & 0x1f) << 24) | (vlen & 0xffff));
     types.u32_(sizeOrType);
   };
-  // Type 1: u64 (BTF_KIND_INT = 1)
+  // Type 1: u8, Type 2: u64 (BTF_KIND_INT = 1)
+  btfType(addStr("u8"), 1, 0, 1);
+  types.u32_(8);
   btfType(addStr("u64"), 1, 0, 8);
-  types.u32_(64);  // bits=64, offset=0, encoding=0 (unsigned)
-  u32 nextId = 2;
+  types.u32_(64);
+  u32 nextId = 3;
+
+  // BTF_KIND_ARRAY (3) + BTF_KIND_VAR (14) + BTF_KIND_DATASEC (15) for custom data sections
+  for (u32 c = 0; c < customDataSyms.n; c++) {
+    struct VarInfo {
+      u32 id, off, sz;
+    };
+    Vec<VarInfo> vars;
+    u32 secSz = 0;
+    for (u32 g = 0; g < o.dataOff.n; g++) {
+      if (dSecOv[g] != customDataIdx[c] || !o.dataName[g] || !o.dataSize[g])
+        continue;
+      u32 arrId = nextId++;
+      btfType(0, 3, 0, 0);  // BTF_KIND_ARRAY
+      types.u32_(1);        // elem type = u8
+      types.u32_(2);        // index type = u64
+      types.u32_((u32)o.dataSize[g]);
+      u32 varId = nextId++;
+      btfType(addStr(S(o.dataName[g])), 14, 0, arrId);  // BTF_KIND_VAR
+      types.u32_(o.dataExport[g] ? 1 : 0);              // linkage: GLOBAL / STATIC
+      u32 end = (u32)(dOffOv[g] + o.dataSize[g]);
+      if (end > secSz)
+        secSz = end;
+      vars.push(VarInfo{varId, (u32)dOffOv[g], (u32)o.dataSize[g]});
+    }
+    if (vars.n) {
+      nextId++;
+      btfType(addStr(S(customDataSyms[c])), 15, vars.n, secSz);  // BTF_KIND_DATASEC
+      for (const VarInfo& v : vars) {
+        types.u32_(v.id);
+        types.u32_(v.off);
+        types.u32_(v.sz);
+      }
+    }
+  }
 
   Vec<u32> funcTypeId;
   funcTypeId.assign(o.funcs.n, 0);
@@ -452,16 +490,14 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
     if (!f.emitted)
       continue;
     u32 np = (o.ir && fi < o.ir->funcs.n && o.ir->funcs[fi]) ? o.ir->funcs[fi]->nparams : 0;
-    // BTF_KIND_FUNC_PROTO = 13
     u32 protoId = nextId++;
-    btfType(0, 13, np, 1);  // ret = u64
+    btfType(0, 13, np, 2);  // BTF_KIND_FUNC_PROTO: ret = u64
     for (u32 p = 0; p < np; p++) {
-      types.u32_(0);  // unnamed param
-      types.u32_(1);  // type = u64
+      types.u32_(0);
+      types.u32_(2);
     }
-    // BTF_KIND_FUNC = 12 (vlen: 0=STATIC, 1=GLOBAL)
     u32 fnId = nextId++;
-    btfType(addStr(S(f.name)), 12, f.local ? 0 : 1, protoId);
+    btfType(addStr(S(f.name)), 12, f.local ? 0 : 1, protoId);  // BTF_KIND_FUNC
     funcTypeId[fi] = fnId;
   }
 
@@ -475,20 +511,57 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
         continue;
       bool inSec = isText ? (fSecOv[fi] == 0) : (fSecOv[fi] == matchIdx);
       if (inSec)
-        recs.push(makePair(isText ? o.funcs[fi].off : fOffOv[fi], funcTypeId[fi]));
+        recs.push(makePair(fOffOv[fi], funcTypeId[fi]));
     }
     if (!recs.n)
       return;
     finfo.u32_(addStr(secName));
     finfo.u32_(recs.n);
     for (const auto& r : recs) {
-      finfo.u32_(r.first);   // byte offset in section
-      finfo.u32_(r.second);  // type_id
+      finfo.u32_(r.first);
+      finfo.u32_(r.second);
     }
   };
   emitSecFuncs(".text", 0, true);
   for (u32 c = 0; c < customCodeSyms.n; c++)
     emitSecFuncs(S(customCodeSyms[c]), customCodeIdx[c], false);
+
+  // .BTF.ext line_info grouped by code section when -g line rows are present
+  Out linfo{Vec<u8>(), T.bigEndian, true};
+  if (o.lines.n) {
+    linfo.u32_(16);  // line_info_rec_size = sizeof(bpf_line_info)
+    auto emitSecLines = [&](const char* secName, u16 matchIdx, bool isText) {
+      struct LRec {
+        u32 off, fileOff, line;
+      };
+      Vec<LRec> recs;
+      for (const LineRow& l : o.lines) {
+        for (u32 fi = 0; fi < o.funcs.n; fi++) {
+          if (!o.funcs[fi].emitted || l.off < o.funcs[fi].off || l.off >= o.funcs[fi].off + o.funcs[fi].size)
+            continue;
+          bool inSec = isText ? (fSecOv[fi] == 0) : (fSecOv[fi] == matchIdx);
+          if (inSec) {
+            const char* fn = (l.file < srcFiles.n) ? srcFiles[l.file].name : "";
+            recs.push(LRec{fOffOv[fi] + (l.off - o.funcs[fi].off), addStr(fn), l.line});
+          }
+          break;
+        }
+      }
+      if (!recs.n)
+        return;
+      linfo.u32_(addStr(secName));
+      linfo.u32_(recs.n);
+      for (const LRec& r : recs) {
+        linfo.u32_(r.off);
+        linfo.u32_(r.fileOff);
+        linfo.u32_(0);           // line_off (optional source text)
+        linfo.u32_(r.line << 10);  // line_col = (line << 10) | col
+      }
+    };
+    emitSecLines(".text", 0, true);
+    for (u32 c = 0; c < customCodeSyms.n; c++)
+      emitSecLines(S(customCodeSyms[c]), customCodeIdx[c], false);
+  }
 
   // Assemble .BTF header (24 bytes) + types + strings
   Out btf{Vec<u8>(), T.bigEndian, true};
@@ -506,19 +579,21 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
     btf.u8_(b);
   btfOut = std::move(btf.b);
 
-  // Assemble .BTF.ext header (32 bytes) + func_info
+  // Assemble .BTF.ext header (32 bytes) + func_info + line_info
   Out ext{Vec<u8>(), T.bigEndian, true};
   ext.u16_(0xeb9f);
   ext.u8_(1);
   ext.u8_(0);
-  ext.u32_(32);        // hdr_len
-  ext.u32_(0);         // func_info_off
-  ext.u32_(finfo.b.n); // func_info_len
-  ext.u32_(finfo.b.n); // line_info_off
-  ext.u32_(0);         // line_info_len
-  ext.u32_(finfo.b.n); // core_relo_off
-  ext.u32_(0);         // core_relo_len
+  ext.u32_(32);                       // hdr_len
+  ext.u32_(0);                        // func_info_off
+  ext.u32_(finfo.b.n);                // func_info_len
+  ext.u32_(finfo.b.n);                // line_info_off
+  ext.u32_(linfo.b.n);                // line_info_len
+  ext.u32_(finfo.b.n + linfo.b.n);    // core_relo_off
+  ext.u32_(0);                        // core_relo_len
   for (u8 b : finfo.b)
+    ext.u8_(b);
+  for (u8 b : linfo.b)
     ext.u8_(b);
   extOut = std::move(ext.b);
 }
@@ -571,7 +646,9 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
          OWN_RELA_DATA = 1 + DS_COUNT,
          OWN_BASE = OWN_RELA_DATA + 2 };
   bool emitBtf = T.elfMachine == 247;  // EM_BPF: emit .BTF + .BTF.ext for libbpf/kernel
-  u32 ownCCode = OWN_BASE;
+  bool filterText = cCodeSyms.n != 0;
+  u32 ownText = OWN_BASE;
+  u32 ownCCode = ownText + (filterText ? 1 : 0);
   u32 ownCRela = ownCCode + cCodeSyms.n;
   u32 ownCData = ownCRela + cCodeSyms.n;
   u32 ownBtf = ownCData + cDataSyms.n;
@@ -581,6 +658,26 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   Vec<u32> fOffOv;
   fSecOv.assign(o.funcs.n, 0);
   fOffOv.assign(o.funcs.n, 0);
+  for (u32 i = 0; i < o.funcs.n; i++)
+    fOffOv[i] = o.funcs[i].off;
+  if (filterText) {
+    // Strip custom-section functions out of .text so libbpf does not see duplicate code.
+    Vec<u8>& tbuf = e.owned[ownText];
+    if (o.startSize)
+      for (u32 b = 0; b < o.startSize; b++)
+        tbuf.push(o.text[o.startOff + b]);
+    for (u32 i = 0; i < o.funcs.n; i++) {
+      if (!o.funcs[i].emitted || o.funcs[i].section)
+        continue;
+      while (tbuf.n & 7)
+        tbuf.push(0);
+      fOffOv[i] = tbuf.n;
+      for (u32 b = 0; b < o.funcs[i].size; b++)
+        tbuf.push(o.text[o.funcs[i].off + b]);
+    }
+    e.secs[textIdx].data = tbuf.n ? &tbuf : nullptr;
+    e.secs[textIdx].size = tbuf.n;
+  }
   Vec<u16> cCodeIdx;
   for (u32 c = 0; c < cCodeSyms.n; c++) {
     Vec<u8>& buf = e.owned[ownCCode + c];
@@ -602,6 +699,7 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
 
   Vec<u16> dSecOv;
   Vec<u64> dOffOv;
+  Vec<u16> cDataIdx;
   dSecOv.assign(o.dataOff.n, 0);
   dOffOv.assign(o.dataOff.n, 0);
   for (u32 c = 0; c < cDataSyms.n; c++) {
@@ -622,6 +720,7 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     }
     u64 fl = SHF_ALLOC | (cDataWrite[c] ? SHF_WRITE : 0);
     u16 si = e.section(S(cDataSyms[c]), SHT_PROGBITS, fl, 0, buf.n, 8, &buf);
+    cDataIdx.push(si);
     for (u32 g = 0; g < o.dataOff.n; g++)
       if (o.dataSec[g] != Global::NONE && g < o.dataSection.n && o.dataSection[g] == cDataSyms[c])
         dSecOv[g] = si;
@@ -631,7 +730,8 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   for (u32 k = 0; k < dbg.n; k++)
     dbgIdx[k] = e.section(dbg[k].name, SHT_PROGBITS, 0, 0, dbg[k].data.n, 1, &dbg[k].data);
   if (emitBtf) {
-    buildBtf(o, T, fSecOv, fOffOv, cCodeSyms, cCodeIdx, e.owned[ownBtf], e.owned[ownBtf + 1]);
+    buildBtf(o, T, fSecOv, fOffOv, cCodeSyms, cCodeIdx, dSecOv, dOffOv, cDataSyms, cDataIdx,
+             e.owned[ownBtf], e.owned[ownBtf + 1]);
     e.section(".BTF", SHT_PROGBITS, 0, 0, e.owned[ownBtf].n, 4, &e.owned[ownBtf]);
     e.section(".BTF.ext", SHT_PROGBITS, 0, 0, e.owned[ownBtf + 1].n, 4, &e.owned[ownBtf + 1]);
   }
@@ -684,22 +784,23 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   Out rt{Vec<u8>(), e.be, e.is64};
   for (u32 i = 0; i < o.relocs.n; i++) {
     const Reloc& r = o.relocs[i];
-    // Route relocations inside custom-section functions to their section's .rela<sec>.
+    // Route relocations inside custom-section (or filtered .text) functions to their section.
     i32 cIdx = -1;
     i64 cDelta = 0;
     for (u32 fi = 0; fi < o.funcs.n; fi++)
-      if (fSecOv[fi] && r.off >= o.funcs[fi].off && r.off < o.funcs[fi].off + o.funcs[fi].size) {
-        for (u32 c = 0; c < cCodeIdx.n; c++)
-          if (cCodeIdx[c] == fSecOv[fi]) {
-            cIdx = (i32)c;
-            cDelta = (i64)fOffOv[fi] - (i64)o.funcs[fi].off;
-            break;
-          }
+      if (o.funcs[fi].emitted && r.off >= o.funcs[fi].off && r.off < o.funcs[fi].off + o.funcs[fi].size) {
+        cDelta = (i64)fOffOv[fi] - (i64)o.funcs[fi].off;
+        if (fSecOv[fi])
+          for (u32 c = 0; c < cCodeIdx.n; c++)
+            if (cCodeIdx[c] == fSecOv[fi]) {
+              cIdx = (i32)c;
+              break;
+            }
         break;
       }
     Out cTmp{cIdx >= 0 ? std::move(e.owned[ownCRela + (u32)cIdx]) : Vec<u8>(), e.be, e.is64};
     Out& dstR = cIdx >= 0 ? cTmp : rt;
-    Vec<u8>& dstBytes = cIdx >= 0 ? e.owned[ownCCode + (u32)cIdx] : o.text;
+    Vec<u8>& dstBytes = cIdx >= 0 ? e.owned[ownCCode + (u32)cIdx] : (filterText ? e.owned[ownText] : o.text);
     for (ElfReloc& x : perReloc[i]) {
       if (x.atLabel) {
         rela(dstR, T, (u64)((i64)x.off + cDelta), label[i], x.type, 0, dstBytes, 4);

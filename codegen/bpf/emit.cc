@@ -235,16 +235,24 @@ void BPF::finalize(MFunc& f) {
               out.push(ld);
               continue;
             }
-            // Store: save a scratch register at [r10 - 8], materialize address, store, restore.
-            bool hasVal = m.op >= STXB && m.op <= STXDW;
-            u32 tmp = (hasVal && m.r[1] == R9) ? R8 : R9;
+            // Store or atomic: save a free scratch reg at [r10 - 8], materialize address, op, restore.
+            u32 tmp = R9;
+            for (u32 cand : {R9, R8, R7}) {
+              bool clash = false;
+              for (u32 k = 0; k < (u32)m.nd + m.nu; k++)
+                clash |= (k != m.base && m.r[k] == cand);
+              if (!clash) {
+                tmp = cand;
+                break;
+              }
+            }
             out.push(mS(STXDW, R10, tmp, -8));
             out.push(mI(P_MV, tmp, R10, 0));
             MInst a = mI(ADD64I, tmp, tmp, full);
             a.nu = 1;
             out.push(a);
             MInst st = m;
-            st.r[0] = tmp;
+            st.r[m.base] = tmp;
             st.imm = 0;
             st.flags &= (MF_HERE | MF_DBG | MF_DATA);
             out.push(st);

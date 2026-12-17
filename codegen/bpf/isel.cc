@@ -289,6 +289,24 @@ struct Sel : ISel {
     }
   }
 
+  RIVR_NOINLINE void emitJcc(Inst* a, Inst* b, u8 cc, u32 tgt) {
+    MInst j;
+    if (isC(b) && fits32(b->imm)) {
+      j.op = JCCI;
+      j.nu = 1;
+      j.r[0] = reg(a);
+      j.imm = b->imm;
+    } else {
+      j.op = JCC;
+      j.nu = 2;
+      j.r[0] = reg(a);
+      j.r[1] = reg(b);
+    }
+    j.aux = cc;
+    j.sym = tgt;
+    put(j);
+  }
+
   RIVR_NOINLINE void branch(Inst* t) {
     Inst* c = t->args[0];
     u32 tgt = t->tgt[0]->id;
@@ -296,25 +314,7 @@ struct Sel : ISel {
       Inst *a, *b;
       u8 cc;
       prepCmp(c, a, b, cc);
-      if (isC(b) && fits32(b->imm)) {
-        MInst j;
-        j.op = JCCI;
-        j.nu = 1;
-        j.r[0] = reg(a);
-        j.imm = b->imm;
-        j.aux = cc;
-        j.sym = tgt;
-        put(j);
-      } else {
-        MInst j;
-        j.op = JCC;
-        j.nu = 2;
-        j.r[0] = reg(a);
-        j.r[1] = reg(b);
-        j.aux = cc;
-        j.sym = tgt;
-        put(j);
-      }
+      emitJcc(a, b, cc, tgt);
       return;
     }
     MInst j;
@@ -326,6 +326,7 @@ struct Sel : ISel {
     j.sym = tgt;
     put(j);
   }
+
   RIVR_NOINLINE void condBr(Inst* t) {
     Inst* c = t->args[0];
     // For Eq(And(x, y), 0), swap targets so the conditional jump uses 1-insn JSET.
@@ -333,26 +334,7 @@ struct Sel : ISel {
       Inst *a, *b;
       u8 cc;
       prepCmp(c, a, b, cc);
-      cc = invCond(cc);  // CNSET -> CSET
-      if (isC(b) && fits32(b->imm)) {
-        MInst j;
-        j.op = JCCI;
-        j.nu = 1;
-        j.r[0] = reg(a);
-        j.imm = b->imm;
-        j.aux = cc;
-        j.sym = t->tgt[1]->id;
-        put(j);
-      } else {
-        MInst j;
-        j.op = JCC;
-        j.nu = 2;
-        j.r[0] = reg(a);
-        j.r[1] = reg(b);
-        j.aux = cc;
-        j.sym = t->tgt[1]->id;
-        put(j);
-      }
+      emitJcc(a, b, invCond(cc), t->tgt[1]->id);
       putBr(P_J, t->tgt[0]->id);
       return;
     }
