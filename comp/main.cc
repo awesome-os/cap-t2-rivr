@@ -94,7 +94,8 @@ static void usage() {
           "                list scheduling for them: i386 i486, i586, i686, k6, atom, bulldozer;\n"
           "                x86-64 atom, bulldozer, x86-64-v2, x86-64-v3, x86-64-v4;\n"
           "                arm64 cortex-a53, cortex-a55, armv8.2, armv9; ppc 603, 7400, e5500, e6500;\n"
-          "                ppc64* power4, 970, power6, cell, power8, power10; ppc64be e5500, e6500;\n"
+          "                ppc64* power4, power6, power8, power10;\n"
+          "                ppc64be 970, e5500, e6500, cell;\n"
           "                mips, mipsel r4000, mips32, mips32r2; mips* r5000, r10000;\n"
           "                rv64 generic, c906, p550, rva22, rva23;\n"
           "                arm armv6, armv7, cortex-a7, cortex-a53; sparc ultrasparc, ultrasparc3; sparc64 ultrasparc,\n"
@@ -410,9 +411,10 @@ int main(int argc, char** argv) {
       fatal("%s", why.c_str());
   }
   const CpuModel* named = opt.cpu;
-  // without a model the target's default schedules, its extensions not implied
-  if (cpuName.empty() && T->schedModel)
-    opt.cpu = cpuModel(T->schedModel, T->name, why);
+  // without a model the target's default schedules, its extensions not implied;
+  // its costs also from a model of the other byte order (ppc64: the 970's)
+  if (cpuName.empty() && T->schedModel && !(opt.cpu = cpuModel(T->schedModel, T->name, why)))
+    opt.cpu = cpuModel(T->schedModel, "", why);
   // the baseline's extensions, the model's, then the --cpu additions and removals
   Vec<std::string_view> exts;
   auto find = [&](std::string_view n) {
