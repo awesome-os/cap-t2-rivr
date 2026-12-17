@@ -2759,11 +2759,21 @@ RIVR_NOINLINE bool Opt::wordTest(Inst* c, Inst* i0, Inst* n) {
 // own branch into to); with ranges (current dominators) also the facts at
 // P's entry (factsAt) that hold either or decide it (unsigned 0 < b: b != 0)
 RIVR_NOINLINE bool Opt::guarded(Block* P, Inst* c, Inst* a, Inst* b, Block* to, bool ranges) {
-  // or constants that hold it
-  if (isC(a) && isC(b) && !c->imm) {
-    u32 sh = 64 - M.wordBits;
-    return c->op == Op::LtS ? a->imm < b->imm : (u64)a->imm << sh < (u64)b->imm << sh;
-  }
+  // or constants that hold it, a constant below every constant of phis
+  u32 sh = 64 - (c->imm ? (u32)c->imm : M.wordBits);
+  auto holds = [&](auto& self, Inst* y, u32 depth) -> bool {
+    if (y->op == Op::Phi && depth) {
+      for (Inst* z : y->args)
+        if (!self(self, z, depth - 1))
+          return false;
+      return true;
+    }
+    return isC(y) && (c->op == Op::LtS ? (i64)((u64)a->imm << sh) < (i64)((u64)y->imm << sh) : (u64)a->imm << sh < (u64)y->imm << sh);
+  };
+  if (isC(a) && holds(holds, b, 4))
+    return true;
+  if (isC(a) && isC(b))
+    return false;
   Inst* gt = to ? P->term() : P->preds.n == 1 ? P->preds[0]->term()
                                               : nullptr;
   to = to ? to : P;
@@ -2863,7 +2873,24 @@ RIVR_NOINLINE bool Opt::guarded(Block* P, Inst* c, Inst* a, Inst* b, Block* to, 
   for (const Fact& F : fs)
     if (F.c->op == le && !F.v && F.c->imm == c->imm && F.c->args.n == 2 && F.c->args[0] == b && F.c->args[1] == a)
       return true;
-  return decides(fs, c->op, a, b, (u32)c->imm, v) && v;
+  if (decides(fs, c->op, a, b, (u32)c->imm, v))
+    return v;
+  // a phi whose every incoming value holds it on its edge, b defined above
+  // the phi's block (the same value on each)
+  if (a->op != Op::Phi || guardDepth >= 2)
+    return false;
+  Block* Q = a->bb;
+  bool above = isC(b);
+  for (Block* d = Q; !above && d->id < idom.n && idom[d->id] >= 0 && idom[d->id] != (i32)d->id;)
+    above = (d = f->blocks[(u32)idom[d->id]]) == b->bb;
+  if (!above)
+    return false;
+  bool all = true;
+  guardDepth++;
+  for (u32 k = 0; k < Q->preds.n && all; k++)
+    all &= guarded(Q->preds[k], c, a->args[k], b, Q, false) || guarded(Q->preds[k], c, a->args[k], b, nullptr, true);
+  guardDepth--;
+  return all;
 }
 
 // a memory access at p (plus constants, shifts or an invariant) in a block that

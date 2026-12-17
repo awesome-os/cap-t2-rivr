@@ -746,6 +746,7 @@ struct Opt : OptEpochs {
   Inst* loopTest(const Loop& L, Block* b, bool allowNe = false);
   bool wordTest(Inst* c, Inst* i0, Inst* n);
   bool guarded(Block* P, Inst* c, Inst* a, Inst* b, Block* to = nullptr, bool ranges = false);
+  u32 guardDepth = 0;  // guarded() through phis
   bool everyIteration(const Loop& L, Inst* p);
 
   // the addresses b + term of iv in a loop, by base and shift: their
