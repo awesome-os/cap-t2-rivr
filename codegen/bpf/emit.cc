@@ -91,6 +91,8 @@ static constexpr char names[] =
     "setcc\0"
     "setcci\0"
     "select\0"
+    "selectcc\0"
+    "selectcci\0"
     "call_helper\0"
     "mov\0"
     "ja\0"
@@ -115,7 +117,7 @@ BPF::BPF(bool be) {
   cc = CC_BPF;
   abiExt = ABI_EXT_NONE;
   softFloat = true;
-  features = FT_MUL | FT_DIV | FT_REM | FT_DIV32 | FT_BSWAP | FT_MISALIGNED;
+  features = FT_MUL | FT_DIV | FT_REM | FT_DIV32 | FT_CMP32 | FT_BSWAP | FT_MISALIGNED;
   addr.dispLo = -32768;
   addr.dispHi = 32767;
   // r0..r5 caller-saved, r6..r9 callee-saved (VM saves/restores across calls),
@@ -129,6 +131,7 @@ BPF::BPF(bool be) {
 bool BPF::enableExt(std::string_view name) {
   static const ExtEntry exts[] = {
       {"v4", EXT_V4, 0},
+      {"kernel", EXT_KERNEL, 0},
   };
   return enableExtTable(name, exts, countof(exts));
 }
@@ -185,11 +188,66 @@ void BPF::finalize(MFunc& f) {
     off += s.size;
   }
   f.frameSize = alignUp(off, maxAl);
-  if (f.frameSize > 32768)
-    fatal("bpf: stack frame of '%s' exceeds 32768 bytes (%lld)", S(f.name), (long long)f.frameSize);
+  if ((ext & EXT_KERNEL) && f.frameSize > 512)
+    fatal("bpf(+kernel): stack frame of '%s' exceeds 512-byte verifier limit (%lld)", S(f.name), (long long)f.frameSize);
+  // Reserve 8 bytes at [r10 - 8] as a temporary save slot when rewriting
+  // out-of-range (>32 KiB) frame loads/stores.
+  bool large = f.frameSize > 32768;
+  if (large) {
+    f.frameSize = alignUp(f.frameSize + 8, maxAl);
+    if (!fits32(-f.frameSize))
+      fatal("bpf: stack frame of '%s' exceeds 2 GiB (%lld)", S(f.name), (long long)f.frameSize);
+  }
   for (MSlot& s : f.slots)
     if (s.size)
       s.offset -= f.frameSize;
+  if (large) {
+    for (MBlock& b : f.blocks) {
+      Vec<MInst> out;
+      out.reserve(b.insts.n);
+      for (MInst& m : b.insts) {
+        if (!(m.flags & MF_DBG) && (m.flags & MF_FRAME) && m.op != LASLOT) {
+          i64 full = f.slots[m.sym].offset + m.imm;
+          if (!fits16(full)) {
+            if (!fits32(full))
+              fatal("bpf: frame offset out of 32-bit range");
+            bool isLd = m.op >= LDXB && m.op <= LDXSW;
+            if (isLd) {
+              // Materialize address directly in destination register r[0].
+              u32 d = m.r[0];
+              out.push(mI(P_MV, d, R10, 0));
+              MInst a = mI(ADD64I, d, d, full);
+              a.nu = 1;
+              out.push(a);
+              MInst ld = m;
+              ld.r[1] = d;
+              ld.imm = 0;
+              ld.flags &= (MF_HERE | MF_DBG | MF_DATA);
+              out.push(ld);
+              continue;
+            }
+            // Store: save a scratch register at [r10 - 8], materialize address, store, restore.
+            bool hasVal = m.op >= STXB && m.op <= STXDW;
+            u32 tmp = (hasVal && m.r[1] == R9) ? R8 : R9;
+            out.push(mS(STXDW, R10, tmp, -8));
+            out.push(mI(P_MV, tmp, R10, 0));
+            MInst a = mI(ADD64I, tmp, tmp, full);
+            a.nu = 1;
+            out.push(a);
+            MInst st = m;
+            st.r[0] = tmp;
+            st.imm = 0;
+            st.flags &= (MF_HERE | MF_DBG | MF_DATA);
+            out.push(st);
+            out.push(mI(LDXDW, tmp, R10, -8));
+            continue;
+          }
+        }
+        out.push(m);
+      }
+      b.insts = std::move(out);
+    }
+  }
   patchFrame(f, f.frameSize, MF_HERE | MF_DBG | MF_DATA);
 }
 
@@ -236,7 +294,8 @@ struct BpfEmitter : Emitter {
   void invert(MInst& m) override { m.aux = invCond((u8)m.aux); }
 
   u8 relax(const MInst& m, i64 d) override {
-    i64 rel = (d - 8) / 8;
+    i64 sz = ((m.op == JCC || m.op == JCCI) && (m.aux & ~CW32) == CNSET) ? 16 : 8;
+    i64 rel = (d - sz) / 8;
     if (fits16(rel))
       return 0;
     if (v4)
@@ -371,10 +430,26 @@ struct BpfEmitter : Emitter {
       bool regSrc = m.op == JCC;
       u8 jcls = (m.aux & CW32) ? BPF_JMP32 : BPF_JMP;
       u8 cond = (u8)(m.aux & ~CW32);
+      if (cond == CNSET) {
+        i64 rel = (boff[m.sym] - (here + 16)) / 8;
+        insn((u8)(jcls | CSET | (regSrc ? BPF_X : BPF_K)), m.r[0], regSrc ? m.r[1] : 0, 1,
+             regSrc ? 0 : (i32)m.imm);
+        if (st == 0)
+          insn(BPF_JMP | 0x00, 0, 0, (i16)rel, 0);
+        else
+          insn(BPF_JMP32 | 0x00, 0, 0, 0, (i32)rel);
+        break;
+      }
       if (st == 0) {
         i64 rel = (boff[m.sym] - (here + 8)) / 8;
         insn((u8)(jcls | cond | (regSrc ? BPF_X : BPF_K)), m.r[0], regSrc ? m.r[1] : 0, (i16)rel,
              regSrc ? 0 : (i32)m.imm);
+      } else if (cond == CSET) {
+        i64 rel = (boff[m.sym] - (here + 24)) / 8;
+        insn((u8)(jcls | CSET | (regSrc ? BPF_X : BPF_K)), m.r[0], regSrc ? m.r[1] : 0, 1,
+             regSrc ? 0 : (i32)m.imm);
+        insn(BPF_JMP | 0x00, 0, 0, 1, 0);
+        insn(BPF_JMP32 | 0x00, 0, 0, 0, (i32)rel);
       } else {
         i64 rel = (boff[m.sym] - (here + 16)) / 8;
         insn((u8)(jcls | (invCond((u8)m.aux) & ~CW32) | (regSrc ? BPF_X : BPF_K)), m.r[0], regSrc ? m.r[1] : 0, 1,
@@ -385,23 +460,88 @@ struct BpfEmitter : Emitter {
     }
     case SETCC:
     case SETCCI: {
-      // Read inputs before writing r[0] so r[0] may alias r[1] or r[2].
       bool regSrc = m.op == SETCC;
       u8 jcls = (m.aux & CW32) ? BPF_JMP32 : BPF_JMP;
       u8 cond = (u8)(m.aux & ~CW32);
-      insn((u8)(jcls | cond | (regSrc ? BPF_X : BPF_K)), m.r[1], regSrc ? m.r[2] : 0, 2,
-           regSrc ? 0 : (i32)m.imm);
-      insn(BPF_ALU64 | 0xb0 | BPF_K, m.r[0], 0, 0, 0);
-      insn(BPF_JMP | 0x00, 0, 0, 1, 0);
-      insn(BPF_ALU64 | 0xb0 | BPF_K, m.r[0], 0, 0, 1);
+      i32 vT = 1, vF = 0;
+      if (cond == CNSET) {
+        cond = CSET;
+        vT = 0;
+        vF = 1;
+      }
+      bool alias = m.r[0] == m.r[1] || (regSrc && m.r[0] == m.r[2]);
+      if (!alias) {
+        // 3 insns, 1 branch when dst does not alias inputs.
+        insn(BPF_ALU64 | 0xb0 | BPF_K, m.r[0], 0, 0, vT);
+        insn((u8)(jcls | cond | (regSrc ? BPF_X : BPF_K)), m.r[1], regSrc ? m.r[2] : 0, 1,
+             regSrc ? 0 : (i32)m.imm);
+        insn(BPF_ALU64 | 0xb0 | BPF_K, m.r[0], 0, 0, vF);
+      } else {
+        insn((u8)(jcls | cond | (regSrc ? BPF_X : BPF_K)), m.r[1], regSrc ? m.r[2] : 0, 2,
+             regSrc ? 0 : (i32)m.imm);
+        insn(BPF_ALU64 | 0xb0 | BPF_K, m.r[0], 0, 0, vF);
+        insn(BPF_JMP | 0x00, 0, 0, 1, 0);
+        insn(BPF_ALU64 | 0xb0 | BPF_K, m.r[0], 0, 0, vT);
+      }
       break;
     }
     case SELECT: {
-      // Read condition r[1] before writing r[0] so r[0] may alias r[1], r[2], or r[3].
-      insn(BPF_JMP | CEQ | BPF_K, m.r[1], 0, 2, 0);
-      insn(BPF_ALU64 | 0xb0 | BPF_X, m.r[0], m.r[2], 0, 0);
-      insn(BPF_JMP | 0x00, 0, 0, 1, 0);
-      insn(BPF_ALU64 | 0xb0 | BPF_X, m.r[0], m.r[3], 0, 0);
+      u32 d = m.r[0], c = m.r[1], tv = m.r[2], fv = m.r[3];
+      if (d == tv && d != c) {
+        insn(BPF_JMP | CNE | BPF_K, c, 0, 1, 0);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
+      } else if (d == fv && d != c) {
+        insn(BPF_JMP | CEQ | BPF_K, c, 0, 1, 0);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
+      } else if (d != c && d != fv) {
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
+        insn(BPF_JMP | CNE | BPF_K, c, 0, 1, 0);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
+      } else if (d != c && d != tv) {
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
+        insn(BPF_JMP | CEQ | BPF_K, c, 0, 1, 0);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
+      } else {
+        insn(BPF_JMP | CEQ | BPF_K, c, 0, 2, 0);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
+        insn(BPF_JMP | 0x00, 0, 0, 1, 0);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
+      }
+      break;
+    }
+    case SELECTCC:
+    case SELECTCCI: {
+      bool regSrc = m.op == SELECTCC;
+      u32 d = m.r[0], a = m.r[1], b = regSrc ? m.r[2] : 0;
+      u32 tv = regSrc ? m.r[3] : m.r[2], fv = regSrc ? m.r[4] : m.r[3];
+      i32 imm = regSrc ? 0 : (i32)m.imm;
+      u8 jcls = (m.aux & CW32) ? BPF_JMP32 : BPF_JMP;
+      u8 cond = (u8)(m.aux & ~CW32);
+      if (cond == CNSET) {
+        cond = CSET;
+        std::swap(tv, fv);
+      }
+      bool aliasCmp = d == a || (regSrc && d == b);
+      if (d == tv && !aliasCmp) {
+        insn((u8)(jcls | cond | (regSrc ? BPF_X : BPF_K)), a, b, 1, imm);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
+      } else if (d == fv && !aliasCmp && cond != CSET) {
+        insn((u8)(jcls | (invCond(cond) & ~CW32) | (regSrc ? BPF_X : BPF_K)), a, b, 1, imm);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
+      } else if (!aliasCmp && d != fv) {
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
+        insn((u8)(jcls | cond | (regSrc ? BPF_X : BPF_K)), a, b, 1, imm);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
+      } else if (!aliasCmp && d != tv && cond != CSET) {
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
+        insn((u8)(jcls | (invCond(cond) & ~CW32) | (regSrc ? BPF_X : BPF_K)), a, b, 1, imm);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
+      } else {
+        insn((u8)(jcls | cond | (regSrc ? BPF_X : BPF_K)), a, b, 2, imm);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
+        insn(BPF_JMP | 0x00, 0, 0, 1, 0);
+        insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
+      }
       break;
     }
 

@@ -10,7 +10,16 @@ namespace {
 
 struct Sel : ISel {
   u32 exts;
+  struct JtFix {
+    static constexpr bool relocatable = true;
+    u32 blk, idx;
+    Vec<u32> targets;
+  };
+  Vec<JtFix> jtFixes;
   Sel(IRModule& m, IRFunc& fn, MFunc& out, u32 ext) : ISel(m, fn, out), exts(ext) {}
+
+  bool foldsSelect(Inst* c) override { return isCmp(c->op); }
+  bool testsAnd(Inst*) override { return true; }
 
   u8 cls(Inst* i) override {
     if (isVecTy(i->ty))
@@ -19,7 +28,12 @@ struct Sel : ISel {
   }
 
   RIVR_NOINLINE void emitImm(u32 dst, i64 imm) {
-    putU(fits32(imm) ? MOV64I : LDDW, dst, imm);
+    if (fits32(imm))
+      putU(MOV64I, dst, imm);
+    else if ((u64)imm <= UINT32_MAX)
+      putU(MOV32I, dst, (i32)(u32)imm);
+    else
+      putU(LDDW, dst, imm);
   }
 
   RIVR_NOINLINE u32 reg(Inst* i) {
@@ -234,7 +248,18 @@ struct Sel : ISel {
   }
 
   // Prepare compare operands (a cc b), moving a fits32 constant to the right.
+  // Also recognizes Eq/Ne of a folded And against 0 for native BPF_JSET.
   void prepCmp(Inst* c, Inst*& a, Inst*& b, u8& cc) {
+    if (Inst* ta = tested(c)) {
+      a = ta->args[0];
+      b = ta->args[1];
+      cc = c->op == ::Op::Eq ? CNSET : CSET;
+      if (ta->imm == 32 || c->imm == 32)
+        cc |= CW32;
+      if (isC(a) && fits32(a->imm) && !(isC(b) && fits32(b->imm)))
+        std::swap(a, b);
+      return;
+    }
     a = c->args[0];
     b = c->args[1];
     cc = cmpCond(c->op);
@@ -302,8 +327,65 @@ struct Sel : ISel {
     put(j);
   }
   RIVR_NOINLINE void condBr(Inst* t) {
+    Inst* c = t->args[0];
+    // For Eq(And(x, y), 0), swap targets so the conditional jump uses 1-insn JSET.
+    if (folded[c->id] && tested(c) && c->op == ::Op::Eq) {
+      Inst *a, *b;
+      u8 cc;
+      prepCmp(c, a, b, cc);
+      cc = invCond(cc);  // CNSET -> CSET
+      if (isC(b) && fits32(b->imm)) {
+        MInst j;
+        j.op = JCCI;
+        j.nu = 1;
+        j.r[0] = reg(a);
+        j.imm = b->imm;
+        j.aux = cc;
+        j.sym = t->tgt[1]->id;
+        put(j);
+      } else {
+        MInst j;
+        j.op = JCC;
+        j.nu = 2;
+        j.r[0] = reg(a);
+        j.r[1] = reg(b);
+        j.aux = cc;
+        j.sym = t->tgt[1]->id;
+        put(j);
+      }
+      putBr(P_J, t->tgt[0]->id);
+      return;
+    }
     branch(t);
     putBr(P_J, t->tgt[1]->id);
+  }
+
+  static bool isZeroExt32(Inst* x) {
+    switch (x->op) {
+    case ::Op::Load: return !x->sign && x->size <= 4;
+    case ::Op::ZExt: return x->imm <= 32;
+    case ::Op::Bswap: return x->imm && x->imm <= 32;
+    case ::Op::Eq:
+    case ::Op::Ne:
+    case ::Op::LtS:
+    case ::Op::LeS:
+    case ::Op::LtU:
+    case ::Op::LeU: return true;
+    case ::Op::Add:
+    case ::Op::Sub:
+    case ::Op::Mul:
+    case ::Op::DivU:
+    case ::Op::RemU:
+    case ::Op::Or:
+    case ::Op::And:
+    case ::Op::Xor:
+    case ::Op::Shl:
+    case ::Op::ShrL:
+    case ::Op::ShrA:
+    case ::Op::Neg:
+    case ::Op::Not: return x->imm == 32;
+    default: return false;
+    }
   }
 
   RIVR_NOINLINE void extend(Inst* i) {
@@ -314,7 +396,10 @@ struct Sel : ISel {
     }
     if (i->op == ::Op::ZExt) {
       if (bits == 32) {
-        putI(MOV32, d, reg(i->args[0]));
+        if (isZeroExt32(i->args[0]))
+          putI(P_MV, d, reg(i->args[0]));
+        else
+          putI(MOV32, d, reg(i->args[0]));
         return;
       }
       copyTo(d, i->args[0]);
@@ -334,7 +419,12 @@ struct Sel : ISel {
   u32 abiArgBit(const ArgLoc& l) override { return bit(R1 + l.reg); }
   u32 abiReg(Inst* a) override { return reg(a); }
   void abiStoreArg(const ArgLoc& l, u32 val, u8, bool) override {
-    putS(STXDW, R10, val, -16384 + l.off);
+    if (exts & EXT_KERNEL)
+      fatal("bpf(+kernel): function call with more than 5 arguments not allowed by verifier");
+    u32 addr = newV();
+    putI(P_MV, addr, R10);
+    put2i(ADD64I, addr, -131072 + l.off);
+    putS(STXDW, addr, val, 0);
   }
   void abiMoveArg(const ArgLoc& l, u32 val, u8, bool) override { putI(P_MV, R1 + l.reg, val); }
   void abiMoveRet(u32 dst, const ArgLoc& l, u8) override { putI(P_MV, dst, R0 + l.reg); }
@@ -378,6 +468,8 @@ struct Sel : ISel {
         putI(P_MV, v(i), R1 + l.reg);
         break;
       }
+      if (exts & EXT_KERNEL)
+        fatal("bpf(+kernel): function parameter beyond 5 registers not allowed by verifier");
       MInst m = mI(LDXDW, v(i), R10, l.off);
       m.base = 1;
       put(m);
@@ -401,7 +493,10 @@ struct Sel : ISel {
     case ::Op::DivS: sdivRem(i, false); break;
     case ::Op::RemS: sdivRem(i, true); break;
     case ::Op::Or: alu(i->imm == 32 ? OR32 : OR64, i->imm == 32 ? OR32I : OR64I, i, i->args[0], i->args[1], true); break;
-    case ::Op::And: alu(i->imm == 32 ? AND32 : AND64, i->imm == 32 ? AND32I : AND64I, i, i->args[0], i->args[1], true); break;
+    case ::Op::And:
+      if (!folded[i->id])
+        alu(i->imm == 32 ? AND32 : AND64, i->imm == 32 ? AND32I : AND64I, i, i->args[0], i->args[1], true);
+      break;
     case ::Op::Xor: alu(i->imm == 32 ? XOR32 : XOR64, i->imm == 32 ? XOR32I : XOR64I, i, i->args[0], i->args[1], true); break;
     case ::Op::Shl: alu(i->imm == 32 ? LSH32 : LSH64, i->imm == 32 ? LSH32I : LSH64I, i, i->args[0], i->args[1], false); break;
     case ::Op::ShrL: alu(i->imm == 32 ? RSH32 : RSH64, i->imm == 32 ? RSH32I : RSH64I, i, i->args[0], i->args[1], false); break;
@@ -436,7 +531,40 @@ struct Sel : ISel {
         selectCmp(i);
       break;
     case ::Op::Select: {
-      u32 d = v(i), rc = reg(i->args[0]), ra = reg(i->args[1]), rb = reg(i->args[2]);
+      Inst* c = i->args[0];
+      u32 d = v(i);
+      if (folded[c->id]) {
+        Inst *a, *b;
+        u8 cc;
+        prepCmp(c, a, b, cc);
+        u32 ra = reg(a), tv = reg(i->args[1]), fv = reg(i->args[2]);
+        MInst m;
+        if (isC(b) && fits32(b->imm)) {
+          m.op = SELECTCCI;
+          m.nd = 1;
+          m.nu = 3;
+          m.r[0] = d;
+          m.r[1] = ra;
+          m.r[2] = tv;
+          m.r[3] = fv;
+          m.imm = b->imm;
+          m.aux = cc;
+        } else {
+          u32 rb = reg(b);
+          m.op = SELECTCC;
+          m.nd = 1;
+          m.nu = 4;
+          m.r[0] = d;
+          m.r[1] = ra;
+          m.r[2] = rb;
+          m.r[3] = tv;
+          m.r[4] = fv;
+          m.aux = cc;
+        }
+        put(m);
+        break;
+      }
+      u32 rc = reg(c), ra = reg(i->args[1]), rb = reg(i->args[2]);
       MInst m;
       m.op = SELECT;
       m.nd = 1;
@@ -448,25 +576,40 @@ struct Sel : ISel {
       put(m);
       break;
     }
-    case ::Op::Call:
-    case ::Op::CallInd: call(i); break;
+    case ::Op::Call: call(i); break;
+    case ::Op::CallInd:
+      if (exts & EXT_KERNEL)
+        fatal("bpf(+kernel): indirect call (callx) not allowed by verifier");
+      call(i);
+      break;
     case ::Op::Syscall: selectSyscall(i); break;
     case ::Op::Br: putBr(P_J, i->tgt[0]->id); break;
     case ::Op::CondBr: condBr(i); break;
     case ::Op::JumpTable: {
       u32 idx = reg(i->args[0]);
-      for (u32 k = 0; k + 1 < i->bb->succs.n; k++) {
-        MInst j;
-        j.op = JCCI;
-        j.nu = 1;
-        j.r[0] = idx;
-        j.imm = (i64)k;
-        j.aux = CEQ;
-        j.sym = i->bb->succs[k]->id;
-        put(j);
-      }
-      if (i->bb->succs.n)
+      u32 n = i->bb->succs.n;
+      if (!n)
+        break;
+      if (n < 8) {
+        for (u32 k = 0; k + 1 < n; k++) {
+          MInst j;
+          j.op = JCCI;
+          j.nu = 1;
+          j.r[0] = idx;
+          j.imm = (i64)k;
+          j.aux = CEQ;
+          j.sym = i->bb->succs[k]->id;
+          put(j);
+        }
         putBr(P_J, i->bb->succs.back()->id);
+        break;
+      }
+      JtFix fix;
+      fix.blk = i->bb->id;
+      fix.idx = idx;
+      for (Block* s : i->bb->succs)
+        fix.targets.push(s->id);
+      jtFixes.push(std::move(fix));
       break;
     }
     case ::Op::Ret: stdRet(i, P_RET); break;
@@ -482,6 +625,62 @@ struct Sel : ISel {
 void BPF::isel(IRModule& m, IRFunc& f, MFunc& mf) {
   Sel s(m, f, mf, ext);
   s.run();
+  // Expand large JumpTables (>= 8 targets) into O(log N) binary search trees
+  for (Sel::JtFix& fix : s.jtFixes) {
+    struct Range {
+      u32 blk, lo, hi;
+    };
+    Vec<Range> work;
+    work.push(Range{fix.blk, 0, fix.targets.n});
+    while (work.n) {
+      Range r = work.back();
+      work.pop();
+      mf.blocks[r.blk].succs.clear();
+      mf.blocks[r.blk].weight.clear();
+      if (r.hi - r.lo <= 4) {
+        MBlock& mb = mf.blocks[r.blk];
+        for (u32 k = r.lo; k + 1 < r.hi; k++) {
+          MInst j;
+          j.op = JCCI;
+          j.nu = 1;
+          j.r[0] = fix.idx;
+          j.imm = (i64)k;
+          j.aux = CEQ;
+          j.sym = fix.targets[k];
+          mb.insts.push(j);
+          mb.succs.push(fix.targets[k]);
+        }
+        MInst br;
+        br.op = P_J;
+        br.sym = fix.targets[r.hi - 1];
+        mb.insts.push(br);
+        mb.succs.push(fix.targets[r.hi - 1]);
+        continue;
+      }
+      u32 mid = r.lo + (r.hi - r.lo) / 2;
+      u32 loBlk = mf.blocks.n;
+      mf.blocks.add();
+      u32 hiBlk = mf.blocks.n;
+      mf.blocks.add();
+      MBlock& mb = mf.blocks[r.blk];
+      MInst j;
+      j.op = JCCI;
+      j.nu = 1;
+      j.r[0] = fix.idx;
+      j.imm = (i64)mid;
+      j.aux = CLTU;
+      j.sym = loBlk;
+      mb.insts.push(j);
+      MInst br;
+      br.op = P_J;
+      br.sym = hiBlk;
+      mb.insts.push(br);
+      mb.succs.push(loBlk);
+      mb.succs.push(hiBlk);
+      work.push(Range{hiBlk, mid, r.hi});
+      work.push(Range{loBlk, r.lo, mid});
+    }
+  }
 }
 
 }  // namespace bpf

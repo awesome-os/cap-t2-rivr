@@ -26,7 +26,8 @@ enum Reg : u32 {
 
 // Optional ISA extensions
 enum Ext : u32 {
-  EXT_V4 = 1u << 0,  // ISA v4 (RFC 9669): sdiv/smod, movsx, ldxs*, gotol
+  EXT_V4 = 1u << 0,      // ISA v4 (RFC 9669): sdiv/smod, movsx, ldxs*, gotol
+  EXT_KERNEL = 1u << 1,  // Linux kernel verifier limits (512B stack, <=5 args, no callx)
 };
 
 // Two-address ALU ops: r[0] = def, r[1] = use (same vreg), r[2] = src (for _X).
@@ -127,6 +128,11 @@ enum Op : u16 {
   SETCCI,
   // Select: d = cond ? a : b (r[0] = d, r[1] = cond, r[2] = a, r[3] = b)
   SELECT,
+  // Folded compare + select: d = (a cc b/imm) ? tv : fv
+  // SELECTCC: r[0]=d, r[1]=a, r[2]=b, r[3]=tv, r[4]=fv, aux=Cond
+  // SELECTCCI: r[0]=d, r[1]=a, r[2]=tv, r[3]=fv, imm=imm32, aux=Cond
+  SELECTCC,
+  SELECTCCI,
   // Helper / syscall call: imm = helper id, aux = arg mask
   CALL_HELPER,
   // Pseudo instructions
@@ -146,6 +152,8 @@ enum Cond : u8 {
   CEQ = 0x10,
   CGTU = 0x20,
   CGEU = 0x30,
+  CSET = 0x40,   // (a & b) != 0 (native BPF_JSET)
+  CNSET = 0x42,  // (a & b) == 0 (synthetic inverse of CSET: jset +1; ja)
   CNE = 0x50,
   CGTS = 0x60,
   CGES = 0x70,
@@ -160,6 +168,8 @@ inline u8 invCond(u8 c) {
   switch (c & ~CW32) {
   case CEQ: return CNE | w;
   case CNE: return CEQ | w;
+  case CSET: return CNSET | w;
+  case CNSET: return CSET | w;
   case CLTU: return CGEU | w;
   case CGEU: return CLTU | w;
   case CLEU: return CGTU | w;
@@ -191,7 +201,7 @@ struct BPF : Target {
   MInst spillStore(u32 reg, u32 slot, u8 cls) override;
   bool isCopy(const MInst& m, u32& d, u32& s) override;
   bool remat(const MInst& m) override {
-    return (m.op == MOV64I || m.op == LDDW || m.op == LA || m.op == LAF) && m.nd == 1 && m.nu == 0;
+    return (m.op == MOV64I || m.op == MOV32I || m.op == LDDW || m.op == LA || m.op == LAF) && m.nd == 1 && m.nu == 0;
   }
   bool invariant(const MInst& m) override { return remat(m) || m.op == LASLOT; }
   void finalize(MFunc& f) override;

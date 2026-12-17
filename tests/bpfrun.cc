@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 using u8 = uint8_t;
@@ -70,18 +71,27 @@ struct Seg {
 struct VM {
   bool be = false;
   std::vector<Seg> segs;
-  static constexpr u64 FRAME_SZ = 16384;
+  static constexpr u64 FRAME_SZ = 131072;
   static constexpr u64 MAX_DEPTH = 4096;
+  static constexpr u64 STACK_SIZE = FRAME_SZ * MAX_DEPTH;
+  static constexpr u64 HEAP_SIZE = 64 * 1024 * 1024;
   static constexpr u64 STACK_BASE = 0x700000000000ull;
   static constexpr u64 HEAP_BASE = 0x600000000000ull;
-  std::vector<u8> stack;
-  std::vector<u8> heap;
+  u8* stack = nullptr;
+  u8* heap = nullptr;
   u64 heapBrk = 0;
 
+  ~VM() {
+    if (stack)
+      munmap(stack, STACK_SIZE);
+    if (heap)
+      munmap(heap, HEAP_SIZE);
+  }
+
   u8* map(u64 addr, u64 len) {
-    if (addr >= STACK_BASE && addr + len <= STACK_BASE + stack.size())
+    if (addr >= STACK_BASE && addr + len <= STACK_BASE + STACK_SIZE)
       return &stack[addr - STACK_BASE];
-    if (addr >= HEAP_BASE && addr + len <= HEAP_BASE + heap.size())
+    if (addr >= HEAP_BASE && addr + len <= HEAP_BASE + HEAP_SIZE)
       return &heap[addr - HEAP_BASE];
     for (Seg& s : segs)
       if (addr >= s.va && addr + len <= s.end)
@@ -144,7 +154,7 @@ struct VM {
       return 0;
     case 222: {  // NR_MMAP
       u64 sz = (r2 + 4095) & ~4095ull;
-      if (heapBrk + sz > heap.size())
+      if (heapBrk + sz > HEAP_SIZE)
         return -12;  // ENOMEM
       u64 a = HEAP_BASE + heapBrk;
       memset(&heap[heapBrk], 0, (size_t)sz);
@@ -156,8 +166,12 @@ struct VM {
   }
 
   int run(u64 entry, int gargc, char** gargv) {
-    stack.assign((size_t)(FRAME_SZ * MAX_DEPTH), 0);
-    heap.assign(64 * 1024 * 1024, 0);
+    stack = (u8*)mmap(nullptr, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    heap = (u8*)mmap(nullptr, HEAP_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED || heap == MAP_FAILED) {
+      perror("bpfrun: mmap");
+      return 2;
+    }
     u64 r[11] = {};
     // Lay out guest argc/argv at the start of heap so main(argc, argv) works
     std::vector<u64> argPtrs((size_t)gargc + 1, 0);
@@ -219,7 +233,34 @@ struct VM {
         store((u64)((i64)r[dst] + off), szOf(opc), (u64)(i64)imm);
         continue;
       }
-      if (cls == 3) {  // BPF_STX
+      if (cls == 3) {  // BPF_STX (including RFC 9669 BPF_ATOMIC 0xc3/0xdb)
+        if ((opc & 0xe0) == 0xc0) {
+          u32 sz = szOf(opc);
+          u64 addr = (u64)((i64)r[dst] + off);
+          u64 old = load(addr, sz, false);
+          u64 val = sz == 4 ? (u32)r[src] : r[src];
+          u64 nw = old;
+          bool fetch = (imm & 1) != 0;
+          switch (imm & ~1) {
+          case 0x00: nw = old + val; break;
+          case 0x40: nw = old | val; break;
+          case 0x50: nw = old & val; break;
+          case 0xa0: nw = old ^ val; break;
+          case 0xe0: nw = val; fetch = true; break;  // XCHG
+          case 0xf0: {  // CMPXCHG: compare against r0
+            u64 cmp = sz == 4 ? (u32)r[0] : r[0];
+            if (old == cmp)
+              store(addr, sz, val);
+            r[0] = sz == 4 ? (u32)old : old;
+            continue;
+          }
+          default: fprintf(stderr, "bpfrun: unknown atomic 0x%x\n", imm); return 132;
+          }
+          store(addr, sz, sz == 4 ? (u32)nw : nw);
+          if (fetch)
+            r[src] = sz == 4 ? (u32)old : old;
+          continue;
+        }
         store((u64)((i64)r[dst] + off), szOf(opc), r[src]);
         continue;
       }
