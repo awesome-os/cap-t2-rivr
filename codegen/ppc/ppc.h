@@ -263,7 +263,14 @@ enum Op : u16 {
   STVX,    // AltiVec, 16-byte aligned: like LXVW4X / STXVW4X
   STVEWX,  // base, val [, index]: the word element of the address
   VADDFP,
-  VSUBFP,     // d, a, b (AltiVec f32)
+  VSUBFP,  // d, a, b (AltiVec f32)
+  VMINFP,
+  VMAXFP,
+  VCMPEQFP,
+  VCMPGTFP,
+  VCMPGEFP,  // d, a, b: f32 lane masks
+  VCFSX,
+  VCTSXS,     // d, b: words to f32 and back (truncated, saturated), imm 0
   VMADDFP,    // d, a, c, b: a * c + b
   VMLADDUHM,  // d, a, b, c: a * b + c in 16-bit lanes
   VMSUMUBM,   // d, a, b, c: the words of c plus their bytes' products of a and b

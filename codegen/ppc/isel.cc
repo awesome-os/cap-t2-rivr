@@ -77,6 +77,14 @@ static constexpr VecForm vecForms[] = {
     {::Op::Or, VL_INT | VL_FLOAT, VS_BIN, VOR},
     {::Op::Xor, VL_INT | VL_FLOAT, VS_BIN, VXOR},
     {::Op::Not, VL_INT | VL_FLOAT, VS_SELF, VNOR},
+    // VMX f32 lanes on both: compares (lt and le reversed), min, max, conversions
+    {::Op::FEq, VL_F32, VS_BIN, VCMPEQFP},
+    {::Op::FLt, VL_F32, VS_REV, VCMPGTFP},
+    {::Op::FLe, VL_F32, VS_REV, VCMPGEFP},
+    {::Op::FMin, VL_F32, VS_BIN, VMINFP},
+    {::Op::FMax, VL_F32, VS_BIN, VMAXFP},
+    {::Op::IToF, VL_F32, VS_UN, VCFSX},
+    {::Op::FToI, VL_32, VS_UN, VCTSXS},
     {::Op::FAdd, VL_F32, VS_BIN, VADDFP},
     {::Op::FSub, VL_F32, VS_BIN, VSUBFP},
 };

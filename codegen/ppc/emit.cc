@@ -243,6 +243,13 @@ static constexpr char names[] =
     "stvewx\0"
     "vaddfp\0"
     "vsubfp\0"
+    "vminfp\0"
+    "vmaxfp\0"
+    "vcmpeqfp\0"
+    "vcmpgtfp\0"
+    "vcmpgefp\0"
+    "vcfsx\0"
+    "vctsxs\0"
     "vmaddfp\0"
     "vmladduhm\0"
     "vmsumubm\0"
@@ -667,6 +674,13 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {XVMULDP, scOp(OC_VFP)},
       {VADDFP, scOp(OC_VFP)},
       {VSUBFP, scOp(OC_VFP)},
+      {VMINFP, scOp(OC_VALU)},
+      {VMAXFP, scOp(OC_VALU)},
+      {VCMPEQFP, scOp(OC_VALU)},
+      {VCMPGTFP, scOp(OC_VALU)},
+      {VCMPGEFP, scOp(OC_VALU)},
+      {VCFSX, scOp(OC_VFP)},
+      {VCTSXS, scOp(OC_VFP)},
       {VMADDFP, scOp(OC_VFP)},
       {XVMADDA, scOp(OC_VFP)},
   };
@@ -840,7 +854,8 @@ MInst PPC::addIndex(u32 d, u32 base, u32 index, u32 shift) {
 // 32-bit multiplication; f32 add, sub and mul (vmaddfp with -0), no division;
 // AltiVec may flush denormals. POWER8's VMX and VSX: misaligned accesses,
 // 64-bit lanes, 32-bit multiplication, f32 and f64 with division. Both:
-// integer lane compares, extending loads and truncating stores (VC_WIDEN).
+// integer lane compares, extending loads and truncating stores (VC_WIDEN);
+// f32 lane compares, min, max and conversions (VMX, following the unit).
 // The 32-bit target has AltiVec, isel and popcntw.
 bool PPC::enableExt(std::string_view name) {
   static constexpr ExtEntry exts32[] = {
@@ -877,6 +892,7 @@ bool PPC::enableExt(std::string_view name) {
     for (u32 k = 0; k < 4; k++)
       vec.caps[k] = VC_INT | VC_ROT | VC_CMP | VC_LT | VC_LTU | VC_SMIN | VC_UMIN | (k < 3 ? (u32)(VC_USAT | VC_RED) : 0u) | (k == 1 || k == 2 ? (u32)VC_MUL : 0u) | (k ? (u32)VC_WIDEN : 0u);
     vec.caps[4] = vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMA | VC_LOGIC;
+    vec.caps[4] |= VC_CMP | VC_LT | VC_FMIN | VC_CVT | VC_FTOI;
     // vperm of 16 bytes, misaligned loads (lxvd2x) of the blocks
     vec.perm = 16;
     vec.permPart = vec.unpack = vec.earlyUnroll = vec.slp = true;
@@ -887,7 +903,7 @@ bool PPC::enableExt(std::string_view name) {
   vec.realign = vec.unpack = true;
   for (u32 k = 0; k < 3; k++)
     vec.caps[k] = VC_INT | VC_ROT | VC_CMP | VC_LT | VC_LTU | VC_USAT | VC_SMIN | VC_UMIN | VC_RED | (k ? (u32)(VC_MUL | VC_WIDEN) : 0u) | (k < 2 ? (u32)VC_NARROW : 0u);
-  vec.caps[4] = VC_FADD | VC_FMUL | VC_LOGIC | VC_FMA;
+  vec.caps[4] = VC_FADD | VC_FMUL | VC_FMA | VC_LOGIC | VC_CMP | VC_LT | VC_FMIN | VC_CVT | VC_FTOI;
   return true;
 }
 
@@ -1334,6 +1350,13 @@ struct PpcEmitter : Emitter {
         {VSUMSWS, 1928, EF_VX},
         {VADDFP, 10, EF_VX},
         {VSUBFP, 74, EF_VX},
+        {VMINFP, 1098, EF_VX},
+        {VMAXFP, 1034, EF_VX},
+        {VCMPEQFP, 198, EF_VC},
+        {VCMPGTFP, 710, EF_VC},
+        {VCMPGEFP, 454, EF_VC},
+        {VCFSX, 842, EF_VXI1},
+        {VCTSXS, 970, EF_VXI1},
         {VCMPEQUB, 6, EF_VC},
         {VCMPEQUH, 70, EF_VC},
         {VCMPEQUW, 134, EF_VC},
