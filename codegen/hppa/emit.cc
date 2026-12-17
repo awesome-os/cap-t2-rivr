@@ -730,9 +730,52 @@ struct HppaEmitter : Emitter {
   bool isCondBr(const MInst& m) override { return m.op == CMPB || m.op == CMPIB || m.op == ADDIB || m.op == FBR; }
   bool xfer(const MInst& m) { return isJump(m) || isCondBr(m) || (m.op >= P_JR && m.op <= P_RET) || m.op == P_SC; }
   u8 delaySlot(const MInst& m) override {
-    if (m.op == FBR || m.op == P_CALLR)
+    if (m.op == FBR || m.op == P_CALLR || (m.op == P_CALL && longCalls))
       return 0;
     return xfer(m) ? FILL_BEFORE : 0;
+  }
+  // calls by address (ldil, ble) in a function whose code may pass half a
+  // bl's reach: the branch islands between functions reach no further into it.
+  // The bound: every instruction in its longest form, before the delay slots
+  bool longCalls = false;
+  void decideLongCalls() {
+    if (w64 || !T.callReach)
+      return;
+    Vec<u8> tmp;
+    Vec<Reloc> rl;
+    Vec<u8>* b0 = buf;
+    Vec<Reloc>* r0 = rel;
+    buf = &tmp;
+    rel = &rl;
+    boff.assign(f.blocks.n + 1, 1u << 30);
+    u64 n = 0;
+    for (const MBlock& b : f.blocks)
+      for (const MInst& m : b.insts) {
+        tmp.clear();
+        if (m.op == OP_TABLE)
+          n += 4;
+        else if (m.op == OP_ASM)
+          n += (*f.asms)[m.sym].bytes.n;
+        else if (!(m.flags & MF_DBG))
+          encode(m, 2, 0);
+        n += tmp.n;
+      }
+    buf = b0;
+    rel = r0;
+    boff.clear();
+    longCalls = n > T.callReach / 2;
+  }
+  // r1 = the function sym: absolute, or with pic from the PC (as a call stub)
+  RIVR_NOINLINE void funcAddr(u32 sym) {
+    if (pic) {
+      pcBase(R1);
+      reloc(REL_PCREL_LR, RS_FUNC, sym, -4);
+      b32(addil(R1, 0));
+    } else {
+      reloc(REL_ABS_LR, RS_FUNC, sym);
+      b32(ldil(R1, 0));
+    }
+    b32(ldo(R1, R1, 0));
   }
   static constexpr u32 CARRY = F0 + 32;  // pseudo-register (< NPHYS) for PSW carry/borrow
   void dsEarly(const MInst& m, Vec<u32>& uses, Vec<u32>& defs) override {
@@ -1414,6 +1457,12 @@ struct HppaEmitter : Emitter {
     case P_J: b32(bl(R0, dest(m) - (here + 8), !(m.ds & DS_SLOT))); break;
     case P_JR: b32(bv(R0, d, !(m.ds & DS_SLOT))); break;
     case P_CALL:
+      if (longCalls) {
+        funcAddr(m.sym);
+        b32(ble(R1, 4, 0));
+        b32(copy(R31, RP));
+        break;
+      }
       reloc(w64 ? REL_PCREL22 : REL_PCREL17, RS_FUNC, m.sym);
       b32(w64 ? bl22(0, false) : bl(RP, 0, false));
       if (!(m.ds & DS_SLOT))
@@ -1442,6 +1491,11 @@ struct HppaEmitter : Emitter {
       }
       break;
     case P_TAIL:
+      if (longCalls) {
+        funcAddr(m.sym);
+        b32(bv(R0, R1, !(m.ds & DS_SLOT)));
+        break;
+      }
       reloc(REL_PCREL17, RS_FUNC, m.sym);
       b32(bl(R0, 0, !(m.ds & DS_SLOT)));
       break;
@@ -1494,6 +1548,9 @@ void HPPA::emit(MFunc& f, Obj& o) {
   if (!w64)
     fuseAddBranch(f);
   HppaEmitter e(*this, f, o, w64, !w64 && pic, pa20);
+  e.decideLongCalls();
+  if (e.longCalls)
+    callIslands(*this, o, false, true);
   e.run();
 }
 
@@ -1549,7 +1606,10 @@ void HPPA::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
   u32 a = (u32)getN(&o.text[r.off], 4, true);
   if (r.kind == REL_PCREL17 || r.kind == REL_PCREL22) {
     i64 d = (i64)(S - (P + 8));
-    if (r.kind == REL_PCREL17 ? !fits17(d) : !fits22(d))
+    // the reach the islands are placed for, between offsets as they measure it
+    // (--call-reach shortens it for tests)
+    i64 span = (i64)(S - P);
+    if (r.kind == REL_PCREL17 ? !fits17(d) || (callReach && (span > callReach || -span > callReach)) : !fits22(d))
       fatal("call relocation out of range");
     setN(&o.text[r.off], a | (r.kind == REL_PCREL17 ? w17(d) : w22(d)), 4, true);
     return;

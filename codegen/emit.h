@@ -176,3 +176,6 @@ struct EncTable16 {
   }
 };
 void foldCmpZero(Target& t, MFunc& f, u32 flagsRes, CmpFold& cf);
+
+// branch islands for calls of short reach (codegen/emit.cc)
+void callIslands(Target& T, Obj& o, bool last, bool now = false);

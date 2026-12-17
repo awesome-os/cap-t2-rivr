@@ -1,0 +1,62 @@
+// flags: --call-reach 1024
+// modes: pic
+// a function longer than half a call's reach (PA-RISC 1.1's bl, made short by
+// --call-reach) calls by address, and the calls waiting before it get their
+// stubs ahead of it: forward, backward and tail calls
+
+u64 acc = 1;
+
+// recursive (calls stay calls): a call of late waits while long_one is emitted
+fn u64 early(u64 x) {
+    acc = acc * 31 + x;
+    if (x > 1000)
+        return early(x >> 4);
+    late(x ^ acc)
+}
+
+fn u64 mix(u64 x, u64 k) {
+    acc = (acc ^ x) * 1099511628211 + k;
+    if ((acc & 7) == 0)
+        return mix(acc >> 3, k + 1);
+    acc >> 7
+}
+
+fn u64 long_one(u64 x) {
+    if (x > 1000)
+        return long_one(x >> 4);
+    u64 h = mix(x, 1);
+    h = mix(h + early(h & 7), 2) ^ mix(h, 3);
+    h = mix(h * 3, 4) + mix(h >> 2, 5);
+    h = mix(h ^ 0x9e3779b97f4a7c15, 6) - mix(h, 7);
+    h = mix(h <<< 13, 8) ^ mix(h + 11, 9);
+    h = mix(h * 5, 10) + mix(h >> 3, 11);
+    h = mix(h ^ 0xc2b2ae3d27d4eb4f, 12) - mix(h, 13);
+    h = mix(h <<< 29, 14) ^ mix(h + 17, 15);
+    h = mix(h * 7, 16) + mix(h >> 5, 17);
+    h = mix(h ^ 0x165667b19e3779f9, 18) - mix(h, 19);
+    h = mix(h <<< 7, 20) ^ mix(h + 23, 21);
+    h = mix(h * 9, 22) + mix(h >> 11, 23);
+    h = mix(h ^ 0x27d4eb2f165667c5, 24) - mix(h, 25);
+    h = mix(h <<< 41, 26) ^ mix(h + 29, 27);
+    h = mix(h * 13, 28) + late(h >> 13);
+    h = mix(h ^ 0x85ebca77c2b2ae63, 29) - late(h);
+    h = mix(h <<< 19, 30) ^ mix(h + 31, 31);
+    if ((h & 1) == 0)
+        return h;
+    late(h + acc)
+}
+
+fn u64 late(u64 x) {
+    acc = acc * 33 + (x & 0xffff);
+    if ((acc & 15) == 0)
+        return late(x >> 1);
+    acc ^ (x >> 17)
+}
+
+fn isize main(isize argc, **u8 argv) {
+    u64 s = 0;
+    for (u64 i = 0; i < 8; i += 1)
+        s = s * 31 + long_one(i) + early(i);
+    printf("%u %u\n", s, acc);
+    0
+}
