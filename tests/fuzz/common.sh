@@ -11,6 +11,10 @@ runner() {
 	x86-64) m=x86_64 ;; arm64) m=aarch64 ;; rv64) m=riscv64 ;; ppc64) m=ppc64le ;; ppc64be) m=ppc64 ;; *) m=$1 ;;
 	esac
 	[ "$(uname -m)" = $m ] && return
+	# on REMOTE (tests/fuzz/run.sh), 32-bit ppc programs on 64-bit big-endian kernels too
+	rm=$REMOTE_M
+	[ $m = ppc ] && [ "$rm" = ppc64 ] && rm=ppc
+	[ -n "$REMOTE" ] && [ "$rm" = $m ] && { echo tests/remote.sh; return; }
 	# with --cpu the emulator's CPU that has the extensions (as tests/run.sh's)
 	case "$2" in *--cpu*)
 		case $1 in

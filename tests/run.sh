@@ -97,6 +97,8 @@ runner() {
 	[ $m = sparc ] && [ "$rm" = sparc64 ] && rm=sparc
 	# 64-bit PA-RISC kernels run 32-bit hppa programs
 	[ $m = parisc ] && [ "$rm" = parisc64 ] && rm=parisc
+	# 64-bit big-endian PowerPC kernels run 32-bit ppc programs (COMPAT)
+	[ $m = ppc ] && [ "$rm" = ppc64 ] && rm=ppc
 	if [ -n "$REMOTE" ] && [ "$rm" = "$m" ]; then echo tests/remote.sh
 	elif [ "$hm" = "$m" ]; then echo ""
 	elif [ $m = i860 ]; then echo batch
@@ -185,8 +187,10 @@ runner_named() {
 # 32-bit e5500 runs on qemu's e500mc without popcntw (which it lacks), the
 # e6500 on the 7400 without popcntw and isel; without
 # ALL one mainstream model per instruction set (x86-64: the Atom, which
-# peels vector loops for alignment)
+# peels vector loops for alignment); CPUS names them instead (a remote CPU's:
+# CPUS="e6500/" on a T4240, whose FPU lacks the 970's fsqrt)
 cpu_models() {
+	[ -n "${CPUS+x}" ] && { echo "$CPUS"; return; }
 	if [ -z "$ALL" ]; then
 		case $1 in
 		x86-64) echo "atom/" ;;
@@ -1028,7 +1032,8 @@ if [ -n "$RIVR_JOB" ]; then
 fi
 
 # REMOTE=user@host runs its target's programs on that machine instead of qemu
-# or the host (EXTS: the extensions it has for the ext mode)
+# or the host (EXTS: the extensions it has for the ext mode, CPUS: the models
+# for the cpu mode)
 [ -n "$REMOTE" ] && { REMOTE_M=$(tests/remote.sh -m) || exit 1; export REMOTE REMOTE_M; }
 # a remote CPU's extensions for the ext mode unless EXTS names them: Alpha's
 # by its model (the AMASK bits: MVI from the 21164PC, FIX and MVI on the

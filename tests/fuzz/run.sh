@@ -43,6 +43,8 @@ if [ "$1" != --one ]; then
 	[ $# -gt 2 ] && shift 2 || shift $#
 	build_tool rvgen
 	build_sims "$CFGS"
+	# REMOTE=user@host runs its machine's programs there (tests/remote.sh)
+	[ -n "$REMOTE" ] && { REMOTE_M=$(tests/remote.sh -m) || exit 1; export REMOTE REMOTE_M; }
 	mkdir -p $OUT
 	seq $first $((first + count - 1)) | CFGS="$CFGS" INPUTS="$INPUTS" RIVR="$RIVR_BIN" xargs -P ${JOBS:-$(nproc)} -I{} "$0" --one {} "$@" > $OUT/log.$$
 	grep -v ': ok$' $OUT/log.$$
