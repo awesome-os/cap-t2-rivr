@@ -1,0 +1,135 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// selects sharing operands under a loop phi: Opt::splitPhis once walked
+// them exponentially (minutes at -O3 with AltiVec; a fuzzed program, reduced)
+// ir-target: ppc64be
+// ir-flags: -O3 --cpu e6500
+// ir: fn main
+// flags: -Wno-unused-variable
+
+enum E1 { A0, A1, A2, A3, A4, A5, A6, A7 }
+volatile u64 vseed = 1600482;
+u64 gsum, gd;
+
+fn u64 vsum<>(...args) {
+    u64 s = 0;
+    inline for (auto a : args)
+        s = s * 31 + a as u64;
+    s
+}
+
+fn T gmix<T>(T a, T b) {
+    a * b + a
+}
+
+fn T gsel<T>(T a, T b, bool c) {
+    if (c) a else b
+}
+
+fn u64 rwide(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h, u64 i, i32 n) {
+    if (n <= 0)
+        return a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i;
+    rwide(b, c, d, e, f, g, h, i, a + n as u64, n - 1)
+}
+
+fn u64 reven(u64 x, i32 d) {
+    if (d <= 0)
+        return x;
+    rodd(x + d as u64, d - 1)
+}
+
+fn u64 rodd(u64 x, i32 d) {
+    if (d <= 0)
+        return ~x;
+    reven(x * 3, d - 1)
+}
+
+struct P0 {
+    u16 m0;
+    i64 m1;
+    bool m2;
+    i64 m3;
+    [8]bool m4;
+    u32 m5;
+}
+
+struct P2 {
+    i32 m0;
+    u8 m1;
+    P0 m2;
+    fn u64 mix() {
+        u64 h = 3;
+        h
+    }
+}
+
+P2 gs_2;
+i8 g_i8_0 = 0;
+const i8 K_i8 = (-128);
+[64]i8 ga_i8_0;
+[32]i8 ga_i8_1;
+const [64]i8 kt_i8 = [(-3), 127, 111, 4, 68, 118, 113, (-115), (-3), 4, 12, 54, (-66), 112, 86, 17,
+    81, (-32), 7, 4, 40, 102, (-98), (-128), 50, 16, 101, 12, 28, 3, (-10), 20, 89, 1, (-127), (-1),
+    (-72), 2, 80, 9, (-39), 8, 32, (-32), (-10), (-2), (-38), (-37), (-3), 91, (-51), 5, (-18), 1,
+    (-47), 13, 127, 1, (-31), (-4), (-66), 66, 51, (-108)];
+[64]u8 ga_u8_0;
+[128]u8 ga_u8_1;
+[64]u16 ga_u16_0;
+u32 g_u32_0 = 4194303;
+const u32 K_u32 = 3297816935;
+[64]i64 ga_i64_0;
+u64 g_u64_1 = 0;
+[64]u64 ga_u64_0;
+[16]u64 ga_u64_1;
+
+pub fn i16, u16 f3(u32 p0, *i8 p1, i64 p2, u64 p3, u64 p4, u64 p5) {
+    u64 h = 111952390;
+    return (h as i16), ((h ^ (h >> 35)) as u16);
+}
+
+fn i8 f5(u8 p0, *i64 p1, P2 p2, *i8 p3, u8 p4, i8 p5) {
+    u64 h = 11;
+    [64]i16 a21;
+    auto r22, r23 = f3(((gs_2.m2.m0 >>> K_u32) as u32), &ga_i8_0[0], (p2.mix() as i64), h,
+        ((clz(ga_u64_0[24]) as u64) ^ (h ^ 0x4)), h);
+    for (isize i25 = 0; i25 < 16; i25 += 1)
+        ga_u16_0[i25] = (ga_u64_1[i25] as u16);
+    isize i26 = 8;
+    while i26 > 0 {
+        i26 -= 1;
+        p2.m2.m2 = ((((p2.m2.m5 - g_u32_0) % 13) as i8) >
+            ((p5 | (-46)) & gsel<i8>((p5 - p3[i26]), (if (p2.m2.m4[0]) K_i8 else p3[9]),
+            ((p4 <= 255) == p2.m2.m4[i26]))));
+        isize i27 = 7;
+        L28: while i27 > 0 {
+            i27 -= 1;
+            if ((((vsum(p2.m1) as i16) | (((-32768) as i16) / ((r22 & 7) + 1))) *
+                    a21[((0x81 as u8) & 63)]) == (-8539))
+                continue;
+            if (p2.m2.m2)
+                continue L28;
+            p4 >>= (bswap(((p2.m2.m0 >> (h & 15)) <<< (p2.m0 & p2.m0))) & 7);
+        }
+    }
+    switch (((394406934341096010 as u64) ^ gmix<u64>(h, (i26 as u64))) & 7) as E1 {
+    case E1.A4:
+        {
+            p2.m2.m4[(p4 & 7)] = ((32767 as i16) <=
+                (((if (p2.m2.m2) p2.m2.m0 else (0x1fff as u16)) | (p2.m2.m0 >> 6)) as i16));
+        }
+    }
+    ((h ^ (h >> 26)) as i8)
+}
+
+fn drv0() {
+    u64 x = vseed + 0;
+    u64 r = (f5((ga_u8_0[57] ^ ga_u8_1[119]), &ga_i64_0[0], gs_2, &ga_i8_0[0],
+        (rwide(x, 1, 2, 3, 4, 5, 6, 7, g_u64_1, (((-2147483648) as i32) & 7)) as u8),
+        ((98 as i8) & g_i8_0)) as u64);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    0
+}
