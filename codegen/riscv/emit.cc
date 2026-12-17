@@ -823,8 +823,11 @@ RISCV::RISCV(bool krnl) {
   vec.caps[0] = vec.caps[1] = vec.caps[2] = VC_LOGIC;
   addr.dispLo = -2048;
   addr.dispHi = 2047;
-  elfAbs32 = 1;     // R_RISCV_32
-  elfAbsWord = 2;   // R_RISCV_64
+  elfAbs32 = 1;    // R_RISCV_32
+  elfAbsWord = 2;  // R_RISCV_64
+  linkRelax = true;
+  gpSym = "__global_pointer$";
+  smallData = 8;
   elfRelative = 3;  // R_RISCV_RELATIVE
   elfFlags = 4;     // EF_RISCV_FLOAT_ABI_DOUBLE: LP64D
   pageSize = 4096;
@@ -1607,6 +1610,13 @@ struct RvEmitter : Emitter {
   // callWord: the last instruction with a 16-bit form before an indirect call
   // (MF_TGT) stays 32 bits wide where that puts the call at a word
   void prepare() override {
+    // the linker shortens nothing in functions with tables or assembly
+    for (const MBlock& b : f.blocks)
+      for (const MInst& m : b.insts)
+        shrink |= obj && isPair(m);
+    for (const MBlock& b : f.blocks)
+      for (const MInst& m : b.insts)
+        shrink &= (m.flags & MF_DBG) || (m.op != OP_TABLE && m.op != OP_ASM && m.op != P_LAB);
     callWord = c && f.callWord && !f.size;
     if (!callWord)
       return;
@@ -1629,6 +1639,29 @@ struct RvEmitter : Emitter {
               break;
             }
           }
+  }
+  bool isPair(const MInst& m) override { return !(m.flags & MF_DBG) && (m.op == P_LA || m.flags & MF_DATA); }
+  void alignMark(u32 bytes) override { reloc(REL_ALIGN, RS_TEXT, 0, bytes); }
+  // an access of a global the linker may shorten by its auipc, with gp (no
+  // far branches in the function)
+  u16 pairKind(u16 kind, i64 here) {
+    bool sh = rel == &o.relocs && movable((u32)here) && boff.back() < (1u << 19);
+    o.shrinks |= sh;
+    return (u16)(kind | (sh ? REL_RELAX : 0));
+  }
+  // starts after code that may shrink by words keep their alignment:
+  // R_RISCV_ALIGN removes what it needs of align - 4 bytes of nops
+  u32 loopFuncAlign(u32 align) override { return o.shrinks && align < loopLine() ? loopLine() : align; }
+  u32 lead(u32 align) override {
+    u32 p = Emitter::lead(align);
+    return o.shrinks && align > 4 && p < align - 4 ? p + align : p;
+  }
+  void leadIn(u32 bytes, u32 align) override {
+    if (!o.shrinks || align <= 4)
+      return Emitter::leadIn(bytes, align);
+    nops(bytes - (align - 4));
+    alignMark(align - 4);
+    nops(align - 4);
   }
   // a short loop in one 32-byte line: SciMark's LU update loop took 1.25x
   // the time where its 28 bytes crossed one (SpacemiT X100)
@@ -1800,7 +1833,7 @@ struct RvEmitter : Emitter {
       // auipc of the global (into an integer destination, else t2), the access at its low part
       if (m.flags & MF_DATA) {
         u32 t = in.fmt == F_LD && m.r[0] < F0 ? m.r[0] : T2;
-        reloc(REL_PCREL_LD, RS_DATA, m.sym, m.imm);
+        reloc(pairKind(REL_PCREL_LD, here), RS_DATA, m.sym, m.imm);
         b32(encU(0x17, t, 0));
         b32(encI(in.opc, in.f3, m.r[0], t, 0));
         break;
@@ -1818,7 +1851,7 @@ struct RvEmitter : Emitter {
         break;
       }
       if (m.flags & MF_DATA) {
-        reloc(REL_PCREL_ST, RS_DATA, m.sym, m.imm);
+        reloc(pairKind(REL_PCREL_ST, here), RS_DATA, m.sym, m.imm);
         b32(encU(0x17, T2, 0));
         b32(encS(in.opc, in.f3, T2, m.r[1], 0));
         break;
@@ -1947,7 +1980,7 @@ struct RvEmitter : Emitter {
         break;
       case P_LA:
       case P_LAF:
-        reloc(REL_PCREL_PAIR, m.op == P_LAF ? RS_FUNC : RS_DATA, m.sym);
+        reloc(m.op == P_LAF ? (u16)REL_PCREL_PAIR : pairKind(REL_PCREL_PAIR, here), m.op == P_LAF ? RS_FUNC : RS_DATA, m.sym);
         b32(encU(0x17, m.r[0], 0));
         b32(encI(0x13, 0, m.r[0], m.r[0], 0));
         break;
@@ -1973,6 +2006,12 @@ void RISCV::emit(MFunc& f, Obj& o) {
 void RISCV::emitStart(Obj& o, u32 mainIdx, u8 mainTy, bool args) {
   bool mainRet = mainTy != IT_VOID;
   o.startOff = o.text.n;
+  // the linker's shortened accesses are relative to gp
+  if (object) {
+    o.relocs.push(Reloc{o.text.n, REL_PCREL_PAIR, RS_LAYOUT, LS_GP, 0});
+    put32(o.text, encU(0x17, GP, 0));
+    put32(o.text, encI(0x13, 0, GP, GP, 0));
+  }
   if (krnl) {
     if (args) {
       put32(o.text, encI(0x03, 3, A0, SP, 0));      // ld a0, 0(sp): argc
@@ -2089,6 +2128,44 @@ void riscv::RISCV::elfRelocs(const Reloc& r, Vec<ElfReloc>& out) {
     out.push(ElfReloc{r.off, 19, 0, false});
     return;
   }  // R_RISCV_CALL
-  out.push(ElfReloc{r.off, 23, 0, false});                                     // R_RISCV_PCREL_HI20
-  out.push(ElfReloc{r.off + 4, r.kind == REL_PCREL_ST ? 25u : 24u, 0, true});  // R_RISCV_PCREL_LO12_S, _I
+  if (r.kind == REL_ALIGN) {
+    out.push(ElfReloc{r.off, 43, r.addend, false, true});  // R_RISCV_ALIGN
+    return;
+  }
+  bool sh = r.kind & REL_RELAX, st = (r.kind & ~REL_RELAX) == REL_PCREL_ST;
+  out.push(ElfReloc{r.off, 23, 0, false});  // R_RISCV_PCREL_HI20
+  if (sh)
+    out.push(ElfReloc{r.off, 51, 0, false, true});         // R_RISCV_RELAX
+  out.push(ElfReloc{r.off + 4, st ? 25u : 24u, 0, true});  // R_RISCV_PCREL_LO12_S, _I
+  if (sh)
+    out.push(ElfReloc{r.off + 4, 51, 0, false, true});
+}
+
+void riscv::RISCV::elfBranches(const Obj& o, u32 start, u32 end, Vec<ElfBranch>& out) {
+  auto sx = [](u32 v, u32 n) { return (i32)(v << (32 - n)) >> (32 - n); };
+  for (u32 at = start, n; at < end; at += n) {
+    u32 w = (u32)getN(&o.text[at], 2, false), type = 0, f3 = w >> 13;
+    i32 d = 0;
+    n = (w & 3) == 3 ? 4 : 2;
+    if (n == 2 && (w & 3) == 1 && f3 == 5) {
+      type = 45;  // R_RISCV_RVC_JUMP
+      d = sx(bit(w, 12) << 11 | bit(w, 11) << 4 | bits(w, 10, 9) << 8 | bit(w, 8) << 10 | bit(w, 7) << 6 |
+                 bit(w, 6) << 7 | bits(w, 5, 3) << 1 | bit(w, 2) << 5,
+             12);
+    } else if (n == 2 && (w & 3) == 1 && f3 >= 6) {
+      type = 44;  // R_RISCV_RVC_BRANCH
+      d = sx(bit(w, 12) << 8 | bits(w, 11, 10) << 3 | bits(w, 6, 5) << 6 | bits(w, 4, 3) << 1 | bit(w, 2) << 5, 9);
+    } else if (n == 4) {
+      w = (u32)getN(&o.text[at], 4, false);
+      if ((w & 0x7f) == 0x63) {
+        type = 16;  // R_RISCV_BRANCH
+        d = sx(bit(w, 31) << 12 | bit(w, 7) << 11 | bits(w, 30, 25) << 5 | bits(w, 11, 8) << 1, 13);
+      } else if ((w & 0x7f) == 0x6f) {
+        type = 17;  // R_RISCV_JAL
+        d = sx(bit(w, 31) << 20 | bits(w, 19, 12) << 12 | bit(w, 20) << 11 | bits(w, 30, 21) << 1, 21);
+      }
+    }
+    if (d)
+      out.push(ElfBranch{at, (u32)((i64)at + d), type});
+  }
 }

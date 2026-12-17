@@ -1211,9 +1211,17 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
   }
   for (u32 gi = 0; gi < M.globals.n; gi++) {
     Global& g = M.globals[gi];
+    if (g.sect == Global::DATA && !g.section && !g.refs.n && g.data.n == g.size) {
+      bool zero = true;
+      for (u32 k = 0; zero && k < g.data.n; k++)
+        zero = !g.data[k];
+      if (zero)
+        g.sect = Global::BSS;
+    }
     o.dataSec.push(keep[gi] ? g.sect : (u8)Global::NONE);
     o.dataName.push(g.name);
-    o.dataSection.push(g.section);
+    bool small = opt.object && keep[gi] && !g.section && (g.sect == Global::BSS || g.sect == Global::DATA) && g.size <= T.smallData;
+    o.dataSection.push(!small ? g.section : strtab.intern(g.sect == Global::BSS ? ".sbss" : ".sdata"));
     o.dataExport.push(g.exported);
     if (!keep[gi]) {
       o.dataOff.push(0);

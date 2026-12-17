@@ -39,6 +39,12 @@ struct Emitter {
   Vec<u8>* buf = nullptr;
   Vec<Reloc>* rel = nullptr;
   u32 base = 0;
+  // linker relaxation (shrink: the function may have shortened pairs, by
+  // words): code before placed, and from where a loop's padding stands to its
+  // head (fixed), keeps its size; loops after such code align again (mark)
+  bool shrink = false;
+  u32 placed = 0;
+  Vec<Pair<u32, u32>> fixed;
   bool be;
 
   Emitter(MFunc& fn, Obj& ob, bool bigEndian = false);
@@ -53,6 +59,22 @@ struct Emitter {
   virtual u32 funcAlign() { return 4; }
   virtual u32 codeAlign() { return 4; }  // what instructions need
   virtual u8 padByte() { return 0; }
+  // the alignment of a function with loop heads, and the bytes before one at
+  // a multiple of align, emitted by leadIn (linker relaxation)
+  virtual u32 loopFuncAlign(u32 align) { return align; }
+  virtual bool isPair(const MInst& m) { return false; }
+  virtual void alignMark(u32 bytes) {}
+  bool movable(u32 here) const {
+    for (const Pair<u32, u32>& r : fixed)
+      if (here >= r.first && here < r.second)
+        return false;
+    return shrink && here >= placed;
+  }
+  virtual u32 lead(u32 align) { return (align - o.text.n % align) % align; }
+  virtual void leadIn(u32 bytes, u32 align) {
+    for (; bytes; bytes--)
+      o.text.push(padByte());
+  }
   // loop heads (a natural loop's first block in the layout) start at a
   // multiple of loopAlign() when that takes at most loopPad() bytes of
   // nops(), which run once where the loop is entered by falling into it

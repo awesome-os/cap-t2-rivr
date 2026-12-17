@@ -467,7 +467,7 @@ image, nn16) do not compare equal levels, the others do:
 | LINPACK 100 / 100-u / 500 / 500-u | 117 / 121 / 153 / 149 | 129 / 124 / 155 / 152 | 119 / 108 / 137 / 126 | 119 / 108 / 139 / 125 |
 | SciMark FFT / SOR / MC / sparse / LU | 140 / 261 / 51 / 90 / 109 | 145 / 285 / 72 / 137 / 123 | 122 / 274 / 50 / 113 / 102 | 123 / 260 / 50 / 113 / 106 |
 | CoreMark workloads (iter/s) | 3139 | 3673 | 2459 | 2597 |
-| Richards (ms, lower is better) | 426.3 | 403.1 | 432.1 | 384.4 |
+| Richards (ms, lower is better) | 426.3 | 386.6 | 432.9 | 386.1 |
 | nn16 matvec / matmul / relu (MFLOPS, Melem/s) | 50 / 49 / 31 | 231 / 487 / 1958 | 22 / 22 / 18 | 22 / 22 / 18 |
 | nn16 gelu / softmax (Melem/s) | — | 49 / 45 (scalar 9 / 6) | 5 / 3 | 5 / 3 |
 
@@ -477,9 +477,9 @@ integers and f16/f32: `vsetvli` with 64-bit elements sets `vill`, and
 widening from 32 to 64 bits is an illegal instruction. `+zve32f` keeps to
 that; exact sums of 32-bit lanes add their halves. That kernel keeps the
 vector registers over preemption by other vector processes, signal handlers
-with vector code, system calls and page faults. 218 of 219 test programs built
+with vector code, system calls and page faults. 217 of 219 test programs built
 with `--cpu c906` give the output of the RV64GC build under qemu there (not
-`stdfsproc`, by the board's environment).
+`stdfs` and `stdfsproc`, which check the date: the board's clock is in 1970).
 
 What closed the gaps (cycles at 1.008 GHz, timed loops; no performance
 counters there):
@@ -532,10 +532,16 @@ counters there):
   with them but SVE), from `if (x > m) m = x` too where a target has no scalar
   maximum. Only the sign of a zero result may differ;
   `-fno-associative-math` keeps the scalar order.
+- Richards 403 to 387 ms (gcc `-O3` 386): rivr's RISC-V objects carry the
+  relocations with which GNU ld turns `auipc` and an access into one relative
+  to `gp` (R_RISCV_RELAX), with R_RISCV_ALIGN before the functions and loops
+  that follow and relocations for the branches across. Scalars of up to 8 bytes
+  go to `.sdata` and `.sbss`, zero ones never to `.data`, and the text asks only
+  for the alignment it uses, which GNU ld takes off `gp`'s range (404 to 400 to
+  387 ms in a static program). Only in objects without `-g` and without a
+  frame table (code that can throw), whose tables hold code lengths; ld.lld
+  aligns but does not shorten these pairs; rivr's own linker does not yet.
 Understood and left:
-- Richards 0.95x of gcc `-O3`: 1.6 M `auipc` for globals in 100000 runs, which
-  gcc's linker turns into gp-relative accesses. Globals merged under one base
-  register took 0.5 M instructions away and no time (not kept).
 - `ycbcr`: its strided byte loads cost 0.5 cycles a pixel more over 4 MB than in
   the cache, its three output streams 8 of the 19: one store stream runs at 0.8 a
   pixel, two at 6.4, three at 9.0, as lines are then read before they are

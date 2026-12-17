@@ -15,6 +15,7 @@ struct Rec { unsigned char a; unsigned long long b; unsigned short c; unsigned c
 long long rec(struct Rec* r);
 extern long long total;
 long long addTotal(long long v);
+long long steps(const long long* p, long long n);
 
 struct I2 { long long a, b; };
 struct I3 { long long a, b, c; };
@@ -157,6 +158,7 @@ int check(void) {
   struct SU rsu = makeSU(1.0f * k);
   if (rsu.x != 1.0f || rsu.u.b[0] != 2.0f || rsu.u.b[1] != 3.0f) return 41;
   if (totalPtr != &total || fnTab[1](2 * k, 3) != 7 || libName[3] != 'r') return 42;
+  if (steps(a, 5 * k) != 3101045 || steps(a, 0) != 10102000 || steps(a, 5) != 16303060) return 43;
   return 0;
 }
 
@@ -172,7 +174,9 @@ __asm__(".globl _start\n_start:\n call check\n mov %eax, %ebx\n mov $1, %eax\n i
 #elif defined(__aarch64__)
 __asm__(".globl _start\n_start:\n bl check\n mov x8, #93\n svc #0\n");
 #elif defined(__riscv)
-__asm__(".globl _start\n_start:\n call check\n li a7, 93\n ecall\n");
+// the linker's shortened accesses are relative to gp
+__asm__(".globl _start\n_start:\n .option push\n .option norelax\n lla gp, __global_pointer$\n .option pop\n"
+        " call check\n li a7, 93\n ecall\n");
 #elif defined(__powerpc64__)
 // C code addresses data through the TOC pointer r2
 __asm__(".globl _start\n_start:\n bl 1f\n1: mflr 12\n addis 2, 12, .TOC.-1b@ha\n addi 2, 2, .TOC.-1b@l\n"

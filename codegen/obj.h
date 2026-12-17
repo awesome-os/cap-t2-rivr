@@ -67,12 +67,19 @@ struct Reloc {
 
 // an ELF relocation for a Reloc: the addend adds to the Reloc addend and
 // the referenced function or data; atLabel refers to a local label at the
-// Reloc offset instead (the low part of a RISC-V PC-relative pair)
+// Reloc offset instead (the low part of a RISC-V PC-relative pair); relax: a
+// mark for linkers that shorten code, without a symbol (ObjTarget::linkRelax)
 struct ElfReloc {
   u32 off;
   u32 type;
   i64 addend;
   bool atLabel;
+  bool relax = false;
+};
+
+// a PC-relative branch or jump within a function, from and to text offsets
+struct ElfBranch {
+  u32 off, to, type;
 };
 
 // debug info: a line table row and a call frame event, at text offsets
@@ -149,6 +156,8 @@ struct Obj {
   Vec<LineRow> lines;
   Vec<i64> fdesc;                // per function: its descriptor in relro, -1 none
   i32 got = -1;                  // ObjTarget::mipsDynamic: the global of the GOT's reserved words, its entries after
+  u32 usedAlign = 4;             // the largest alignment the code placed relies on
+  bool shrinks = false;          // the linker may shorten the text so far (ObjTarget::linkRelax)
   i64 ehSyms = -1;               // relro offset of the frame table's word of the symbols' image, -1 none
   const IRModule* ir = nullptr;  // debug descriptions
 };
@@ -234,6 +243,12 @@ struct ObjTarget {
   virtual void emitCallStub(Obj& o, u32 f) {}
   // ELF relocations of r in a relocatable object, see ElfReloc
   virtual void elfRelocs(const Reloc& r, Vec<ElfReloc>& out) = 0;
+  // the linker shortens accesses of data and moves the code after them
+  // (RISC-V): marked by elfRelocs, with relocations for the branches over
+  // them; globals of at most smallData bytes go to .sdata and .sbss
+  bool linkRelax = false;
+  u32 smallData = 0;
+  virtual void elfBranches(const Obj& o, u32 start, u32 end, Vec<ElfBranch>& out) {}
   // the COFF relocation type of r in an object; its field holds the addend
   // (changed here by what the type implies)
   virtual u16 coffReloc(const Reloc& r, i64& addend) { return 0; }

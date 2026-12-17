@@ -802,7 +802,12 @@ void Emitter::run() {
   }
   u32 fa = f.size ? codeAlign() : funcAlign() > la ? funcAlign()
                                                    : la;
-  u32 base0 = (o.text.n + fa - 1) / fa * fa;
+  bool heads = false;
+  for (u8 h : head)
+    heads |= h != 0;
+  if (heads)
+    fa = loopFuncAlign(fa);
+  u32 base0 = o.text.n + lead(fa);
   base = base0;
   // span: an innermost loop's bytes; with a fetch model those fetched per
   // iteration, from the back edge's destination (from bytes past the head)
@@ -848,6 +853,25 @@ void Emitter::run() {
   Vec<Reloc> dummy;
   buf = &tmp;
   rel = &dummy;
+  // blocks that align: loop heads where they stand, others' hosts
+  enum : u8 { AL_NONE,
+              AL_FALLS,
+              AL_JUMPS };
+  Vec<u8> aligns;
+  Vec<u32> res;
+  aligns.assign(nb, AL_NONE);
+  res.assign(nb, 0);
+  for (u32 b = 0, pair = 0; shrink && la > 4 && b < nb; b++) {
+    if (pair) {
+      if (head[b] && !f.blocks[b].rem && (host[b] == b || host[b] == ~0u))
+        aligns[b] = host[b] == b ? AL_JUMPS : AL_FALLS;
+      for (u32 h = b + 1; h < nb; h++)
+        if (head[h] && host[h] == b)
+          aligns[b] = AL_JUMPS;
+    }
+    for (const MInst& m : f.blocks[b].insts)
+      pair |= !(m.flags & MF_DBG) && isPair(m);
+  }
   constexpr u32 placementRounds = 8;
   bool moved = false;
   for (u32 round = 0, changed = 1; changed; round++) {
@@ -913,6 +937,13 @@ void Emitter::run() {
         }
         pad[b] = 0;
       }
+      if (aligns[b] == AL_FALLS) {
+        pad[b] = (4 - (base + pos) % 4) % 4 + la - 4;
+      } else if (aligns[b]) {
+        res[b] = (base + pos + pad[b]) % la;
+        while (pad[b] < la - 4 + res[b])
+          pad[b] += la;
+      }
       if (inner[b] && pad[b] != old)
         changed = 1;
       if (u32 ba = blockAlign(b))
@@ -966,7 +997,7 @@ void Emitter::run() {
     }
     // Move whole alignment units from a fall-through inner loop to the outer entry.
     // Keep intervening short loops within their lines and relax branches again.
-    if (!changed && !moved && round + 1 < placementRounds && !fw && la && ll > la) {
+    if (!changed && !moved && !shrink && round + 1 < placementRounds && !fw && la && ll > la) {
       moved = true;
       u32 outer = 0;
       for (u32 h = 1; h < nb; h++) {
@@ -996,9 +1027,23 @@ void Emitter::run() {
       }
     }
   }
-  while (o.text.n % fa)
-    o.text.push(padByte());
+  u32 used = fa;
+  for (u32 b = 0; b < nb; b++)
+    if (ll && inner[b] && span[b] > la)
+      used = std::max(used, ll);
+  o.usedAlign = std::max(o.usedAlign, used);
+  for (u32 b = 0; shrink && b < nb; b++) {
+    if (!head[b])
+      continue;
+    // (a short loop at a multiple of la crosses no line)
+    if (ll && inner[b] && span[b] > la)
+      placed = boff[b];
+    if (host[b] != b && host[b] != ~0u)
+      fixed.push(Pair<u32, u32>{host[b] == nb ? 0 : boff[host[b]], boff[b]});
+  }
   buf = &o.text;
+  rel = &o.relocs;
+  leadIn(lead(fa), fa);
   nops(carry[nb]);
   u32 start = o.text.n;
   base = start;
@@ -1036,8 +1081,15 @@ void Emitter::run() {
   };
   for (u32 k = 0; k < list.n; k++) {
     const MInst& m = *list[k];
-    if (padAt[k])
+    if (padAt[k] && blockStart[k] && aligns[blockAt[k]]) {
+      u32 r = res[blockAt[k]];
+      nops(padAt[k] - (la - 4) - r);
+      alignMark(la - 4);
+      nops(la - 4);
+      nops(r);
+    } else if (padAt[k]) {
       nops(padAt[k]);
+    }
     u32 before = o.text.n;
     if (blockStart[k])
       for (u32 v = 0; v < open.n; v++)

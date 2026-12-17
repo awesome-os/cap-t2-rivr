@@ -12,7 +12,7 @@
 // a 64-bit hash of the results, printed per group; mix collects them,
 // so the hash's product is in one place
 u64 h = 0;
-[16]u64 res;
+[17]u64 res;  // the most one hash collects
 usize nres = 0;
 
 fn mix(u64 x) {

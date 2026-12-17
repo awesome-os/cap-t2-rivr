@@ -475,7 +475,10 @@ enum RelKind : u16 { REL_PCREL_PAIR,
                      REL_CALL_PAIR,
                      REL_PCREL_LD,
                      REL_PCREL_ST,
-                     REL_JAL };
+                     REL_JAL,
+                     REL_ALIGN };
+// a pair the linker may shorten to an access from gp
+const u16 REL_RELAX = 0x100;
 
 void li(Vec<MInst>& out, u32 rd, i64 v, bool zbs, bool zba = false);
 
@@ -553,6 +556,7 @@ struct RISCV : Target {
   void emitStart(Obj& o, u32 mainIdx, u8 mainTy, bool args) override;
   void applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) override;
   void elfRelocs(const Reloc& r, Vec<ElfReloc>& out) override;
+  void elfBranches(const Obj& o, u32 start, u32 end, Vec<ElfBranch>& out) override;
   const char* opName(u16 op) override;
   const char* regName(u32 r, char* buf) override;
   u8 symKind(u16 op) override;

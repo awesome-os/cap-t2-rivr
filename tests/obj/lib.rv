@@ -1,5 +1,6 @@
 // rivr functions called from C: integer and float arguments, narrow
 // types, pointers, data and structs; a library object without main
+// obj-reloc: rv64 R_RISCV_RELAX R_RISCV_ALIGN
 pub struct Rec {
     u8 a;
     u64 b;
@@ -48,6 +49,33 @@ pub i64 total = 5;
 pub fn i64 addTotal(i64 v) {
     total += v;
     total
+}
+
+// private globals before, between and after branches and loops: a linker
+// that shortens the accesses moves the code around them
+i64 runs, hits;
+i32 factor = 3;
+[10]i32 counts;
+
+pub fn i64 steps(*i64 p, i64 n) {
+    runs += 1;
+    if n <= 0 {
+        hits += 100;
+        return runs * 1000 + hits * 100000;
+    }
+
+    i64 s = 0;
+    for (i64 i = 0; i < n; i += 1)
+        s += p[i] * factor as i64;
+    factor += 1;
+    if (s & 1 != 0)
+        hits += 1;
+    else
+        hits += 2;
+
+    for (i64 i = 0; i < n; i += 1)
+        counts[i % 10] += p[i] as i32;
+    return s + runs * 1000 + hits * 100000 + counts[2] as i64 * 1000000;
 }
 
 // structs by value in each class of the calling conventions: integer

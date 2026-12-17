@@ -276,7 +276,7 @@ vector_variants() {
 # the GNU simulator in $BFIN_SIM (rivr's runner decodes only the
 # instructions rivr emits); the obj mode is left out where they are missing,
 # and for avr, whose objects with main need the startup stub's layout (not
-# yet)
+# yet). For RISC-V a GNU ld in $RV64_LD also shortens the accesses of globals
 IA64_CROSS=${IA64_CROSS:-/srv/t2/build/ia64-desktop-26.8-desktop-ia64-itanium2-linux/TOOLCHAIN/cross/bin}
 M68K_CROSS=${M68K_CROSS:-/srv/t2/build/m68k-desktop-26.9-desktop-m68k-linux/TOOLCHAIN/cross/bin}
 HPPA_CROSS=${HPPA_CROSS:-hppa-linux-gnu-} HPPA64_CROSS=${HPPA64_CROSS:-hppa64-linux-gnu-}
@@ -287,6 +287,7 @@ obj_ld() {
 	case $1 in
 	ia64) echo "$IA64_CROSS/ia64-t2-linux-gnu-ld" ;;
 	m68k) echo "$M68K_CROSS/m68k-t2-linux-gnu-ld" ;;
+	rv64) echo "${RV64_LD:-ld.lld}" ;;
 	alpha) echo "$ALPHA_LD" ;;
 	sparc) echo "$SPARC32_LD" ;;
 	hppa) echo "${HPPA_CROSS}ld" ;;
@@ -740,7 +741,10 @@ part_obj() {
 				$(obj_run $TARGET) $OUT/check
 				code=$?
 			fi
-			if [ $code = 0 ]; then pass=$((pass+1)); else
+			for r in $(sed -n "s,^// obj-reloc: *$TARGET ,,p" tests/obj/lib.rv); do
+				llvm-readelf -r $OUT/lib.o | grep -q " $r " || code="(no $r)"
+			done
+			if [ "$code" = 0 ]; then pass=$((pass+1)); else
 				echo "FAIL $TARGET $OPT obj C ABI check $code"; fail=$((fail+1))
 			fi
 		else

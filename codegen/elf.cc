@@ -343,6 +343,23 @@ void rela(Out& r, ObjTarget& T, u64 off, u32 sym, u32 type, i64 addend, Vec<u8>&
     r.word((u64)addend);
 }
 
+// RELA records by offset, those of one offset in their order
+static void sortRelas(Out& r) {
+  u32 W = r.is64 ? 8 : 4, n = r.b.n / (3 * W);
+  Vec<Pair<u64, u32>> order;
+  for (u32 k = 0; k < n; k++)
+    order.push(Pair<u64, u32>{getN(&r.b[k * 3 * W], W, r.be), k});
+  std::sort(order.p, order.p + n, [](const Pair<u64, u32>& a, const Pair<u64, u32>& b) {
+    return a.first != b.first ? a.first < b.first : a.second < b.second;
+  });
+  Vec<u8> out;
+  out.reserve(r.b.n);
+  for (const Pair<u64, u32>& p : order)
+    for (u32 k = 0; k < 3 * W; k++)
+      out.push(r.b[p.second * 3 * W + k]);
+  r.b = std::move(out);
+}
+
 // The file offsets of an executable's text, read-only and writable data: one
 // after the other behind the headers. Each segment is at the address of its
 // page plus its offset in that page (the gABI: p_vaddr and p_offset are
@@ -670,8 +687,13 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
       setN(&s.data[f.off], 0, f.size, T.bigEndian);
   const char* rel = T.elfRel ? ".rel" : ".rela";
   // loop heads align within it (Emitter::loopAlign)
+  // linker relaxation: not with code lengths in tables (DWARF, frames)
+  bool relax = T.linkRelax && !debug && o.ehSyms < 0;
+  for (const ObjFunc& fn : o.funcs)
+    relax &= !fn.emitted || !fn.section;
   u16 secIdx[Global::NONE] = {};  // by Global::Sect
-  u16 textIdx = e.addCoreSections(o, L0, o.textAlign, secIdx, 1);
+  // gp's range as the linker counts it shrinks by the largest section alignment
+  u16 textIdx = e.addCoreSections(o, L0, T.linkRelax ? o.usedAlign : o.textAlign, secIdx, 1);
 
   // Custom ELF sections from section("...") attributes on functions and globals.
   Vec<u32> cCodeSyms, cDataSyms;
@@ -788,7 +810,10 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
         memset(&buf[at], 0, (size_t)sz);
     }
     u64 fl = SHF_ALLOC | (cDataWrite[c] ? SHF_WRITE : 0);
-    u16 si = e.section(S(cDataSyms[c]), SHT_PROGBITS, fl, 0, buf.n, secAl, &buf);
+    bool zero = true;
+    for (u32 g = 0; g < o.dataOff.n; g++)
+      zero &= o.dataSec[g] == Global::BSS || o.dataSec[g] == Global::NONE || o.dataSection[g] != cDataSyms[c];
+    u16 si = e.section(S(cDataSyms[c]), zero ? SHT_NOBITS : SHT_PROGBITS, fl, 0, buf.n, secAl, zero ? nullptr : &buf);
     cDataIdx.push(si);
     for (u32 g = 0; g < o.dataOff.n; g++)
       if (o.dataSec[g] != Global::NONE && g < o.dataSection.n && o.dataSection[g] == cDataSyms[c])
@@ -908,6 +933,29 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
                            (u64)((i64)o.relocs[i].off + cDelta), 0);
       }
   }
+  // the branches of functions with shortened accesses that cross one
+  Vec<ElfBranch> branches;
+  Vec<u32> brSym;
+  if (relax) {
+    Vec<u32> sites;
+    for (u32 i = 0; i < o.relocs.n; i++)
+      for (const ElfReloc& x : perReloc[i])
+        if (x.relax && x.off == o.relocs[i].off)
+          sites.push(x.off);
+    std::sort(sites.p, sites.p + sites.n);
+    auto after = [&](u32 at) { return (u32)(std::lower_bound(sites.p, sites.p + sites.n, at) - sites.p); };
+    for (const ObjFunc& fn : o.funcs) {
+      if (!fn.emitted || after(fn.off) == after(fn.off + fn.size))
+        continue;
+      Vec<ElfBranch> all;
+      T.elfBranches(o, fn.off, fn.off + fn.size, all);
+      for (const ElfBranch& b : all)
+        if (after(b.off < b.to ? b.off : b.to) != after(b.off < b.to ? b.to : b.off)) {
+          branches.push(b);
+          brSym.push(e.local(".Lto", STT_NOTYPE, textIdx, b.to, 0));
+        }
+    }
+  }
   Vec<u32> funcSym;
   Vec<u32> dataSym;
   addSymbols(e, o, textIdx, secIdx, 0, L0, funcSym, dataSym, &fSecOv, &fOffOv, &dSecOv, &dOffOv);
@@ -941,6 +989,11 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     Out& dstR = cIdx >= 0 ? cTmp : rt;
     Vec<u8>& dstBytes = cIdx >= 0 ? e.owned[ownCCode + (u32)cIdx] : (filterText ? e.owned[ownText] : o.text);
     for (ElfReloc& x : perReloc[i]) {
+      if (x.relax) {
+        if (relax)
+          rela(dstR, T, x.off, 0, x.type, x.addend, dstBytes, 4);
+        continue;
+      }
       if (x.atLabel) {
         rela(dstR, T, (u64)((i64)x.off + cDelta), label[i], x.type, 0, dstBytes, 4);
         continue;
@@ -957,6 +1010,10 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     if (cIdx >= 0)
       e.owned[ownCRela + (u32)cIdx] = std::move(cTmp.b);
   }
+  for (u32 k = 0; k < branches.n; k++)
+    rela(rt, T, branches[k].off, brSym[k], branches[k].type, 0, o.text, 4);
+  if (branches.n)
+    sortRelas(rt);
   e.owned[OWN_RELA_TEXT] = std::move(rt.b);
   relaSec(".text", textIdx, e.owned[OWN_RELA_TEXT]);
   for (u32 c = 0; c < cCodeSyms.n; c++)
