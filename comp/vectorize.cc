@@ -511,7 +511,8 @@ struct Vectorizer : VecBase {
   Block* cleanup = nullptr;    // tail checks reached only when the unrolled loop leaves work
   bool noAliasPair = false;    // distinct bases in guarded vector loop are disjoint across unrolled copies
   bool halfPeelBaseInLoop = false;
-  Vec<Inst*> whole;    // by mem index: the unpacked load's whole vector of this step
+  Vec<Inst*> whole;    // by mem index: the unpacked load's whole vector of this step, a packed store's address
+  Vec<Inst*> packed;   // by mem index * S + part: a packed store's values
   u32 nld = 0;         // the alignment checks of loads that may realign, from here on
   bool ral = false;    // the vector loops being emitted realign them
   bool ralOk = false;  // registers for their streams
@@ -3485,6 +3486,24 @@ struct Vectorizer : VecBase {
     const Mem& m = mem[j];
     return U.unpack && m.op->op == Op::Load && grp[j] == ~0u && m.st == 1 && m.sz < S && !loadAfterStore(j) ? S / m.sz : 1;
   }
+  // a store of narrower elements that packs parts vectors into a whole one
+  // (VNarrow) at the last of them: no load may read its bytes before (bases
+  // disjoint across the copies of a guarded vector loop, noAliasPair)
+  RIVR_NOINLINE u32 packs(u32 j) {
+    const Mem& m = mem[j];
+    if (!U.bytes || m.op->op != Op::Store || grp[j] != ~0u || m.st != 1 || m.sz >= S || m.rev || slast[j] != ~0u || isVecFloat(lane))
+      return 1;
+    for (u32 cur = S / 2; cur >= m.sz; cur /= 2)
+      if (!(U.caps[laneType(cur) - IT_V8] & VC_NARROW))
+        return 1;
+    for (u32 q = 0; q < mem.n; q++) {
+      const Mem& p = mem[q];
+      bool apart = (inVecLoop && noAliasPair) || !mayAliasBase(M, m.base, p.base, true) || p.sz != m.sz || p.st != 1;
+      if (p.op->op == Op::Load && (same(m, p) || !apart))
+        return 1;
+    }
+    return S / m.sz;
+  }
   // a load that realigns: whole vectors, one per step (unpacked: per parts vectors)
   RIVR_NOINLINE bool realignable(u32 j) {
     if (!U.realign || mem[j].op->op != Op::Load || loadAfterStore(j))
@@ -4021,7 +4040,31 @@ struct Vectorizer : VecBase {
             v = make(b, Op::VReverse, v->ty, v);
             v->size = (u8)vbytes();
           }
-          Inst* st = make(b, Op::VStore, IT_VOID, vectorAddr(b, mem[j], idx, off), v, vl);
+          Inst *sa = vectorAddr(b, mem[j], idx, off), *svl = vl;
+          u32 np = bm ? 1 : packs(j);
+          bool pack = np > 1 && curCopies >= np && curCopies % np == 0;
+          if (pack) {
+            // packed: the parts' values narrowed pairwise, one whole vector
+            // stored at the first part's address
+            u32 part = (u32)(off / (vbytes() / S)) % np;
+            if (!part)
+              whole[j] = sa;
+            packed[j * S + part] = v;
+            if (part + 1 < np)
+              continue;
+            Vec<Inst*> vs;
+            for (u32 q = 0; q < np; q++)
+              vs.push(packed[j * S + q]);
+            for (u32 cur = S / 2; cur >= mem[j].sz; cur /= 2) {
+              for (u32 q = 0; q < vs.n / 2; q++)
+                vs[q] = make(b, Op::VNarrow, laneType(cur), vs[2 * q], vs[2 * q + 1]);
+              vs.resize(vs.n / 2);
+            }
+            v = vs[0];
+            sa = whole[j];
+            svl = k(b, vbytes() / mem[j].sz);
+          }
+          Inst* st = make(b, Op::VStore, IT_VOID, sa, v, svl);
           st->size = (u8)mem[j].sz;
           st->aux = aligned(mem[j]);
           u8 stc = x->tc;
@@ -4032,7 +4075,7 @@ struct Vectorizer : VecBase {
           st->tc = stc;
           if (inVecLoop && curCopies >= 2 && noAliasPair)
             st->ptr = true;
-          if (mem[j].sz < S && !isVecFloat(lane)) {
+          if (mem[j].sz < S && !isVecFloat(lane) && !pack) {
             bool ufit = true;
             if (slast[j] != ~0u) {
               for (u32 k = 0; k < mem.n && ufit; k++)
@@ -4756,6 +4799,7 @@ struct Vectorizer : VecBase {
     }
     vmap.resize(f->nextId);
     whole.resize(mem.n);
+    packed.resize(mem.n * S);
     splats.resize(f->nextId);
     masks.resize(f->nextId);
     inG.resize(f->nextId);
