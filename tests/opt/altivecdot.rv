@@ -1,0 +1,42 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: cpu ext
+// byte dot products of structures (vmsumubm) on AltiVec, whose loads
+// realign: the store peeled to alignment, the structures realigned at
+// every misalignment of the two arrays
+// ir-target: ppc
+// ir-flags: -O3 --cpu 7400
+// asm: vmsumubm
+// asm: vperm
+
+const isize N = 203;
+
+[4 * N + 16]u8 rgba;
+[N + 16]u8 y;
+
+fn gray(*u8 d, *u8 s, isize n) {
+    for (isize i = 0; i < n; i += 1) {
+        u32 r = s[4 * i] as u32, g = s[4 * i + 1] as u32, b = s[4 * i + 2] as u32;
+        d[i] = ((77 * r + 150 * g + 29 * b + 128) >> 8) as u8;
+    }
+}
+
+fn isize main() {
+    isize bad = 0;
+    for (isize i = 0; i < 4 * N + 16; i += 1)
+        rgba[i] = ((i * 89) % 256) as u8;
+    for (isize o = 0; o < 16; o += 1) {
+        for (isize p = 0; p < 16; p += 5) {
+            isize n = N - o;
+            gray(&y[p], &rgba[o], n);
+            for (isize i = 0; i < n; i += 1) {
+                isize q = o + 4 * i;
+                isize e = (77 * rgba[q] as isize + 150 * rgba[q + 1] as isize +
+                    29 * rgba[q + 2] as isize + 128) >> 8;
+                bad += (y[p + i] as isize != e) as isize;
+            }
+        }
+    }
+    bad
+}

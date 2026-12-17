@@ -514,6 +514,7 @@ struct Vectorizer : VecBase {
   Vec<Inst*> whole;    // by mem index: the unpacked load's whole vector of this step, a packed store's address
   Vec<Inst*> packed;   // by mem index * S + part: a packed store's values
   u32 nld = 0;         // the alignment checks of loads that may realign, from here on
+  Vec<u32> ldChk;      // their accesses
   bool ral = false;    // the vector loops being emitted realign them
   bool ralOk = false;  // registers for their streams
   u32 ralCtl = 0;      // of them the first ralCtl keep their control, the others compute it each step
@@ -2765,19 +2766,25 @@ struct Vectorizer : VecBase {
       unal = true;
     if (!emit || !U.align || reverse)
       return true;
+    // equal steps among the accesses that stay aligned (realigned loads need not)
     Vec<u32> al;
+    u32 lead = ~0u;
     bool even = true;
     for (u32 j = 0; j < mem.n; j++)
-      if (grp[j] == ~0u || mem[j].disp == groups[grp[j]].start) {
+      if (grp[j] == ~0u || mem[j].disp == groups[grp[j]].start)
         al.push(j);
-        even &= mem[j].st * mem[j].sz == mem[al[0]].st * mem[al[0]].sz;
-      }
+    for (u32 pass = 0; pass < 2 && lead == ~0u; pass++)
+      for (u32 j : al)
+        if (pass || checked(j)) {
+          lead = lead == ~0u ? j : lead;
+          even &= mem[j].st * mem[j].sz == mem[lead].st * mem[lead].sz;
+        }
     // alignOpt (CPU model): peeled only where an access gains, else unaligned
     unal = false;
     bool gain = !U.alignOpt;
     for (u32 j : al)
       gain |= aligned(mem[j]) != 0;
-    peel = al.n && even && gain && U.bytes ? al[0] : ~0u;
+    peel = al.n && even && gain && U.bytes ? lead : ~0u;
     // realignment: a store peeled where there is one, the loads' checks last
     for (u32 j : al)
       if (U.realign && peel != ~0u && mem[j].op->op == Op::Store && mem[peel].op->op != Op::Store)
@@ -2786,6 +2793,7 @@ struct Vectorizer : VecBase {
     unal = peel == ~0u && U.alignOpt;
     if (unal)
       return true;
+    ldChk.clear();
     for (u32 pass = 0; pass < 2; pass++) {
       nld = unsafe.n;
       for (u32 j : al) {
@@ -2794,6 +2802,13 @@ struct Vectorizer : VecBase {
         Inst* a = addr(G, mem[j], use(i0, G));
         if (peel != ~0u && j == peel)
           continue;
+        if (pass)
+          ldChk.push(j);
+        // another step than the peeled access: congruent only after the peel
+        if (peel != ~0u && mem[j].st * mem[j].sz != mem[peel].st * mem[peel].sz) {
+          unsafe.push(k(G, 1));
+          continue;
+        }
         if (peel != ~0u)
           a = mkW(G, Op::Sub, a, addr(G, mem[peel], use(i0, G)));
         unsafe.push(mkW(G, Op::Ne, make(G, Op::And, IT_W, a, k(G, U.align - 1)), k(G, 0)));
@@ -3456,12 +3471,8 @@ struct Vectorizer : VecBase {
   // to their bytes, where the unit needs it)
   u32 aligned(const Mem& m) { return U.align >= vbytes() && !unal && m.st == 1 && (m.sz == S || !U.alignOpt) ? 2 : 0; }
   // the access of a load's vector: its own, a group's structures
-  Mem streamOf(u32 j) {
-    if (grp[j] == ~0u)
-      return mem[j];
-    const Group& g = groups[grp[j]];
-    return Mem{nullptr, g.base, g.start, g.sz, nullptr, g.st};
-  }
+  Mem streamOf(u32 j) { return grp[j] == ~0u ? mem[j] : groupMem(groups[grp[j]]); }
+  static Mem groupMem(const Group& g) { return Mem{nullptr, g.base, g.start, g.sz, nullptr, g.st}; }
   static bool sameAt(const Mem& a, const Mem& b) { return same(a, b) && a.disp == b.disp && a.sz == b.sz && a.st == b.st; }
   // a load after an aliasing store in the vector body: cannot pre-load ahead
   // of later copies (VUnpack) or carry a previous aligned vector (VRealign)
@@ -3511,7 +3522,7 @@ struct Vectorizer : VecBase {
     if (grp[j] == ~0u)
       return mem[j].st == 1 && (mem[j].sz == S || parts(j) > 1);
     const Group& g = groups[grp[j]];
-    return !g.seg && g.st * g.sz == S;
+    return (!g.seg && g.st * g.sz == S) || g.dotb;
   }
   // the streams of the vector loops from index i: those of loads not at the
   // peeled array, their permute controls (the address modulo the vector)
@@ -3524,7 +3535,8 @@ struct Vectorizer : VecBase {
         dup |= sameAt(s.m, m);
       if (!dup)
         streams.push(Stream{m, streams.n < ralCtl ? make(G, Op::VAlignCtl, IT_V8, addr(G, m, i)) : nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                            parts(j) > 1 ? laneType(m.sz) : vty(mem[j].op), parts(j), streams.n < ncarry});
+                            parts(j) > 1 || (grp[j] != ~0u && groups[grp[j]].dotb) ? laneType(m.sz) : vty(mem[j].op), parts(j),
+                            streams.n < ncarry});
     }
   }
   RIVR_NOINLINE u8 groupTc(u32 gi) {
@@ -3954,15 +3966,20 @@ struct Vectorizer : VecBase {
               dotSign = make(G, Op::VSplat, IT_V8, k(G, 0x80));
             if (g.dotOff && !g.dotOffVec)
               g.dotOffVec = make(G, Op::VSplat, IT_V16, k(G, g.dotOff));
+            // whole vectors of the structures, realigned where the loop does
+            auto ld = [&](Inst* a) {
+              Inst* v = vload(b, groupMem(g), a, k(b, U.bytes), IT_V8);
+              if (v->op == Op::VLoad)
+                v->size = 1;
+              return v;
+            };
             Inst* a0 = saddr(b, g.base, g.st, g.start, idx, off);
-            Inst* v0 = make(b, Op::VLoad, IT_V8, a0, k(b, U.bytes));
-            v0->size = 1;
+            Inst* v0 = ld(a0);
             if (g.dotBias)
               v0 = make(b, Op::Xor, IT_V8, dotSign, v0);
             Inst* d;
             if (g.st == 4) {
-              Inst* v1 = make(b, Op::VLoad, IT_V8, make(b, Op::Add, IT_W, a0, k(b, U.bytes)), k(b, U.bytes));
-              v1->size = 1;
+              Inst* v1 = ld(make(b, Op::Add, IT_W, a0, k(b, U.bytes)));
               if (g.dotBias)
                 v1 = make(b, Op::Xor, IT_V8, dotSign, v1);
               d = make(b, Op::VDotB, IT_V16, v0, v1, g.dotVec);
@@ -4212,7 +4229,7 @@ struct Vectorizer : VecBase {
   }
   RIVR_NOINLINE bool canDeferLoopStores(u32 copies, u32& batch) {
     batch = copies;
-    if (copies <= 1 || hasDep() || ralOk)
+    if (copies <= 1 || hasDep())
       return false;
     bool hasReadGrp = false;
     for (const Group& g : groups) {
@@ -4912,12 +4929,10 @@ struct Vectorizer : VecBase {
       if (p == P)
         p = GC;
     GC->succs.push(H);
-    // ra: the loads' alignment checks (soft) choose between the peeled loops
-    Inst *any = nullptr, *soft = nullptr;
-    for (u32 j = 0; j < unsafe.n; j++) {
-      Inst*& a = ra && j >= nld ? soft : any;
-      a = a ? mkW(GC, Op::Or, a, unsafe[j]) : unsafe[j];
-    }
+    // ra: the loads' alignment after the peel chooses between the peeled loops
+    Inst* any = nullptr;
+    for (u32 j = 0; j < (ra ? nld : unsafe.n); j++)
+      any = any ? mkW(GC, Op::Or, any, unsafe[j]) : unsafe[j];
     if (pl) {
       // peeling for alignment (Bik, Girkar, Grey and Tian, IJPP 2002; GCC,
       // LLVM): H enters the vector loops at an aligned mem[peel], never after a failed check
@@ -4961,6 +4976,12 @@ struct Vectorizer : VecBase {
       condbr(H, mkW(H, Op::Eq, m, want), D, H2);
       Block* Q = ra ? block() : G;
       condbr(D, fits(D, iv, vbytes() / S), Q, H2);
+      // the loads realign unless aligned where the vector loops start
+      Inst* soft = nullptr;
+      for (u32 j = 0; ra && j < ldChk.n; j++) {
+        Inst* c = mkW(Q, Op::Ne, make(Q, Op::And, IT_W, addr(Q, mem[ldChk[j]], iv), k(Q, U.align - 1)), k(Q, 0));
+        soft = soft ? mkW(Q, Op::Or, soft, c) : c;
+      }
       if (ra)
         condbr(Q, soft, GU, G);
     } else if (!ordered) {
