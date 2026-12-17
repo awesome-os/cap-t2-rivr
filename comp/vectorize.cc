@@ -1208,7 +1208,7 @@ struct Vectorizer : VecBase {
         return false;
     }
     // Mixed loops use full-width or widening integer loads and may truncate integer stores.
-    if (mixed && (!(caps() & (VC_CVT | VC_FTOI)) || masked || ivLane || groups.n || U.realign))
+    if (mixed && (!(caps() & (VC_CVT | VC_FTOI)) || masked || ivLane || groups.n))
       return false;
     // lane masks: the logic of the lanes
     if (masked && !(caps() & VC_LOGIC))
@@ -3524,7 +3524,7 @@ struct Vectorizer : VecBase {
         dup |= sameAt(s.m, m);
       if (!dup)
         streams.push(Stream{m, streams.n < ralCtl ? make(G, Op::VAlignCtl, IT_V8, addr(G, m, i)) : nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                            parts(j) > 1 ? laneType(m.sz) : lane, parts(j), streams.n < ncarry});
+                            parts(j) > 1 ? laneType(m.sz) : vty(mem[j].op), parts(j), streams.n < ncarry});
     }
   }
   RIVR_NOINLINE u8 groupTc(u32 gi) {

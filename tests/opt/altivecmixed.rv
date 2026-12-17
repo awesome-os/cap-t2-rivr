@@ -1,0 +1,54 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: cpu ext
+// loops of integers and floats on AltiVec, whose loads realign: words and
+// bytes to f32 lanes, f32 lanes to words, at every misalignment
+// ir-target: ppc
+// ir-flags: --cpu 7400
+// asm: vcfsx
+// asm: vctsxs
+// asm: vperm
+
+const isize N = 77;
+
+[N + 8]f32 y;
+[N + 8]i32 w;
+[N + 8]u8 b;
+
+fn scale(*f32 d, *i32 s, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = s[i] as f32 * 0.5;
+}
+
+fn bytes(*f32 d, *u8 s, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = s[i] as f32 + 1.0;
+}
+
+fn quantize(*i32 d, *f32 s, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = (s[i] * 4.0) as i32;
+}
+
+fn isize main() {
+    isize bad = 0;
+    for (isize o = 0; o < 4; o += 1) {
+        for (isize p = 0; p < 4; p += 1) {
+            for (isize i = 0; i < N + 8; i += 1) {
+                w[i] = ((i * 37) % 101 - 50) as i32;
+                b[i] = ((i * 53) % 256) as u8;
+            }
+            scale(&y[o], &w[p], N);
+            for (isize i = 0; i < N; i += 1)
+                bad += (y[o + i] * 2.0 != w[p + i] as f32) as isize;
+            quantize(&w[p], &y[o], N - o);
+            for (isize i = 0; i < N - o; i += 1)
+                bad += (w[p + i] as isize != ((i + p) * 37 % 101 - 50) * 2) as isize;
+            bytes(&y[o], &b[o + p], N - p);
+            for (isize i = 0; i < N - p; i += 1)
+                bad += (y[o + i] != b[o + p + i] as f32 + 1.0) as isize;
+        }
+    }
+    bad
+}
