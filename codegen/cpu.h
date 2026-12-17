@@ -16,6 +16,13 @@ struct OpCost {
   u8 early = 0;
 };
 
+// CpuModel::tune. CT_VEC_INORDER, CT_FP_INORDER: out of order, but the vector
+// or scalar FP unit issues in order without renaming: registers spread,
+// matching regions list scheduled
+enum CpuTune : u8 { CT_VEC_INORDER = 1,
+                    CT_FP_INORDER = 2,
+                    CT_SPREAD = 4 };  // out of order: integer registers spread, the order stays
+
 struct CpuModel {
   // --- identity and implied extensions ---
   const char* name;
@@ -52,9 +59,7 @@ struct CpuModel {
   // a fused multiply-add's latency through its addend where that is
   // forwarded late (0: the product class's)
   u8 fmaAcc = 0;
-  // out of order, but its vector (bit 0) and/or scalar FP (bit 1) unit issues
-  // in order without renaming: registers spread, matching regions list scheduled
-  u8 vecInOrder = 0;
+  u8 tune = 0;  // CpuTune
   // out-of-order issue from dispatch groups formed in order: up to group
   // slots, the last a branch's (0: none); bit s of groupSide: slot s feeds
   // the second of a class's two units

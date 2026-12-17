@@ -834,6 +834,53 @@ RIVR_NOINLINE bool Opt::slotPrivateAt(u32 s, Block* b) {
   return idx < slotReachBits.n && !(slotReachBits[idx] >> (bit & 63) & 1);
 }
 
+// An indirect call's target is loaded before unrelated work of its block:
+// a mispredicted call waits for the target, so its loads issue first.
+void Opt::earlyCallTargets() {
+  Vec<u32> in;  // by id: the call whose target's slice it is in
+  Vec<Inst*> slice, rest;
+  u32 n = 0;
+  for (Block* b : f->blocks)
+    for (u32 c = 0; c < b->insts.n; c++) {
+      Inst* call = b->insts[c];
+      if (call->op != Op::CallInd || call->args[0]->bb != b || call->args[0]->op != Op::Load)
+        continue;
+      if (!n++) {
+        slotEscapeAnalysis();
+        in.assign(f->nextId, 0);
+      }
+      in[call->args[0]->id] = n;
+      slice.clear();
+      rest.clear();
+      u32 p = c;
+      for (; p > 0; p--) {
+        Inst* i = b->insts[p - 1];
+        if (i->op == Op::Phi)
+          break;
+        if (in[i->id] == n && isPure(i)) {
+          for (Inst* a : i->args)
+            in[a->id] = n;
+          slice.push(i);
+          continue;
+        }
+        bool stop = in[i->id] == n || i->vol || (effect(i) && i->op != Op::Store);
+        for (u32 k = 0; k < slice.n && !stop && i->op == Op::Store; k++)
+          stop = slice[k]->op == Op::Load &&
+                 mayAlias(i->args[0], irAccessBytes(i), slice[k]->args[0], slice[k]->size, b, i->tc, slice[k]->tc);
+        if (stop)
+          break;
+        rest.push(i);
+      }
+      // both were collected backwards
+      for (u32 k = slice.n; k-- > 0;)
+        b->insts[p++] = slice[k];
+      for (u32 k = rest.n; k-- > 0;)
+        b->insts[p++] = rest[k];
+    }
+  if (n)
+    memEpoch++;
+}
+
 // an object no pointer of other code or of unknown origin can reach
 bool Opt::privateObject(Inst* obj) {
   if (!obj)

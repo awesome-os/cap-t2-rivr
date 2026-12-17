@@ -329,9 +329,9 @@ SpacemiT K3 (`spacemit,x100`, `rv64 --cpu rva23 --cpu +zfh+zvfh`, `rivr -O2` vs 
 
 SiFive P550 (EIC7700X, `rv64 --cpu p550`, `rivr -O2` vs `gcc 14.2`):
 
-- **SHA-256 / Dhrystone / CoreMark**: 1.47× / 2.4× `gcc -O2` / 15,592 iter/s (1.26× `gcc -O3 -march=native`)
-- **UTF-8 / Adler-32**: `lead` 8.8 GB/s (1.84× `gcc -O3`, on doublewords without V), `valid-m` 212 MB/s (1.02×), `sums` 913 MB/s (1.70×)
-- **SciMark / LINPACK / NN16**: composite 1.10× / 1.02–1.10× / 1.5–3.4× `gcc -O3`; image 0.90× (`ycbcr`) to 1.50×, Richards 0.98× `gcc -O2`
+- **SHA-256 / Dhrystone / CoreMark**: 1.47× / 2.4× `gcc -O2` / 15,505 iter/s (1.24× `gcc -O3 -march=native`)
+- **UTF-8 / Adler-32**: `lead` 8.8 GB/s (1.84× `gcc -O3`, on doublewords without V), `valid-m` 212 MB/s (1.04×), `sums` 924 MB/s (1.72×)
+- **SciMark / LINPACK / NN16**: composite 1.13× / 1.02–1.10× / 1.5–3.4× `gcc -O3`; image 0.98× (`ycbcr`) to 1.47×, Richards 0.97× `gcc -O2` (1.00× without `--cpu`)
 
 See [HISTORY.md](HISTORY.md) for detailed per-target benchmarks across x86-64, i386, AArch64, RISC-V, PowerPC, IA-64, Alpha, SPARC, PA-RISC, MIPS, m68k, SH-4, i860, and Blackfin.
 

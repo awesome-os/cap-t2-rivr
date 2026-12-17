@@ -838,8 +838,8 @@ RIVR_NOINLINE static void configureIRModule(IRModule& M, Target& T, const Compil
   T.leaAgu = opt.cpu && opt.cpu->leaAgu;
   T.spreadRegs = 0;
   if (opt.cpu && opt.cpu->cost && opt.optLevel) {
-    u8 io = opt.cpu->vecInOrder;
-    T.spreadRegs = opt.cpu->ooo && !opt.cpu->group ? ((io & 1 ? 1 << RC_VEC : 0) | (io & 2 ? 1 << RC_FP : 0)) : 0xff;
+    u8 tn = opt.cpu->tune;
+    T.spreadRegs = opt.cpu->ooo && !opt.cpu->group ? ((tn & CT_VEC_INORDER ? 1 << RC_VEC : 0) | (tn & CT_FP_INORDER ? 1 << RC_FP : 0) | (tn & CT_SPREAD ? 1 << RC_INT : 0)) : 0xff;
   }
   M.unroll = opt.unroll >= 0 ? (u8)opt.unroll : 4;
   u8 md = opt.cpu && opt.cpu->cost ? opt.cpu->mulDigits(OC_MUL, T.shAddCls) : 0;

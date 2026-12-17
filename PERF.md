@@ -343,7 +343,7 @@ in-order schedule, `armv7` out-of-order model, `reloadCopy`, barrel-shifter
 `ror #imm` folding, NEON `vshrn`/`vrshrn` and `vmull`/`vmlal`/`vmlsl` fusion,
 NEON `vclt #0`, `CondBr(And/Or)` folding with flag reuse), `df531fd`..`919260a`
 (4-bit condition-code predication, NEON `vaddw`/`vsubw`/`vabs`/`vqmovun`/`vmvn`,
-`armv7` in-order VFP/NEON register spreading via `vecInOrder`), and
+`armv7` in-order VFP/NEON register spreading via `CpuModel::tune`), and
 `aeb0d91`..`760fedc` (reverted rotate-tree factoring, `P_TAIL` sibling tail
 calls, 2-insn non-PIC `movw`/`movt`, hoisted `vdup` + `vshll`, 4× `EarlyExit`
 with deferred `vclt #0` over balanced `vorr` tree):
@@ -400,16 +400,16 @@ baseline; `--cpu p550` and gcc `-O3 -march=native` add Zba and Zbb:
 |---|---:|---:|---:|---:|
 | SHA-256 (MB/s) | 100.2 (1.47x) | — | 68.2 | — |
 | Dhrystone (cycles per run, perf) | 38.2 (2.4x) | — | 91.5 | — |
-| UTF-8 ascii / count / lead (MB/s) | 898 / 1437 / 8812 | 898 / 1437 / 8815 | 898 / 765 / 769 | 898 / 765 / 4783 |
-| UTF-8 latin1 / valid-a / valid-m | 1642 / 898 / 212 | 1639 / 898 / 212 | 1071 / 898 / 179 | 1072 / 898 / 208 |
-| Adler-32 bytes / sums (MB/s) | 1433 / 921 | 1534 / 913 | 1066 / 537 | 1066 / 537 (zlib 1686) |
-| image rgba-y / planar-y / ycbcr / blend | 383 / 335 / 147 / 315 | 383 / 334 / 146 / 312 | 315 / 267 / 160 / 293 | 298 / 267 / 162 / 293 |
-| image adds / thresh / blur / sobel | 669 / 1128 / 170 / 120 | 667 / 1127 / 171 / 147 | 160 / 767 / 170 / 88 | 446 / 767 / 172 / 139 |
-| LINPACK 100 / 100-u / 500 / 500-u | 1218 / 1209 / 1184 / 1180 | 1215 / 1213 / 1187 / 1190 | 1117 / 1175 / 1079 / 1169 | 1119 / 1171 / 1079 / 1164 |
-| SciMark composite (MFLOPS) | 841 | 874 | 716 | 793 |
-| CoreMark workloads (iter/s) | 15199 | 15592 | 11197 | 12398 |
-| Richards (ms, lower is better) | 145.6 | 141.3 | 138.6 | 142.4 |
-| nn16 matvec / matmul / relu / gelu / sm | 272 / 266 / 122 / 27 / 16 | 272 / 266 / 120 / 27 / 17 | 128 / 127 / 60 / 8 / 12 | 135 / 132 / 61 / 8 / 11 |
+| UTF-8 ascii / count / lead (MB/s) | 898 / 1437 / 8803 | 898 / 1539 / 8835 | 898 / 765 / 769 | 898 / 765 / 4779 |
+| UTF-8 latin1 / valid-a / valid-m | 1645 / 898 / 212 | 1649 / 898 / 212 | 896 / 898 / 192 | 1072 / 858 / 203 |
+| Adler-32 bytes / sums (MB/s) | 1433 / 920 | 1433 / 924 | 1066 / 539 | 1066 / 536 (zlib 1687) |
+| image rgba-y / planar-y / ycbcr / blend | 383 / 335 / 147 / 316 | 383 / 335 / 159 / 315 | 315 / 267 / 149 / 294 | 298 / 267 / 162 / 295 |
+| image adds / thresh / blur / sobel | 669 / 1130 / 168 / 119 | 668 / 1128 / 170 / 147 | 160 / 767 / 170 / 88 | 534 / 767 / 171 / 139 |
+| LINPACK 100 / 100-u / 500 / 500-u | 1218 / 1209 / 1191 / 1188 | 1212 / 1210 / 1194 / 1195 | 1113 / 1175 / 1089 / 1180 | 1099 / 1163 / 1088 / 1175 |
+| SciMark composite (MFLOPS) | 841 | 870 | 760 | 771 |
+| CoreMark workloads (iter/s) | 15247 | 15505 | 11233 | 12478 |
+| Richards (ms, lower is better) | 139.2 | 143.9 | 139.1 | 142.4 |
+| nn16 matvec / matmul / relu / gelu / sm | 272 / 266 / 123 / 27 / 16 | 276 / 269 / 117 / 27 / 16 | 128 / 127 / 59 / 8 / 11 | 135 / 133 / 60 / 8 / 11 |
 
 What closed the gaps (cycles per element by perf):
 
@@ -427,16 +427,27 @@ What closed the gaps (cycles per element by perf):
   instruction, instead of by five dependent operations. Holding constants in
   saved registers over calls and returning in place of jumps to a lone `ret`
   took 12 instructions off and changed no cycles (not kept).
-- `--cpu p550` schedules for the core's measured costs (`tests/bench/rvlat.cc
-  -DSCALAR`). It is out of order, but the order still matters:
-  `adler32_sums` takes 10 cycles per 4 bytes in source order and 7.8
-  scheduled.
+- `ycbcr` with `--cpu p550` 12.4 to **11.3 cycles per pixel** (gcc 11.2): the
+  core takes three operations a cycle in any mix, but multiplies in a row
+  hold up the additions behind them (4 multiplies, then 8 additions: 2.05 a
+  cycle; one in three: 2.85 to 3). List scheduling by latency puts them in a
+  row, so the model keeps the source order and only spreads the integer
+  registers. Code without `--cpu` keeps the in-order schedule (12.4).
+  `adler32_sums` is unchanged, `adler32_bytes` 6% slower (1.31 to 1.39 cycles
+  per byte).
+- Richards 258 to **251 cycles** per idle task run (254 with `--cpu p550`; gcc
+  `-O2` 251, `-O3` 247): half the time goes to mispredicted indirect calls,
+  about 20 cycles each, and the loads of the target came after the update of
+  `taskid`. They now move before what they do not depend on
+  (`earlyCallTargets`, all targets from `-O2` on). On the Zen 5 host, which
+  predicts these calls, the same change costs 1.6% (101.1 to 102.8 cycles);
+  other cores are not measured yet.
 
-Open: `ycbcr` at 0.90x of gcc (12.3 cycles per pixel scheduled, 11.4 in
-source order, with the same 32 instructions), Richards at 259
-cycles against 247 to 251 (gcc `-O3` took 136.4 and 142.4 ms in two runs). `ascii` and valid ASCII end
-at two branches per byte in both compilers, one branch per cycle. Misaligned
-accesses trap and are emulated.
+Code placement alone moves Richards by 3 to 4 cycles (with `--cpu p550` 141.3 ms
+before and 143.9 after, in fewer cycles by perf). In a probe, loads did not wait for
+the addresses of older stores. `ascii` and valid ASCII end at two branches per
+byte in both compilers, one branch per cycle. Misaligned accesses trap and are
+emulated.
 
 On the same SpacemiT K3 (`spacemit,x100`, 8 cores, 2.4 GHz, `PIN=1`, RVA23 +
 `zfh` + `zvfh` + `zvbb`), master `20a26b6` (GCC 16.1.0 reference rows from

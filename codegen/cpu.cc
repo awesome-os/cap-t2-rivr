@@ -860,7 +860,7 @@ static const OpCost rvooo[OC_COUNT] = {
 };
 
 // SiFive Performance P550, measured on the EIC7700X by tests/bench/rvlat.cc -DSCALAR:
-// out of order, but the order matters (adler32_sums 10 to 7.8 cycles): scheduled (ooo false)
+// three a cycle, fewer behind multiplies in a row: source order, registers spread
 enum { P55_ALU = 7,
        P55_MUL = 8,
        P55_DIV = 16,
@@ -1169,7 +1169,7 @@ static const CpuModel models[] = {
     {"ev5", "alpha", "prefetch", false, 4, 0, false, ev5, 0, 0, 0, false, false, 0},
     {"ev6", "alpha", "fix,mvi,prefetch", true, 4, 0, false, ev6, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"generic", "rv64 rv64-krnl", "", false, 2, 1, false, rvio, 8, 6, 0, false, false, 0},
-    {"p550", "rv64 rv64-krnl", "c,zba,zbb", false, 3, 0, false, p550, 8, 6, 0, false, false, 0},
+    {"p550", "rv64 rv64-krnl", "c,zba,zbb", true, 3, 0, false, p550, 8, 6, 0, false, false, 0, 0, 0, 0, 0, false, 0, CT_SPREAD},
     {"rva22", "rv64 rv64-krnl", "c,zba,zbb,zbs,zicbop,zicclsm,zfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
     {"rva23", "rv64 rv64-krnl", "c,zcb,zba,zbb,zbs,zicond,zicbop,zicclsm,zfa,zfhmin,v,zvbb,zvfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
     {"cortex-a53", "arm64 arm64-krnl", "crc", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},

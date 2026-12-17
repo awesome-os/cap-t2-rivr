@@ -861,9 +861,9 @@ struct Sched {
   RIVR_NOINLINE bool vector(u32 s, u32 e) {
     for (u32 k = s; k < e; k++) {
       u8 c = nodes[k].cls;
-      if ((C.vecInOrder & 1) && (c == OC_VALU || c == OC_VMUL || c == OC_VFP))
+      if ((C.tune & CT_VEC_INORDER) && (c == OC_VALU || c == OC_VMUL || c == OC_VFP))
         return true;
-      if ((C.vecInOrder & 2) && (c == OC_FADD || c == OC_FMUL || c == OC_FMA || c == OC_FDIV || c == OC_FLOAD))
+      if ((C.tune & CT_FP_INORDER) && (c == OC_FADD || c == OC_FMUL || c == OC_FMA || c == OC_FDIV || c == OC_FLOAD))
         return true;
     }
     return false;
@@ -984,7 +984,7 @@ struct Sched {
 // gained nothing, README.md, CPU models), but their in-order vector unit's regions
 // and those issuing from dispatch groups
 bool schedule(MFunc& f, Target& T, const CpuModel& C, u64* est) {
-  if (!C.cost || (C.ooo && !C.vecInOrder && !C.group))
+  if (!C.cost || (C.ooo && !(C.tune & (CT_VEC_INORDER | CT_FP_INORDER)) && !C.group))
     return false;
   static SchedPool pool;
   Sched s(f, T, C, pool);

@@ -536,6 +536,7 @@ struct Opt : OptEpochs {
     return addrObjSlow(a);
   }
   void slotEscapeAnalysis();
+  void earlyCallTargets();
   bool transientUse(Inst* u, u32 s);
   bool slotPrivateAt(u32 s, Block* b);
   bool privateObject(Inst* obj);

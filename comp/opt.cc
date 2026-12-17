@@ -8343,6 +8343,8 @@ void Opt::run() {
     irCleanup(f, false);
   if (!f->cleanCyclic)
     irCleanup(f, true);
+  if (M.level >= 2)
+    earlyCallTargets();
   setZeroAbove();
 }
 
