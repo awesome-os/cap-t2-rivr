@@ -47,6 +47,9 @@ $PROG '{ a[$3] += 1 } END { for (k in a) print k, a[k] }' < $d/data | sort
 echo "-- exit $?"
 run "string builtins" data 'NR == 1 { print length($1), substr($1, 2, 3), index($1, "ic"), toupper($1), tolower("XYZ") }'
 run "split and sub/gsub" data 'NR == 1 { n = split("a:b:c", p, ":"); print n, p[2]; s = "foo bar foo"; sub(/foo/, "[&]", s); print s; gsub(/foo/, "X", s); print s }'
+run "match" data 'NR <= 2 { print match($0, /[0-9]+/), RSTART, RLENGTH; print match($1, "z"), RSTART, RLENGTH }'
+run "undefined function" data 'NR == 1 { print nosuch(1) } END { print "end" }'
+run "name, space, (: concatenation" data 'NR == 1 { x = "a"; print x (1) }'
 run "math and sprintf" data 'BEGIN { print int(3.9), sqrt(16), sprintf("%.2f", sin(0) + cos(0)) }'
 run "redirect > and >>" data -v f=$d/redir '{ if (NR == 1) print $1 > f; else print $1 >> f }'
 echo "== redir file"

@@ -44,6 +44,17 @@ red 2
 3 b
 [foo] bar foo
 [X] bar X
+== match
+-- exit 0
+7 7 2
+0 0 -1
+5 5 2
+0 0 -1
+== undefined function
+-- exit 2
+== name, space, (: concatenation
+-- exit 0
+a1
 == math and sprintf
 -- exit 0
 3 4 1.00

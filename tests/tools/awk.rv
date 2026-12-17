@@ -1147,6 +1147,29 @@ fn Val call_builtin(*Env e, Str name) {
         return v_num(cnt as f64);
     }
 
+    // match(s, re): RSTART and RLENGTH of the leftmost longest match, else 0 and -1
+    if name.eq_c("match") {
+        String s_buf(e.get_str(eval_expr(e)));
+        e.eat(TokKind.Comma);
+        String pat_buf;
+        if e.peek().kind == TokKind.Regex {
+            pat_buf.append(e.tok_str(e.peek()));
+            e.pos += 1;
+        } else {
+            pat_buf.append(e.get_str(eval_expr(e)));
+        }
+        e.eat(TokKind.RParen);
+        Regex re(pat_buf.view(), ReMode.Extended);
+        isize st = 0, len = -1;
+        if re.error() < 0 && re.search(s_buf.view(), 0) {
+            st = re.start(0) + 1;
+            len = re.end(0) - re.start(0);
+        }
+        e.set_var(Str("RSTART"), v_num(st as f64));
+        e.set_var(Str("RLENGTH"), v_num(len as f64));
+        return v_num(st as f64);
+    }
+
     // general argument list
     Vec<Val> args;
     if e.peek().kind != TokKind.RParen {
@@ -1239,6 +1262,25 @@ fn Val call_builtin(*Env e, Str name) {
     v_empty()
 }
 
+const [17]*u8 BUILTIN_FNS = ["length", "substr", "index", "split", "sub", "gsub", "match",
+    "sprintf", "tolower", "toupper", "int", "sqrt", "sin", "cos", "atan2", "exp", "log"];
+
+fn bool is_builtin_fn(Str name) {
+    for (isize i = 0; i < countof(BUILTIN_FNS); i += 1)
+        if (name.eq_c(BUILTIN_FNS[i]))
+            return true;
+    false
+}
+
+// a call: a built-in, or a name with its ( right after it (with a space: a concatenation)
+fn bool is_call(*Env e, isize k) {
+    if (e.toks.at(k).kind != TokKind.Ident || k + 1 >= e.toks.len() ||
+            e.toks.at(k + 1).kind != TokKind.LParen)
+        return false;
+    Tok t = *e.toks.at(k);
+    is_builtin_fn(e.tok_str(t)) || e.toks.at(k + 1).off == t.off + t.len
+}
+
 // --- Expression evaluator ---
 
 fn eval_subscript(*Env e, *String key) {
@@ -1329,7 +1371,7 @@ fn Val eval_primary(*Env e) {
     }
     if t.kind == TokKind.Ident {
         Str name = e.tok_str(t);
-        if e.peek_at(1).kind == TokKind.LParen {
+        if is_call(e, e.pos) {
             e.pos += 1;
             return call_builtin(e, name);
         }
@@ -2222,6 +2264,14 @@ fn isize main(isize argc, **u8 argv) {
 
     e.src = prog.view();
     lex(e.src, &e.toks);
+    // calls of functions not defined: an error before any input (no user functions yet)
+    for (isize k = 0; k < e.toks.len(); k += 1) {
+        if is_call(&e, k) && !is_builtin_fn(e.tok_str(*e.toks.at(k))) {
+            Str name = e.tok_str(*e.toks.at(k));
+            fprintf(stderr, "awk: calling undefined function %.*s\n", name.n, name.p);
+            return 2;
+        }
+    }
     Vec<Rule> rules;
     parse_program(&e, &rules);
 
