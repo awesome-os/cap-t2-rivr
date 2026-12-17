@@ -143,6 +143,7 @@ enum Op : u16 {
   // NEON on q registers; imm = lane size (0 8, 1 16, 2 32 bits)
   NADD,
   NRHADDU,
+  NABDU,
   NSUB,
   NMUL,
   NAND,

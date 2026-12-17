@@ -221,6 +221,7 @@ enum class Op : u8 {
   Alloca,         // args[0]=byte count (IT_W), returns 16-byte-aligned stack pointer (IT_W)
   StackSave,      // returns current stack pointer (IT_W)
   StackRestore,   // args[0]=saved stack pointer (IT_W), restores SP
+  UAbd,           // unsigned absolute difference of integer lanes, |a - b| (VecUnit::abd)
   COUNT,
 };
 
@@ -789,6 +790,7 @@ struct VecUnit {
   u8 perm = 0;               // byte permutes within blocks of perm bytes (VPerm, VLoad and VStore aux 4)
   bool reverse = false;      // VReverse of full fixed-width vectors
   bool avg = false;          // UAvg on 8- and 16-bit lanes
+  u8 abd = 0;                // UAbd on lanes of these bytes (1 | 2 | 4)
   bool mulhi16 = false;      // MulHU on 16-bit lanes
   enum Dot4 : u8 { NONE,
                    U8S8,

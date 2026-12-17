@@ -168,6 +168,9 @@ static constexpr char names[] =
     "vadduws\0"
     "vavgub\0"
     "vavguh\0"
+    "vabsdub\0"
+    "vabsduh\0"
+    "vabsduw\0"
     "vminsb\0"
     "vminsh\0"
     "vminsw\0"
@@ -862,7 +865,8 @@ MInst PPC::addIndex(u32 d, u32 base, u32 index, u32 shift) {
 // AltiVec may flush denormals. POWER8's VMX and VSX: misaligned accesses,
 // 64-bit lanes, 32-bit multiplication, f32 and f64 with division. Both:
 // integer lane compares, extending loads and truncating stores (VC_WIDEN);
-// f32 lane compares, min, max and conversions (VMX, following the unit).
+// f32 lane compares, min, max and conversions (VMX, following the unit);
+// unsigned absolute differences (vabsdu*) of the e6500 and ISA 3.0.
 // The 32-bit target has AltiVec, isel and popcntw.
 bool PPC::enableExt(std::string_view name) {
   static constexpr ExtEntry exts32[] = {
@@ -870,6 +874,7 @@ bool PPC::enableExt(std::string_view name) {
       {"isel", EXT_ISEL, FT_SELECT},
       {"popcntd", 0, FT_POPCNT},
       {"prefetch", 0, FT_PREFETCH},
+      {"absdu", EXT_ABSDU, 0},
   };
   static constexpr ExtEntry exts64[] = {
       {"altivec", EXT_ALTIVEC, 0},
@@ -880,9 +885,10 @@ bool PPC::enableExt(std::string_view name) {
       {"ldbrx", EXT_LDBRX, 0},
       {"fsqrt", EXT_FSQRT, FT_FSQRT},
       {"fprnd", EXT_FPRND, FT_FROUND},
-      {"isa3", EXT_ISA3, FT_REM | FT_CTZ},
-      {"isa31", EXT_ISA31 | EXT_ISA3, FT_REM | FT_CTZ | FT_BSWAP},
+      {"isa3", EXT_ISA3 | EXT_ABSDU, FT_REM | FT_CTZ},
+      {"isa31", EXT_ISA31 | EXT_ISA3 | EXT_ABSDU, FT_REM | FT_CTZ | FT_BSWAP},
       {"prefetch", 0, FT_PREFETCH},
+      {"absdu", EXT_ABSDU, 0},
   };
   if (!enableExtTable(name, w32 ? exts32 : exts64, w32 ? countof(exts32) : countof(exts64)))
     return false;
@@ -892,6 +898,7 @@ bool PPC::enableExt(std::string_view name) {
   vec = VecUnit();
   vec.bytes = 16;
   vec.avg = true;
+  vec.abd = ext & EXT_ABSDU ? 1 | 2 | 4 : 0;
   vec.dot4 = VecUnit::U8U8;
   // AltiVec and VSX: v2..v31 (v20..v31 saved by the callees)
   vec.regs = 30;
@@ -1336,6 +1343,9 @@ struct PpcEmitter : Emitter {
         {VADDUWS, 640, EF_VX},
         {VAVGUB, 1026, EF_VX},
         {VAVGUH, 1090, EF_VX},
+        {VABSDUB, 1027, EF_VX},
+        {VABSDUH, 1091, EF_VX},
+        {VABSDUW, 1155, EF_VX},
         {VMINSB, 770, EF_VX},
         {VMINSH, 834, EF_VX},
         {VMINSW, 898, EF_VX},

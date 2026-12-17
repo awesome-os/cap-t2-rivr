@@ -1,0 +1,101 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: cpu ext
+// unsigned absolute differences in lanes of the elements' width (UAbd:
+// vabsdub on the e6500, uabd, vabd.u; elsewhere the maximum less the
+// minimum): selects of the two differences by their order and Abs of a
+// difference, of bytes, halfwords and words, as values and summed
+// ir-target: ppc64be
+// ir-flags: -O3 --cpu e6500
+// asm: vabsdub
+// asm: vabsduh
+
+const isize N = 141;
+
+[N + 16]u8 a8;
+[N + 16]u8 b8;
+[N + 16]u8 d8;
+[N + 16]u16 a16;
+[N + 16]u16 b16;
+[N + 16]u16 d16;
+[N + 16]u32 a32;
+[N + 16]u32 b32;
+[N + 16]u32 d32;
+
+fn diff8(*u8 d, *u8 a, *u8 b, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = if (a[i] > b[i]) a[i] - b[i] else b[i] - a[i];
+}
+
+fn diff16(*u16 d, *u16 a, *u16 b, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = if (b[i] <= a[i]) a[i] - b[i] else b[i] - a[i];
+}
+
+fn diff32(*u32 d, *u32 a, *u32 b, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = if (a[i] > b[i]) a[i] - b[i] else b[i] - a[i];
+}
+
+fn absd8(*u8 d, *u8 a, *u8 b, isize n) {
+    for (isize i = 0; i < n; i += 1) {
+        i32 x = a[i] as i32 - b[i] as i32;
+        d[i] = (if (x < 0) -x else x) as u8;
+    }
+}
+
+fn u32 sad8(*u8 a, *u8 b, isize n) {
+    u32 s = 0;
+    for (isize i = 0; i < n; i += 1) {
+        i32 x = a[i] as i32 - b[i] as i32;
+        s += (if (x < 0) -x else x) as u32;
+    }
+    s
+}
+
+fn u32 sad16(*u16 a, *u16 b, isize n) {
+    u32 s = 0;
+    for (isize i = 0; i < n; i += 1)
+        s += if (a[i] > b[i]) (a[i] - b[i]) as u32 else (b[i] - a[i]) as u32;
+    s
+}
+
+fn i64 ad(i64 x, i64 y) {
+    if (x > y) x - y else y - x
+}
+
+fn isize main() {
+    isize bad = 0;
+    for (isize i = 0; i < N + 16; i += 1) {
+        a8[i] = ((i * 97) % 256) as u8;
+        b8[i] = ((i * 61 + 7) % 256) as u8;
+        a16[i] = ((i * 40503) % 65536) as u16;
+        b16[i] = ((i * 25013 + 3) % 65536) as u16;
+        a32[i] = i as u32 * 2654435761;
+        b32[i] = i as u32 * 2246822519 + 5;
+    }
+    for (isize o = 0; o < 4; o += 1) {
+        isize n = N - o;
+        diff8(&d8[0], &a8[o], &b8[0], n);
+        for (isize i = 0; i < n; i += 1)
+            bad += (d8[i] as i64 != ad(a8[o + i] as i64, b8[i] as i64)) as isize;
+        absd8(&d8[o], &a8[0], &b8[o], n);
+        for (isize i = 0; i < n; i += 1)
+            bad += (d8[o + i] as i64 != ad(a8[i] as i64, b8[o + i] as i64)) as isize;
+        diff16(&d16[o], &a16[o], &b16[0], n);
+        for (isize i = 0; i < n; i += 1)
+            bad += (d16[o + i] as i64 != ad(a16[o + i] as i64, b16[i] as i64)) as isize;
+        diff32(&d32[0], &a32[0], &b32[o], n);
+        for (isize i = 0; i < n; i += 1)
+            bad += (d32[i] as i64 != ad(a32[i] as i64, b32[o + i] as i64)) as isize;
+        i64 s = 0, t = 0;
+        for (isize i = 0; i < n; i += 1) {
+            s += ad(a8[o + i] as i64, b8[i] as i64);
+            t += ad(a16[i] as i64, b16[o + i] as i64);
+        }
+        bad += (sad8(&a8[o], &b8[0], n) as i64 != s) as isize;
+        bad += (sad16(&a16[0], &b16[o], n) as i64 != t) as isize;
+    }
+    bad
+}

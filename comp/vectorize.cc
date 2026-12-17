@@ -970,6 +970,45 @@ struct Vectorizer : VecBase {
     return s->op == Op::Add && laneValue(s) && !dotDead[s->id] && exact(s->args[0], false) && exact(s->args[1], false) ? s : nullptr;
   }
 
+  // |a - b| of unsigned values that fit the lanes, though the difference does
+  // not: Abs of the difference (sign extended), or a select of a - b where
+  // b < a (b <= a) and of b - a otherwise, differences zero extended to the lanes
+  RIVR_NOINLINE bool absDiff(Inst* x, Inst*& a, Inst*& b) {
+    u32 bits = 8 * S;
+    auto diff = [&](Inst* d, bool sel, Inst*& p, Inst*& q) {
+      while ((d->op == Op::SExt && d->imm > bits) || (sel && d->op == Op::ZExt && d->imm >= bits))
+        d = d->args[0];
+      if (d->op != Op::Sub)
+        return false;
+      p = d->args[0];
+      q = d->args[1];
+      return laneValue(p) && laneValue(q) && fits(range(p), bits, false) && fits(range(q), bits, false);
+    };
+    // the word holds the signed difference; a signed compare orders as unsigned
+    if (mixed || x->ty != IT_W || bits >= M.wordBits)
+      return false;
+    if (x->op == Op::Abs)
+      return diff(x->args[0], false, a, b);
+    Inst *c = x->args[0], *p, *q;
+    if (x->op != Op::Select || !diff(x->args[1], true, a, b) || !diff(x->args[2], true, p, q) || p != b || q != a)
+      return false;
+    return (c->op == Op::LtU || c->op == Op::LtS || c->op == Op::LeU || c->op == Op::LeS) && c->args[0] == b && c->args[1] == a;
+  }
+  // its lanes: UAbd, or the maximum less the minimum
+  bool absDiffOp(Inst* x) {
+    Inst *a, *b;
+    return (U.abd & S) || (U.caps[vty(x) - IT_V8] & (VC_UMIN | VC_ADD)) == (VC_UMIN | VC_ADD) ? absDiff(x, a, b) : false;
+  }
+  RIVR_NOINLINE Inst* absDiffInst(Block* b, Inst* x) {
+    Inst *p, *q;
+    absDiff(x, p, q);
+    u8 t = vty(x);
+    Inst *va = vec(p), *vb = vec(q);
+    if (U.abd & S)
+      return make(b, Op::UAbd, t, va, vb);
+    return make(b, Op::Sub, t, make(b, Op::UMax, t, va, vb), make(b, Op::UMin, t, va, vb));
+  }
+
   // a lane operation the unit has (rotates also as shifts and or) that
   // computes the scalar code's bits in lanes of S bytes
   RIVR_NOINLINE bool laneOp(Inst* x) {
@@ -989,10 +1028,7 @@ struct Vectorizer : VecBase {
       return x->imm < bits && (c & VC_ADD) && (c & VC_LT) && (c & VC_LOGIC) &&
              fits(range(x->args[0]), (u32)x->imm, false) && fits(range(x->args[1]), (u32)x->imm, false);
     case Op::Abs:
-      return !fl && x->ty == IT_W && exact(x->args[0], true) &&
-             ((c & VC_ABS) || ((c & VC_SMIN) && (c & VC_ADD)) ||
-              ((c & VC_SHRA) && (c & VC_LOGIC) && (c & VC_ADD)) ||
-              ((c & VC_LT) && (c & VC_LOGIC) && (c & VC_ADD)));
+      return !fl && x->ty == IT_W && (absDiffOp(x) || (exact(x->args[0], true) && ((c & VC_ABS) || ((c & VC_SMIN) && (c & VC_ADD)) || ((c & VC_SHRA) && (c & VC_LOGIC) && (c & VC_ADD)) || ((c & VC_LT) && (c & VC_LOGIC) && (c & VC_ADD)))));
     case Op::SMin:
     case Op::SMax:
       if (fl || x->ty != IT_W || !exact(x->args[0], true) || !exact(x->args[1], true))
@@ -3195,6 +3231,8 @@ struct Vectorizer : VecBase {
       return make(b, Op::Xor, t, s, make(b, Op::And, t, make(b, Op::Xor, t, m, s), ov));
     }
     if (x->op == Op::Abs) {
+      if (absDiffOp(x) && ((U.abd & S) || !exact(x->args[0], true)))
+        return absDiffInst(b, x);
       u32 c = U.caps[t - IT_V8], bits = 8 * S;
       if (c & VC_ABS)
         return make(b, Op::Abs, t, a);
@@ -3334,6 +3372,8 @@ struct Vectorizer : VecBase {
     return mkV(b, Op::Xor, ev, make(b, Op::And, lane, make(b, Op::Xor, lane, tv, ev), m));
   }
   RIVR_NOINLINE Inst* select(Block* b, Inst* x) {
+    if (absDiffOp(x))
+      return absDiffInst(b, x);
     Inst* m = condMask(b, x->args[0]);
     return mixed ? make(b, Op::Add, vty(x), vec(x->args[2]), m) : blend(b, m, x->args[1], x->args[2]);
   }

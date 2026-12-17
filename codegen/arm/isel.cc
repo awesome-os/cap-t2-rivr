@@ -46,6 +46,7 @@ static bool addImm(i64 v) {
 static const VecForm neonForms[] = {
     {::Op::Add, VL_INT, VS_BIN, VADD},
     {::Op::UAvg, VL_8 | VL_16, VS_BIN, VURHADD},
+    {::Op::UAbd, VL_8 | VL_16 | VL_32, VS_BIN, VUABD},
     {::Op::UAddSat, VL_INT, VS_BIN, VUQADD},
     {::Op::Abs, VL_INT, VS_UN, VABS},
     {::Op::SMin, VL_8 | VL_16 | VL_32, VS_BIN, VSMIN},

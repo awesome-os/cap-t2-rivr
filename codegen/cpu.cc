@@ -1142,7 +1142,7 @@ static const OpCost i860c[OC_COUNT] = {
 // no prefetching and no loop alignment, as plain x86-64.
 // POWER4 has fsqrt (POWER4 Redbook 2.3.9; 970FX User's Manual 2.2.1.2), no
 // AltiVec or isel; the e5500 isel, popcntd and ldbrx (e5500RM tables 3-7, 3-12), no fsqrt or
-// ISA 2.06 conversions (table 3-1), the e6500 those and AltiVec (E6500RM
+// ISA 2.06 conversions (table 3-1), the e6500 those, AltiVec and its absolute differences (E6500RM
 // tables 3-1 and 3-12), both big endian only (little endian is a page attribute,
 // E6500RM 5.5.4.4, that AltiVec ignores, AltiVec PEM 3.1.2), also for 32-bit
 // code (e5500RM 3.2); the 970 and the Cell PPE too (970FX User's Manual
@@ -1184,9 +1184,9 @@ static const CpuModel models[] = {
     {"970", "ppc64be ppc64-krnl", "fsqrt,altivec", true, 5, 0, false, g5, 0, 0, 0, false, false, 0, 32, 32, 0, 0, false, 0, false, 5, 6, 4, 20},
     {"power6", "ppc64 ppc64be", "fsqrt,altivec,fprnd", false, 5, 0, false, p6s, 0, 0, 0, false, false, 0},
     {"e5500", "ppc64be", "isel,popcntd,ldbrx", false, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
-    {"e6500", "ppc64be", "isel,popcntd,ldbrx,altivec,prefetch", false, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e6500", "ppc64be", "isel,popcntd,ldbrx,altivec,prefetch,absdu", false, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"e5500", "ppc ppc-krnl", "isel,popcntd", false, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
-    {"e6500", "ppc ppc-krnl", "isel,popcntd,altivec,prefetch", false, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e6500", "ppc ppc-krnl", "isel,popcntd,altivec,prefetch,absdu", false, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"cell", "ppc64be", "fsqrt,altivec", false, 2, 3, false, cell, 8, 4, 0, true, true, 0},
     {"power8", "ppc64 ppc64be", "fsqrt,isel,fpcvt,popcntd,ldbrx,vsx,fprnd", true, 8, 0, true, p8, 0, 0, 0, false, false, 0},
     {"power10", "ppc64 ppc64be", "fsqrt,isel,fpcvt,popcntd,ldbrx,vsx,fprnd,isa3,isa31", true, 8, 0, false, p10, 0, 0, 0, false, false, 0},

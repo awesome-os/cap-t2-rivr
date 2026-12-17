@@ -187,6 +187,9 @@ enum Op : u16 {
   VADDUWS,
   VAVGUB,
   VAVGUH,
+  VABSDUB,
+  VABSDUH,
+  VABSDUW,
   VMINSB,
   VMINSH,
   VMINSW,
@@ -383,6 +386,7 @@ enum Ext : u32 {
   EXT_FPRND = 1u << 6,    // frin, friz, frip, frim (ISA 2.02, POWER5+)
   EXT_ISA3 = 1u << 7,     // ISA 3.0 (POWER9+): lxv/stxv/lxvx/stxvx, mod*, cnttz*, xxspltib
   EXT_ISA31 = 1u << 8,    // ISA 3.1 (POWER10): brh, brw, brd, setbc, setbcr
+  EXT_ABSDU = 1u << 9,    // vabsdub, vabsduh, vabsduw (the e6500, AltiVec PEM for Power ISA 6-57; ISA 3.0, Power ISA 3.1C 6.9)
 };
 
 struct PPC : Target {
