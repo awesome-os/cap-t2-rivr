@@ -137,6 +137,10 @@ frequent uses to keep loop invariants in registers.
 When a caller-saved register is otherwise free, linear scan also compares
 the geometric means of total and per-instruction costs before evicting
 a long-lived value to avoid a save around a call.
+After the scan finishes, a post-scan copy-recoloring pass recolors
+intervals to free copy-partner registers (propagating later-allocated
+callee-saved colors back to earlier intervals) when doing so strictly
+increases coalesced copy weight without adding spills or register saves.
 
 ## Targets
 

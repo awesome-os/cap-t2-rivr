@@ -1898,6 +1898,106 @@ void Allocator::linearScan() {
               again = true;
               break;
             }
+    if (!again && sc.copies.n) {
+      // Post-scan copy recoloring: linear scan visits intervals in start-position
+      // order, so an earlier vreg (e.g. a pre-dispatch phi) cannot see the
+      // register later assigned to a call-crossing copy partner. Recolor vregs to
+      // a free copy-partner register when it strictly increases coalesced weight.
+      Vec<u32> byReg[NPHYS];
+      for (u32 x : order)
+        if (assign[x] >= 0)
+          byReg[assign[x]].push(x);
+      auto regFree = [&](u32 x, u8 c, u32 r) -> bool {
+        if (!inOrd[c].has(r) || !allowed(x, r))
+          return false;
+        if (!used.has(r) && (ri.calleeSaved.has(r) || (f.window.has(r) && !windowUsed)))
+          return false;
+        const Ranges& ix = live[x];
+        if (calls.n && (callClobSet.has(r) || vecCall(c, r)) && ix.intersect(calls) != NONE)
+          return false;
+        if (fixed[r].n && ix.intersect(fixed[r]) != NONE)
+          return false;
+        for (u32 a : ri.alias[r])
+          if (fixed[a].n && ix.intersect(fixed[a]) != NONE)
+            return false;
+        u32 pos = ix.start(), end = liveEnd[x];
+        auto conflicts = [&](u32 q) -> bool {
+          for (u32 y : byReg[q])
+            if (liveEnd[y] >= pos && live[y].start() <= end && ix.intersect(live[y]) != NONE)
+              return true;
+          return false;
+        };
+        if (conflicts(r))
+          return false;
+        for (u32 a : ri.alias[r])
+          if (conflicts(a))
+            return false;
+        return true;
+      };
+      for (u32 pass = 0; pass < 3; pass++) {
+        bool changed = false;
+        for (u32 k = order.n; k--;) {
+          u32 x = order[k];
+          if (assign[x] < 0 || callSplit[x] || hintAt[x] == hintAt[x + 1])
+            continue;
+          u8 c = f.vclass[x];
+          u32 cur = (u32)assign[x];
+          double curW = 0;
+          for (u32 g = hintAt[x]; g < hintAt[x + 1]; g++) {
+            u32 q = hints[g];
+            if (q == VREG0 + x)
+              continue;
+            i32 rq = isVreg(q) ? assign[q - VREG0] : inOrd[c].has(q) ? (i32)q
+                                                                     : -1;
+            if (rq == (i32)cur)
+              curW += hintW[g];
+          }
+          RegSet tried;
+          tried.set(cur);
+          i32 bestR = -1;
+          double bestW = curW;
+          for (u32 h = hintAt[x]; h < hintAt[x + 1]; h++) {
+            u32 p = hints[h];
+            if (p == VREG0 + x)
+              continue;
+            i32 r = isVreg(p) ? assign[p - VREG0] : inOrd[c].has(p) ? (i32)p
+                                                                    : -1;
+            if (r < 0 || tried.has((u32)r))
+              continue;
+            tried.set((u32)r);
+            double w = 0;
+            for (u32 g = hintAt[x]; g < hintAt[x + 1]; g++) {
+              u32 q = hints[g];
+              if (q == VREG0 + x)
+                continue;
+              i32 rq = isVreg(q) ? assign[q - VREG0] : inOrd[c].has(q) ? (i32)q
+                                                                       : -1;
+              if (rq == r)
+                w += hintW[g];
+            }
+            if (w > bestW && regFree(x, c, (u32)r)) {
+              bestW = w;
+              bestR = r;
+            }
+          }
+          if (bestR >= 0) {
+            Vec<u32>& oldv = byReg[cur];
+            for (u32 j = 0; j < oldv.n; j++)
+              if (oldv[j] == x) {
+                oldv[j] = oldv.back();
+                oldv.pop();
+                break;
+              }
+            byReg[bestR].push(x);
+            assign[x] = bestR;
+            used.set((u32)bestR);
+            changed = true;
+          }
+        }
+        if (!changed)
+          break;
+      }
+    }
   }
   for (u32 x : order)
     if (assign[x] < 0 && sc.pinned[x])
