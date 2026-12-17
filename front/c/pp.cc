@@ -18,16 +18,39 @@ void cError(const Loc& l, const char* fmt, ...) {
 
 namespace {
 
+// Character classification table for O(1) lexer dispatch.
+enum CharFlags : u8 {
+  CF_IDSTART = 1,
+  CF_DIGIT = 2,
+  CF_IDCONT = 4,
+};
+
+struct CharTab {
+  u8 f[256] = {};
+  constexpr CharTab() {
+    for (u32 c = 'a'; c <= 'z'; c++)
+      f[c] = CF_IDSTART | CF_IDCONT;
+    for (u32 c = 'A'; c <= 'Z'; c++)
+      f[c] = CF_IDSTART | CF_IDCONT;
+    f['_'] = f['$'] = CF_IDSTART | CF_IDCONT;
+    for (u32 c = 0x80; c < 256; c++)
+      f[c] = CF_IDSTART | CF_IDCONT;
+    for (u32 c = '0'; c <= '9'; c++)
+      f[c] = CF_DIGIT | CF_IDCONT;
+  }
+};
+constexpr CharTab CT;
+
+inline bool idStart(char c) { return (CT.f[(u8)c] & CF_IDSTART) != 0; }
+inline bool isDigit(char c) { return (CT.f[(u8)c] & CF_DIGIT) != 0; }
+inline bool idCont(char c) { return (CT.f[(u8)c] & CF_IDCONT) != 0; }
+
 struct Punct {
   const char* s;
   u16 k;
 };
-// the longest first
 const Punct puncts[] = {
     {"...", T_ELLIPSIS}, {"<<=", T_SHLEQ}, {">>=", T_SHREQ}, {"->", C_ARROW}, {"++", C_INC}, {"--", C_DEC}, {"<<", T_SHL}, {">>", T_SHR}, {"<=", T_LE}, {">=", T_GE}, {"==", T_EQ}, {"!=", T_NE}, {"&&", T_ANDAND}, {"||", T_OROR}, {"*=", T_STAREQ}, {"/=", T_SLASHEQ}, {"%=", T_PERCENTEQ}, {"+=", T_PLUSEQ}, {"-=", T_MINUSEQ}, {"&=", T_AMPEQ}, {"^=", T_CARETEQ}, {"|=", T_PIPEEQ}, {"##", C_PASTE}, {"[", T_LBRACK}, {"]", T_RBRACK}, {"(", T_LPAREN}, {")", T_RPAREN}, {"{", T_LBRACE}, {"}", T_RBRACE}, {".", T_DOT}, {"&", T_AMP}, {"*", T_STAR}, {"+", T_PLUS}, {"-", T_MINUS}, {"~", T_TILDE}, {"!", T_BANG}, {"/", T_SLASH}, {"%", T_PERCENT}, {"<", T_LT}, {">", T_GT}, {"^", T_CARET}, {"|", T_PIPE}, {"?", C_QUEST}, {":", T_COLON}, {";", T_SEMI}, {"=", T_ASSIGN}, {",", T_COMMA}, {"#", C_HASH}};
-
-bool idStart(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || (u8)c >= 0x80; }
-bool isDigit(char c) { return c >= '0' && c <= '9'; }
 
 // the tokens of a text; lines joined by a backslash count as one
 struct Lexer {
@@ -35,31 +58,29 @@ struct Lexer {
   const char* end;
   Loc loc;
   const char* line;
+  const Sym* punctSym;
   StrBuf buf;
 
-  Lexer(const char* t, u32 n, u32 file) : p(t), end(t + n), line(t) {
+  Lexer(const char* t, u32 n, u32 file, const Sym* ps) : p(t), end(t + n), line(t), punctSym(ps) {
     loc.file = (u16)file;
     loc.line = 1;
   }
+  inline bool isSplice() const {
+    return p + 1 < end && *p == '\\' && (p[1] == '\n' || (p[1] == '\r' && p + 2 < end && p[2] == '\n'));
+  }
   void splice() {
-    while (p + 1 < end && *p == '\\' && (p[1] == '\n' || (p[1] == '\r' && p + 2 < end && p[2] == '\n'))) {
+    while (isSplice()) {
       p += p[1] == '\n' ? 2 : 3;
       loc.line++;
       line = p;
     }
   }
-  char cur() {
-    splice();
+  inline char cur() {
+    if (p < end && *p == '\\')
+      splice();
     return p < end ? *p : 0;
   }
   void take() { buf.put(*p++); }
-  bool starts(const char* s) {
-    const char* q = p;
-    for (; *s; s++, q++)
-      if (q >= end || *q != *s)
-        return false;
-    return true;
-  }
   void quoted(char q) {
     take();
     while (cur() && *p != q && *p != '\n') {
@@ -72,13 +93,79 @@ struct Lexer {
     if (cur() == q)
       take();
   }
+  // Skip raw bytes inside an inactive #if branch until a '#' at the start of
+  // a logical line (leaving p right after '#'), or return false at EOF.
+  bool skipToHash(bool bol) {
+    while (p < end) {
+      char c = *p;
+      if (c == '\n') {
+        p++;
+        loc.line++;
+        line = p;
+        bol = true;
+      } else if (c == ' ' || (c >= '\t' && c <= '\r')) {
+        p++;
+      } else if (c == '\\' && isSplice()) {
+        splice();
+      } else if (c == '/' && p + 1 < end && p[1] == '/') {
+        p += 2;
+        while (p < end) {
+          if (*p == '\n')
+            break;
+          if (*p == '\\' && isSplice()) {
+            splice();
+            continue;
+          }
+          p++;
+        }
+        bol = false;
+      } else if (c == '/' && p + 1 < end && p[1] == '*') {
+        p += 2;
+        while (p < end) {
+          if (*p == '*' && p + 1 < end && p[1] == '/') {
+            p += 2;
+            break;
+          }
+          if (*p == '\n') {
+            loc.line++;
+            line = p + 1;
+          }
+          p++;
+        }
+      } else if (c == '#' && bol) {
+        loc.col = (u32)(p - line) + 1;
+        p++;
+        return true;
+      } else if (c == '"' || c == '\'') {
+        bol = false;
+        char q = *p++;
+        while (p < end && *p != q && *p != '\n') {
+          if (*p == '\\') {
+            if (isSplice()) {
+              splice();
+              continue;
+            }
+            if (p + 1 < end)
+              p++;
+          }
+          p++;
+        }
+        if (p < end && *p == q)
+          p++;
+      } else {
+        bol = false;
+        p++;
+      }
+    }
+    return false;
+  }
   bool next(CTok& t) {
     t = CTok();
     t.nl = p == line && loc.line == 1;
     for (;;) {
-      char c = cur();
-      if (!c && p >= end)
+      if (p >= end)
         return false;
+      char c = *p;
       if (c == '\n') {
         p++;
         loc.line++;
@@ -87,16 +174,32 @@ struct Lexer {
       } else if (c == ' ' || (c >= '\t' && c <= '\r')) {
         p++;
         t.sp = true;
-      } else if (starts("//")) {
-        while (cur() && *p != '\n')
+      } else if (c == '\\' && isSplice()) {
+        splice();
+      } else if (c == '/' && p + 1 < end && p[1] == '/') {
+        p += 2;
+        while (p < end) {
+          if (*p == '\n')
+            break;
+          if (*p == '\\' && isSplice()) {
+            splice();
+            continue;
+          }
           p++;
-      } else if (starts("/*")) {
-        for (p += 2; p < end && !starts("*/"); p++)
+        }
+      } else if (c == '/' && p + 1 < end && p[1] == '*') {
+        p += 2;
+        while (p < end) {
+          if (*p == '*' && p + 1 < end && p[1] == '/') {
+            p += 2;
+            break;
+          }
           if (*p == '\n') {
             loc.line++;
             line = p + 1;
           }
-        p += p < end ? 2 : 0;
+          p++;
+        }
         t.sp = true;
       } else {
         break;
@@ -104,42 +207,232 @@ struct Lexer {
     }
     loc.col = (u32)(p - line) + 1;
     t.loc = loc;
-    buf.clear();
+    const char* s = p;
     char c = *p;
     // a string's or character's prefix
-    u32 pre = c == 'L' || c == 'U' || c == 'u' ? (starts("u8") ? 2 : 1) : 0;
-    if (pre && p + pre < end && (p[pre] == '"' || (p[pre] == '\'' && pre == 1)))
-      while (pre--)
-        take();
-    c = *p;
-    if (c == '"' || c == '\'') {
-      quoted(c);
-      t.k = buf.size() > 1 && buf.back() == c ? (c == '"' ? (u16)T_STR : (u16)C_CHAR) : (u16)C_OTHER;
-    } else if (idStart(c)) {
-      while (idStart(cur()) || isDigit(*p))
-        take();
-      t.k = T_IDENT;
-    } else if (isDigit(c) || (c == '.' && p + 1 < end && isDigit(p[1]))) {
-      while (idStart(cur()) || isDigit(*p) || *p == '.') {
-        bool e = *p == 'e' || *p == 'E' || *p == 'p' || *p == 'P';
-        take();
-        if (e && (cur() == '+' || *p == '-'))
-          take();
-      }
-      t.k = C_NUM;
+    u32 pre = 0;
+    if (c == 'L' || c == 'U')
+      pre = 1;
+    else if (c == 'u')
+      pre = (p + 1 < end && p[1] == '8') ? 2 : 1;
+    if (pre && p + pre < end && (p[pre] == '"' || (p[pre] == '\'' && pre == 1))) {
+      p += pre;
+      c = *p;
     } else {
-      t.k = C_OTHER;
-      for (const Punct& x : puncts)
-        if (starts(x.s)) {
-          t.k = x.k;
-          buf.put(x.s);
-          p += buf.size();
+      pre = 0;
+    }
+    if (c == '"' || c == '\'') {
+      char q = *p++;
+      bool spliced = false;
+      while (p < end && *p != q && *p != '\n') {
+        if (*p == '\\') {
+          if (isSplice()) {
+            spliced = true;
+            break;
+          }
+          if (p + 1 < end)
+            p++;
+        }
+        p++;
+      }
+      if (!spliced) {
+        if (p < end && *p == q) {
+          p++;
+          t.k = q == '"' ? (u16)T_STR : (u16)C_CHAR;
+        } else {
+          t.k = C_OTHER;
+        }
+        t.s = strtab.intern(s, (u32)(p - s));
+      } else {
+        buf.clear();
+        buf.put(std::string_view(s, (size_t)(p - s)));
+        while (cur() && *p != q && *p != '\n') {
+          if (*p == '\\' && p + 1 < end) {
+            take();
+            cur();
+          }
+          take();
+        }
+        if (cur() == q)
+          take();
+        t.k = buf.size() > 1 && buf.back() == q ? (q == '"' ? (u16)T_STR : (u16)C_CHAR) : (u16)C_OTHER;
+        t.s = buf.intern();
+      }
+      return true;
+    }
+    if (idStart(c)) {
+      p++;
+      while (p < end && idCont(*p))
+        p++;
+      if (p < end && *p == '\\' && isSplice()) {
+        buf.clear();
+        buf.put(std::string_view(s, (size_t)(p - s)));
+        while (idCont(cur()))
+          take();
+        t.s = buf.intern();
+      } else {
+        t.s = strtab.intern(s, (u32)(p - s));
+      }
+      t.k = T_IDENT;
+      return true;
+    }
+    if (isDigit(c) || (c == '.' && p + 1 < end && isDigit(p[1]))) {
+      bool spliced = false;
+      while (p < end) {
+        char ch = *p;
+        if (idCont(ch) || ch == '.') {
+          bool e = ch == 'e' || ch == 'E' || ch == 'p' || ch == 'P';
+          p++;
+          if (e && p < end && (*p == '+' || *p == '-'))
+            p++;
+        } else if (ch == '\\' && isSplice()) {
+          spliced = true;
+          break;
+        } else {
           break;
         }
-      if (t.k == C_OTHER)
-        take();
+      }
+      if (!spliced) {
+        t.s = strtab.intern(s, (u32)(p - s));
+      } else {
+        buf.clear();
+        buf.put(std::string_view(s, (size_t)(p - s)));
+        while (idCont(cur()) || *p == '.') {
+          bool e = *p == 'e' || *p == 'E' || *p == 'p' || *p == 'P';
+          take();
+          if (e && (cur() == '+' || *p == '-'))
+            take();
+        }
+        t.s = buf.intern();
+      }
+      t.k = C_NUM;
+      return true;
     }
-    t.s = buf.intern();
+    // O(1) punctuator dispatch with pre-interned symbols
+    char c1 = p + 1 < end ? p[1] : 0;
+    u16 k = C_OTHER;
+    u32 n = 1;
+    switch (c) {
+    case '(': k = T_LPAREN; break;
+    case ')': k = T_RPAREN; break;
+    case ';': k = T_SEMI; break;
+    case ',': k = T_COMMA; break;
+    case '{': k = T_LBRACE; break;
+    case '}': k = T_RBRACE; break;
+    case '[': k = T_LBRACK; break;
+    case ']': k = T_RBRACK; break;
+    case '~': k = T_TILDE; break;
+    case '?': k = C_QUEST; break;
+    case ':': k = T_COLON; break;
+    case '.':
+      if (c1 == '.' && p + 2 < end && p[2] == '.')
+        k = T_ELLIPSIS, n = 3;
+      else
+        k = T_DOT;
+      break;
+    case '-':
+      if (c1 == '>')
+        k = C_ARROW, n = 2;
+      else if (c1 == '-')
+        k = C_DEC, n = 2;
+      else if (c1 == '=')
+        k = T_MINUSEQ, n = 2;
+      else
+        k = T_MINUS;
+      break;
+    case '+':
+      if (c1 == '+')
+        k = C_INC, n = 2;
+      else if (c1 == '=')
+        k = T_PLUSEQ, n = 2;
+      else
+        k = T_PLUS;
+      break;
+    case '*':
+      if (c1 == '=')
+        k = T_STAREQ, n = 2;
+      else
+        k = T_STAR;
+      break;
+    case '/':
+      if (c1 == '=')
+        k = T_SLASHEQ, n = 2;
+      else
+        k = T_SLASH;
+      break;
+    case '%':
+      if (c1 == '=')
+        k = T_PERCENTEQ, n = 2;
+      else
+        k = T_PERCENT;
+      break;
+    case '=':
+      if (c1 == '=')
+        k = T_EQ, n = 2;
+      else
+        k = T_ASSIGN;
+      break;
+    case '!':
+      if (c1 == '=')
+        k = T_NE, n = 2;
+      else
+        k = T_BANG;
+      break;
+    case '&':
+      if (c1 == '&')
+        k = T_ANDAND, n = 2;
+      else if (c1 == '=')
+        k = T_AMPEQ, n = 2;
+      else
+        k = T_AMP;
+      break;
+    case '|':
+      if (c1 == '|')
+        k = T_OROR, n = 2;
+      else if (c1 == '=')
+        k = T_PIPEEQ, n = 2;
+      else
+        k = T_PIPE;
+      break;
+    case '^':
+      if (c1 == '=')
+        k = T_CARETEQ, n = 2;
+      else
+        k = T_CARET;
+      break;
+    case '<':
+      if (c1 == '<')
+        if (p + 2 < end && p[2] == '=')
+          k = T_SHLEQ, n = 3;
+        else
+          k = T_SHL, n = 2;
+      else if (c1 == '=')
+        k = T_LE, n = 2;
+      else
+        k = T_LT;
+      break;
+    case '>':
+      if (c1 == '>')
+        if (p + 2 < end && p[2] == '=')
+          k = T_SHREQ, n = 3;
+        else
+          k = T_SHR, n = 2;
+      else if (c1 == '=')
+        k = T_GE, n = 2;
+      else
+        k = T_GT;
+      break;
+    case '#':
+      if (c1 == '#')
+        k = C_PASTE, n = 2;
+      else
+        k = C_HASH;
+      break;
+    default: break;
+    }
+    p += n;
+    t.k = k;
+    t.s = k != C_OTHER ? punctSym[k] : strtab.intern(s, 1);
     return true;
   }
 };
@@ -152,7 +445,7 @@ enum Special : u8 { SP_NONE,
                     SP_TIME };
 
 struct Macro {
-  bool func = false, dots = false, busy = false;
+  bool func = false, dots = false, busy = false, hasPaste = false;
   u8 special = SP_NONE;
   Vec<Sym> params;  // the last one takes the variable arguments (dots)
   Vec<CTok> body;
@@ -160,11 +453,39 @@ struct Macro {
 
 struct File {
   const char* path;
-  Vec<CTok> toks;
+  Sym pathSym;
+  Lexer lx;
+  CTok peek;
+  bool hasPeek = false;
+  // Multiple-Include Optimization (MI-opt):
+  // 0 = before first token, 1 = inside top-level #ifndef/#if !defined guard,
+  // 2 = after matching #endif, 3 = invalidated
+  u8 guardState = 0;
+  Sym guardSym = 0;
   struct Cond {
     bool taken, els;
   };
   Vec<Cond> conds;
+
+  File(const char* path, Sym pathSym, const char* text, u32 len, u32 fileIdx, const Sym* ps)
+      : path(path), pathSym(pathSym), lx(text, len, fileIdx, ps) {}
+  bool nextTok(CTok& t) {
+    if (hasPeek) {
+      hasPeek = false;
+      t = peek;
+      return true;
+    }
+    return lx.next(t);
+  }
+  bool peekTok(CTok& t) {
+    if (!hasPeek) {
+      if (!lx.next(peek))
+        return false;
+      hasPeek = true;
+    }
+    t = peek;
+    return true;
+  }
 };
 
 struct PP {
@@ -182,16 +503,40 @@ struct PP {
     bool barrier = false;
   };
   Vec<Src> srcs;
-  Vec<Sym> once;
+  Vec<CTok> dirBuf;
+  static constexpr Sym ONCE_GUARD = ~0u;
+  Vec<Sym> guardOf;  // by pathSym: 0 = none, ONCE_GUARD = #pragma once, else guard macro Sym
   u32 counter = 0, depth = 0;
+  Sym punctSym[C_OTHER + 1] = {};
   Sym sDefined, sVaArgs, sVaOpt, sHasInclude, sHasNext;
+  Sym sIf, sIfdef, sIfndef, sElif, sElse, sEndif;
+  Sym sInclude, sIncludeNext, sImport, sDefine, sUndef, sPragma, sOnce, sError, sWarning, sLine, sIdent;
 
   explicit PP(const Vec<const char*>& d) : dirs(d) {
+    for (const Punct& x : puncts)
+      punctSym[x.k] = strtab.intern(x.s);
     sDefined = strtab.intern("defined");
     sVaArgs = strtab.intern("__VA_ARGS__");
     sVaOpt = strtab.intern("__VA_OPT__");
     sHasInclude = strtab.intern("__has_include");
     sHasNext = strtab.intern("__has_include_next");
+    sIf = strtab.intern("if");
+    sIfdef = strtab.intern("ifdef");
+    sIfndef = strtab.intern("ifndef");
+    sElif = strtab.intern("elif");
+    sElse = strtab.intern("else");
+    sEndif = strtab.intern("endif");
+    sInclude = strtab.intern("include");
+    sIncludeNext = strtab.intern("include_next");
+    sImport = strtab.intern("import");
+    sDefine = strtab.intern("define");
+    sUndef = strtab.intern("undef");
+    sPragma = strtab.intern("pragma");
+    sOnce = strtab.intern("once");
+    sError = strtab.intern("error");
+    sWarning = strtab.intern("warning");
+    sLine = strtab.intern("line");
+    sIdent = strtab.intern("ident");
     special("__FILE__", SP_FILE);
     special("__LINE__", SP_LINE);
     special("__COUNTER__", SP_COUNTER);
@@ -209,7 +554,14 @@ struct PP {
     macros[s] = m;
   }
   Macro* macro(Sym s) { return s < macros.n ? macros[s] : nullptr; }
-  static bool is(const CTok& t, const char* s) { return t.k == T_IDENT && std::string_view(S(t.s)) == s; }
+  void setGuard(Sym pathSym, Sym guard) {
+    if (guardOf.n <= pathSym)
+      guardOf.resize(pathSym + 1);
+    if (guardOf[pathSym] != ONCE_GUARD)
+      guardOf[pathSym] = guard;
+  }
+  Sym getGuard(Sym pathSym) const { return pathSym < guardOf.n ? guardOf[pathSym] : 0; }
+  static bool isSym(const CTok& t, Sym s) { return t.k == T_IDENT && t.s == s; }
 
   // --- input ---
   void push(Vec<CTok>& v, Macro* m, bool barrier = false) {
@@ -223,22 +575,30 @@ struct PP {
       m->busy = true;
   }
   void back(const CTok& t) {
-    Vec<CTok> v;
-    v.push(t);
-    push(v, nullptr);
+    Src& s = srcs.add();
+    CTok* p = A.make<CTok>(t);
+    s.p = p;
+    s.n = 1;
   }
   CTok raw() {
     while (srcs.n) {
       Src& s = srcs.back();
+      if (s.f) {
+        CTok t;
+        if (s.f->nextTok(t))
+          return t;
+        if (s.f->conds.n)
+          cError(s.f->lx.loc, "unterminated #if");
+        if (s.f->guardState == 2 && s.f->guardSym)
+          setGuard(s.f->pathSym, s.f->guardSym);
+        depth--;
+        srcs.pop();
+        continue;
+      }
       if (s.at < s.n)
         return s.p[s.at++];
       if (s.barrier)
         break;
-      if (s.f) {
-        if (s.f->conds.n)
-          cError(s.n ? s.p[s.n - 1].loc : Loc(), "unterminated #if");
-        depth--;
-      }
       if (s.m)
         s.m->busy = false;
       srcs.pop();
@@ -247,12 +607,20 @@ struct PP {
   }
   // the rest of a directive's line
   void restOfLine(Vec<CTok>& out) {
-    Src& s = srcs.back();
-    while (s.at < s.n && !s.p[s.at].nl)
-      out.push(s.p[s.at++]);
+    File* f = srcs.back().f;
+    CTok t;
+    while (f->peekTok(t) && !t.nl) {
+      f->hasPeek = false;
+      out.push(t);
+    }
   }
 
-  void readFileToks(const char* path, File* f) {
+  void include(const char* path, const Loc& l) {
+    // a header of mutually including files without guards
+    const u32 maxDepth = 200;
+    if (++depth > maxDepth)
+      cError(l, "#include nested too deeply");
+    Sym pathSym = strtab.intern(path);
     SrcFile sf;
     sf.name = path;
     u32 len;
@@ -261,22 +629,8 @@ struct PP {
     sf.owned = true;
     sf.imported = srcFiles.n > 0;
     srcFiles.push(sf);
-    f->path = path;
-    Lexer lx(sf.text, sf.len, srcFiles.n - 1);
-    CTok t;
-    while (lx.next(t))
-      f->toks.push(t);
-  }
-  void include(const char* path, const Loc& l) {
-    // a header of mutually including files without guards
-    const u32 maxDepth = 200;
-    if (++depth > maxDepth)
-      cError(l, "#include nested too deeply");
-    File* f = A.make<File>();
-    readFileToks(path, f);
+    File* f = A.make<File>(path, pathSym, sf.text, sf.len, srcFiles.n - 1, punctSym);
     Src& s = srcs.add();
-    s.p = f->toks.p;
-    s.n = f->toks.n;
     s.f = f;
   }
   static bool exists(const char* p) {
@@ -383,7 +737,7 @@ struct PP {
     StrBuf s;
     s.put(S(a.s)).put(S(b.s));
     const char* text = S(s.intern());
-    Lexer lx(text, s.size(), a.loc.file);
+    Lexer lx(text, s.size(), a.loc.file, punctSym);
     CTok t, more;
     if (!lx.next(t) || lx.next(more))
       cError(a.loc, "pasting \"%s\" and \"%s\" does not give a token", S(a.s), S(b.s));
@@ -509,7 +863,6 @@ struct PP {
     }
   }
   bool expand(const CTok& t, Macro* m) {
-    Vec<CTok> out;
     if (m->special) {
       StrBuf b;
       u16 k = T_STR;
@@ -531,10 +884,28 @@ struct PP {
       case SP_DATE: b.put("\"Jan  1 1970\""); break;
       default: b.put("\"00:00:00\""); break;
       }
-      out.push(mkTok(t, k, b.sv()));
-      push(out, nullptr);
+      back(mkTok(t, k, b.sv()));
       return true;
     }
+    if (!m->func && !m->hasPaste) {
+      u32 n = m->body.n;
+      if (!n)
+        return true;
+      Slice<CTok> k = A.slice(m->body);
+      for (u32 j = 0; j < n; j++) {
+        k.p[j].loc = t.loc;
+        k.p[j].nl = false;
+      }
+      k.p[0].sp = t.sp;
+      k.p[0].nl = t.nl;
+      Src& s = srcs.add();
+      s.p = k.p;
+      s.n = n;
+      s.m = m;
+      m->busy = true;
+      return true;
+    }
+    Vec<CTok> out;
     Vec<Vec<CTok>> av;
     if (m->func) {
       CTok n = raw();
@@ -558,9 +929,14 @@ struct PP {
   CTok next() {
     for (;;) {
       CTok t = raw();
-      if (t.k == C_HASH && t.nl && srcs.n && srcs.back().f) {
-        directive();
-        continue;
+      if (srcs.n && srcs.back().f) {
+        if (t.k == C_HASH && t.nl) {
+          directive();
+          continue;
+        }
+        File* f = srcs.back().f;
+        if (f->guardState == 0 || f->guardState == 2)
+          f->guardState = 3;
       }
       Macro* m = t.k == T_IDENT && !t.noexp ? macro(t.s) : nullptr;
       if (!m)
@@ -690,9 +1066,16 @@ struct PP {
       return c.v ? a : b;
     }
   };
-  bool condition(const Loc& l) {
+  bool condition(const Loc& l, Sym* guardOut = nullptr) {
     Vec<CTok> v, w, e;
     restOfLine(v);
+    if (guardOut) {
+      if (v.n == 3 && v[0].k == T_BANG && isSym(v[1], sDefined) && v[2].k == T_IDENT)
+        *guardOut = v[2].s;
+      else if (v.n == 5 && v[0].k == T_BANG && isSym(v[1], sDefined) && v[2].k == T_LPAREN &&
+               v[3].k == T_IDENT && v[4].k == T_RPAREN)
+        *guardOut = v[3].s;
+    }
     for (u32 k = 0; k < v.n; k++) {
       bool def = v[k].k == T_IDENT && v[k].s == sDefined, after = v[k].k == T_IDENT && v[k].s == sHasNext,
            inc = after || (v[k].k == T_IDENT && v[k].s == sHasInclude);
@@ -730,25 +1113,39 @@ struct PP {
   }
   // skips to the branch of the conditional that is taken, or its end
   void skip() {
-    Src& s = srcs.back();
+    File* f = srcs.back().f;
     u32 nest = 0;
-    while (s.at < s.n) {
-      const CTok& h = s.p[s.at++];
-      if (h.k != C_HASH || !h.nl || s.at >= s.n || s.p[s.at].nl)
+    for (;;) {
+      if (f->hasPeek) {
+        CTok h = f->peek;
+        f->hasPeek = false;
+        if (h.k != C_HASH || !h.nl) {
+          if (!f->lx.skipToHash(false))
+            return;
+        }
+      } else {
+        if (!f->lx.skipToHash(false))
+          return;
+      }
+      CTok d;
+      if (!f->peekTok(d))
+        return;
+      if (d.nl)
         continue;
-      const CTok& d = s.p[s.at];
-      if (is(d, "if") || is(d, "ifdef") || is(d, "ifndef")) {
+      f->hasPeek = false;
+      if (isSym(d, sIf) || isSym(d, sIfdef) || isSym(d, sIfndef)) {
         nest++;
-      } else if (is(d, "endif")) {
+      } else if (isSym(d, sEndif)) {
         if (!nest--) {
-          s.at++;
-          s.f->conds.pop();
+          if (f->conds.n == 1 && f->guardState == 1)
+            f->guardState = 2;
+          f->conds.pop();
           return;
         }
-      } else if (!nest && (is(d, "elif") || is(d, "else"))) {
-        s.at++;
-        File* f = s.f;
-        if (is(d, "else")) {
+      } else if (!nest && (isSym(d, sElif) || isSym(d, sElse))) {
+        if (f->conds.n == 1 && f->guardState == 1)
+          f->guardState = 3;
+        if (isSym(d, sElse)) {
           f->conds.back().els = true;
           if (!f->conds.back().taken) {
             f->conds.back().taken = true;
@@ -787,71 +1184,100 @@ struct PP {
       if (k++ >= v.n)
         cError(l, "expected ')' after the parameters of macro '%s'", S(v[0].s));
     }
-    for (; k < v.n; k++)
+    for (; k < v.n; k++) {
+      if (v[k].k == C_PASTE)
+        m->hasPaste = true;
       m->body.push(v[k]);
+    }
     define(v[0].s, m);
   }
 
   void directive() {
-    Src& s = srcs.back();
-    File* f = s.f;
-    if (s.at >= s.n || s.p[s.at].nl)
+    File* f = srcs.back().f;
+    CTok d;
+    if (!f->peekTok(d) || d.nl)
       return;
-    CTok d = s.p[s.at++];
-    Vec<CTok> v;
-    if (is(d, "if") || is(d, "ifdef") || is(d, "ifndef")) {
+    f->hasPeek = false;
+    Vec<CTok>& v = dirBuf;
+    v.clear();
+    if (isSym(d, sIf) || isSym(d, sIfdef) || isSym(d, sIfndef)) {
       bool yes;
-      if (is(d, "if")) {
-        yes = condition(d.loc);
+      Sym candGuard = 0;
+      bool canGuard = f->guardState == 0 && !f->conds.n;
+      if (isSym(d, sIf)) {
+        yes = condition(d.loc, canGuard ? &candGuard : nullptr);
       } else {
         restOfLine(v);
         if (!v.n || v[0].k != T_IDENT)
           cError(d.loc, "#%s needs a name", S(d.s));
-        yes = (macro(v[0].s) || v[0].s == sHasInclude || v[0].s == sHasNext) == is(d, "ifdef");
+        bool isDef = isSym(d, sIfdef);
+        if (canGuard && !isDef)
+          candGuard = v[0].s;
+        yes = (macro(v[0].s) || v[0].s == sHasInclude || v[0].s == sHasNext) == isDef;
+      }
+      if (canGuard) {
+        if (candGuard) {
+          f->guardState = 1;
+          f->guardSym = candGuard;
+        } else {
+          f->guardState = 3;
+        }
+      } else if (f->guardState == 2) {
+        f->guardState = 3;
       }
       f->conds.push(File::Cond{yes, false});
       if (!yes)
         skip();
-    } else if (is(d, "elif") || is(d, "else")) {
+    } else if (isSym(d, sElif) || isSym(d, sElse)) {
       if (!f->conds.n || f->conds.back().els)
         cError(d.loc, "#%s without #if", S(d.s));
+      if (f->conds.n == 1 && f->guardState == 1)
+        f->guardState = 3;
       skip();
-    } else if (is(d, "endif")) {
+    } else if (isSym(d, sEndif)) {
       if (!f->conds.n)
         cError(d.loc, "#endif without #if");
+      if (f->conds.n == 1 && f->guardState == 1)
+        f->guardState = 2;
       f->conds.pop();
       restOfLine(v);
-    } else if (is(d, "include") || is(d, "include_next") || is(d, "import")) {
+    } else if (isSym(d, sInclude) || isSym(d, sIncludeNext) || isSym(d, sImport)) {
+      if (f->guardState == 0 || f->guardState == 2)
+        f->guardState = 3;
       restOfLine(v);
       StrBuf name;
       bool quote = false;
       if (!headerName(v, name, quote))
         cError(d.loc, "#include needs \"FILE\" or <FILE>");
-      const char* path = find(name.sv(), quote, f->path, is(d, "include_next"));
+      const char* path = find(name.sv(), quote, f->path, isSym(d, sIncludeNext));
       if (!path)
         cError(d.loc, "'%s' not found", name.c_str());
       Sym p = strtab.intern(path);
-      for (Sym o : once)
-        if (o == p)
-          return;
+      Sym g = getGuard(p);
+      if (g == ONCE_GUARD || (g && macro(g)))
+        return;
       include(path, d.loc);
-    } else if (is(d, "define")) {
+    } else if (isSym(d, sDefine)) {
+      if (f->guardState == 0 || f->guardState == 2)
+        f->guardState = 3;
       restOfLine(v);
       defineLine(v, d.loc);
-    } else if (is(d, "undef")) {
+    } else if (isSym(d, sUndef)) {
+      if (f->guardState == 0 || f->guardState == 2)
+        f->guardState = 3;
       restOfLine(v);
       if (v.n && v[0].s < macros.n)
         macros[v[0].s] = nullptr;
-    } else if (is(d, "pragma")) {
+    } else if (isSym(d, sPragma)) {
       restOfLine(v);
-      if (v.n && is(v[0], "once"))
-        once.push(strtab.intern(f->path));
-    } else if (is(d, "error")) {
+      if (v.n && isSym(v[0], sOnce))
+        setGuard(f->pathSym, ONCE_GUARD);
+    } else if (isSym(d, sError)) {
       restOfLine(v);
       StrBuf b;
       spell(v, b);
       cError(d.loc, "#error %s", b.c_str());
-    } else if (is(d, "warning") || is(d, "line") || is(d, "ident") || d.k == C_NUM) {
+    } else if (isSym(d, sWarning) || isSym(d, sLine) || isSym(d, sIdent) || d.k == C_NUM) {
       restOfLine(v);
     } else {
       cError(d.loc, "unknown directive #%s", S(d.s));
@@ -922,7 +1348,7 @@ u32 cEscape(const char*& p) {
 void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>& dirs,
                  const Vec<const char*>& includes, Vec<CTok>& out) {
   PP pp(dirs);
-  Lexer lx(defs.data(), (u32)defs.size(), 0);
+  Lexer lx(defs.data(), (u32)defs.size(), 0, pp.punctSym);
   Vec<CTok> line;
   CTok t;
   for (bool more = lx.next(t); more;) {
@@ -946,6 +1372,7 @@ void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>
       cError(Loc(), "cannot find header '%s'", inc);
     pp.include(found, Loc());
   }
+  out.reserve(4096);
   for (t = pp.next(); t.k != T_EOF; t = pp.next())
     out.push(t);
 }
