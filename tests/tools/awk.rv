@@ -1023,10 +1023,51 @@ fn Val do_sub(*Env e, Str pat, Str repl, Str target, bool global, *isize count_o
     e.v_str(res.view())
 }
 
-fn Val call_builtin(*Env e, Str name) {
+// the built-in functions, one entry each: their names select them in calls
+enum Bi { None, Length, Substr, Index, Split, Sub, Gsub, Match, Sprintf, Tolower, Toupper, Int,
+        Sqrt, Sin, Cos, Atan2, Exp, Log }
+
+struct BiName {
+    *u8 name;
+    Bi b;
+}
+
+const []BiName BUILTINS = [
+    { "length", Bi.Length },
+    { "substr", Bi.Substr },
+    { "index", Bi.Index },
+    { "split", Bi.Split },
+    { "sub", Bi.Sub },
+    { "gsub", Bi.Gsub },
+    { "match", Bi.Match },
+    { "sprintf", Bi.Sprintf },
+    { "tolower", Bi.Tolower },
+    { "toupper", Bi.Toupper },
+    { "int", Bi.Int },
+    { "sqrt", Bi.Sqrt },
+    { "sin", Bi.Sin },
+    { "cos", Bi.Cos },
+    { "atan2", Bi.Atan2 },
+    { "exp", Bi.Exp },
+    { "log", Bi.Log },
+];
+
+fn Bi builtin_of(Str name) {
+    for (isize i = 0; i < countof(BUILTINS); i += 1)
+        if (name.eq_c(BUILTINS[i].name))
+            return BUILTINS[i].b;
+    Bi.None
+}
+
+// argument i as a number, 0 where it is missing
+fn f64 arg_num(*Env e, *Vec<Val> args, isize i) {
+    if (i < args.len()) e.get_num(*args.at(i)) else 0.0
+}
+
+fn Val call_builtin(*Env e, Bi b) {
     e.eat(TokKind.LParen);
     // special-case split, sub, gsub because they mutate target variable/array
-    if name.eq_c("split") {
+    if b == Bi.Split {
         Val sv = eval_expr(e);
         e.eat(TokKind.Comma);
         Tok atok = e.peek();
@@ -1101,8 +1142,8 @@ fn Val call_builtin(*Env e, Str name) {
         return v_num(cnt as f64);
     }
 
-    if name.eq_c("sub") || name.eq_c("gsub") {
-        bool global = name.eq_c("gsub");
+    if b == Bi.Sub || b == Bi.Gsub {
+        bool global = b == Bi.Gsub;
         String pat_buf;
         if e.peek().kind == TokKind.Regex {
             pat_buf.append(e.tok_str(e.peek()));
@@ -1148,7 +1189,7 @@ fn Val call_builtin(*Env e, Str name) {
     }
 
     // match(s, re): RSTART and RLENGTH of the leftmost longest match, else 0 and -1
-    if name.eq_c("match") {
+    if b == Bi.Match {
         String s_buf(e.get_str(eval_expr(e)));
         e.eat(TokKind.Comma);
         String pat_buf;
@@ -1181,18 +1222,14 @@ fn Val call_builtin(*Env e, Str name) {
     }
     e.eat(TokKind.RParen);
 
-    if name.eq_c("length") {
-        if (args.empty())
-            return v_num(e.get_str(e.rec).n as f64);
-        return v_num(e.get_str(*args.at(0)).n as f64);
-    }
-    if name.eq_c("substr") {
+    switch b {
+    case Bi.Length:
+        return v_num(e.get_str(if (args.empty()) e.rec else *args.at(0)).n as f64);
+    case Bi.Substr:
         if (args.len() < 2)
             return v_empty();
         Val sv = e.to_str_val(*args.at(0));
-        isize st = m_trunc(e.get_num(*args.at(1))) as isize - 1;
-        if (st < 0)
-            st = 0;
+        isize st = max(m_trunc(e.get_num(*args.at(1))) as isize - 1, 0);
         if (st >= sv.len)
             return v_empty();
         isize len = if (args.len() >= 3) m_trunc(e.get_num(*args.at(2))) as isize else sv.len - st;
@@ -1200,76 +1237,45 @@ fn Val call_builtin(*Env e, Str name) {
             return v_empty();
         return { .off = sv.off + st, .len = min(sv.len - st, len), .has_str = true,
             .in_rec = sv.in_rec };
-    }
-    if name.eq_c("index") {
+    case Bi.Index:
         if (args.len() < 2)
             return v_num(0.0);
         Val vs = e.to_str_val(*args.at(0)), vt = e.to_str_val(*args.at(1));
         isize hit = e.view_str(vs).find(e.view_str(vt), 0);
         return v_num(if (hit < 0) 0.0 else (hit + 1) as f64);
-    }
-    if name.eq_c("tolower") {
+    case Bi.Tolower, Bi.Toupper:
         if (args.empty())
             return v_empty();
         String s(e.get_str(*args.at(0)));
-        s.lower();
+        if (b == Bi.Tolower)
+            s.lower();
+        else
+            s.upper();
         return e.v_str(s.view());
-    }
-    if name.eq_c("toupper") {
-        if (args.empty())
-            return v_empty();
-        String s(e.get_str(*args.at(0)));
-        s.upper();
-        return e.v_str(s.view());
-    }
-    if name.eq_c("sprintf") {
+    case Bi.Sprintf:
         if (args.empty())
             return v_empty();
         String fmt_buf(e.get_str(*args.at(0)));
         String out;
         format_printf(e, fmt_buf.view(), &args, 1, &out);
         return e.v_str(out.view());
+    case Bi.Int:
+        return v_num(m_trunc(arg_num(e, &args, 0)));
+    case Bi.Sqrt:
+        return v_num(m_sqrt(arg_num(e, &args, 0)));
+    case Bi.Sin:
+        return v_num(m_sin(arg_num(e, &args, 0)));
+    case Bi.Cos:
+        return v_num(m_cos(arg_num(e, &args, 0)));
+    case Bi.Atan2:
+        return v_num(m_atan2(arg_num(e, &args, 0), arg_num(e, &args, 1)));
+    case Bi.Exp:
+        return v_num(m_exp(arg_num(e, &args, 0)));
+    case Bi.Log:
+        return v_num(m_ln(arg_num(e, &args, 0)));
+    default:
+        return v_empty();
     }
-    if name.eq_c("int") {
-        f64 x = if (args.empty()) 0.0 else e.get_num(*args.at(0));
-        return v_num(m_trunc(x));
-    }
-    if name.eq_c("sqrt") {
-        f64 x = if (args.empty()) 0.0 else e.get_num(*args.at(0));
-        return v_num(m_sqrt(x));
-    }
-    if name.eq_c("sin") {
-        f64 x = if (args.empty()) 0.0 else e.get_num(*args.at(0));
-        return v_num(m_sin(x));
-    }
-    if name.eq_c("cos") {
-        f64 x = if (args.empty()) 0.0 else e.get_num(*args.at(0));
-        return v_num(m_cos(x));
-    }
-    if name.eq_c("atan2") {
-        f64 y = if (args.len() > 0) e.get_num(*args.at(0)) else 0.0;
-        f64 x = if (args.len() > 1) e.get_num(*args.at(1)) else 0.0;
-        return v_num(m_atan2(y, x));
-    }
-    if name.eq_c("exp") {
-        f64 x = if (args.empty()) 0.0 else e.get_num(*args.at(0));
-        return v_num(m_exp(x));
-    }
-    if name.eq_c("log") {
-        f64 x = if (args.empty()) 0.0 else e.get_num(*args.at(0));
-        return v_num(m_ln(x));
-    }
-    v_empty()
-}
-
-const [17]*u8 BUILTIN_FNS = ["length", "substr", "index", "split", "sub", "gsub", "match",
-    "sprintf", "tolower", "toupper", "int", "sqrt", "sin", "cos", "atan2", "exp", "log"];
-
-fn bool is_builtin_fn(Str name) {
-    for (isize i = 0; i < countof(BUILTIN_FNS); i += 1)
-        if (name.eq_c(BUILTIN_FNS[i]))
-            return true;
-    false
 }
 
 // a call: a built-in, or a name with its ( right after it (with a space: a concatenation)
@@ -1278,7 +1284,7 @@ fn bool is_call(*Env e, isize k) {
             e.toks.at(k + 1).kind != TokKind.LParen)
         return false;
     Tok t = *e.toks.at(k);
-    is_builtin_fn(e.tok_str(t)) || e.toks.at(k + 1).off == t.off + t.len
+    builtin_of(e.tok_str(t)) != Bi.None || e.toks.at(k + 1).off == t.off + t.len
 }
 
 // --- Expression evaluator ---
@@ -1373,7 +1379,7 @@ fn Val eval_primary(*Env e) {
         Str name = e.tok_str(t);
         if is_call(e, e.pos) {
             e.pos += 1;
-            return call_builtin(e, name);
+            return call_builtin(e, builtin_of(name));
         }
         // bare length without parens
         if name.eq_c("length") && e.peek_at(1).kind != TokKind.LBrack &&
@@ -2266,7 +2272,7 @@ fn isize main(isize argc, **u8 argv) {
     lex(e.src, &e.toks);
     // calls of functions not defined: an error before any input (no user functions yet)
     for (isize k = 0; k < e.toks.len(); k += 1) {
-        if is_call(&e, k) && !is_builtin_fn(e.tok_str(*e.toks.at(k))) {
+        if is_call(&e, k) && builtin_of(e.tok_str(*e.toks.at(k))) == Bi.None {
             Str name = e.tok_str(*e.toks.at(k));
             fprintf(stderr, "awk: calling undefined function %.*s\n", name.n, name.p);
             return 2;
