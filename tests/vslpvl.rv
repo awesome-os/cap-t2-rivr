@@ -1,0 +1,94 @@
+// rv64 V: an SLP vector operation first in its block, its vectors packed in
+// another (hoisted), ran under the vtype the block was entered with
+// modes: ext
+// flags: -Wno-unused-variable
+import std;
+volatile u64 vseed = 974327;
+u64 gsum, gd;
+
+fn note(i64 id, u64 v) {
+    gsum = ((gsum ^ v) * 1099511628211);
+}
+
+u16 g_u16_0 = 0x2959;
+u16 g_u16_1 = 0;
+u16 g_u16_2 = 32767;
+[128]u16 ga_u16_1;
+i32 g_i32_0 = 0;
+i32 g_i32_1 = 2147483647;
+i32 g_i32_2 = 0;
+[64]i32 ga_i32_0;
+[256]i32 ga_i32_1;
+u32 g_u32_1 = 4294967295;
+u32 g_u32_2 = 0;
+
+fn init1() {
+    u64 x = vseed ^ 1;
+    for (isize i = 0; i < 128; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_u16_1[i] = (x >> 33) as u16;
+    }
+    g_u16_0 = 0x2959;
+    g_u16_1 = 0;
+    g_u16_2 = 32767;
+    for (isize i = 0; i < 64; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_i32_0[i] = (x >> 33) as i32;
+    }
+    for (isize i = 0; i < 256; i += 1) {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        ga_i32_1[i] = (x >> 33) as i32;
+    }
+    g_i32_0 = 0;
+    g_i32_1 = 2147483647;
+    g_i32_2 = 0;
+    g_u32_1 = 4294967295;
+    g_u32_2 = 0;
+}
+
+fn init2() {}
+
+fn gh1() {
+    u64 h = gsum;
+    for (isize i = 0; i < 64; i += 1)
+        h = h * 31 + (ga_i32_0[i] as u64);
+    for (isize i = 0; i < 256; i += 1)
+        h = h * 31 + (ga_i32_1[i] as u64);
+    gsum = h;
+}
+
+fn reinit() {
+    init1();
+    init2();
+}
+
+fn u64 gstate() {
+    u64 keep = gsum;
+    gh1();
+    u64 r = gsum;
+    gsum = keep;
+    r
+}
+
+fn bool f8(f32 p0) {
+    u64 h = 0xfffffffffffffffe;
+    L16: for (isize i15 = 6 - 1; i15 >= 0; i15 -= 1) {
+        for (isize i17 = 0; i17 < 16; i17 += 1)
+            ga_i32_0[i17 + 2] = (ga_i32_0[i17] * 2147483647);
+        [64]f32 a18;
+    }
+    ((h & 1) == 1)
+}
+
+fn drv0() {
+    reinit();
+    u64 r = (f8(((((254 as u8) & 63) as f64) as f32)) as u64);
+    note(8, r * 31 + gstate());
+    printf("d0 %u\n", gsum);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    init1();
+    drv0();
+    0
+}

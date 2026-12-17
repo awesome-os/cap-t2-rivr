@@ -193,6 +193,7 @@ struct Sel : ISel {
       vwidenAdd.resize(f.nextId);
       vloadNarrow.resize(f.nextId);
       vnarrowNot.resize(f.nextId);
+      slpLanes.resize(f.nextId);
       auto narrowLoad = [](Inst* x, u32 halfBytes) {
         return x->op == ::Op::VLoad && !isVecFloat(x->ty) && x->imm < 2 && x->size == halfBytes &&
                laneBytes(x->ty) == halfBytes * 2;
@@ -381,6 +382,7 @@ struct Sel : ISel {
 
   Vec<Inst*> vmacMul;
   Vec<u8> vmulFused, vwidenMul, vwidenAdd, vloadNarrow, vnarrowNot;
+  Vec<u32> slpLanes;  // an SLP vector's lane count (0: none, a loop's vl)
 
   u32 exts;  // Ext bits
   RISCV* T;
@@ -1643,6 +1645,33 @@ struct Sel : ISel {
   RIVR_NOINLINE void vinst(Inst* i) {
     Inst* a = i->args.n > 0 ? i->args[0] : nullptr;
     Inst* b = i->args.n > 1 ? i->args[1] : nullptr;
+    if (cb != slpBlk) {
+      slpBlk = cb;
+      resetSlp();
+    }
+    // SLP vectors carry their lane count; the first operation in a block whose
+    // vectors were made elsewhere (hoisted) sets vl and vtype from it
+    if (i->id < slpLanes.n) {
+      bool own = i->op == ::Op::VPack || i->op == ::Op::VSwap || i->op == ::Op::VSplat || i->op == ::Op::VField ||
+                 i->op == ::Op::VLoad;
+      u32 n = 0;
+      if (i->op == ::Op::VPack)
+        n = i->args.n;
+      else if (i->op == ::Op::VSwap)
+        n = 2;
+      else if (i->op == ::Op::VLoad && b && isC(b) && i->imm < 2)
+        n = (u32)b->imm;
+      Inst* src = nullptr;
+      for (u32 k = 0; !n && !own && k < i->args.n; k++)
+        if (i->args[k]->id < slpLanes.n && slpLanes[i->args[k]->id]) {
+          src = i->args[k];
+          n = slpLanes[src->id];
+        }
+      if (isVecTy(i->ty))
+        slpLanes[i->id] = n;
+      if (src && slpSew < 0)
+        setSlpVl(lg(laneBytes(src->ty)), n);
+    }
     if (i->op == ::Op::Mul && vmulFused.n && vmulFused[i->id])
       return;
     if (i->op == ::Op::Xor && vnarrowNot.n && vnarrowNot[i->id]) {
@@ -1705,10 +1734,6 @@ struct Sel : ISel {
       putR(VFWMUL_VV, v(i), ra, rb);
       revtype(a, 2, (i32)lmul);
       return;
-    }
-    if (cb != slpBlk) {
-      slpBlk = cb;
-      resetSlp();
     }
     if (slpSew >= 0 && isVecTy(i->ty) && i->op != ::Op::VLoad && i->op != ::Op::VSplat &&
         i->op != ::Op::VPack && i->op != ::Op::VSwap && i->op != ::Op::VField) {
