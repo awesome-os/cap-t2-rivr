@@ -115,8 +115,8 @@ static constexpr char names[] =
     "fsub.v\0"
     "fmul.v\0"
     "fdiv.v\0"
-    "fmax.v\0"
-    "fmin.v\0"
+    "fmaxnm.v\0"
+    "fminnm.v\0"
     "faddp.v\0"
     "fcmeq.v\0"
     "fcmgt.v\0"
@@ -1479,8 +1479,9 @@ struct A64Emitter : Emitter {
         {VFSUB, 0x4EA0D400, EF_VFP2},
         {VFMUL, 0x6E20DC00, EF_VFP2},
         {VFDIV, 0x6E20FC00, EF_VFP2},
-        {VFMAX, 0x4E20F400, EF_VFP2},
-        {VFMIN, 0x4EA0F400, EF_VFP2},
+        // fmaxnm, fminnm: a NaN yields the other operand
+        {VFMAX, 0x4E20C400, EF_VFP2},
+        {VFMIN, 0x4EA0C400, EF_VFP2},
         {VFADDP, 0x6E20D400, EF_VFP2},
         {VFCMEQ, 0x4E20E400, EF_VFP2},
         {VFCMGT, 0x6EA0E400, EF_VFP2},

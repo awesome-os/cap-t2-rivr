@@ -344,6 +344,8 @@ enum Op : u16 {
   VMV_X_S,
   VFREDUSUM_VS,  // unordered float sum
   VFREDOSUM_VS,  // ordered IEEE-754 float sum
+  VFREDMIN_VS,
+  VFREDMAX_VS,
   VFMV_S_F,
   VFMV_F_S,
   VSLIDE1UP_VX,

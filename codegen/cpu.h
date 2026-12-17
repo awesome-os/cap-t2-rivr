@@ -23,6 +23,7 @@ enum CpuTune : u8 { CT_VEC_INORDER = 1,
                     CT_FP_INORDER = 2,
                     CT_SPREAD = 4,        // out of order: integer registers spread, the order stays
                     CT_WAW_FP = 8,        // a write waits for the register's last one: FP registers spread over all
+                    CT_CALL_WORD = 32,    // compressed indirect calls at a word: the returns after them are predicted
                     CT_NO_UNROLL = 16 };  // taken branches are free: no loops of unknown trip counts unrolled
 
 struct CpuModel {

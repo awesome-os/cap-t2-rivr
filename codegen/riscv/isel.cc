@@ -1860,7 +1860,9 @@ struct Sel : ISel {
       // float sums: vfredosum.vs onto acc (aux 2, ordered IEEE-754) or vfredusum.vs onto +0.0
       if (isVecFloat(t)) {
         u32 x = reg(a), z = newV(RC_VEC), r = newV(RC_VEC);
-        if (i->aux == 2) {
+        if (i->imm == (i64)::Op::FMin || i->imm == (i64)::Op::FMax) {
+          putR(i->imm == (i64)::Op::FMin ? VFREDMIN_VS : VFREDMAX_VS, r, x, x);
+        } else if (i->aux == 2) {
           putI(VFMV_S_F, z, reg(i->args[2]), 0);
           putR(VFREDOSUM_VS, r, x, z);
         } else {

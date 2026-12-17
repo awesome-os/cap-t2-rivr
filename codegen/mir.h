@@ -195,7 +195,7 @@ struct MSlot {
   u32 size, align;
   i64 offset;
   bool taken = false;
-  bool temp = false;  // a value through memory within one block (shareTempSlots)
+  bool temp = false;      // a value through memory within one block (shareTempSlots)
   bool scalable = false;  // sized at run time (Target::scalableSpills): offset counts those units
 };
 
@@ -219,6 +219,7 @@ struct MFunc {
   u8 level = 0;                   // -O level
   u8 loopAlign = 0, loopPad = 0;  // the CPU model's loop head alignment, 0: the target's
   u8 fetch = 0, fetchBlock = 0;   // the CPU model's instruction fetch (CpuModel::fetch)
+  bool callWord = false;          // the CPU model's CT_CALL_WORD
   RegSet usedRegs;
   Vec<u32> order[RC_COUNT];  // allocation order for this function, empty: the target's
   i64 frameSize = 0;

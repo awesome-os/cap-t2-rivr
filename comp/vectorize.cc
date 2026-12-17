@@ -401,8 +401,13 @@ struct Vectorizer : VecBase {
     Inst* wide = nullptr;
     u32 dep = ~0u;
     bool pre = false;
+    Op mm = Op::Const;  // FMin or FMax: root is mm(with, phi)
+    Inst* with = nullptr;
+    bool minMax() const { return mm != Op::Const; }
   };
   Vec<Red> reds;
+  // a branch that only chooses a minimum's or maximum's value: no masks
+  bool mmBranch(Inst* t) { return t->op == Op::CondBr && role[t->args[0]->id] == 5; }
   bool isDepBase(u32 id) const {
     for (const Red& r : reds)
       if (r.dep == id)
@@ -1200,7 +1205,8 @@ struct Vectorizer : VecBase {
     if (masked && !(caps() & VC_LOGIC))
       return false;
     for (Inst* x : seq) {
-      bool sel = (x->op == Op::CondBr || x->op == Op::Select) && role[x->id] != 1;
+      bool sel = (x->op == Op::CondBr || x->op == Op::Select) && role[x->id] != 1 && !mmBranch(x) &&
+                 !(role[x->id] == 5 && reds[chain[x->id]].minMax());
       if ((role[x->id] == 1 && !laneOp(x)) || (sel && !cond(x->args[0])))
         return false;
       // a switch's cases as equality masks of the value and the constants
@@ -1709,16 +1715,114 @@ struct Vectorizer : VecBase {
   Inst* redX(Inst* o) { return role[o->args[0]->id] == 4 || role[o->args[0]->id] == 5 ? o->args[1] : o->args[0]; }
   static bool isExt(Inst* x) { return x->op == Op::SExt || x->op == Op::ZExt; }
   static bool isFloat(const Red& r) { return isFloatTy(r.phi->ty); }
-  static Op comb(const Red& r) { return r.op->op == Op::Sub ? Op::Add : r.op->op == Op::FSub ? Op::FAdd
-                                                                                             : r.op->op; }
+  static Op comb(const Red& r) { return r.minMax() ? r.mm : r.op->op == Op::Sub ? Op::Add
+                                                        : r.op->op == Op::FSub  ? Op::FAdd
+                                                                                : r.op->op; }
   // the accumulator's identity in lanes: all ones for And, else zero
   // (+0.0 for float sums: reassociation ignores the sign of zero, as GCC's)
   RIVR_NOINLINE Inst* ident(const Red& r) {
     if (!isFloat(r))
       return mkV(G, Op::VSplat, k(G, r.op->op == Op::And ? -1 : 0));
     Inst* z = make(G, Op::Const, r.phi->ty);
-    z->imm = 0;
+    z->imm = !r.minMax() ? 0 : encodeFloat(r.phi->ty, r.mm == Op::FMax ? -__builtin_inf() : __builtin_inf());
     return dotOnly() ? z : mkV(G, Op::VSplat, z);
+  }
+  // scalar min or max(x, acc): acc unless x is beyond it (FMin, FMax), by the
+  // bits where the target has no such operation
+  RIVR_NOINLINE Inst* minMax(Block* b, Op op, u8 ty, Inst* x, Inst* acc) {
+    if (M.features & FT_FMINMAX)
+      return make(b, op, ty, x, acc);
+    bool max = op == Op::FMax;
+    Inst *lt = mkW(b, Op::FLt, max ? acc : x, max ? x : acc), *a = mkW(b, Op::Bitcast, acc);
+    Inst* d = mkW(b, Op::And, mkW(b, Op::Xor, mkW(b, Op::Bitcast, x), a), mkW(b, Op::Sub, k(b, 0), lt));
+    return make(b, Op::Bitcast, ty, mkW(b, Op::Xor, a, d));
+  }
+  RIVR_NOINLINE Inst* join(Block* b, const Red& r, u8 ty, Inst* acc, Inst* x) {
+    return r.minMax() ? minMax(b, r.mm, ty, x, acc) : make(b, comb(r), ty, acc, x);
+  }
+  // root = x < r ? x : r or r < x ? x : r (<=: the same but for zeros'
+  // signs): FMin or FMax, a select, or a join after blocks of branches only
+  RIVR_NOINLINE bool minMaxReduction(Inst* r) {
+    Inst *u = r->args[pb], *c = nullptr, *x = nullptr;
+    if (!M.minMax || !inBody(u) || !always(u->bb) || role[u->id] || u == r)
+      return false;
+    Red red{r, u, nullptr, u, nullptr};
+    if (u->op == Op::FMin || u->op == Op::FMax) {
+      if ((u->args[0] == r) == (u->args[1] == r))
+        return false;
+      x = u->args[u->args[0] == r];
+      red.mm = u->op;
+    } else if (u->op == Op::Select && u->args[2] == r) {
+      c = u->args[0];
+      x = u->args[1];
+    } else if (u->op == Op::Phi && u->args.n == 2) {
+      u32 rk = u->args[1] == r;
+      x = u->args[1 - rk];
+      Block *d[2] = {u->bb->preds[0], u->bb->preds[1]}, *b = nullptr;
+      for (Inst* i : u->bb->insts)
+        if (!i->dead && i->op == Op::Phi && i != u)
+          return false;
+      // the branch: above a block of only a branch on each edge that has one
+      auto above = [&](Block* q) {
+        if (q->preds.n != 1 || q == E)
+          return q;
+        for (Inst* i : q->insts)
+          if (!i->dead && !dbg(i) && i->op != Op::Br && !constLike(i))
+            return q;
+        return q->preds[0];
+      };
+      Block* top[2] = {above(d[0]), above(d[1])};
+      b = top[0] == top[1] ? top[0] : top[0] == d[1] ? d[1]
+                                  : top[1] == d[0]   ? d[0]
+                                                     : nullptr;
+      Inst* t = b ? b->term() : nullptr;
+      if (!t || !inLoop(t) || !always(b) || t->op != Op::CondBr || t->tgt[0] == t->tgt[1] || u->args[rk] != r)
+        return false;
+      Block* from = d[1 - rk];
+      if (t->tgt[0] != (from == b ? u->bb : from))
+        return false;
+      c = t->args[0];
+      for (Inst* i : c->users)
+        if (!dbg(i) && i != t)
+          return false;
+    } else {
+      return false;
+    }
+    if (c) {
+      if ((c->op != Op::FLt && c->op != Op::FLe) || !inBody(c) || role[c->id] ||
+          !((c->args[0] == r && c->args[1] == x) || (c->args[0] == x && c->args[1] == r)))
+        return false;
+      for (Inst* i : c->users)
+        if (!dbg(i) && i != u && i->op != Op::CondBr)
+          return false;
+      red.mm = c->args[0] == r ? Op::FMax : Op::FMin;
+    }
+    if (x == r || !x)
+      return false;
+    for (Inst* i : r->users)
+      if (!dbg(i) && inLoop(i) && i != u && i != c)
+        return false;
+    for (Inst* i : u->users)
+      if (!dbg(i) && i != r)
+        return false;
+    if (!(M.features & FT_FMINMAX) && 8 * (r->ty == IT_F32 ? 4u : 8u) > M.wordBits)
+      return false;
+    red.with = x;
+    role[r->id] = 4;
+    for (Inst* i : {u, c})
+      if (i) {
+        role[i->id] = 5;
+        chain[i->id] = reds.n;
+      }
+    // the blocks between the branch and the join do nothing
+    if (u->op == Op::Phi)
+      for (Block* p : u->bb->preds)
+        every[ri[p->id]] = 1;
+    masked = false;
+    for (u8 e : every)
+      masked |= !e;
+    reds.push(red);
+    return true;
   }
   struct DepCand {
     Inst* b;
@@ -1733,6 +1837,8 @@ struct Vectorizer : VecBase {
   RIVR_NOINLINE bool reduction(Inst* r, const Vec<DepCand>& deps) {
     bool fl = (r->ty == IT_F32 || r->ty == IT_F64) &&
               (M.assoc || (U.caps[(r->ty == IT_F32 ? IT_VF32 : IT_VF64) - IT_V8] & VC_OREDF));
+    if ((r->ty == IT_F32 || r->ty == IT_F64) && minMaxReduction(r))
+      return true;
     if (r->ty != IT_W && !fl)
       return false;
     auto isDepUse = [&](Inst* v, Inst* y) {
@@ -1850,6 +1956,11 @@ struct Vectorizer : VecBase {
       if (isFloat(r)) {
         if (!isVecFloat(lane) || laneTy(lane) != r.phi->ty)
           return false;
+        if (r.minMax()) {
+          if (!(c & VC_FMIN) || (!U.bytes && !U.redMax))
+            return false;
+          continue;
+        }
         if (!M.assoc) {
           if (U.bytes || !(c & VC_OREDF))
             return false;
@@ -2266,13 +2377,14 @@ struct Vectorizer : VecBase {
           if (!operand(x->args[k]))
             return false;
       }
-      bool br = (x->op == Op::CondBr && x->bb != H) || x->op == Op::Switch;
+      bool br = (x->op == Op::CondBr && x->bb != H && !mmBranch(x)) || x->op == Op::Switch;
       if ((x->op == Op::Store || br) && !operand(x->args[x->op == Op::Store]))
         return false;
     }
     for (Inst* x : seq)
       if (role[x->id] == 5 && reds[chain[x->id]].dep == ~0u && x->op != Op::Phi && !isExt(x) &&
-          !operand(x->op == Op::Select ? x->args[0] : redX(x)))
+          !operand(reds[chain[x->id]].minMax() ? reds[chain[x->id]].with : x->op == Op::Select ? x->args[0]
+                                                                                               : redX(x)))
         return false;
     ranges.resize(f->nextId);
     ranged.assign(f->nextId, 0);
@@ -3246,9 +3358,11 @@ struct Vectorizer : VecBase {
   RIVR_NOINLINE void delta(Block* b, Inst* x) {
     u32 id = chain[x->id];
     Red& r = reds[id];
-    if (r.dep != ~0u)
+    if (r.dep != ~0u || (r.minMax() && x != r.root))
       return;
-    Op op = r.op->op;
+    Op op = comb(r);
+    if (op == Op::Add || op == Op::FAdd)
+      op = r.op->op;
     auto d = [&](Inst* y) { return role[y->id] == 4 ? nullptr : vmap[y->id]; };
     // t on the lanes of mask m, else v; null the identity: 0, all ones for And
     auto pick = [&](Inst* m, Inst* t, Inst* v) -> Inst* {
@@ -3261,7 +3375,9 @@ struct Vectorizer : VecBase {
       return mkV(b, Op::Xor, v, make(b, Op::And, lane, make(b, Op::Xor, lane, t, v), m));
     };
     Inst* v;
-    if (x->op == Op::Phi) {
+    if (r.minMax()) {
+      v = vec(r.with);
+    } else if (x->op == Op::Phi) {
       v = d(x->args[x->args.n - 1]);
       for (u32 k = x->args.n - 1; k-- > 0;)
         if (!repeated(x, k))
@@ -3289,7 +3405,7 @@ struct Vectorizer : VecBase {
         if (d.dep == id)
           d.acc = mkV(b, Op::Add, d.acc, r.acc);
       bool neg = op == Op::Add && v->op == Op::Neg && v->bb == b;
-      r.acc = mkV(b, neg ? Op::Sub : op, r.acc, neg ? v->args[0] : v);
+      r.acc = r.minMax() ? mkV(b, op, v, r.acc) : mkV(b, neg ? Op::Sub : op, r.acc, neg ? v->args[0] : v);
       return;
     }
     for (Red& d : reds) {
@@ -3302,7 +3418,7 @@ struct Vectorizer : VecBase {
       d.acc = mkW(b, Op::Add, make(b, Op::Add, IT_W, d.acc, make(b, Op::Mul, IT_W, curVl, r.acc)), wt);
     }
     u8 ty = isFloat(r) ? r.phi->ty : (u8)IT_W;
-    if (isFloat(r) && !M.assoc) {
+    if (isFloat(r) && !M.assoc && !r.minMax()) {
       if (op == Op::FSub)
         v = mkV(b, Op::FNeg, v);
       Inst* s = make(b, Op::VRed, ty, v, curVl, r.acc);
@@ -3317,7 +3433,7 @@ struct Vectorizer : VecBase {
     // VRed is modulo the lanes' width: logic operations clear the bits above
     if (op != Op::Add && op != Op::Sub && !isFloat(r) && 8 * S < M.wordBits)
       s = mkW(b, Op::And, s, k(b, (i64)((1ull << (8 * S)) - 1)));
-    r.acc = make(b, op, ty, r.acc, s);
+    r.acc = r.minMax() ? minMax(b, op, ty, s, r.acc) : make(b, op, ty, r.acc, s);
   }
 
   // VLoad and VStore aux 2: an access aligned by the checks (narrower elements
@@ -3439,7 +3555,7 @@ struct Vectorizer : VecBase {
   // a fixed width accumulator's lanes combined: VRed in registers (VC_RED) or
   // stored to a stack slot and loaded back one by one
   RIVR_NOINLINE Inst* lanes(Block* b, const Red& r) {
-    if (isFloat(r) && (caps() & VC_RED)) {
+    if (isFloat(r) && !r.minMax() && (caps() & VC_RED)) {
       Inst* s = make(b, Op::VRed, r.phi->ty, r.acc, k(b, vbytes() / S));
       s->imm = (i64)Op::FAdd;
       return s;
@@ -3475,7 +3591,8 @@ struct Vectorizer : VecBase {
       u8 ty = isVecFloat(lane) ? laneTy(lane) : (u8)IT_W;
       Inst* l = make(b, Op::Load, ty, j ? make(b, Op::Add, IT_W, s, k(b, j * S)) : s);
       l->size = (u8)S;
-      v = v ? make(b, comb, ty, v, l) : l;
+      v = !v ? l : comb == Op::FMin || comb == Op::FMax ? minMax(b, comb, ty, l, v)
+                                                        : make(b, comb, ty, v, l);
     }
     return v;
   }
@@ -3915,7 +4032,7 @@ struct Vectorizer : VecBase {
             b->insts.pop();
             deferredStores.push(st);
           }
-        } else if (x->op == Op::Br || (x->op == Op::CondBr && x->tgt[0] == x->tgt[1])) {
+        } else if (x->op == Op::Br || (x->op == Op::CondBr && (x->tgt[0] == x->tgt[1] || mmBranch(x)))) {
           for (u32 k = 0; k < R[r]->succs.n; k++)
             emask[eoff[r] + k] = bm;
         } else if (x->op == Op::CondBr) {
@@ -4031,7 +4148,7 @@ struct Vectorizer : VecBase {
       s->imm = (i64)comb(r);
       if (r.op->op != Op::Add && r.op->op != Op::Sub && !isFloat(r) && 8 * S < M.wordBits)
         s = mkW(lxit, Op::And, s, k(lxit, (i64)((1ull << (8 * S)) - 1)));
-      wout[q] = make(lxit, comb(r), ty, r.wide, s);
+      wout[q] = join(lxit, r, ty, r.wide, s);
     }
     br(lxit, exit);
   }
@@ -4402,7 +4519,7 @@ struct Vectorizer : VecBase {
     // vectors), or the initial word (ordered float sums)
     bool dep = hasDep(), vred = false, scalarRed = false;
     for (Red& r : reds) {
-      bool vr = U.bytes || flushAt || dep || !isFloat(r) || M.assoc;
+      bool vr = U.bytes || flushAt || dep || !isFloat(r) || M.assoc || r.minMax();
       vred |= vr;
       scalarRed |= !vr;
       r.acc = vr ? ident(r) : use(r.phi->args[1 - pb], G);
@@ -4569,8 +4686,8 @@ struct Vectorizer : VecBase {
           v = r.wide;
         } else {
           v = dotOnly() ? r.acc : lanes(cur, r);
-          if (!isFloat(r) || r.wide->op != Op::Const || r.wide->imm)
-            v = make(cur, comb(r), isFloat(r) ? r.phi->ty : (u8)IT_W, r.wide, v);
+          if (!isFloat(r) || r.minMax() || r.wide->op != Op::Const || r.wide->imm)
+            v = join(cur, r, isFloat(r) ? r.phi->ty : (u8)IT_W, r.wide, v);
         }
       }
       if (r.ext) {

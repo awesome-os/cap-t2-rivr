@@ -304,6 +304,8 @@ static constexpr char opNames[] =
     "vmv.x.s\0"
     "vfredusum.vs\0"
     "vfredosum.vs\0"
+    "vfredmin.vs\0"
+    "vfredmax.vs\0"
     "vfmv.s.f\0"
     "vfmv.f.s\0"
     "vslide1up.vx\0"
@@ -637,6 +639,8 @@ const OpInfo info[] = {
     {F_VM, 0x57, 2, 0x10, 0},
     {F_V, 0x57, 1, 0x01},
     {F_V, 0x57, 1, 0x03},
+    {F_V, 0x57, 1, 0x05},
+    {F_V, 0x57, 1, 0x07},
     {F_VU, 0x57, 5, 0x10},
     {F_VM, 0x57, 1, 0x10, 0},
     {F_V, 0x57, 6, 0x0E},
@@ -752,6 +756,7 @@ bool RISCV::enableExt(std::string_view name) {
     vec.regs = 31;
     vec.seg = 8;  // strided vlse and vsse per field
     vec.segUsed = true;
+    vec.redMax = true;
     // a word from the lanes (vcpop.m, csrr vl): measured on the SpacemiT
     // X100, UTF-8 validation of mixed text best from 18 scalar steps on
     vec.xfer = 32;
@@ -1006,6 +1011,8 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
       {VWREDSUMU_VS, scOp(OC_VMUL)},
       {VFREDUSUM_VS, scOp(OC_VMUL)},
       {VFREDOSUM_VS, scOp(OC_VMUL)},
+      {VFREDMIN_VS, scOp(OC_VMUL)},
+      {VFREDMAX_VS, scOp(OC_VMUL)},
       {VCPOP_M, scOp(OC_VMUL)},
       {VFIRST_M, scOp(OC_VMUL)},
       {VMV_X_S, scOp(OC_VMUL)},
@@ -1580,7 +1587,8 @@ namespace {
 struct RvEmitter : Emitter {
   RvEmitter(MFunc& fn, Obj& ob, bool compressed, bool zcb_, bool xthead_, bool pic_, bool obj_, bool smallText_)
       : Emitter(fn, ob), c(compressed), zcb(zcb_), xthead(xthead_), pic(pic_), obj(obj_), smallText(smallText_) {}
-  bool c;          // C: 16-bit forms where they exist
+  bool c;  // C: 16-bit forms where they exist
+  bool callWord = false;
   bool zcb;        // Zcb: more of them
   bool xthead;     // XTheadVector (RVV 0.7.1) encodings
   bool pic;        // -fPIC / shared library: exported calls go through PLT
@@ -1596,6 +1604,32 @@ struct RvEmitter : Emitter {
     return o.funcs[sym].size && fitsJ((i64)o.funcs[sym].off - ((i64)base + here));
   }
   u32 codeAlign() override { return c ? 2 : 4; }
+  // callWord: the last instruction with a 16-bit form before an indirect call
+  // (MF_TGT) stays 32 bits wide where that puts the call at a word
+  void prepare() override {
+    callWord = c && f.callWord && !f.size;
+    if (!callWord)
+      return;
+    Vec<u8> code;
+    Vec<Reloc> none;
+    buf = &code;
+    rel = &none;
+    for (MBlock& b : f.blocks)
+      for (u32 k = 0; k < b.insts.n; k++)
+        if (!(b.insts[k].flags & MF_DBG) && b.insts[k].op == P_CALLR)
+          for (u32 j = k; j-- > 0 && b.insts[j].op != P_CALLR;) {
+            MInst& m = b.insts[j];
+            if ((m.flags & MF_DBG) || m.op == OP_ASM || m.op == OP_TABLE)
+              continue;
+            code.clear();
+            none.clear();
+            encode(m, 0, 2);
+            if (code.n == 2) {
+              m.flags |= MF_TGT;
+              break;
+            }
+          }
+  }
   // a short loop in one 32-byte line: SciMark's LU update loop took 1.25x
   // the time where its 28 bytes crossed one (SpacemiT X100)
   u32 loopLine() override { return 32; }
@@ -1644,7 +1678,7 @@ struct RvEmitter : Emitter {
     u32 w = (u32)getN(&(*buf)[at], 4, false), h = compress(w);
     if (!h && zcb)
       h = compressZcb(w);
-    if (!h)
+    if (!h || ((m.flags & MF_TGT) && !((base + here) & 2)))
       return;
     buf->resize(at);
     b16(h);
@@ -1882,7 +1916,14 @@ struct RvEmitter : Emitter {
         b32(encI(0x67, 0, ZERO, T2, lo));
         break;
       }
-      case P_CALLR: b32(encI(0x67, 0, RA, m.r[0], 0)); break;
+      case P_CALLR:
+        if (callWord && (base + here) & 2) {
+          b16(0x0001);
+          b16(0x9002 | (m.r[0] & 31) << 7);  // c.jalr
+          break;
+        }
+        b32(encI(0x67, 0, RA, m.r[0], 0));
+        break;
       case P_CALL:
         if (jalCall(m.sym, here)) {
           reloc(REL_JAL, RS_FUNC, m.sym);

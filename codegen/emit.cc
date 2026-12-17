@@ -367,6 +367,17 @@ void placeBlocks(MFunc& f, Target& T) {
     }
     if (nx < 0)
       tail[c] = (i32)last;
+    // a block that branches into the rotated loop, not to its first block,
+    // ends its chain: its other successor may follow it
+    bool falls = p < 0 || to[(u32)p].n != 2;
+    for (u32 k = 0; !falls && k < 2; k++)
+      falls = to[(u32)p][k] == first;
+    if (!falls) {
+      next[(u32)p] = prev[first] = -1;
+      tail[first] = tail[c];
+      tail[c] = p;
+      setHead(first, (i32)first);
+    }
     rotated = true;
   }
   if (rotated)
@@ -496,7 +507,8 @@ static double branchCost(const MBlock& B, const Vec<u32>& to, u32 nx, double sca
 // Tail duplication after the placement (Mueller and Whalley, "Avoiding
 // unconditional jumps by code replication", PLDI 1992): a block's only
 // transfer, a jump to a block of at most TAIL_DUP instructions that does not
-// follow it and runs at least as often as the function is entered, becomes
+// follow it and runs at least as often as the function is entered (any
+// jump to a lone return, no longer than the jump), becomes
 // a copy of that block placed after it where the costs of placeBlocks fall;
 // the copy takes the jump's share of the block's weights. Blocks nothing
 // reaches any more are dropped.
@@ -574,7 +586,8 @@ void duplicateTails(MFunc& f, Target& T) {
       continue;
     u32 s = to[p][0];
     double w = P.weight[0];
-    if (s == nxt[p] || !ok[s] || copyOf[s] >= 0 || w < entry * (1 - 1e-6) || in[s] <= 0)
+    if (s == nxt[p] || !ok[s] || copyOf[s] >= 0 || in[s] <= 0 ||
+        (w < entry * (1 - 1e-6) && (len[s] > 1 || f.blocks[s].succs.n)))
       continue;
     MBlock& S = f.blocks[s];
     double share = w < in[s] ? w / in[s] : 1;

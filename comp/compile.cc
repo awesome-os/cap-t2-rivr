@@ -829,6 +829,7 @@ RIVR_NOINLINE static void configureIRModule(IRModule& M, Target& T, const Compil
   M.level = (u8)opt.optLevel;
   M.contract = opt.contract;
   M.strictAlias = opt.strictAlias < 0 ? opt.optLevel >= 2 : opt.strictAlias != 0;
+  M.minMax = opt.assoc != 0;
   M.assoc = opt.assoc < 0 ? opt.fast || (opt.optLevel >= 3 && !opt.optSize) : opt.assoc != 0;
   M.fast = opt.fast;
   T.slowSextLoad = opt.cpu && opt.cpu->slowSextLoad;
@@ -995,6 +996,7 @@ RIVR_NOINLINE static void codegenFunc(IRModule& M, Target& T, const CompileOptio
     mf.loopPad = opt.cpu->loopPad;
     mf.fetch = opt.cpu->fetch;
     mf.fetchBlock = opt.cpu->fetchBlock;
+    mf.callWord = opt.cpu->tune & CT_CALL_WORD;
   }
   T.emit(mf, o);
   o.funcs[f->index].local = !f->exported;

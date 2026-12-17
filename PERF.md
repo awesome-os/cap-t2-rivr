@@ -459,17 +459,17 @@ image, nn16) do not compare equal levels, the others do:
 | C906 (`rv64`) | rivr `-O2` | rivr `-O2 --cpu c906` | gcc `-O2` | gcc `-O3` |
 |---|---:|---:|---:|---:|
 | SHA-256 (MB/s) | 16.8 | 21.7 (1.57x) | 13.8 | — |
-| UTF-8 ascii / count / lead (MB/s) | 244 / 276 / 1109 | 2054 / 2464 / 1193 | 164 / 123 / 139 | 164 / 123 / 949 |
-| UTF-8 latin1 / valid-a / valid-m | 336 / 196 / 82 | 834 / 2029 / 86 | 192 / 164 / 70 | 193 / 164 / 79 |
-| Adler-32 bytes / sums (MB/s) | 277 / 151 | 853 / 793 | 195 / 99 | 195 / 99 (zlib 303) |
-| image rgba-y / planar-y / ycbcr / blend | 55 / 54 / 27 / 49 | 239 / 120 / 56 / 110 | 51 / 45 / 27 / 47 | 51 / 45 / 27 / 47 |
-| image adds / thresh / blur / sobel | 108 / 151 / 36 / 25 | 572 / 1208 / 110 / 157 | 66 / 140 / 35 / 25 | 71 / 140 / 36 / 26 |
-| LINPACK 100 / 100-u / 500 / 500-u | 117 / 121 / 153 / 149 | 128 / 123 / 155 / 152 | 119 / 108 / 137 / 126 | 119 / 108 / 139 / 125 |
-| SciMark FFT / SOR / MC / sparse / LU | 140 / 261 / 51 / 90 / 109 | 144 / 285 / 72 / 135 / 120 | 122 / 274 / 50 / 113 / 102 | 123 / 260 / 50 / 113 / 106 |
-| CoreMark workloads (iter/s) | 3139 | 3655 | 2459 | 2597 |
-| Richards (ms, lower is better) | 426.3 | 416.6 | 432.6 | 383.7 |
+| UTF-8 ascii / count / lead (MB/s) | 244 / 276 / 1109 | 2048 / 2386 / 1180 | 164 / 123 / 139 | 164 / 123 / 949 |
+| UTF-8 latin1 / valid-a / valid-m | 336 / 196 / 82 | 817 / 2027 / 84 | 192 / 164 / 70 | 193 / 164 / 79 |
+| Adler-32 bytes / sums (MB/s) | 277 / 151 | 848 / 786 | 195 / 99 | 195 / 99 (zlib 303) |
+| image rgba-y / planar-y / ycbcr / blend | 55 / 54 / 27 / 49 | 238 / 120 / 56 / 110 | 51 / 45 / 27 / 47 | 51 / 45 / 27 / 47 |
+| image adds / thresh / blur / sobel | 108 / 151 / 36 / 25 | 572 / 1206 / 110 / 157 | 66 / 140 / 35 / 25 | 71 / 140 / 36 / 26 |
+| LINPACK 100 / 100-u / 500 / 500-u | 117 / 121 / 153 / 149 | 129 / 124 / 155 / 152 | 119 / 108 / 137 / 126 | 119 / 108 / 139 / 125 |
+| SciMark FFT / SOR / MC / sparse / LU | 140 / 261 / 51 / 90 / 109 | 145 / 285 / 72 / 137 / 123 | 122 / 274 / 50 / 113 / 102 | 123 / 260 / 50 / 113 / 106 |
+| CoreMark workloads (iter/s) | 3139 | 3673 | 2459 | 2597 |
+| Richards (ms, lower is better) | 426.3 | 403.1 | 432.1 | 384.4 |
 | nn16 matvec / matmul / relu (MFLOPS, Melem/s) | 50 / 49 / 31 | 231 / 487 / 1958 | 22 / 22 / 18 | 22 / 22 / 18 |
-| nn16 gelu / softmax (Melem/s) | — | 49 / 30 (scalar 9 / 6) | 5 / 3 | 5 / 3 |
+| nn16 gelu / softmax (Melem/s) | — | 49 / 45 (scalar 9 / 6) | 5 / 3 | 5 / 3 |
 
 Samples spread by about 10% on this board; Dhrystone's by 15-38% (not
 listed). The vector unit (RVV 0.7.1, VLEN 128) has lanes of at most 32 bits,
@@ -477,8 +477,8 @@ integers and f16/f32: `vsetvli` with 64-bit elements sets `vill`, and
 widening from 32 to 64 bits is an illegal instruction. `+zve32f` keeps to
 that; exact sums of 32-bit lanes add their halves. That kernel keeps the
 vector registers over preemption by other vector processes, signal handlers
-with vector code, system calls and page faults. 216 of 218 test programs built
-with `--cpu c906` give their expected output there (not `stdfs` and
+with vector code, system calls and page faults. 218 of 219 test programs built
+with `--cpu c906` give the output of the RV64GC build under qemu there (not
 `stdfsproc`, by the board's environment).
 
 What closed the gaps (cycles at 1.008 GHz, timed loops; no performance
@@ -520,12 +520,33 @@ counters there):
 - `matvec` was 455 before the board was restarted, with the same machine code:
   3.9 cycles an element in the cache, 8.7 now (then 4.4) over its 128 KB
   matrix. Why the prefetcher no longer covers it is not known.
-Open: Richards 0.92x of gcc `-O3`; `valid-m` 0.97x of the scalar code (89);
-no reductions of float maxima (`softmax`'s first loop); `ycbcr` still has three
-strided loads of 3-byte pixels; scalar byte loops
-of unknown trip counts run at 0.6 to 0.7x of their unrolled form (count 164
-against 276 MB/s), which the model gives up for short rows as sparse's; cache
-misses not measured.
+- Richards 412 to 403 ms, and no longer up to 455 by where the code lands: a
+  return after a nested call costs 3 to 7 cycles more where the indirect call
+  was a `c.jalr` at 2 mod 4 (measured at equal instruction counts; `jal` has no
+  such case), so the last instruction with a 16-bit form before one stays 32
+  bits wide there (`CT_CALL_WORD`). gcc's code has the same two speeds: its
+  `-O3` is at the good address (381 against 429 ms with the call moved by 2),
+  its `-O2` not. A block before a rotated loop and lone returns lose their
+  jumps (30.7 to 30.4 M instructions in 100000 runs, every target).
+- `softmax` 30 to 45 Melem/s: float minima and maxima reduce in lanes (every unit
+  with them but SVE), from `if (x > m) m = x` too where a target has no scalar
+  maximum. Only the sign of a zero result may differ;
+  `-fno-associative-math` keeps the scalar order.
+Understood and left:
+- Richards 0.95x of gcc `-O3`: 1.6 M `auipc` for globals in 100000 runs, which
+  gcc's linker turns into gp-relative accesses. Globals merged under one base
+  register took 0.5 M instructions away and no time (not kept).
+- `ycbcr`: its strided byte loads cost 0.5 cycles a pixel more over 4 MB than in
+  the cache, its three output streams 8 of the 19: one store stream runs at 0.8 a
+  pixel, two at 6.4, three at 9.0, as lines are then read before they are
+  written. 512 bytes and more to a stream at a time take 2.3; that needs
+  buffers and a split loop for this one kernel. `vlseg3` with widening
+  multiplications is 7% faster (17.9 against 19.2).
+- `valid-m` 0.94x to 0.97x of the scalar code: the search's limit, set up for each
+  sequence, for 8 times the speed on ASCII.
+Open: scalar byte loops of unknown trip counts run at 0.6 to 0.7x of their
+unrolled form (count 164 against 276 MB/s), which the model gives up for short
+rows as sparse's; cache misses not measured.
 
 On the same SpacemiT K3 (`spacemit,x100`, 8 cores, 2.4 GHz, `PIN=1`, RVA23 +
 `zfh` + `zvfh` + `zvbb`), master `20a26b6` (GCC 16.1.0 reference rows from

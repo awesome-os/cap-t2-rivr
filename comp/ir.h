@@ -131,7 +131,7 @@ enum class Op : u8 {
   // n > 0: of m's first n lanes only (vectors of VecUnit::entry bytes);
   // VLanes is the lanes of imm bytes of a whole vector (units with exact);
   // VRed(v, vl[, acc]) the reduction of v's vl lanes by the operation imm (Add,
-  // Xor, Or, And, FAdd) into a word or float, modulo the lanes' width (units
+  // Xor, Or, And, FAdd, FMin, FMax) into a word or float, modulo the lanes' width (units
   // with VC_RED; aux 1: exact wider sum; aux 2: ordered float sum onto acc,
   // units with VC_OREDF)
   // aux 1: an Add of the lanes zero-extended, exact); VLen of a constant of
@@ -757,6 +757,7 @@ struct VecUnit {
   u8 seg = 0;                // structure loads and stores of 2 .. seg fields (VLoad imm, VField)
   bool segUsed = false;      // they read only the fields VField takes
   bool splatLocal = false;   // VSplat may stand in a vector loop (vl and predicates unchanged)
+  bool redMax = false;       // scalable: VRed of FMin and FMax
   bool splatAdd = false;     // a product plus a splat stays two operations: the sum takes the scalar
   bool realign = false;      // misaligned loads from aligned ones (VLoad aux 3, VAlignCtl, VRealign)
   bool unpack = false;       // realigned whole vectors of narrower elements, unpacked (VUnpack)
@@ -814,6 +815,7 @@ struct IRModule {
   u8 level = 0;              // -O level
   bool contract = true;      // -ffp-contract=fast: a * b + c into fused multiply-adds (-O2)
   bool assoc = true;         // -fassociative-math: float sums reassociated (-O2)
+  bool minMax = true;        // float minima and maxima in lanes, a zero result's sign any (but -fno-associative-math)
   bool fast = false;         // -ffast-math: approximate division and square root (VC_FAPPROX)
   bool strictAlias = false;  // -fstrict-aliasing: TypeClass disambiguates (-O2)
   u32 wordBits = 64;         // IT_W width; wider integers are IT_I64 (and IT_I32 when 16)

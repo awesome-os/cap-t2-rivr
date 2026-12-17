@@ -1,0 +1,106 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: cpu
+// float minima and maxima of loops in vector lanes
+
+fn f32 max32(*f32 x, isize n, f32 m) {
+    for (isize i = 0; i < n; i += 1)
+        if (x[i] > m)
+            m = x[i];
+    m
+}
+
+fn f32 min32(*f32 x, isize n, f32 m) {
+    for (isize i = 0; i < n; i += 1)
+        m = if (m > x[i]) x[i] else m;
+    m
+}
+
+fn f64 max64(*f64 x, isize n) {
+    f64 m = x[0];
+    for (isize i = 1; i < n; i += 1)
+        if (x[i] >= m)
+            m = x[i];
+    m
+}
+
+fn f32 min16(*f16 x, isize n) {
+    f32 m = x[0] as f32;
+    for (isize i = 1; i < n; i += 1)
+        if (x[i] as f32 < m)
+            m = x[i] as f32;
+    m
+}
+
+// the maximum and the sum of one loop
+fn f32 both(*f32 x, isize n, *f32 sum) {
+    f32 m = x[0], s = 0;
+    for (isize i = 0; i < n; i += 1) {
+        s += x[i];
+        if (x[i] > m)
+            m = x[i];
+    }
+    *sum = s;
+    m
+}
+
+// no maximum: the last element not below m, and a maximum's position
+fn isize where(*f32 x, isize n) {
+    f32 m = x[0];
+    isize at = 0;
+    for (isize i = 1; i < n; i += 1) {
+        if x[i] > m {
+            m = x[i];
+            at = i;
+        }
+    }
+    at
+}
+
+[70]f32 a;
+[70]f64 d;
+[70]f16 h;
+
+fn isize main() {
+    isize bad = 0;
+    for (isize n = 1; n < 70; n += 1) {
+        isize at = n * 5 / 7;
+        for (isize i = 0; i < n; i += 1) {
+            a[i] = ((i * 37 % 64) as f32) - 100.0 as f32;
+            d[i] = a[i] as f64;
+            h[i] = a[i] as f16;
+        }
+        a[at] = -3.5;
+        d[at] = -3.5;
+        if (max32(&a[0], n, -1000.0) != -3.5 as f32 || max32(&a[0], n, 2.0) != 2.0 as f32 ||
+                max64(&d[0], n) != -3.5)
+            bad |= 1;
+        if (where(&a[0], n) != at)
+            bad |= 2;
+        f32 s = 0, want = 0;
+        for (isize i = n - 1; i >= 0; i -= 1)
+            want += a[i];
+        if (both(&a[0], n, &s) != -3.5 as f32 || s != want)
+            bad |= 4;
+        a[at] = -200.0;
+        h[at] = -200.0 as f16;
+        if (min32(&a[0], n, 1000.0) != -200.0 as f32 || min32(&a[0], n, -300.0) != -300.0 as f32 ||
+                min16(&h[0], n) != -200.0 as f32)
+            bad |= 8;
+    }
+    // infinities
+    f32 zero = a[0] * 0.0 as f32, inf = 1.0 as f32 / (zero * zero);
+    a[40] = 0.0 as f32 - inf;
+    if (min32(&a[0], 69, 0.0) != 0.0 as f32 - inf ||
+            max32(&a[40], 1, 0.0 as f32 - inf) != 0.0 as f32 - inf)
+        bad |= 16;
+    a[41] = inf;
+    if (max32(&a[0], 69, 0.0) != inf)
+        bad |= 32;
+    // a NaN before all elements stays
+    f32 nan = inf - inf, r = max32(&a[0], 69, nan);
+    if (r == r)
+        bad |= 64;
+    bad
+}
