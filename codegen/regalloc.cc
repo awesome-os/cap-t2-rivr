@@ -1078,7 +1078,6 @@ void Allocator::buildLiveRanges() {
   vregLiveness(f, T, sc.lv);
   Vec<u32>& uses = sc.uses;
   Vec<u32>& defs = sc.defs;
-  bool clob;
 
   Vec<u32>& depth = sc.depth;
   loopDepth(f, depth);
