@@ -773,6 +773,7 @@ struct VecUnit {
   u32 halfRegs = 0;          // those in functions with f16 elements, 0: the same
   u32 align = 0;             // vector accesses need this alignment, 0 for any
   bool alignOpt = false;     // align only for speed (CPU model): unaligned accesses work
+  bool alignSearch = false;  // with align: search loops of aligned loads (VAll, VFirst)
   u32 caps[VEC_TYPES] = {};  // VecCap bits by type - IT_V8
   u8 seg = 0;                // structure loads and stores of 2 .. seg fields (VLoad imm, VField)
   bool segUsed = false;      // they read only the fields VField takes

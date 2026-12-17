@@ -5098,7 +5098,7 @@ struct EarlyExit : VecBase {
   bool operand(Inst* x) { return laneValue(x) || (invariant(x) && !role[x->id] && x != iv); }
 
   RIVR_NOINLINE bool analyze(Block* h, const Vec<i32>& domOrder, const Vec<i32>& domIdom) {
-    if ((U.align && !U.alignOpt) || (!ff && !U.bytes))
+    if ((strict() && !U.alignSearch) || (!ff && !U.bytes))
       return false;
     CountedLoop cl;
     if (!irMatchSingleLatch(h, domOrder, domIdom, cl, false) || cl.L == h)
@@ -5253,6 +5253,16 @@ struct EarlyExit : VecBase {
       }
     if (!hasCond)
       return false;
+    // units that load only aligned vectors: every array congruent to the
+    // aligned one, misaligned indexes run scalar steps up to it
+    if (strict()) {
+      i32 al = alignedMem();
+      if (al < 0)
+        return false;
+      for (const Mem& m : mem)
+        if (m.base != mem[al].base || (m.disp - mem[al].disp) % (i64)U.align)
+          return false;
+    }
     // vector registers: the peak of lane values live in body order (the
     // loads first with first-faulting loads), the splats throughout, the continue
     // mask and two temporaries
@@ -5397,6 +5407,24 @@ struct EarlyExit : VecBase {
     return m.disp ? mkW(b, Op::Add, a, k(b, m.disp)) : a;
   }
 
+  bool strict() const { return U.align && !U.alignOpt; }
+  // fixed units: an array the scalar loop surely loads at the next index
+  // (before any lane condition) is read by aligned vectors, which stay in
+  // one page, without page checks; a page-checked vector ahead of them
+  // continues at an aligned index (GCC peels for alignment)
+  RIVR_NOINLINE i32 alignedMem() const {
+    i32 al = -1;
+    if (!ff)
+      for (Block* b : chain) {
+        for (u32 j = 0; j < mem.n && al < 0; j++)
+          if (mem[j].op->bb == b)
+            al = (i32)j;
+        Inst* t = b->term();
+        if (al >= 0 || (t->op == Op::CondBr && role[t->args[0]->id] != 4))
+          break;
+      }
+    return al;
+  }
   Inst* misalign(Block* b, i32 al, Inst* i, u32 bytes) { return mkW(b, Op::And, elem(b, mem[(u32)al], i), k(b, bytes - 1)); }
   RIVR_NOINLINE Block* checkGuard(Block* cur, Inst* ok, Inst* vi) {
     Block* next = blockAfter(cur);
@@ -5579,20 +5607,7 @@ struct EarlyExit : VecBase {
     vmap.resize(f->nextId);
     splats.resize(f->nextId);
     inP.resize(f->nextId);
-    // fixed units: an array the scalar loop surely loads at the next index
-    // (before any lane condition) is read by aligned vectors, which stay in
-    // one page, without page checks; a page-checked vector ahead of them
-    // continues at an aligned index (GCC peels for alignment)
-    i32 al = -1;
-    if (!ff)
-      for (Block* b : chain) {
-        for (u32 j = 0; j < mem.n && al < 0; j++)
-          if (mem[j].op->bb == b)
-            al = (i32)j;
-        Inst* t = b->term();
-        if (al >= 0 || (t->op == Op::CondBr && role[t->args[0]->id] != 4))
-          break;
-      }
+    i32 al = alignedMem();
     Block* E = blockAfter(L);
     made.clear();
     // the latch goes to the vector loop: after a vector's exit or a failed
@@ -5607,9 +5622,11 @@ struct EarlyExit : VecBase {
       probe(E, ei, ff || U.xfer ? rent(0, 0) : 0);
       return;
     }
-    Block *VAP = blockAfter(E), *VU = blockAfter(VAP);
+    Block *VAP = blockAfter(E), *VU = strict() ? H : blockAfter(VAP);
     u32 alignBytes = unrollOf(al, true) * U.bytes;
     condbr(E, mkW(E, Op::Eq, misalign(E, al, ei, alignBytes), k(E, 0)), VAP, VU);
+    if (strict())
+      addArg(iv, ei);
     // check i < n and n - i >= step once before the aligned loop so its header
     // only compares vi against the hoisted limit lim = n - step
     Block* cur = VAP;
@@ -5637,14 +5654,18 @@ struct EarlyExit : VecBase {
     u32 a0 = made.n;
     emitLoop(VA, vi, true, VA, vi, al, lanes, &lims);
     u32 a1 = made.n;
-    emitLoop(VU, ei, false, E, ei, al, lanes);
+    if (!strict())
+      emitLoop(VU, ei, false, E, ei, al, lanes);
     // When the only load is unconditional after the bounds checks, lane zero
     // makes its page safe. Enter the guarded scan without a scalar first step.
-    if (bound && mem.n == 1 && !U.xfer) {
+    // Strict units: an attempt may take a vector's elements in scalar steps
+    // to an aligned index, as many first (the rent)
+    if (bound && mem.n == 1 && !U.xfer && !strict()) {
       addArg(ei, iv->args[0]);
       moveEdge(f, P, H, E);
     } else
-      probe(E, ei, ff || U.xfer ? rent(a0, a1) : 0);
+      probe(E, ei, ff || U.xfer ? rent(a0, a1) : strict() ? U.align / S
+                                                          : 0);
   }
 
   // The preheader enters copies of the scalar chain: the first PEEL steps as
@@ -5826,7 +5847,7 @@ struct EarlyExit : VecBase {
               if (m.op == x) {
                 Inst* v = mkV(VB, Op::VLoad, elem(VB, m, vi), vl);
                 v->size = (u8)S;
-                v->aux = part;
+                v->aux = strict() ? 2 : part;
                 v->tc = x->tc;
                 vmap[x->id] = v;
                 seen = true;
