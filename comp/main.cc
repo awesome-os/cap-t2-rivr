@@ -82,7 +82,7 @@ static void usage() {
           "                added before; all: every extension): rv64 c (baseline), zcb, zba, zbb, zbs, zicond, zicbop, zicclsm, zfa, zfh, zfhmin, v, zvbb, zvfhmin, zvfh,\n"
           "                zve32f (lanes of at most 32 bits), xtheadvector (RVV 0.7.1; the C906: xtheadvector+zve32f),\n"
           "                xtheadba, xtheadbb, xtheadcondmov, xtheadmac, xtheadmemidx, xtheadfmemidx; arm64 sve, fp16, fhm, dotprod;\n"
-          "                ppc altivec; ppc64* altivec, vsx, isel, fpcvt, ldbrx, fsqrt, fprnd, isa3, isa31;\n"
+          "                ppc altivec; ppc64* altivec, vsx, isel, fpcvt, popcntd, ldbrx, fsqrt, fprnd, isa3, isa31;\n"
           "                x86-64 avx512, avx512vnni, avx2, avx, sse4.1, ssse3, f16c, fma4, mmx, 3dnow, 3dnowext, bmi, bmi2,\n"
           "                lzcnt; arm idiv,\n"
           "                vfpv4, neon, fpv8; alpha fix, cix, mvi; mips* r2; mips64* pref; i386 mmx, 3dnow,\n"
