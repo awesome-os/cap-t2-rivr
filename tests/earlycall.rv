@@ -1,0 +1,75 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// the loads of an indirect call's target move before unrelated work of the
+// block, never before a store that changes the object, its type or the pointer
+// to it, nor before another call
+
+i32 last = 0;
+*Op cur = null;
+
+struct Op {
+    i32 id;
+    *Op next;
+    Op(i32 i) {
+        id = i;
+        next = null;
+    }
+    virtual fn i32 run(i32 x) return x + id;
+}
+
+struct Mul : Op {
+    Mul(i32 i) : Op(i) {}
+    fn i32 run(i32 x) return x * id;
+}
+
+struct Swap : Op {
+    Swap(i32 i) : Op(i) {}
+    fn i32 run(i32 x) {
+        cur = next;
+        x - id
+    }
+}
+
+// the store to last is unrelated to the target
+fn i32 plain(*Op o, i32 x) {
+    last = o.id;
+    o.run(x)
+}
+
+// the store may write the pointer the target is loaded through
+fn i32 linked(**Op at, *Op o, i32 x) {
+    *at = o;
+    cur.run(x)
+}
+
+// the bytes copied over the object hold its table pointer
+fn i32 retyped(*usize dst, *usize src, i32 x) {
+    for (isize i = 0; i < (sizeof(Op) / sizeof(usize)) as isize; i += 1)
+        dst[i] = src[i];
+    (dst as *Op).run(x)
+}
+
+// the first call changes what the second one's target is loaded from
+fn i32 twice(i32 x) {
+    i32 a = cur.run(x);
+    last += a;
+    a * 100 + cur.run(x)
+}
+
+pub fn main() {
+    Op a(3);
+    Mul m(5);
+    Swap s(7);
+    s.next = &m;
+    [3]*Op all = [&a, &m, &s];
+    cur = &a;
+    for (i32 i = 0; i < 9; i += 1)
+        printf("%d %d\n", plain(all[i % 3], i + 10), last);
+    for (i32 i = 0; i < 3; i += 1)
+        printf("%d\n", linked(&cur, all[i], 20));
+    cur = &s;
+    printf("%d\n", twice(9));
+    Op b(1);
+    printf("%d\n", b.run(4));
+    printf("%d\n", retyped(&b as *usize, &m as *usize, 4));
+}
