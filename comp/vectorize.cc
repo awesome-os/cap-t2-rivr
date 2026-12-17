@@ -2179,18 +2179,21 @@ struct Vectorizer : VecBase {
       return false;
     u32 pb = cl.lk;
     P = cl.P;
-    // record invariant header ops to hoist into P if transformation proceeds
+    // record invariant ops of the header and the body's entry (each step runs
+    // both) to hoist into P if transformation proceeds; pure ones, which do
+    // not trap where the loop runs no step
     headerHoist.clear();
-    for (Inst* x : H->insts) {
-      bool pure = x->op == Op::Add || x->op == Op::Sub || x->op == Op::Mul || x->op == Op::And || x->op == Op::Or ||
-                  x->op == Op::Xor || x->op == Op::Shl || x->op == Op::ShrL || x->op == Op::ShrA || x->op == Op::SExt ||
-                  x->op == Op::ZExt;
-      bool inv = !x->dead && (constLike(x) || (pure && x != cmp));
-      for (Inst* a : x->args)
-        inv &= !inLoop(a) || isHoisted(a);
-      if (inv)
-        headerHoist.push(x);
-    }
+    for (Block* hb : {H, E})
+      for (Inst* x : hb->insts) {
+        bool pure = x->op == Op::Add || x->op == Op::Sub || x->op == Op::Mul || x->op == Op::And || x->op == Op::Or ||
+                    x->op == Op::Xor || x->op == Op::Shl || x->op == Op::ShrL || x->op == Op::ShrA || x->op == Op::SExt ||
+                    x->op == Op::ZExt;
+        bool inv = !x->dead && (constLike(x) || (pure && x != cmp));
+        for (Inst* a : x->args)
+          inv &= !inLoop(a) || isHoisted(a);
+        if (inv)
+          headerHoist.push(x);
+      }
     // the counter, compared, and reductions
     Vec<Inst*> phis;
     for (Inst* x : H->insts) {
@@ -2330,7 +2333,7 @@ struct Vectorizer : VecBase {
     if (!mem.n)
       return false;
     for (Inst* x : seq)
-      if (!(dbg(x) || constLike(x) || role[x->id] || x->op == Op::Load || x->op == Op::Store || x->op == Op::Br ||
+      if (!(dbg(x) || constLike(x) || isHoisted(x) || role[x->id] || x->op == Op::Load || x->op == Op::Store || x->op == Op::Br ||
             x->op == Op::CondBr || x->op == Op::Switch))
         role[x->id] = 1;
     // operands and users stay within their roles, nothing escapes the loop
@@ -4802,16 +4805,17 @@ struct Vectorizer : VecBase {
     P = H->preds[1 - pb];
     i0 = iv->args[1 - pb];
     if (headerHoist.n) {
-      for (u32 j = 0; j < H->insts.n;) {
-        Inst* x = H->insts[j];
-        if (!isHoisted(x)) {
-          j++;
-          continue;
+      for (Block* hb : {H, E})
+        for (u32 j = 0; j < hb->insts.n;) {
+          Inst* x = hb->insts[j];
+          if (!isHoisted(x)) {
+            j++;
+            continue;
+          }
+          hb->insts.erase(j);
+          P->insts.insert(P->insts.n - 1, x);
+          x->bb = P;
         }
-        H->insts.erase(j);
-        P->insts.insert(P->insts.n - 1, x);
-        x->bb = P;
-      }
       headerHoist.clear();
     }
     vmap.resize(f->nextId);

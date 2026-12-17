@@ -1,0 +1,37 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// rows of a block indexed y * stride + x in the inner loop: the row's
+// offset, invariant there, is hoisted from the body's entry and the inner
+// loop vectorizes (the sum carried through both loops)
+// ir-target: ppc64be
+// ir-flags: --cpu 970
+// asm: vmsumuhm
+
+const isize W = 37;
+
+[W * 9]u8 img;
+
+fn u32 block(*u8 a, isize stride, isize rows, isize n) {
+    u32 s = 0;
+    for (isize y = 0; y < rows; y += 1)
+        for (isize x = 0; x < n; x += 1)
+            s += a[y * stride + x] as u32 * 3;
+    s
+}
+
+fn isize main() {
+    for (isize i = 0; i < W * 9; i += 1)
+        img[i] = ((i * 113) % 256) as u8;
+    isize bad = 0;
+    for (isize n = 0; n <= W - 3; n += 1) {
+        u32 e = 0;
+        for (isize y = 0; y < 8; y += 1) {
+            *u8 row = &img[3 + y * W];
+            for (isize x = n; x > 0; x -= 1)
+                e += row[x - 1] as u32 * 3;
+        }
+        bad += (block(&img[3], W, 8, n) != e) as isize;
+    }
+    bad
+}
