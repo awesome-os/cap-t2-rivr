@@ -5,9 +5,11 @@
 #include "comp/compile.h"
 #include "comp/ir_io.h"
 #include "front/ast.h"
+#include "front/c/c.h"
 #include "codegen/emit.h"
 #include "codegen/cpu.h"
 #include "codegen/dwarf.h"
+#include "codegen/jit.h"
 #include "codegen/target.h"
 #include <algorithm>
 #include <unistd.h>
@@ -1161,7 +1163,7 @@ RIVR_NOINLINE static void compileBatch(IRModule& M, Target& T, const CompileOpti
     if (!live[f->index])
       releaseBody(f);
   for (IRFunc* f : M.funcs)
-    if (live[f->index])
+    if (live[f->index] && f->blocks.n)
       codegenFunc(M, T, opt, o, f);
 }
 
@@ -1280,6 +1282,7 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
       first = false;
       o.nearOff = (g.sect == Global::BSS ? alignUp(o.data.n, SECT_ALIGN) : o.data.n) + T.gpWindow / 2;
     }
+    keep[gi] &= !g.undef;
     o.dataSec[gi] = keep[gi] ? g.sect : (u8)Global::NONE;
     o.dataName[gi] = g.name;
     bool small = opt.object && keep[gi] && !g.section && (g.sect == Global::BSS || g.sect == Global::DATA) && g.size <= T.smallData;
@@ -1356,9 +1359,14 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
     loadedPath.clear();
     clearGenerics();
     loadPreludes(m, T, features, own);
+    Vec<const char*> cFiles;
     for (const char* path : inputs) {
       if (isIRFile(path))
         fatal("cannot combine a binary IR file with other inputs");
+      if (std::string_view p = path; p.size() > 2 && svSub(p, p.size() - 2) == ".c") {
+        cFiles.push(path);
+        continue;
+      }
       if (!loadOnce(m, path))
         fatal("cannot open '%s'", path);
     }
@@ -1372,8 +1380,23 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
     srcFromLib.reset();
     loadedPath.reset();
     exitOnErrors();
-    sema(m, W / 8, T.maxAlign, !lib, T.syscallFn && !T.argsFn, &T, opt.dumpIr);
+    // main may be in C, which uses the pub functions
+    sema(m, W / 8, T.maxAlign, !lib && !cFiles.n, T.syscallFn && !T.argsFn, &T, opt.dumpIr);
     exitOnErrors();
+    if (cFiles.n) {
+      Vec<const char*> dirs;
+      for (const char* d : opt.importDirs)
+        dirs.push(d);
+      StrBuf inc;
+      defaultLibDir(inc);
+      inc.put("/c");
+      dirs.push(S(inc.intern()));
+      const char* host = hostTarget();
+      if (host && std::string_view(host) == T.name)
+        dirs.push("/usr/include");
+      cCompile(cFiles, T, dirs, opt.defines, lib, m);
+      exitOnErrors();
+    }
 
     configureIRModule(M, T, opt, features, own);
     lowerModule(m, M);
@@ -1420,7 +1443,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
       done[k] = M.funcs[k]->blocks.n ? 1 : 0;
   else
     for (u32 k = 0; k < live.n; k++) {
-      done[k] = live[k];
+      done[k] = live[k] && M.funcs[k]->blocks.n;  // not those other objects define
       if (!live[k])
         releaseBody(M.funcs[k]);
     }
@@ -1459,6 +1482,9 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
     compileFused(M, T, opt, o, lib, done, live);
   else
     compileBatch(M, T, opt, o, lib, done, live);
+  for (u32 k = 0; k < M.funcs.n; k++)
+    if (!o.funcs[k].emitted)
+      o.funcs[k].name = M.funcs[k]->name;
   islands(T, o, true);
   T.finishText(o);
   emitDataSections(M, T, opt, o, lib);

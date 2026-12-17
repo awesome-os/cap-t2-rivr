@@ -13,12 +13,14 @@
 
 static void usage() {
   fprintf(stderr,
-          "usage: rivr [options] file.rv...\n"
+          "usage: rivr [options] file.rv... (or C sources, file.c)\n"
           "       rivr --format [-i | -w | --check] file.rv...: formatted (STYLE.md) to\n"
           "                stdout, in place, or the names of files that differ\n"
           "  -o FILE       output executable (default a.out), object or shared object\n"
           "  -I DIR        look for imports (import a.b; is a/b.rv) in DIR, after the\n"
-          "                importing file's directory and before the default lib/\n"
+          "                importing file's directory and before the default lib/;\n"
+          "                for C sources the headers\n"
+          "  -D NAME[=V]   C sources: define a macro (1 without V)\n"
           "  -c            relocatable ELF object (default FILE.o of the first input);\n"
           "                all functions are exported, main is optional\n"
           "  -shared       shared object of position-independent code (default FILE.so):\n"
@@ -248,6 +250,10 @@ int main(int argc, char** argv) {
       return 0;
     } else if (a == "-I")
       opt.importDirs.push(need("-I"));
+    else if (a.size() > 2 && a.substr(0, 2) == "-I")
+      opt.importDirs.push(argv[i] + 2);
+    else if (a.substr(0, 2) == "-D")
+      opt.defines.push(a.size() > 2 ? argv[i] + 2 : need("-D"));
     else if (a == "--image-base") {
       base = parseU64(need("--image-base"), 0, "--image-base");
       haveBase = true;
@@ -437,8 +443,8 @@ int main(int argc, char** argv) {
       std::string_view in = inputs[0];
       if (size_t sl = in.rfind('/'); sl != std::string_view::npos)
         in.remove_prefix(sl + 1);
-      if (in.size() > 3 && svSub(in, in.size() - 3) == ".rv")
-        in.remove_suffix(3);
+      if (size_t dot = in.rfind('.'); dot != std::string_view::npos && dot && (svSub(in, dot) == ".rv" || svSub(in, dot) == ".c"))
+        in.remove_suffix(in.size() - dot);
       irPath.put(in).put(".rvir");
     }
     opt.emitIr = irPath.c_str();
@@ -471,8 +477,8 @@ int main(int argc, char** argv) {
       std::string_view in = inputs[0];
       if (size_t sl = in.rfind('/'); sl != std::string_view::npos)
         in.remove_prefix(sl + 1);
-      if (in.size() > 3 && svSub(in, in.size() - 3) == ".rv")
-        in.remove_suffix(3);
+      if (size_t dot = in.rfind('.'); dot != std::string_view::npos && dot && (svSub(in, dot) == ".rv" || svSub(in, dot) == ".c"))
+        in.remove_suffix(in.size() - dot);
       path.put(in).put(shared  ? (T->macho ? ".dylib" : T->pe ? ".dll"
                                                               : ".so")
                        : T->pe ? ".obj"

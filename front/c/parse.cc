@@ -1,0 +1,3080 @@
+// rivr - C parser: C11 declarations, statements and expressions as the typed
+// syntax tree of the core language (section numbers are those of ISO C11)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+#include "c.h"
+#include "codegen/target.h"
+#include "comp/fold.h"
+#include "comp/ir.h"
+#include <errno.h>
+
+namespace {
+
+#define C_KEYWORDS(X)                                                                                         \
+  X(auto) X(break) X(case) X(char) X(const) X(continue) X(default) X(do) X(double) X(else) X(enum) X(extern) \
+  X(float) X(for) X(goto) X(if) X(inline) X(int) X(long) X(register) X(restrict) X(return) X(short) X(signed) \
+  X(sizeof) X(static) X(struct) X(switch) X(typedef) X(union) X(unsigned) X(void) X(volatile) X(while) \
+  X(_Alignas) X(_Alignof) X(_Bool) X(_Noreturn) X(_Static_assert) X(_Thread_local) X(_Atomic) X(_Complex) \
+  X(_Generic) X(__attribute__) X(__asm__) X(__extension__) X(__typeof__) X(__builtin_offsetof) X(__builtin_va_list) X(_Float16)
+
+enum Kw : u8 {
+  K_NONE,
+#define X(k) K_##k,
+  C_KEYWORDS(X)
+#undef X
+};
+struct KwName {
+  const char* s;
+  u8 k;
+};
+const KwName kwNames[] = {
+#define X(k) {#k, K_##k},
+    C_KEYWORDS(X)
+#undef X
+    // other spellings in headers
+    {"__const", K_const},
+    {"__inline", K_inline},
+    {"__inline__", K_inline},
+    {"__restrict", K_restrict},
+    {"__restrict__", K_restrict},
+    {"__signed__", K_signed},
+    {"__volatile__", K_volatile},
+    {"__volatile", K_volatile},
+    {"__attribute", K___attribute__},
+    {"__asm", K___asm__},
+    {"asm", K___asm__},
+    {"typeof", K___typeof__},
+    {"__typeof", K___typeof__},
+    {"__alignof__", K__Alignof}};
+
+struct BuiltinName {
+  const char* s;
+  u8 bi;
+  u8 bits;  // of the operand, 0 for long
+  bool fp;
+  bool same;  // the result has the operand's type, else int
+};
+const BuiltinName builtinNames[] = {
+    {"__builtin_clz", BI_CLZ, 32, false, false}, {"__builtin_clzl", BI_CLZ, 0, false, false}, {"__builtin_clzll", BI_CLZ, 64, false, false}, {"__builtin_ctz", BI_CTZ, 32, false, false}, {"__builtin_ctzl", BI_CTZ, 0, false, false}, {"__builtin_ctzll", BI_CTZ, 64, false, false}, {"__builtin_popcount", BI_POPCOUNT, 32, false, false}, {"__builtin_popcountl", BI_POPCOUNT, 0, false, false}, {"__builtin_popcountll", BI_POPCOUNT, 64, false, false}, {"__builtin_bswap16", BI_BSWAP, 16, false, true}, {"__builtin_bswap32", BI_BSWAP, 32, false, true}, {"__builtin_bswap64", BI_BSWAP, 64, false, true}, {"__builtin_sqrt", BI_SQRT, 64, true, true}, {"__builtin_sqrtf", BI_SQRT, 32, true, true}, {"__builtin_fabs", BI_ABS, 64, true, true}, {"__builtin_fabsf", BI_ABS, 32, true, true}};
+
+// a struct's members as written; StructDecl's fields hold what is stored,
+// bit-fields as the bytes they share
+struct Member_ {
+  Sym name = 0;  // 0: an anonymous struct or union
+  Type* ty = nullptr;
+  u64 off = 0;
+  i32 field = -1;  // in StructDecl::fields, -1 for a bit-field
+  u32 bit = 0;     // its first bit from the start of the struct, in memory order
+  u32 bits = 0;
+};
+struct CStruct : StructDecl {
+  Vec<Member_> members;
+};
+
+struct Ent {
+  enum K : u8 { Var_,
+                Func_,
+                Typedef,
+                Enum,
+                Tag } k = Var_;
+  Type* ty = nullptr;
+  bool cnst = false;
+  u8 tag = 0;
+  i64 val = 0;
+  Var* var = nullptr;
+  Func* fn = nullptr;
+  u32 depth = 0;
+  Loc loc;
+};
+
+// an object or function of external linkage, shared by the files
+struct Extern {
+  Sym name = 0;
+  Var* var = nullptr;
+  Func* fn = nullptr;
+  bool defined = false, tentative = false, used = false;
+  Expr* init = nullptr;
+  Loc useLoc;
+};
+
+struct Param_ {
+  Sym name;
+  Type* ty;
+  Loc loc;
+};
+struct Declor {
+  Sym name = 0;
+  Loc loc;
+  Type* ty = nullptr;
+  bool cnst = false;
+  Vec<Param_> params;
+};
+struct Spec {
+  Type* ty = nullptr;
+  bool cnst = false, inl = false;
+  u32 align = 0;  // _Alignas
+  u8 store = K_NONE;
+};
+
+struct CParser {
+  const Target& T;
+  Module& m;
+  Arena& A;
+  bool object;
+  Vec<CTok> toks;
+  u32 at = 0;
+  Vec<u8> kw, bname;
+  Vec<Extern*> externs;   // by name
+  Vec<Ent*> names, tags;  // the visible declaration of each name
+  struct Undo {
+    Sym s;
+    bool tag;
+    Ent* old;
+  };
+  Vec<Undo> undo;
+  u32 depth = 0;
+  Type *tchar, *tlong, *tulong, *tdots, *tnoproto, *tldouble, *tvalist;
+  Vec<Pair<Type*, Type*>> fnTypes;  // a function's type (void of elem) by its pointer's
+  u32 statics = 0;
+
+  // the function being read
+  Func* fn = nullptr;
+  struct Sw {
+    Type* ty;
+    struct Item {
+      Expr *lo, *hi;  // null for default
+      Stmt* label;
+    };
+    Vec<Item> items;
+    Vec<Stmt*> breaks;
+  };
+  Vec<Sw*> ctl;  // the enclosing loops (null) and switches
+  struct LabelRef {
+    Sym name;
+    Stmt* label;
+    bool defined;
+    Loc loc;
+  };
+  Vec<LabelRef> labels;
+  bool jumps = false;
+  Vec<Stmt*> hoisted;
+  struct BitRef {
+    Expr* unit;
+    u32 shift, bits;
+  };
+  Vec<BitRef> bitRefs;
+
+  CParser(const Target& t, Module& mod, bool obj) : T(t), m(mod), A(mod.A), object(obj) {
+    for (const KwName& k : kwNames)
+      setAt(kw, strtab.intern(k.s), k.k);
+    for (u32 k = 0; k < countof(builtinNames); k++)
+      setAt(bname, strtab.intern(builtinNames[k].s), (u8)(k + 1));
+    tchar = cUnsignedChar(T) ? types.tu8 : types.ti8;
+    bool l64 = types.ptrBytes == 8 && !T.pe;
+    tlong = l64 ? types.ti64 : types.ti32;
+    tulong = l64 ? types.tu64 : types.tu32;
+    tdots = types.A.make<Type>();
+    tnoproto = types.A.make<Type>();
+    tldouble = types.A.make<Type>();
+    tldouble->kind = Type::Float;
+    tldouble->bits = 128;
+    tvalist = types.ptr(types.tvoid);
+    // rivr's exported functions and globals are visible to C
+    for (Func* f : m.funcs)
+      if (f->pub && f->checked && f->ty) {
+        Extern* x = ext(f->name);
+        x->fn = f;
+        x->defined = true;
+      }
+    for (Stmt* s : m.globals)
+      if (s->var && s->var->pub) {
+        Extern* x = ext(s->var->name);
+        x->var = s->var;
+        x->defined = true;
+      }
+  }
+  static void setAt(Vec<u8>& v, Sym s, u8 x) {
+    if (v.n <= s)
+      v.resize(s + 1);
+    v[s] = x;
+  }
+  Extern* ext(Sym s) {
+    if (externs.n <= s)
+      externs.resize(s + 1);
+    if (!externs[s]) {
+      externs[s] = A.make<Extern>();
+      externs[s]->name = s;
+    }
+    return externs[s];
+  }
+
+  // --- tokens ---
+  const CTok& peek(u32 n = 0) const {
+    static const CTok end;
+    return at + n < toks.n ? toks[at + n] : end;
+  }
+  u16 k(u32 n = 0) const { return peek(n).k; }
+  u8 key(u32 n = 0) const {
+    const CTok& t = peek(n);
+    return t.k == T_IDENT && t.s < kw.n ? kw[t.s] : (u8)K_NONE;
+  }
+  Loc loc() const { return at < toks.n ? toks[at].loc : toks.n ? toks[toks.n - 1].loc
+                                                               : Loc(); }
+  bool accept(u16 t) {
+    if (k() != t)
+      return false;
+    at++;
+    return true;
+  }
+  bool acceptKey(u8 w) {
+    if (key() != w)
+      return false;
+    at++;
+    return true;
+  }
+  void expect(u16 t) {
+    if (!accept(t))
+      cError(loc(), "expected %s, found '%s'", tokName((Tok)t), at < toks.n ? S(peek().s) : "end of file");
+  }
+  Sym ident(const char* what) {
+    if (k() != T_IDENT || key())
+      cError(loc(), "expected %s, found '%s'", what, at < toks.n ? S(peek().s) : "end of file");
+    return toks[at++].s;
+  }
+  // from '(' past its ')'
+  void skipParens() {
+    Loc l = loc();
+    u32 nest = 0;
+    do {
+      if (at >= toks.n)
+        cError(l, "unbalanced '('");
+      nest += k() == T_LPAREN;
+      nest -= k() == T_RPAREN;
+      at++;
+    } while (nest);
+  }
+
+  // --- scopes ---
+  static Ent* get(const Vec<Ent*>& v, Sym s) { return s < v.n ? v[s] : nullptr; }
+  Ent* bind(Sym s, Ent::K kind, Type* ty, const Loc& l) {
+    Ent* e = A.make<Ent>();
+    e->k = kind;
+    e->ty = ty;
+    e->depth = depth;
+    e->loc = l;
+    Vec<Ent*>& v = kind == Ent::Tag ? tags : names;
+    if (v.n <= s)
+      v.resize(s + 1);
+    if (kind != Ent::Tag && v[s] && v[s]->depth == depth && !(kind == v[s]->k && (kind == Ent::Func_ || kind == Ent::Var_ || (kind == Ent::Typedef && ty == v[s]->ty))))
+      cError(l, "redefinition of '%s'", S(s));
+    undo.push(Undo{s, kind == Ent::Tag, v[s]});
+    v[s] = e;
+    return e;
+  }
+  u32 enter() {
+    depth++;
+    return undo.n;
+  }
+  void leave(u32 mark) {
+    while (undo.n > mark) {
+      Undo& u = undo.back();
+      (u.tag ? tags : names)[u.s] = u.old;
+      undo.pop();
+    }
+    depth--;
+  }
+
+  // --- types ---
+  static bool isFnType(Type* t) { return t->kind == Type::Void && t->elem; }
+  Type* fnTypeOf(Type* f) {
+    for (auto& p : fnTypes)
+      if (p.first == f)
+        return p.second;
+    Type* t = types.A.make<Type>();
+    t->elem = f;
+    fnTypes.push(makePair(f, t));
+    return t;
+  }
+  // a pointer to a function is the core language's function value
+  static Type* ptrTo(Type* t) { return isFnType(t) ? t->elem : types.ptr(t); }
+  static bool isPtr(Type* t) { return t->kind == Type::Ptr || t->kind == Type::Fn; }
+  static bool isInt(Type* t) { return t->kind == Type::Int || t->kind == Type::Bool; }
+  static bool isScalar(Type* t) { return isInt(t) || t->isFloat() || isPtr(t); }
+  bool variadic(Type* f) const { return f->params.n && f->params.back() == tdots; }
+  bool noproto(Type* f) const { return f->params.n && f->params.back() == tnoproto; }
+  static bool complete(Type* t) {
+    if (t->kind == Type::Array)
+      return t->len && complete(t->elem);
+    return t->kind == Type::Struct ? t->sd->state == 2 : t->kind != Type::Void;
+  }
+  const char* tn(Type* t) { return typeName(t); }
+  void needComplete(Type* t, const Loc& l) {
+    if (!complete(t))
+      cError(l, "the type %s is incomplete here", isFnType(t) ? "of a function" : tn(t));
+  }
+  void noLongDouble(Type* t, const Loc& l) {
+    if (t->plain() == tldouble)
+      cError(l, "long double is not supported yet");
+  }
+
+  bool isType(u32 n = 0) const {
+    switch (key(n)) {
+    case K_NONE: break;
+    case K_auto:
+    case K_char:
+    case K_const:
+    case K_double:
+    case K_enum:
+    case K_extern:
+    case K_float:
+    case K_inline:
+    case K_int:
+    case K_long:
+    case K_register:
+    case K_restrict:
+    case K_short:
+    case K_signed:
+    case K_static:
+    case K_struct:
+    case K_typedef:
+    case K_union:
+    case K_unsigned:
+    case K_void:
+    case K_volatile:
+    case K__Alignas:
+    case K__Bool:
+    case K__Noreturn:
+    case K__Thread_local:
+    case K__Atomic:
+    case K__Complex:
+    case K___attribute__:
+    case K___extension__:
+    case K___typeof__:
+    case K___builtin_va_list:
+    case K__Float16: return true;
+    default: return false;
+    }
+    if (k(n) != T_IDENT)
+      return false;
+    Ent* e = get(names, peek(n).s);
+    return e && e->k == Ent::Typedef;
+  }
+
+  // attributes that only advise are skipped, those changing layout or
+  // linkage are errors
+  void attributes() {
+    while (key() == K___attribute__) {
+      u32 from = ++at;
+      skipParens();
+      for (u32 i = from; i < at; i++) {
+        std::string_view s = S(toks[i].s);
+        if (s.size() > 4 && s.substr(0, 2) == "__")
+          s = s.substr(2, s.size() - 4);
+        for (const char* bad : {"packed", "aligned", "weak", "alias", "section", "vector_size", "mode", "constructor", "destructor", "cleanup", "ms_abi", "regparm", "fastcall", "stdcall"})
+          if (toks[i].k == T_IDENT && s == bad)
+            cError(toks[i].loc, "the attribute '%s' is not supported yet", bad);
+      }
+    }
+  }
+
+  void specifiers(Spec& sp) {
+    u32 nlong = 0, nshort = 0, nchar = 0, nint = 0, sign = 0, uns = 0, flt = 0, dbl = 0, boolean = 0, vd = 0;
+    bool vol = false;
+    Type* ty = nullptr;
+    Loc l = loc();
+    for (;; at++) {
+      attributes();
+      switch (key()) {
+      case K_typedef:
+      case K_extern:
+      case K_static:
+      case K_auto:
+      case K_register:
+        if (sp.store)
+          cError(loc(), "more than one storage class");
+        sp.store = key();
+        continue;
+      case K_inline: sp.inl = true; continue;
+      case K_const: sp.cnst = true; continue;
+      case K_volatile: vol = true; continue;
+      case K_restrict:
+      case K__Noreturn:
+      case K___extension__: continue;
+      case K_long: nlong++; continue;
+      case K_short: nshort++; continue;
+      case K_char: nchar++; continue;
+      case K_int: nint++; continue;
+      case K_signed: sign++; continue;
+      case K_unsigned: uns++; continue;
+      case K_float: flt++; continue;
+      case K_double: dbl++; continue;
+      case K__Bool: boolean++; continue;
+      case K_void: vd++; continue;
+      case K___builtin_va_list: ty = tvalist; continue;
+      case K__Float16: ty = types.tf16; continue;
+      case K__Alignas: {
+        Loc al = loc();
+        at++;
+        expect(T_LPAREN);
+        i64 n = isType() ? (i64)typeName_()->align() : constInt("an alignment");
+        if (n < 0 || (n & (n - 1)) || n > 4096)
+          cError(al, "not an alignment");
+        if (k() != T_RPAREN)
+          expect(T_RPAREN);
+        if ((u32)n > sp.align)
+          sp.align = (u32)n;
+        continue;
+      }
+      case K__Thread_local:
+      case K__Atomic:
+      case K__Complex: cError(loc(), "'%s' is not supported yet", S(peek().s));
+      case K_struct:
+      case K_union:
+        ty = structType();
+        at--;
+        continue;
+      case K_enum:
+        ty = enumType();
+        at--;
+        continue;
+      case K___typeof__: {
+        at++;
+        expect(T_LPAREN);
+        ty = isType() ? typeName_() : expr()->ty;
+        if (k() != T_RPAREN)
+          expect(T_RPAREN);
+        continue;
+      }
+      default: break;
+      }
+      if (k() == T_IDENT && !key() && !ty && !(nlong | nshort | nchar | nint | sign | uns | flt | dbl | boolean | vd)) {
+        Ent* e = get(names, peek().s);
+        if (e && e->k == Ent::Typedef) {
+          ty = e->ty;
+          sp.cnst |= e->cnst;
+          continue;
+        }
+      }
+      break;
+    }
+    u32 basic = nlong + nshort + nchar + nint + sign + uns + flt + dbl + boolean + vd;
+    if (ty ? basic : !basic)
+      cError(l, ty ? "conflicting types" : "expected a type, found '%s'", at < toks.n ? S(peek().s) : "end of file");
+    if (!ty) {
+      bool ok = sign + uns <= 1 && nint <= 1 && nlong <= 2 && nshort + nchar + flt + dbl + boolean + vd <= 1;
+      if (flt || boolean || vd)
+        ok &= basic == 1;
+      if (dbl)
+        ok &= basic == 1 + nlong && nlong <= 1;
+      if (nchar)
+        ok &= basic == 1 + sign + uns;
+      if (nshort)
+        ok &= !nlong;
+      if (!ok)
+        cError(l, "not a combination of type specifiers");
+      ty = vd           ? types.tvoid
+           : boolean    ? types.tbool
+           : flt        ? types.tf32
+           : dbl        ? (nlong ? tldouble : types.tf64)
+           : nchar      ? (uns ? types.tu8 : sign ? types.ti8
+                                                  : tchar)
+           : nshort     ? (uns ? types.tu16 : types.ti16)
+           : nlong == 2 ? (uns ? types.tu64 : types.ti64)
+           : nlong      ? (uns ? tulong : tlong)
+                        : (uns ? types.tu32 : types.ti32);
+    }
+    sp.ty = vol ? types.volat(ty) : ty;
+  }
+
+  Type* enumType() {
+    at++;
+    attributes();
+    Loc l = loc();
+    Sym tag = k() == T_IDENT && !key() ? toks[at++].s : 0;
+    if (!accept(T_LBRACE)) {
+      Ent* e = tag ? get(tags, tag) : nullptr;
+      if (!e || e->tag != K_enum)
+        cError(l, "unknown enum '%s'", S(tag));
+      return e->ty;
+    }
+    // 6.7.2.2: the constants are int, the type is one that holds them
+    i64 v = 0;
+    bool neg = false;
+    Vec<Ent*> es;
+    while (k() != T_RBRACE) {
+      Loc nl = loc();
+      Sym s = ident("an enumeration constant");
+      attributes();
+      if (accept(T_ASSIGN))
+        v = constInt("an enumeration constant's value");
+      if (v < INT32_MIN || v > (i64)UINT32_MAX)
+        cError(nl, "the value of '%s' does not fit an int", S(s));
+      neg |= v < 0;
+      Ent* e = bind(s, Ent::Enum, v > INT32_MAX ? types.tu32 : types.ti32, nl);
+      e->val = v++;
+      es.push(e);
+      if (!accept(T_COMMA))
+        break;
+    }
+    expect(T_RBRACE);
+    attributes();
+    Type* t = neg ? types.ti32 : types.tu32;
+    if (tag) {
+      Ent* e = bind(tag, Ent::Tag, t, l);
+      e->tag = K_enum;
+    }
+    return t;
+  }
+
+  Type* structType() {
+    u8 what = key();
+    at++;
+    attributes();
+    Loc l = loc();
+    Sym tag = k() == T_IDENT && !key() ? toks[at++].s : 0;
+    bool def = k() == T_LBRACE;
+    Ent* e = tag ? get(tags, tag) : nullptr;
+    // a definition, or 'struct S;', declares the tag in this scope
+    if (e && e->depth != depth && (def || k() == T_SEMI))
+      e = nullptr;
+    if (e && e->tag != what)
+      cError(l, "'%s' is another kind of tag", S(tag));
+    if (!tag && !def)
+      cError(l, "expected a tag or '{'");
+    Type* t;
+    if (e) {
+      t = e->ty;
+    } else {
+      CStruct* d = A.make<CStruct>();
+      d->name = tag ? tag : strtab.intern("anonymous");
+      d->loc = l;
+      d->isUnion = what == K_union;
+      t = types.A.make<Type>();
+      t->kind = Type::Struct;
+      t->sd = d;
+      d->ty = t;
+      if (tag)
+        bind(tag, Ent::Tag, t, l)->tag = what;
+    }
+    if (def) {
+      if (t->sd->state)
+        cError(l, "redefinition of '%s'", S(tag));
+      members((CStruct*)t->sd);
+      attributes();
+    }
+    return t;
+  }
+
+  // 6.7.2.1; bit-fields as the System V ABIs place them: in the next bits,
+  // unless they would cross a boundary of their type
+  static Type* unitType(Type* t) {
+    u64 n = t->size();
+    return n == 1 ? types.tu8 : n == 2 ? types.tu16
+                            : n == 4   ? types.tu32
+                                       : types.tu64;
+  }
+  void members(CStruct* d) {
+    d->state = 1;
+    expect(T_LBRACE);
+    u64 bit = 0, size = 0;
+    Vec<Field> fs;
+    u64 packed = 0;  // bytes of bit-fields already among the fields
+    auto place = [&](Member_& x) {
+      Type* t = x.ty;
+      u32 al = t->align();
+      if (d->isUnion)
+        bit = 0;
+      if (x.bits) {
+        u64 unit = t->size() * 8;
+        if (bit / unit != (bit + x.bits - 1) / unit)
+          bit = alignUp(bit, unit);
+        x.bit = (u32)bit;
+        if (d->isUnion) {
+          Field f;
+          f.ty = unitType(t);
+          x.field = (i32)fs.n;
+          fs.push(f);
+        }
+        u64 lo = d->isUnion ? (bit + x.bits + 7) / 8 : bit / 8 > packed ? bit / 8
+                                                                        : packed;
+        bit += x.bits;
+        for (u64 b = lo; b < (bit + 7) / 8; b++) {
+          Field f;
+          f.name = strtab.intern("");
+          f.ty = types.tu8;
+          f.off = b;
+          fs.push(f);
+        }
+        if ((bit + 7) / 8 > packed)
+          packed = (bit + 7) / 8;
+      } else {
+        bit = alignUp(alignUp(bit, 8) / 8, al) * 8;
+        x.off = bit / 8;
+        x.field = (i32)fs.n;
+        Field f;
+        f.name = x.name;
+        f.ty = t;
+        f.off = x.off;
+        fs.push(f);
+        bit += t->size() * 8;
+        if (!d->isUnion)
+          packed = bit / 8;
+      }
+      if (x.name || !x.bits)
+        d->align = d->align > al ? d->align : al;
+      if ((bit + 7) / 8 > size)
+        size = (bit + 7) / 8;
+      if (x.name || !x.bits)
+        d->members.push(x);
+    };
+    while (!accept(T_RBRACE)) {
+      if (key() == K__Static_assert) {
+        staticAssert();
+        continue;
+      }
+      if (accept(T_SEMI))
+        continue;
+      Spec sp;
+      specifiers(sp);
+      if (sp.store)
+        cError(loc(), "a member has no storage class");
+      if (sp.align > sp.ty->align())
+        cError(loc(), "_Alignas of members is not supported yet");
+      if (accept(T_SEMI)) {
+        if (sp.ty->kind == Type::Struct && std::string_view(S(sp.ty->sd->name)) == "anonymous") {
+          Member_ x;
+          x.ty = sp.ty;
+          place(x);
+        }
+        continue;
+      }
+      do {
+        Declor dc;
+        if (k() != T_COLON)
+          declarator(sp.ty, sp.cnst, dc);
+        else
+          dc.ty = sp.ty, dc.loc = loc();
+        Member_ x;
+        x.name = dc.name;
+        x.ty = dc.ty;
+        noLongDouble(x.ty, dc.loc);
+        if (accept(T_COLON)) {
+          i64 w = constInt("a bit-field's width");
+          if (!isInt(x.ty) || w < 0 || w > (x.ty->kind == Type::Bool ? 1 : (i64)x.ty->bits) || (!w && x.name))
+            cError(dc.loc, "not a valid bit-field");
+          if (!w) {
+            if (!d->isUnion)
+              bit = alignUp(bit, x.ty->size() * 8);
+            continue;
+          }
+          x.bits = (u32)w;
+        } else if (x.ty->kind == Type::Array && !x.ty->len && k() == T_SEMI && k(1) == T_RBRACE) {
+          needComplete(x.ty->elem, dc.loc);  // a flexible array member
+        } else {
+          needComplete(x.ty, dc.loc);
+        }
+        for (Member_& o : d->members)
+          if (x.name && o.name == x.name)
+            cError(dc.loc, "duplicate member '%s'", S(x.name));
+        place(x);
+        attributes();
+      } while (accept(T_COMMA));
+      expect(T_SEMI);
+    }
+    d->fields = A.slice(fs);
+    d->size = alignUp(size, d->align);
+    d->state = 2;
+  }
+
+  Type* typeName_() {
+    Spec sp;
+    specifiers(sp);
+    if (sp.store)
+      cError(loc(), "a type name has no storage class");
+    Declor d;
+    declarator(sp.ty, sp.cnst, d);
+    if (d.name)
+      cError(d.loc, "unexpected name '%s'", S(d.name));
+    return d.ty;
+  }
+
+  // 6.7.6; a nested declarator is read again once the type around it is known
+  void declarator(Type* t, bool cnst, Declor& d) {
+    for (;;) {
+      attributes();
+      if (!accept(T_STAR))
+        break;
+      t = ptrTo(t);
+      cnst = false;
+      for (;; at++)
+        if (key() == K_const)
+          cnst = true;
+        else if (key() == K_volatile)
+          t = types.volat(t);
+        else if (key() != K_restrict)
+          break;
+    }
+    if (k() == T_LPAREN && k(1) != T_RPAREN && !isType(1)) {
+      u32 in = at;
+      skipParens();
+      t = suffix(t, nullptr, cnst);
+      u32 end = at;
+      at = in + 1;
+      declarator(t, cnst, d);
+      expect(T_RPAREN);
+      at = end;
+      return;
+    }
+    d.loc = loc();
+    if (k() == T_IDENT && !key())
+      d.name = toks[at++].s;
+    d.params.clear();
+    d.ty = suffix(t, &d.params, cnst);
+    d.cnst = cnst;
+  }
+  Type* suffix(Type* t, Vec<Param_>* params, bool cnst, bool param = false) {
+    Loc l = loc();
+    if (accept(T_LBRACK)) {
+      while (key() == K_static || key() == K_const || key() == K_restrict || key() == K_volatile)
+        at++;
+      u64 n = 0;
+      if (param) {
+        // a parameter is a pointer, its length is not used
+        for (u32 nest = 0; at < toks.n && (nest || k() != T_RBRACK); at++) {
+          nest += k() == T_LBRACK;
+          nest -= k() == T_RBRACK;
+        }
+      } else if (k() != T_RBRACK) {
+        Expr* e = fold(assignment());
+        if (e->k != EK::Int)
+          cError(l, "arrays of variable length are not supported yet");
+        if ((i64)e->ival <= 0 && e->ty->sign)
+          cError(l, "an array's length has to be positive");
+        n = e->ival;
+      }
+      expect(T_RBRACK);
+      t = suffix(t, nullptr, cnst);
+      if (isFnType(t))
+        cError(l, "an array of functions");
+      needComplete(t, l);
+      return types.array(t, n);
+    }
+    if (accept(T_LPAREN)) {
+      Vec<Param_> ps;
+      Vec<Type*> ts;
+      u32 mark = enter();
+      if (k() == T_RPAREN) {
+        ts.push(tnoproto);
+      } else if (key() == K_void && k(1) == T_RPAREN) {
+        at++;
+      } else {
+        do {
+          if (accept(T_ELLIPSIS)) {
+            ts.push(tdots);
+            break;
+          }
+          if (!isType())
+            cError(loc(), "expected a parameter's type, found '%s'", S(peek().s));
+          Spec sp;
+          specifiers(sp);
+          Declor d;
+          paramDeclarator(sp.ty, sp.cnst, d);
+          Type* p = d.ty;
+          p = p->kind == Type::Array ? types.ptr(p->elem) : isFnType(p) ? p->elem
+                                                                        : p;
+          if (p->kind == Type::Void)
+            cError(d.loc, "a parameter of type void");
+          attributes();
+          ps.push(Param_{d.name, p, d.loc});
+          ts.push(p->plain());
+        } while (accept(T_COMMA));
+      }
+      expect(T_RPAREN);
+      leave(mark);
+      if (params)
+        *params = std::move(ps);
+      t = suffix(t, nullptr, cnst);
+      if (isFnType(t) || t->kind == Type::Array)
+        cError(l, "a function cannot give a function or an array");
+      ts.push(t->plain());
+      for (Type* x : ts)
+        if (x == types.tf16)
+          cError(l, "_Float16 parameters and results are not supported yet");
+      ts.pop();
+      return fnTypeOf(types.fn(t->plain(), ts));
+    }
+    return t;
+  }
+  // T name[n]: the outermost length of a parameter may be anything
+  void paramDeclarator(Type* t, bool cnst, Declor& d) {
+    u32 i = at;
+    while (k() == T_STAR || key() == K_const || key() == K_volatile || key() == K_restrict)
+      at++;
+    bool arr = k() == T_LBRACK || (k() == T_IDENT && !key() && k(1) == T_LBRACK);
+    at = i;
+    if (!arr) {
+      declarator(t, cnst, d);
+      return;
+    }
+    while (accept(T_STAR) || key()) {
+      if (key()) {
+        at++;
+        continue;
+      }
+      t = ptrTo(t);
+    }
+    d.loc = loc();
+    if (k() == T_IDENT)
+      d.name = toks[at++].s;
+    d.ty = suffix(t, nullptr, cnst, true);
+  }
+
+  // --- tree nodes ---
+  Expr* mk(EK kind, Type* t, const Loc& l) {
+    Expr* e = A.make<Expr>();
+    e->k = kind;
+    e->ty = t;
+    e->loc = l;
+    return e;
+  }
+  Stmt* mkS(SK kind, const Loc& l) {
+    Stmt* s = A.make<Stmt>();
+    s->k = kind;
+    s->loc = l;
+    return s;
+  }
+  static u64 wrap(u64 v, Type* t) {
+    u32 b = t->kind == Type::Bool ? 8 : isPtr(t) ? types.ptrBytes * 8
+                                                 : t->bits;
+    if (b >= 64)
+      return v;
+    u64 low = v & ((1ull << b) - 1);
+    return t->sign && (low >> (b - 1)) ? low | ~0ull << b : low;
+  }
+  Expr* num(u64 v, Type* t, const Loc& l) {
+    Expr* e = mk(EK::Int, t, l);
+    e->ival = wrap(v, t);
+    return e;
+  }
+  static u8 floatTy(Type* t) { return t->bits == 16 ? IT_F16 : t->bits == 32 ? IT_F32
+                                                                             : IT_F64; }
+  Expr* fnum(double v, Type* t, const Loc& l) {
+    Expr* e = mk(EK::Float, t, l);
+    e->ival = (u64)encodeFloat(floatTy(t), v);
+    return e;
+  }
+  static double fval(Expr* e) { return decodeFloat(floatTy(e->ty), (i64)e->ival); }
+  Expr* zero(Type* t, const Loc& l) {
+    t = t->plain();
+    if (t->kind == Type::Array)
+      return mk(EK::ArrayLit, t, l);
+    if (t->kind == Type::Struct) {
+      Expr* e = mk(EK::StructLit, t, l);
+      Vec<Expr*> none;
+      none.resize(t->sd->fields.n);
+      e->args = A.slice(none);
+      return e;
+    }
+    return t->isFloat() ? fnum(0, t, l) : num(0, t, l);
+  }
+  Expr* nameOf(Var* v, const Loc& l) {
+    Expr* e = mk(EK::Name, v->ty, l);
+    e->var = v;
+    return e;
+  }
+  Var* newVar(Sym name, Type* t, const Loc& l) {
+    if (!fn)
+      cError(l, "not a constant expression");
+    Var* v = A.make<Var>();
+    v->name = name;
+    v->ty = t;
+    v->loc = l;
+    v->mut = true;
+    v->mem = t->kind == Type::Array || t->kind == Type::Struct || t->vol;
+    v->id = fn->vars.n;
+    fn->vars.push(v);
+    return v;
+  }
+  Stmt* let(Var* v, Expr* e, const Loc& l) {
+    Stmt* s = mkS(SK::Let, l);
+    s->var = v;
+    s->e = e;
+    s->tail = !e;  // no value yet
+    return s;
+  }
+  Stmt* exprStmt(Expr* e) {
+    Stmt* s = mkS(SK::Expr, e->loc);
+    s->e = e;
+    return s;
+  }
+  // the statements, then the value of v
+  Expr* seq(Vec<Stmt*>& ss, Expr* v) {
+    Stmt* b = mkS(SK::Block, v->loc);
+    Stmt* t = exprStmt(v);
+    if (v->ty->kind != Type::Void) {
+      t->tail = b->tail = true;
+      t->ty = b->ty = v->ty->plain();
+    }
+    ss.push(t);
+    b->body = A.slice(ss);
+    Expr* e = mk(EK::Block, v->ty->plain(), v->loc);
+    e->st = b;
+    return e;
+  }
+
+  // --- conversions (6.3) ---
+  static bool isBits(Expr* e) { return e->k == EK::Field && e->op == T_COLON; }
+  static bool isFnName(Expr* e) { return e->k == EK::Name && e->fn; }
+  static bool isLval(Expr* e) {
+    switch (e->k) {
+    case EK::Name: return !e->fn;
+    case EK::Deref:
+    case EK::Index: return true;
+    case EK::Str: return e->ty->kind == Type::Array;
+    case EK::Field: return isBits(e) || e->a->ty->kind == Type::Ptr || isLval(e->a);
+    default: return false;
+    }
+  }
+  static void taken(Expr* e) {
+    for (;; e = e->a) {
+      if (e->k == EK::Name && !e->fn && !e->var->global)
+        e->var->mem = true;
+      if (!(e->k == EK::Field || e->k == EK::Index) || isPtr(e->a->ty))
+        return;
+    }
+  }
+  Expr* addrOf(Expr* e, Type* t) {
+    if (e->k == EK::Str) {
+      Expr* s = mk(EK::Str, t, e->loc);
+      s->sym = e->sym;
+      return s;
+    }
+    if (e->k == EK::Deref)
+      return retype(e->a, t);
+    taken(e);
+    Expr* x = mk(EK::AddrOf, t, e->loc);
+    x->a = e;
+    return x;
+  }
+  Expr* retype(Expr* e, Type* t) {
+    if (e->ty == t)
+      return e;
+    Expr* c = mk(EK::Cast, t, e->loc);
+    c->a = e;
+    return c;
+  }
+  Expr* deref(Expr* p, const Loc& l) {
+    Expr* e = mk(EK::Deref, p->ty->elem, l);
+    e->a = p;
+    return e;
+  }
+  // the value of an operand: arrays and functions as pointers, bit-fields
+  // extracted
+  Expr* rv(Expr* e) {
+    if (e->ty->kind == Type::Array)
+      return addrOf(e, types.ptr(e->ty->elem));
+    if (isBits(e)) {
+      const BitRef& r = bitRefs[(u32)e->ival];
+      u32 n = r.unit->ty->bits > 32 ? 64 : 32;
+      Type* ut = n == 64 ? types.tu64 : types.tu32;
+      Expr* x = shift(T_SHL, cast(r.unit, ut), n - r.shift - r.bits);
+      x = shift(T_SHR, cast(x, e->ty->sign ? (n == 64 ? types.ti64 : types.ti32) : ut), n - r.bits);
+      return cast(x, e->ty->plain());
+    }
+    if (e->ty->plain() == tldouble)
+      noLongDouble(e->ty, e->loc);
+    return e;
+  }
+  Expr* shift(Tok op, Expr* a, u32 by) {
+    if (!by)
+      return a;
+    Expr* e = mk(EK::Binary, a->ty, a->loc);
+    e->op = op;
+    e->a = a;
+    e->b = num(by, a->ty, a->loc);
+    return e;
+  }
+  Expr* isTrue(Expr* e) {
+    e = rv(e);
+    if (e->ty->kind == Type::Bool)
+      return e;
+    if (e->k == EK::Cast && e->a->ty->kind == Type::Bool && e->ty->isInt())
+      return e->a;
+    if (!isScalar(e->ty))
+      cError(e->loc, "%s is no condition", tn(e->ty));
+    if (e->k == EK::Int || e->k == EK::Float)
+      return num(e->k == EK::Int ? e->ival != 0 : fval(e) != 0, types.tbool, e->loc);
+    Expr* c = mk(EK::Binary, types.tbool, e->loc);
+    c->op = T_NE;
+    c->a = e;
+    c->b = isPtr(e->ty) ? mk(EK::Null, e->ty, e->loc) : zero(e->ty, e->loc);
+    return c;
+  }
+  // a value to type t, explicitly or with the checks done
+  Expr* cast(Expr* e, Type* t) {
+    t = t->plain();
+    Type* f = e->ty->plain();
+    if (f == t)
+      return e;
+    noLongDouble(t, e->loc);
+    if (t->kind == Type::Void)
+      return retypeVoid(e);
+    if (!isScalar(f) || !isScalar(t) || (f->isFloat() && isPtr(t)) || (isPtr(f) && t->isFloat()))
+      cError(e->loc, "cannot convert %s to %s", tn(f), tn(t));
+    if (t->kind == Type::Bool)
+      return isTrue(e);
+    if (e->k == EK::Int && !isPtr(t))
+      return t->isFloat() ? fnum(f->sign ? (double)(i64)e->ival : (double)e->ival, t, e->loc) : num(e->ival, t, e->loc);
+    if (e->k == EK::Float) {
+      double v = fval(e);
+      if (t->isFloat())
+        return fnum(v, t, e->loc);
+      if (t->isInt() && v > -9.3e18 && v < 1.8e19)
+        return num(v < 0 ? (u64)(i64)v : (u64)v, t, e->loc);
+    }
+    // _Bool and floats through int
+    if (f->kind == Type::Bool && t->isFloat())
+      e = retype(e, types.ti32);
+    if (isPtr(t) && isInt(f) && f->size() < types.ptrBytes)
+      e = cast(e, f->sign ? tintptr() : tuintptr());
+    return retype(e, t);
+  }
+  Type* tintptr() { return types.ptrBytes == 8 ? types.ti64 : types.ti32; }
+  Type* tuintptr() { return types.ptrBytes == 8 ? types.tu64 : types.tu32; }
+  Expr* retypeVoid(Expr* e) {
+    if (e->ty->kind == Type::Void)
+      return e;
+    Vec<Stmt*> ss;
+    Stmt* b = mkS(SK::Block, e->loc);
+    ss.push(exprStmt(e));
+    b->body = A.slice(ss);
+    Expr* x = mk(EK::Block, types.tvoid, e->loc);
+    x->st = b;
+    return x;
+  }
+  static bool isNullConst(Expr* e) { return (e->k == EK::Int && isInt(e->ty) && !e->ival) || (e->k == EK::Cast && e->ty->kind == Type::Ptr && e->ty->elem->kind == Type::Void && e->a->k == EK::Int && !e->a->ival); }
+  // as by assignment (6.5.16.1)
+  Expr* convert(Expr* e, Type* t, const char* what) {
+    e = rv(e);
+    t = t->plain();
+    Type* f = e->ty->plain();
+    if (f == t)
+      return e;
+    if (t->kind == Type::Struct || f->kind == Type::Struct || f->kind == Type::Void || t->kind == Type::Void)
+      cError(e->loc, "%s: expected %s, found %s", what, tn(t), tn(f));
+    if ((isPtr(t) && !isPtr(f) && !isNullConst(e)) || (isPtr(f) && !isPtr(t) && t->kind != Type::Bool))
+      cError(e->loc, "%s: %s from %s needs a cast", what, tn(t), tn(f));
+    return cast(e, t);
+  }
+  // 6.3.1.1: types narrower than int become int
+  Expr* promote(Expr* e) {
+    bool bits = isBits(e);
+    u32 w = bits ? bitRefs[(u32)e->ival].bits : 0;
+    e = rv(e);
+    if (bits && w < 32)
+      return cast(e, types.ti32);
+    if (e->ty->kind == Type::Bool || (e->ty->isInt() && e->ty->bits < 32))
+      return cast(e, types.ti32);
+    return e;
+  }
+  // 6.3.1.8
+  static Type* common(Type* a, Type* b) {
+    a = a->plain();
+    b = b->plain();
+    if (a->isFloat() || b->isFloat())
+      return !b->isFloat() || (a->isFloat() && a->bits >= b->bits) ? a : b;
+    if (a->bits != b->bits)
+      return a->bits > b->bits ? a : b;
+    return a->sign ? b : a;
+  }
+
+  // --- constants (6.6) ---
+  struct Address {
+    Func* fn = nullptr;
+    Var* var = nullptr;
+    Sym sym = 0;
+    bool str = false;
+    i64 off = 0;
+    bool any() const { return fn || var || str; }
+  };
+  static bool lvAddress(Expr* e, Address& a) {
+    switch (e->k) {
+    case EK::Name:
+      if (e->fn || !e->var->global)
+        return false;
+      a.var = e->var;
+      return true;
+    case EK::Deref: return address(e->a, a);
+    case EK::Field:
+      if (isBits(e) || !(isPtr(e->a->ty) ? address(e->a, a) : lvAddress(e->a, a)))
+        return false;
+      a.off += (i64)e->ival;
+      return true;
+    case EK::Index: {
+      i64 i;
+      if (!(isPtr(e->a->ty) ? address(e->a, a) : lvAddress(e->a, a)) || !evalInt(e->b, i))
+        return false;
+      a.off += i * (i64)e->ty->size();
+      return true;
+    }
+    default: return false;
+    }
+  }
+  static bool address(Expr* e, Address& a) {
+    switch (e->k) {
+    case EK::Str:
+      a.str = true;
+      a.sym = e->sym;
+      return true;
+    case EK::Name:
+      a.fn = e->fn;
+      return e->fn != nullptr;
+    case EK::Null: return true;
+    case EK::Int: a.off += (i64)e->ival; return true;
+    case EK::AddrOf: return lvAddress(e->a, a);
+    case EK::Cast: return e->ty->size() == types.ptrBytes && !e->ty->isFloat() && !e->a->ty->isFloat() && address(e->a, a);
+    default: return false;
+    }
+  }
+  static bool evalInt(Expr* e, i64& v) {
+    switch (e->k) {
+    case EK::Int:
+    case EK::Bool: v = (i64)e->ival; return true;
+    case EK::Null: v = 0; return true;
+    case EK::AddrOf: {
+      Address a;
+      if (!lvAddress(e->a, a) || a.any())
+        return false;
+      v = a.off;
+      return true;
+    }
+    case EK::Cast:
+      if (e->a->ty->isFloat() || e->ty->isFloat() || !evalInt(e->a, v))
+        return false;
+      v = (i64)wrap((u64)v, e->ty);
+      return true;
+    default: return false;
+    }
+  }
+  // an integer constant expression as its literal; the operators fold theirs
+  Expr* fold(Expr* e) {
+    e = rv(e);
+    i64 v;
+    return isInt(e->ty) && e->k != EK::Int && evalInt(e, v) ? num((u64)v, e->ty->plain(), e->loc) : e;
+  }
+  i64 constInt(const char* what) {
+    Loc l = loc();
+    Expr* e = fold(conditional());
+    if (e->k != EK::Int || !isInt(e->ty))
+      cError(l, "%s has to be an integer constant", what);
+    return (i64)e->ival;
+  }
+  // an initializer of static storage as literals and addresses
+  Expr* constant(Expr* e) {
+    if (e->k == EK::ArrayLit || e->k == EK::StructLit) {
+      for (Expr*& x : e->args)
+        if (x)
+          x = constant(x);
+      return e;
+    }
+    e = fold(e);
+    if (e->k == EK::Int || e->k == EK::Float)
+      return e;
+    Address a;
+    if (e->ty->size() != types.ptrBytes || e->ty->isFloat() || !address(e, a))
+      cError(e->loc, "the initializer of a static object has to be constant");
+    if (!a.any())
+      return num((u64)a.off, e->ty->plain(), e->loc);
+    Expr* x = mk(EK::Addr, e->ty, e->loc);
+    x->fn = a.fn;
+    if (!a.fn)
+      x->var = a.var;
+    x->sym = a.sym;
+    x->ival = (u64)a.off;
+    return x;
+  }
+
+  // --- operators (6.5) ---
+  Expr* binary(Tok op, Expr* a, Expr* b, const Loc& l) {
+    if (op == T_ANDAND || op == T_OROR) {
+      a = isTrue(a);
+      b = isTrue(b);
+      if (a->k == EK::Int)
+        return cast((a->ival != 0) == (op == T_ANDAND) ? b : a, types.ti32);
+      return cast(mkBin(op, a, b, types.tbool, l), types.ti32);
+    }
+    a = promote(a);
+    b = promote(b);
+    bool rel = op == T_EQ || op == T_NE || op == T_LT || op == T_LE || op == T_GT || op == T_GE;
+    if (isPtr(a->ty) || isPtr(b->ty)) {
+      if (rel) {
+        if (!isPtr(a->ty) || isNullConst(a))
+          a = convert(a, b->ty, "comparison");
+        else if (!isPtr(b->ty) || isNullConst(b))
+          b = convert(b, a->ty, "comparison");
+        i64 x, y;
+        if (evalInt(a, x) && evalInt(b, y))
+          return foldRel(op, x, y, true, l);
+        return cast(mkBin(op, a, b, types.tbool, l), types.ti32);
+      }
+      if (op == T_PLUS && isInt(a->ty))
+        std::swap(a, b);
+      if ((op == T_PLUS || op == T_MINUS) && isPtr(a->ty) && b->ty->isInt())
+        return advance(a, b, op == T_MINUS, l);
+      if (op == T_MINUS && isPtr(a->ty) && isPtr(b->ty)) {
+        u64 es = stride(a->ty, l);
+        if (es != stride(b->ty, l))
+          cError(l, "the pointers point to different types");
+        Type* t = tintptr();
+        Expr* d = mkBin(T_MINUS, cast(a, t), cast(b, t), t, l);
+        return es > 1 ? mkBin(T_SLASH, d, num(es, t, l), t, l) : d;
+      }
+      cError(l, "invalid operands %s and %s", tn(a->ty), tn(b->ty));
+    }
+    if (!a->ty->isNum() || !b->ty->isNum())
+      cError(l, "invalid operands %s and %s", tn(a->ty), tn(b->ty));
+    bool sh = op == T_SHL || op == T_SHR;
+    Type* t = sh ? a->ty->plain() : common(a->ty, b->ty);
+    if (t->isFloat() || (sh && b->ty->isFloat())) {
+      if (sh || op == T_PERCENT || op == T_AMP || op == T_PIPE || op == T_CARET)
+        cError(l, "invalid operands %s and %s", tn(a->ty), tn(b->ty));
+    }
+    a = cast(a, t);
+    b = cast(b, t);
+    if (rel) {
+      if (a->k == EK::Int && b->k == EK::Int)
+        return foldRel(op, (i64)a->ival, (i64)b->ival, !t->sign, l);
+      if (a->k == EK::Float && b->k == EK::Float) {
+        double x = fval(a), y = fval(b);
+        bool r = op == T_EQ ? x == y : op == T_NE ? x != y
+                                   : op == T_LT   ? x < y
+                                   : op == T_LE   ? x <= y
+                                   : op == T_GT   ? x > y
+                                                  : x >= y;
+        return num(r, types.ti32, l);
+      }
+      return cast(mkBin(op, a, b, types.tbool, l), types.ti32);
+    }
+    if (a->k == EK::Float && b->k == EK::Float) {
+      double x = fval(a), y = fval(b);
+      return fnum(op == T_PLUS ? x + y : op == T_MINUS ? x - y
+                                     : op == T_STAR    ? x * y
+                                                       : x / y,
+                  t, l);
+    }
+    u64 r;
+    if (a->k == EK::Int && b->k == EK::Int && foldInt(op, a->ival, b->ival, t, r))
+      return num(r, t, l);
+    return mkBin(op, a, b, t, l);
+  }
+  Expr* mkBin(Tok op, Expr* a, Expr* b, Type* t, const Loc& l) {
+    Expr* e = mk(EK::Binary, t, l);
+    e->op = op;
+    e->a = a;
+    e->b = b;
+    return e;
+  }
+  Expr* foldRel(Tok op, i64 x, i64 y, bool u, const Loc& l) {
+    bool lt = u ? (u64)x < (u64)y : x < y;
+    bool r = op == T_EQ ? x == y : op == T_NE ? x != y
+                               : op == T_LT   ? lt
+                               : op == T_LE   ? lt || x == y
+                               : op == T_GT   ? !lt && x != y
+                                              : !lt;
+    return num(r, types.ti32, l);
+  }
+  // not where the behaviour is undefined
+  static bool foldInt(Tok op, u64 x, u64 y, Type* t, u64& r) {
+    bool s = t->sign;
+    switch (op) {
+    case T_PLUS: r = x + y; return true;
+    case T_MINUS: r = x - y; return true;
+    case T_STAR: r = x * y; return true;
+    case T_SLASH:
+    case T_PERCENT:
+      if (!y || (s && (i64)y == -1 && (i64)x == INT64_MIN))
+        return false;
+      if (op == T_SLASH)
+        r = s ? (u64)((i64)x / (i64)y) : x / y;
+      else
+        r = s ? (u64)((i64)x % (i64)y) : x % y;
+      return true;
+    case T_AMP: r = x & y; return true;
+    case T_PIPE: r = x | y; return true;
+    case T_CARET: r = x ^ y; return true;
+    case T_SHL:
+    case T_SHR:
+      if (y >= t->bits)
+        return false;
+      r = op == T_SHL ? x << y : s ? (u64)((i64)x >> y)
+                                   : x >> y;
+      return true;
+    default: return false;
+    }
+  }
+  // the size of what a pointer points to; void and functions count bytes
+  u64 stride(Type* p, const Loc& l) {
+    if (p->kind == Type::Fn || p->elem->kind == Type::Void)
+      return 1;
+    needComplete(p->elem, l);
+    return p->elem->size();
+  }
+  Expr* advance(Expr* p, Expr* i, bool neg, const Loc& l) {
+    Type* t = p->ty->plain();
+    stride(t, l);
+    if (neg)
+      i = unary(T_MINUS, cast(i, tintptr()), l);
+    bool bytes = t->kind == Type::Fn || t->elem->kind == Type::Void;
+    if (bytes)
+      p = cast(p, types.ptr(types.tu8));
+    return retype(addrOf(index(p, i, l), p->ty->plain()), t);
+  }
+  Expr* index(Expr* a, Expr* i, const Loc& l) {
+    Expr* e = mk(EK::Index, a->ty->elem, l);
+    e->a = a;
+    e->b = i;
+    return e;
+  }
+  Expr* unary(Tok op, Expr* e, const Loc& l) {
+    e = op == T_BANG ? isTrue(e) : promote(e);
+    if (op != T_BANG && (!e->ty->isNum() || (op == T_TILDE && e->ty->isFloat())))
+      cError(l, "invalid operand %s", tn(e->ty));
+    Type* t = op == T_BANG ? types.tbool : e->ty->plain();
+    if (e->k == EK::Float)
+      return fnum(-fval(e), t, l);
+    if (e->k == EK::Int) {
+      u64 v = e->ival;
+      return num(op == T_MINUS ? 0 - v : op == T_TILDE ? ~v
+                                                       : !v,
+                 op == T_BANG ? types.ti32 : t, l);
+    }
+    Expr* x = mk(EK::Unary, t, l);
+    x->op = op;
+    x->a = e;
+    return op == T_BANG ? cast(x, types.ti32) : x;
+  }
+
+  // an lvalue that can be read and written without evaluating it twice
+  Expr* once(Expr* e, Vec<Stmt*>& ss) {
+    if (isBits(e)) {
+      BitRef r = bitRefs[(u32)e->ival];
+      r.unit = once(r.unit, ss);
+      return bitRef(r, e);
+    }
+    if (e->k == EK::Name)
+      return e;
+    if (e->k == EK::Field && e->a->ty->kind != Type::Ptr) {
+      Expr* b = once(e->a, ss);
+      if (b == e->a)
+        return e;
+      Expr* f = mk(EK::Field, e->ty, e->loc);
+      f->ival = e->ival;
+      f->sym = e->sym;
+      f->a = b;
+      return f;
+    }
+    Var* p = newVar(0, ptrTo(e->ty), e->loc);
+    ss.push(let(p, addrOf(e, p->ty), e->loc));
+    return deref(nameOf(p, e->loc), e->loc);
+  }
+  Expr* bitRef(const BitRef& r, Expr* like) {
+    Expr* f = mk(EK::Field, like->ty, like->loc);
+    f->op = T_COLON;
+    f->ival = bitRefs.n;
+    f->a = like->a;
+    bitRefs.push(r);
+    return f;
+  }
+  // l = v, v converted to l's type
+  Stmt* store(Expr* l, Expr* v) {
+    Stmt* s = mkS(SK::Assign, l->loc);
+    if (!isBits(l)) {
+      s->lhs = l;
+      s->e = v;
+      return s;
+    }
+    const BitRef r = bitRefs[(u32)l->ival];
+    Type* u = r.unit->ty->plain();
+    u64 mask = (r.bits < 64 ? 1ull << r.bits : 0) - 1;
+    Vec<Stmt*> ss;
+    Expr* unit = once(r.unit, ss);
+    Expr* keep = mkBin(T_AMP, unit, num(~(mask << r.shift), u, l->loc), u, l->loc);
+    Expr* put = mkBin(T_AMP, cast(v, u), num(mask, u, l->loc), u, l->loc);
+    put = shift(T_SHL, put, r.shift);
+    s->lhs = unit;
+    s->e = mkBin(T_PIPE, keep, put, u, l->loc);
+    if (!ss.n)
+      return s;
+    ss.push(s);
+    Stmt* b = mkS(SK::Block, l->loc);
+    b->body = A.slice(ss);
+    return b;
+  }
+  void modifiable(Expr* l) {
+    if (!isLval(l) || l->ty->kind == Type::Array)
+      cError(l->loc, "not a modifiable lvalue");
+    needComplete(l->ty, l->loc);
+  }
+  Expr* assign(Expr* l, Expr* r, const Loc& at_) {
+    modifiable(l);
+    r = convert(r, l->ty, "assignment");
+    Vec<Stmt*> ss;
+    l = once(l, ss);
+    if (l->ty->kind == Type::Struct) {
+      ss.push(store(l, r));
+      ss.back()->loc = at_;
+      return seq(ss, l);
+    }
+    Var* v = newVar(0, l->ty->plain(), at_);
+    ss.push(let(v, r, at_));
+    ss.push(store(l, nameOf(v, at_)));
+    ss.back()->loc = at_;
+    Expr* x = nameOf(v, at_);
+    if (isBits(l)) {
+      // the value is the one stored
+      const BitRef& b = bitRefs[(u32)l->ival];
+      u32 n = v->ty->kind == Type::Bool ? 0 : v->ty->bits;
+      if (n > b.bits)
+        x = cast(shift(T_SHR, cast(shift(T_SHL, cast(x, n > 32 ? types.tu64 : types.tu32), (n > 32 ? 64 : 32) - b.bits), v->ty->sign ? (n > 32 ? types.ti64 : types.ti32) : (n > 32 ? types.tu64 : types.tu32)), (n > 32 ? 64 : 32) - b.bits), v->ty);
+    }
+    return seq(ss, x);
+  }
+  // l op= r; post: the value is the one before
+  Expr* update(Tok op, Expr* l, Expr* r, bool post, const Loc& at_) {
+    modifiable(l);
+    Vec<Stmt*> ss;
+    l = once(l, ss);
+    Expr* old = rv(l);
+    if (post) {
+      Var* v = newVar(0, l->ty->plain(), at_);
+      ss.push(let(v, old, at_));
+      old = nameOf(v, at_);
+    }
+    Expr* x = assign(l, binary(op, old, r, at_), at_);
+    if (!post && !ss.n)
+      return x;
+    if (!post)
+      return seq(ss, x);
+    ss.push(exprStmt(x));
+    dropValue(ss.back());
+    return seq(ss, old);
+  }
+  // a statement's expression without its value
+  static void dropValue(Stmt* s) {
+    while (s->k == SK::Expr && s->e->k == EK::Block) {
+      Stmt* b = s->e->st;
+      bool tail = b->tail;
+      *s = *b;
+      s->tail = false;
+      s->ty = nullptr;
+      if (!tail || !s->body.n)
+        return;
+      Stmt* last = s->body[s->body.n - 1];
+      last->tail = false;
+      last->ty = nullptr;
+      if (last->e->k == EK::Name) {
+        s->body.n--;
+        return;
+      }
+      s = last;
+    }
+  }
+
+  Expr* select(Expr* c, Expr* a, Expr* b, const Loc& l) {
+    c = isTrue(c);
+    a = rv(a);
+    b = rv(b);
+    Type *x = a->ty->plain(), *y = b->ty->plain(), *t;
+    if ((x->isNum() || x->kind == Type::Bool) && (y->isNum() || y->kind == Type::Bool)) {
+      a = promote(a);
+      b = promote(b);
+      t = common(a->ty, b->ty);
+      a = cast(a, t);
+      b = cast(b, t);
+    } else if (x->kind == Type::Void || y->kind == Type::Void) {
+      t = types.tvoid;
+    } else if (x->kind == Type::Struct || y->kind == Type::Struct) {
+      if (x != y)
+        cError(l, "the operands are %s and %s", tn(x), tn(y));
+      t = x;
+    } else {
+      // 6.5.15: a null constant takes the other type, void * wins
+      t = isNullConst(a) ? y : isNullConst(b)                                    ? x
+                           : y->kind == Type::Ptr && y->elem->kind == Type::Void ? y
+                                                                                 : x;
+      a = convert(a, t, "conditional");
+      b = convert(b, t, "conditional");
+    }
+    if (c->k == EK::Int)
+      return c->ival ? a : b;
+    Stmt* s = mkS(SK::If, l);
+    s->e = c;
+    s->then_ = exprStmt(a);
+    s->else_ = exprStmt(b);
+    if (t->kind == Type::Void) {
+      Vec<Stmt*> ss;
+      ss.push(s);
+      Stmt* bl = mkS(SK::Block, l);
+      bl->body = A.slice(ss);
+      Expr* e = mk(EK::Block, t, l);
+      e->st = bl;
+      return e;
+    }
+    s->ty = s->then_->ty = s->else_->ty = t;
+    s->then_->tail = s->else_->tail = true;
+    Expr* e = mk(EK::If, t, l);
+    e->st = s;
+    return e;
+  }
+
+  // --- expressions ---
+  Expr* expr() {
+    Expr* e = assignment();
+    while (k() == T_COMMA) {
+      at++;
+      Vec<Stmt*> ss;
+      ss.push(exprStmt(rv(e)));
+      dropValue(ss[0]);
+      e = seq(ss, rv(assignment()));
+    }
+    return e;
+  }
+  Expr* assignment() {
+    Expr* l = conditional();
+    Loc at_ = loc();
+    Tok op;
+    switch (k()) {
+    case T_ASSIGN:
+      at++;
+      return assign(l, assignment(), at_);
+    case T_PLUSEQ: op = T_PLUS; break;
+    case T_MINUSEQ: op = T_MINUS; break;
+    case T_STAREQ: op = T_STAR; break;
+    case T_SLASHEQ: op = T_SLASH; break;
+    case T_PERCENTEQ: op = T_PERCENT; break;
+    case T_AMPEQ: op = T_AMP; break;
+    case T_PIPEEQ: op = T_PIPE; break;
+    case T_CARETEQ: op = T_CARET; break;
+    case T_SHLEQ: op = T_SHL; break;
+    case T_SHREQ: op = T_SHR; break;
+    default: return l;
+    }
+    at++;
+    return update(op, l, assignment(), false, at_);
+  }
+  Expr* conditional() {
+    Expr* c = binaries(1);
+    Loc l = loc();
+    if (!accept(C_QUEST))
+      return c;
+    if (accept(T_COLON)) {
+      // GNU: a ?: b
+      c = rv(c);
+      Vec<Stmt*> ss;
+      Var* v = newVar(0, c->ty->plain(), l);
+      ss.push(let(v, c, l));
+      Expr* n = nameOf(v, l);
+      return seq(ss, select(n, n, conditional(), l));
+    }
+    Expr* a = expr();
+    expect(T_COLON);
+    return select(c, a, conditional(), l);
+  }
+  Expr* binaries(int min) {
+    Expr* a = castExpr();
+    for (;;) {
+      u16 op = k();
+      int p = op < T_COUNT ? cPrec(op) : 0;
+      if (!p || p < min)
+        return a;
+      Loc l = loc();
+      at++;
+      a = binary((Tok)op, a, binaries(p + 1), l);
+    }
+  }
+  Expr* castExpr() {
+    if (k() != T_LPAREN || !isType(1))
+      return unaryExpr();
+    Loc l = loc();
+    at++;
+    Type* t = typeName_();
+    expect(T_RPAREN);
+    if (k() == T_LBRACE)
+      return postfix(compound(t, l));
+    Expr* e = rv(castExpr());
+    if (t->kind == Type::Struct && t->plain() == e->ty->plain())
+      return e;
+    return cast(e, t);
+  }
+  // 6.5.2.5: an object of the enclosing block; within a struct, so arrays
+  // are assigned like one
+  Expr* compound(Type* t, const Loc& l) {
+    Expr* init = initializer(t, l);
+    if (!fn) {
+      Var* g = global(strtab.internf(".compound.%u", statics++), t, l);
+      addGlobal(g, constant(init));
+      return nameOf(g, l);
+    }
+    CStruct* d = A.make<CStruct>();
+    d->name = strtab.intern("compound");
+    Vec<Field> fs;
+    Field f;
+    f.ty = t;
+    fs.push(f);
+    d->fields = A.slice(fs);
+    d->size = t->size();
+    d->align = t->align();
+    d->state = 2;
+    Type* w = types.A.make<Type>();
+    w->kind = Type::Struct;
+    w->sd = d;
+    d->ty = w;
+    Var* v = newVar(0, w, l);
+    hoisted.push(let(v, nullptr, l));
+    Expr* lit = mk(EK::StructLit, w, l);
+    Vec<Expr*> one;
+    one.push(init);
+    lit->args = A.slice(one);
+    Vec<Stmt*> ss;
+    Stmt* s = mkS(SK::Assign, l);
+    s->lhs = nameOf(v, l);
+    s->e = lit;
+    ss.push(s);
+    Var* p = newVar(0, types.ptr(w), l);
+    ss.push(let(p, addrOf(nameOf(v, l), p->ty), l));
+    Expr* o = deref(cast(seq(ss, nameOf(p, l)), types.ptr(t)), l);
+    return o;
+  }
+  Expr* sizeofExpr(bool align) {
+    Loc l = loc();
+    at++;
+    Type* t;
+    if (k() == T_LPAREN && isType(1)) {
+      at++;
+      t = typeName_();
+      expect(T_RPAREN);
+    } else {
+      Expr* e = unaryExpr();
+      if (isBits(e))
+        cError(l, "sizeof of a bit-field");
+      t = e->ty;
+    }
+    if (t->kind == Type::Void)
+      return num(1, tuintptr(), l);
+    if (t->kind != Type::Array || !align)
+      needComplete(t, l);
+    return num(align ? t->align() : t->size(), tuintptr(), l);
+  }
+  Expr* unaryExpr() {
+    Loc l = loc();
+    switch (k()) {
+    case C_INC:
+    case C_DEC: {
+      Tok op = k() == C_INC ? T_PLUS : T_MINUS;
+      at++;
+      Expr* e = unaryExpr();
+      return update(op, e, num(1, types.ti32, l), false, l);
+    }
+    case T_AMP: {
+      at++;
+      Expr* e = castExpr();
+      if (isFnName(e))
+        return e;
+      if (!isLval(e))
+        cError(l, "the address of a value");
+      if (isBits(e))
+        cError(l, "the address of a bit-field");
+      return addrOf(e, ptrTo(e->ty));
+    }
+    case T_STAR: {
+      at++;
+      Expr* e = rv(castExpr());
+      if (e->ty->kind == Type::Fn)
+        return e;
+      if (e->ty->kind != Type::Ptr)
+        cError(l, "'*' of %s, not a pointer", tn(e->ty));
+      return deref(e, l);
+    }
+    case T_PLUS:
+      at++;
+      return promote(castExpr());
+    case T_MINUS:
+    case T_TILDE:
+    case T_BANG: {
+      Tok op = (Tok)k();
+      at++;
+      return unary(op, castExpr(), l);
+    }
+    default: break;
+    }
+    if (acceptKey(K___extension__))
+      return castExpr();
+    if (key() == K_sizeof || key() == K__Alignof)
+      return sizeofExpr(key() == K__Alignof);
+    return postfix(primary());
+  }
+  // the member, its offset added to off; anonymous members are searched too
+  const Member_* findMember(Type* t, Sym s, Vec<const Member_*>& path) {
+    for (const Member_& x : ((CStruct*)t->sd)->members) {
+      path.push(&x);
+      if (x.name == s)
+        return &x;
+      if (!x.name && x.ty->kind == Type::Struct)
+        if (const Member_* r = findMember(x.ty, s, path))
+          return r;
+      path.pop();
+    }
+    return nullptr;
+  }
+  Expr* member(Expr* e, Sym s, const Loc& l) {
+    Type* t = e->ty->kind == Type::Ptr ? e->ty->elem : e->ty;
+    if (t->kind != Type::Struct)
+      cError(l, "'%s' of %s, not a struct", S(s), tn(t));
+    needComplete(t, l);
+    Vec<const Member_*> path;
+    if (!findMember(t, s, path))
+      cError(l, "%s has no member '%s'", tn(t), S(s));
+    bool vol = t->vol;
+    for (const Member_* x : path) {
+      if (x->bits)
+        return bitMember(e, *x, vol, l);
+      e = field(e, vol ? types.volat(x->ty) : x->ty, x->off, l);
+      e->sym = x->name;
+      vol = e->ty->vol;
+    }
+    return e;
+  }
+  Expr* field(Expr* a, Type* t, u64 off, const Loc& l) {
+    Expr* f = mk(EK::Field, t, l);
+    f->a = a;
+    f->ival = off;
+    return f;
+  }
+  // its unit is the aligned one of its type; a union field, so that it
+  // aliases the members it shares bytes with
+  Expr* bitMember(Expr* e, const Member_& x, bool vol, const Loc& l) {
+    u32 n = (u32)x.ty->size();
+    Type* u = unitType(x.ty);
+    if (vol || x.ty->vol)
+      u = types.volat(u);
+    CStruct* d = A.make<CStruct>();
+    d->name = strtab.intern("bits");
+    d->isUnion = true;
+    d->size = d->align = n;
+    d->state = 2;
+    Type* un = types.A.make<Type>();
+    un->kind = Type::Struct;
+    un->sd = d;
+    BitRef r;
+    r.bits = x.bits;
+    r.shift = x.bit % (n * 8);
+    if (T.bigEndian)
+      r.shift = n * 8 - r.shift - r.bits;
+    u64 off = x.bit / (n * 8) * n;
+    r.unit = field(field(e, un, off, l), u, 0, l);
+    Expr* f = mk(EK::Field, x.ty, l);
+    f->op = T_COLON;
+    f->ival = bitRefs.n;
+    f->a = e;
+    bitRefs.push(r);
+    return f;
+  }
+  Expr* postfix(Expr* e) {
+    for (;;) {
+      Loc l = loc();
+      switch (k()) {
+      case T_LBRACK: {
+        at++;
+        Expr* i = expr();
+        expect(T_RBRACK);
+        if (isInt(e->ty))
+          std::swap(e, i);
+        i = promote(i);
+        if (!i->ty->isInt())
+          cError(l, "the index is %s, not an integer", tn(i->ty));
+        if (e->ty->kind != Type::Array || e->k == EK::Str || !isLval(e))
+          e = rv(e);
+        if (e->ty->kind != Type::Array && e->ty->kind != Type::Ptr)
+          cError(l, "%s cannot be indexed", tn(e->ty));
+        needComplete(e->ty->elem, l);
+        e = index(e, i, l);
+        break;
+      }
+      case T_LPAREN: e = call(e); break;
+      case T_DOT:
+      case C_ARROW: {
+        bool arrow = k() == C_ARROW;
+        at++;
+        e = rv(e);
+        if (arrow != (e->ty->kind == Type::Ptr))
+          cError(l, arrow ? "'->' of %s, not a pointer" : "'.' of %s, not a struct", tn(e->ty));
+        if (k() != T_IDENT)
+          cError(loc(), "expected a member's name");
+        Sym s = toks[at++].s;
+        e = member(e, s, l);
+        break;
+      }
+      case C_INC:
+      case C_DEC:
+        at++;
+        e = update(toks[at - 1].k == C_INC ? T_PLUS : T_MINUS, e, num(1, types.ti32, l), true, l);
+        break;
+      default: return e;
+      }
+    }
+  }
+  Expr* call(Expr* f) {
+    Loc l = loc();
+    at++;
+    f = rv(f);
+    if (f->ty->kind != Type::Fn)
+      cError(l, "a call of %s, not a function", tn(f->ty));
+    Type* ft = f->ty->plain();
+    bool dots = variadic(ft), open = noproto(ft);
+    u32 np = ft->params.n - (dots || open);
+    Vec<Expr*> av;
+    Vec<Type*> ts;
+    if (k() != T_RPAREN)
+      do {
+        Expr* a = assignment();
+        if (av.n < np) {
+          a = convert(a, ft->params[av.n], "argument");
+        } else {
+          // 6.5.2.2: the default argument promotions
+          a = promote(a);
+          if (a->ty->plain() == types.tf32)
+            a = cast(a, types.tf64);
+          if (!isScalar(a->ty) && a->ty->kind != Type::Struct)
+            cError(a->loc, "an argument of %s", tn(a->ty));
+        }
+        av.push(a);
+        ts.push(av.n <= np ? ft->params[av.n - 1] : a->ty->plain());
+      } while (accept(T_COMMA));
+    expect(T_RPAREN);
+    if (av.n < np || (av.n > np && !dots && !open))
+      cError(l, "%u arguments, the function takes %u", av.n, np);
+    if (ft->elem->kind != Type::Void)
+      needComplete(ft->elem, l);
+    Expr* e = mk(EK::Call, ft->elem, l);
+    if (dots || open) {
+      // a call through the type of just these arguments
+      if (dots)
+        varArgs(av, ts, np, l);
+      Type* t = types.fn(ft->elem, ts);
+      if (dots && isFnName(f) && !f->fn->checked)
+        e->fn = variant(f->fn, t);
+      else
+        e->a = retype(f, t);
+    } else if (isFnName(f)) {
+      e->fn = f->fn;
+    } else {
+      e->a = f;
+    }
+    e->args = A.slice(av);
+    return e;
+  }
+  // a function of '...' as declared by the arguments of one call, so that
+  // calls with their own signature are direct
+  Vec<Func*> variants;
+  Func* variant(Func* f, Type* t) {
+    for (Func* v : variants)
+      if (v->name == f->name && v->ty == t)
+        return v;
+    Func* v = A.make<Func>();
+    v->name = f->name;
+    v->loc = f->loc;
+    v->pub = true;
+    v->ty = t;
+    v->ret = t->elem;
+    addFunc(v);
+    variants.push(v);
+    return v;
+  }
+  // how the ABIs pass the arguments of '...' other than as declared ones
+  void varArgs(Vec<Expr*>& av, Vec<Type*>& ts, u32 np, const Loc& l) {
+    std::string_view n = T.name;
+    if (n.substr(0, 6) == "x86-64" && !T.pe) {
+      // al bounds the vector registers used (System V x86-64 ABI 3.5.7)
+      u32 fp = 0;
+      for (Type* t : ts) {
+        if (t->kind == Type::Struct)
+          cError(l, "a struct as an argument of '...' is not supported yet");
+        fp += t->isFloat();
+      }
+      av.push(num(fp < 8 ? fp : 8, types.tcount, l));
+      ts.push(types.tcount);
+      return;
+    }
+    if (n == "i386")
+      return;
+    if (n == "ppc") {
+      // without floats cr6 needs no value (System V PowerPC ABI 3-21)
+      for (u32 i = np; i < av.n; i++)
+        if (!isScalar(ts[i]) || ts[i]->isFloat())
+          cError(l, "floats and structs as arguments of '...' are not supported on %s yet", T.name);
+      return;
+    }
+    if (n != "rv64" && n != "arm64")
+      cError(l, "calls of functions with '...' are not supported on %s yet", T.name);
+    for (u32 i = np; i < av.n; i++) {
+      if (ts[i]->kind == Type::Struct)
+        cError(l, "a struct as an argument of '...' is not supported yet");
+      // RISC-V psABI: variadic floats in the integer registers
+      if (n == "rv64" && ts[i]->isFloat()) {
+        Expr* b = mk(EK::Call, types.ti64, av[i]->loc);
+        b->builtin = BI_BITCAST;
+        Vec<Expr*> one;
+        one.push(av[i]);
+        b->args = A.slice(one);
+        av[i] = b;
+        ts[i] = types.ti64;
+      }
+    }
+  }
+  Expr* builtinCall(const BuiltinName& b) {
+    Loc l = loc();
+    at++;
+    expect(T_LPAREN);
+    u32 w = b.bits ? b.bits : tulong->bits;
+    Type* t = b.fp ? (w == 32 ? types.tf32 : types.tf64) : w == 16 ? types.tu16
+                                                       : w == 32   ? types.tu32
+                                                                   : types.tu64;
+    Vec<Expr*> av;
+    av.push(convert(assignment(), t, "argument"));
+    expect(T_RPAREN);
+    Expr* e = mk(EK::Call, t, l);
+    e->builtin = b.bi;
+    e->args = A.slice(av);
+    return b.same ? e : cast(e, types.ti32);
+  }
+  Expr* use(Ent* e, Sym s, const Loc& l) {
+    Expr* x;
+    if (e->k == Ent::Enum)
+      return num((u64)e->val, e->ty, l);
+    if (e->k == Ent::Typedef)
+      cError(l, "unexpected type name '%s'", S(s));
+    if (e->k == Ent::Func_) {
+      x = mk(EK::Name, e->ty->elem, l);
+      x->fn = e->fn;
+      addFunc(e->fn);
+    } else {
+      x = nameOf(e->var, l);
+      x->ty = e->ty;
+    }
+    x->sym = s;
+    if (e->fn ? e->fn->pub : e->var->global && e->var->pub) {
+      Extern* g = ext(e->fn ? e->fn->name : e->var->name);
+      if (!g->used)
+        g->useLoc = l;
+      g->used = true;
+    }
+    return x;
+  }
+  u32 valueDepth = 0;  // the block that gives a value, 0 for none
+  Expr* primary() {
+    Loc l = loc();
+    const CTok& t = peek();
+    switch (t.k) {
+    case T_LPAREN: {
+      at++;
+      if (k() == T_LBRACE) {
+        // GNU: ({ ... }) has the value of its last expression
+        u32 outer = valueDepth;
+        valueDepth = depth + 1;
+        Stmt* b = block();
+        valueDepth = outer;
+        expect(T_RPAREN);
+        Stmt* last = b->body.n ? b->body[b->body.n - 1] : nullptr;
+        bool val = last && last->k == SK::Expr && last->e->ty->kind != Type::Void;
+        Expr* e = mk(EK::Block, val ? last->e->ty->plain() : types.tvoid, l);
+        if (val) {
+          last->tail = b->tail = true;
+          last->ty = b->ty = e->ty;
+        }
+        e->st = b;
+        return e;
+      }
+      Expr* e = expr();
+      expect(T_RPAREN);
+      return e;
+    }
+    case C_NUM: at++; return number(t);
+    case C_CHAR: {
+      at++;
+      const char* p = S(t.s);
+      bool wide = *p != '\'';
+      while (*p != '\'')
+        p++;
+      p++;
+      u32 v = *p == '\\' ? cEscape(p) : (u8)*p++;
+      if (*p != '\'')
+        cError(l, "a character constant of one character is supported");
+      return num(wide ? v : wrap(v, tchar), types.ti32, l);
+    }
+    case T_STR: return string();
+    default: break;
+    }
+    if (key() == K___builtin_offsetof) {
+      at++;
+      expect(T_LPAREN);
+      Type* s = typeName_();
+      expect(T_COMMA);
+      Expr* e = deref(mk(EK::Null, types.ptr(s), l), l);
+      Sym n = ident("a member's name");
+      e = member(e, n, l);
+      while (k() == T_DOT || k() == T_LBRACK) {
+        if (accept(T_DOT)) {
+          e = member(e, ident("a member's name"), l);
+        } else {
+          at++;
+          e = index(e, fold(expr()), l);
+          expect(T_RBRACK);
+        }
+      }
+      expect(T_RPAREN);
+      Address a;
+      if (!lvAddress(e, a))
+        cError(l, "not a constant offset");
+      return num((u64)a.off, tuintptr(), l);
+    }
+    if (t.k != T_IDENT || key())
+      cError(l, "expected an expression, found '%s'", at < toks.n ? S(t.s) : "end of file");
+    std::string_view s = S(t.s);
+    if (Ent* e = get(names, t.s)) {
+      at++;
+      return use(e, t.s, l);
+    }
+    if (t.s < bname.n && bname[t.s])
+      return builtinCall(builtinNames[bname[t.s] - 1]);
+    if (s == "__func__" || s == "__FUNCTION__") {
+      at++;
+      Expr* e = mk(EK::Str, types.array(tchar, strtab.len(fn ? fn->name : 0) + 1), l);
+      e->sym = fn ? fn->name : strtab.intern("");
+      return e;
+    }
+    if (s == "__builtin_expect") {
+      at++;
+      expect(T_LPAREN);
+      Expr* e = convert(assignment(), tlong, "argument");
+      expect(T_COMMA);
+      assignment();
+      expect(T_RPAREN);
+      return e;
+    }
+    if (k(1) == T_LPAREN)
+      cError(l, "a call of '%s', which is not declared", S(t.s));
+    cError(l, "'%s' is not declared", S(t.s));
+  }
+  // 6.4.4.1 and 6.4.4.2
+  Expr* number(const CTok& t) {
+    std::string_view s = S(t.s);
+    const char* p = S(t.s);
+    bool hex = s.size() > 1 && p[0] == '0' && (p[1] | 32) == 'x', bin = s.size() > 1 && p[0] == '0' && (p[1] | 32) == 'b';
+    bool flt = false;
+    for (char c : s)
+      flt |= c == '.' || (hex ? (c | 32) == 'p' : (c | 32) == 'e');
+    char* e;
+    if (flt) {
+      double v = strtod(p, &e);
+      std::string_view sfx = e;
+      if (sfx == "l" || sfx == "L")
+        noLongDouble(tldouble, t.loc);
+      if (sfx == "f" || sfx == "F")
+        return fnum(strtof(p, &e), types.tf32, t.loc);
+      if (sfx.size())
+        cError(t.loc, "'%s' is no number", p);
+      return fnum(v, types.tf64, t.loc);
+    }
+    errno = 0;
+    u64 v = strtoull(bin ? p + 2 : p, &e, bin ? 2 : 0);
+    if (errno)
+      cError(t.loc, "'%s' is too large", p);
+    bool u = false;
+    u32 l = 0;
+    for (; *e; e++)
+      if ((*e | 32) == 'u')
+        u = true;
+      else if ((*e | 32) == 'l')
+        l++;
+      else
+        cError(t.loc, "'%s' is no number", p);
+    bool dec = p[0] != '0';
+    Type* cand[] = {types.ti32, types.tu32, tlong, tulong, types.ti64, types.tu64};
+    for (u32 i = l > 1 ? 4 : l * 2; i < countof(cand); i++) {
+      Type* c = cand[i];
+      if ((u && c->sign) || (!u && dec && !c->sign))
+        continue;
+      if (c->bits == 64 ? !c->sign || (i64)v >= 0 : v >> (c->bits - c->sign) == 0)
+        return num(v, c, t.loc);
+    }
+    return num(v, types.tu64, t.loc);
+  }
+  Expr* string() {
+    Loc l = loc();
+    StrBuf b;
+    for (; k() == T_STR; at++) {
+      const char* p = S(peek().s);
+      if (*p != '"' && !(p[0] == 'u' && p[1] == '8'))
+        cError(loc(), "wide strings are not supported yet");
+      while (*p++ != '"')
+        ;
+      while (*p != '"')
+        if (*p == '\\') {
+          bool uni = p[1] == 'u' || p[1] == 'U';
+          u32 c = cEscape(p);
+          if (uni && c >= 0x80) {
+            // UTF-8
+            if (c >= 0x10000)
+              b.put((char)(0xf0 | c >> 18)).put((char)(0x80 | (c >> 12 & 0x3f))).put((char)(0x80 | (c >> 6 & 0x3f)));
+            else if (c >= 0x800)
+              b.put((char)(0xe0 | c >> 12)).put((char)(0x80 | (c >> 6 & 0x3f)));
+            else
+              b.put((char)(0xc0 | c >> 6));
+            c = 0x80 | (c & 0x3f);
+          }
+          b.put((char)c);
+        } else {
+          b.put(*p++);
+        }
+    }
+    Expr* e = mk(EK::Str, types.array(tchar, b.size() + 1), l);
+    e->sym = b.intern();
+    return e;
+  }
+
+  // --- initializers (6.7.9) ---
+  struct Init {
+    static constexpr bool relocatable = true;
+    static constexpr bool zeroInit = true;
+    Vec<Init*> sub;  // elements, or members as written
+    Expr* e = nullptr;
+    i32 which = -1;  // a union's member
+  };
+  static bool isChar(Type* t) { return t->kind == Type::Int && t->bits == 8; }
+  Init* subInit(Init* i, u32 n) {
+    while (i->sub.n <= n)
+      i->sub.push(nullptr);
+    if (!i->sub[n])
+      i->sub[n] = A.make<Init>();
+    return i->sub[n];
+  }
+  static u32 numSubs(Type* t) { return t->kind == Type::Struct ? ((CStruct*)t->sd)->members.n : t->len ? (u32)t->len
+                                                                                                       : UINT32_MAX; }
+  static Type* subType(Type* t, u32 n) { return t->kind == Type::Struct ? ((CStruct*)t->sd)->members[n].ty : t->elem; }
+  bool strInit(Type* t, Init* i) {
+    bool brace = k() == T_LBRACE && k(1) == T_STR && (k(2) == T_RBRACE || (k(2) == T_COMMA && k(3) == T_RBRACE));
+    if (t->kind != Type::Array || !isChar(t->elem) || (k() != T_STR && !brace))
+      return false;
+    at += brace;
+    Expr* s = string();
+    if (brace) {
+      accept(T_COMMA);
+      expect(T_RBRACE);
+    }
+    u32 n = strtab.len(s->sym);
+    if (t->len && n > t->len)
+      cError(s->loc, "the string is longer than its array");
+    if (!t->len || n < t->len)
+      n++;
+    i->sub.clear();
+    for (u32 j = 0; j < n; j++)
+      subInit(i, j)->e = num(j < strtab.len(s->sym) ? (u8)S(s->sym)[j] : 0, t->elem->plain(), s->loc);
+    return true;
+  }
+  void initOf(Type* t, Init* i) {
+    if (strInit(t, i))
+      return;
+    if (accept(T_LBRACE)) {
+      if (t->kind == Type::Array || t->kind == Type::Struct) {
+        i->sub.clear();
+        i->e = nullptr;
+        initList(t, i, true);
+      } else {
+        initOf(t, i);
+        accept(T_COMMA);
+      }
+      expect(T_RBRACE);
+      return;
+    }
+    if (t->kind != Type::Array && t->kind != Type::Struct) {
+      i->e = convert(assignment(), t, "initializer");
+      return;
+    }
+    if (t->kind == Type::Struct) {
+      // a value of the struct, else of its first member without braces
+      u32 from = at;
+      Expr* e = assignment();
+      if (e->ty->plain() == t->plain()) {
+        i->e = e;
+        return;
+      }
+      at = from;
+    }
+    initList(t, i, false);
+  }
+  void initList(Type* t, Init* i, bool braces) {
+    nested = false;
+    u32 n = 0, max = numSubs(t);
+    for (bool first = true;; first = false) {
+      if (k() == T_RBRACE)
+        return;
+      if (!first) {
+        if (k() != T_COMMA || (!braces && (n >= max || k(1) == T_DOT || k(1) == T_LBRACK || k(1) == T_RBRACE)))
+          return;
+        at++;
+        if (k() == T_RBRACE)
+          return;
+      }
+      if (braces && (k() == T_DOT || k() == T_LBRACK)) {
+        nested = false;
+        n = designator(t, i) + 1;
+      } else {
+        if (nested)
+          cError(loc(), "a value going on after a nested designator is not supported yet");
+        if (n >= max)
+          cError(loc(), "too many initializers");
+        if (t->kind == Type::Struct && t->sd->isUnion)
+          setUnion(i, n);
+        initOf(subType(t, n), subInit(i, n));
+        nested = false;
+        n++;
+      }
+      if (t->kind == Type::Struct && t->sd->isUnion)
+        max = n;
+    }
+  }
+  static void setUnion(Init* i, u32 n) {
+    if (i->which != (i32)n)
+      i->sub.clear();
+    i->which = (i32)n;
+  }
+  // the last designator named a part of a part
+  bool nested = false;
+  // .a[3].b = value; the index after the first is where the list goes on
+  u32 designator(Type* t, Init* i) {
+    u32 n = 0, to;
+    if (accept(T_LBRACK)) {
+      if (t->kind != Type::Array)
+        cError(loc(), "an index into %s", tn(t));
+      i64 v = constInt("an index");
+      to = (u32)v;
+      if (accept(T_ELLIPSIS))
+        to = (u32)constInt("an index");
+      if (v < 0 || to >= numSubs(t) || to < v)
+        cError(loc(), "the index is outside the array");
+      n = (u32)v;
+      expect(T_RBRACK);
+    } else {
+      expect(T_DOT);
+      Loc l = loc();
+      Sym s = ident("a member's name");
+      Vec<const Member_*> path;
+      if (t->kind != Type::Struct || !findMember(t, s, path))
+        cError(l, "%s has no member '%s'", tn(t), S(s));
+      n = (u32)(path[0] - ((CStruct*)t->sd)->members.p);
+      to = n;
+      if (t->sd->isUnion)
+        setUnion(i, n);
+      if (path.n > 1) {
+        // a member of an anonymous one
+        at -= 2;
+        designator(subType(t, n), subInit(i, n));
+        nested = true;
+        return n;
+      }
+    }
+    Type* st = subType(t, n);
+    u32 from = at;
+    bool deep = k() == T_DOT || k() == T_LBRACK;
+    for (u32 j = n; j <= to; j++) {
+      at = from;
+      if (k() == T_DOT || k() == T_LBRACK) {
+        designator(st, subInit(i, j));
+      } else {
+        expect(T_ASSIGN);
+        Init* x = subInit(i, j);
+        initOf(st, x);
+      }
+    }
+    nested = deep;
+    return to;
+  }
+  // the literal of type t from i; null for zero
+  Expr* literal(Type* t, Init* i, const Loc& l) {
+    if (!i)
+      return nullptr;
+    if (i->e)
+      return i->e;
+    if (t->kind == Type::Array) {
+      Expr* e = mk(EK::ArrayLit, t, l);
+      Vec<Expr*> es;
+      for (Init* s : i->sub) {
+        Expr* x = literal(t->elem, s, l);
+        es.push(x ? x : zero(t->elem, l));
+      }
+      e->args = A.slice(es);
+      return e;
+    }
+    if (t->kind != Type::Struct)
+      return nullptr;
+    CStruct* d = (CStruct*)t->sd;
+    Expr* e = zero(t, l);
+    for (u32 n = 0; n < i->sub.n; n++) {
+      const Member_& x = d->members[n];
+      Expr* v = literal(x.ty, i->sub[n], l);
+      if (!v || (d->isUnion && i->which != (i32)n))
+        continue;
+      if (!x.bits) {
+        e->args[(u32)x.field] = v;
+        continue;
+      }
+      v = fold(v);
+      if (v->k != EK::Int)
+        cError(v->loc, "a bit-field's initializer has to be constant so far");
+      if (d->isUnion) {
+        Type* u = d->fields[(u32)x.field].ty;
+        e->args[(u32)x.field] = num((v->ival & (~0ull >> (64 - x.bits))) << (T.bigEndian ? u->bits - x.bits : 0), u, l);
+        continue;
+      }
+      for (u32 b = 0; b < x.bits; b++) {
+        // memory order: from the low bits on little endian, else the high ones
+        u32 pos = x.bit + b;
+        u64 on = T.bigEndian ? v->ival >> (x.bits - 1 - b) & 1 : v->ival >> b & 1;
+        for (u32 f = 0; f < d->fields.n; f++)
+          if (!S(d->fields[f].name)[0] && d->fields[f].off == pos / 8) {
+            if (!e->args[f])
+              e->args[f] = num(0, types.tu8, l);
+            e->args[f]->ival |= on << (T.bigEndian ? 7 - pos % 8 : pos % 8);
+          }
+      }
+    }
+    return e;
+  }
+  // reads an initializer; completes an array's length
+  Expr* initializer(Type*& t, const Loc& l) {
+    if (!(t->kind == Type::Array && !t->len))
+      needComplete(t, l);
+    Init* i = A.make<Init>();
+    if (t->kind == Type::Array && k() != T_LBRACE && k() != T_STR)
+      cError(loc(), "an array's initializer needs braces");
+    initOf(t, i);
+    if (t->kind == Type::Array && !t->len) {
+      if (!i->sub.n)
+        cError(l, "an array without elements");
+      t = types.array(t->elem, i->sub.n);
+    }
+    Expr* e = literal(t, i, l);
+    return e ? e : zero(t, l);
+  }
+
+  // --- declarations (6.7) ---
+  void staticAssert() {
+    Loc l = loc();
+    at++;
+    expect(T_LPAREN);
+    i64 v = constInt("a static assertion");
+    const char* msg = "";
+    if (accept(T_COMMA))
+      msg = S(string()->sym);
+    expect(T_RPAREN);
+    expect(T_SEMI);
+    if (!v)
+      cError(l, "static assertion failed: %s", msg);
+  }
+  void addFunc(Func* f) {
+    if (f->used)
+      return;
+    if (f->index < m.funcs.n && m.funcs[f->index] == f)
+      return;
+    f->used = true;
+    f->index = m.funcs.n;
+    m.funcs.push(f);
+  }
+  Var* global(Sym name, Type* t, const Loc& l) {
+    Var* v = A.make<Var>();
+    v->name = name;
+    v->ty = t;
+    v->loc = l;
+    v->global = v->mut = v->mem = true;
+    v->state = 2;
+    return v;
+  }
+  void addGlobal(Var* v, Expr* init) {
+    // an initializer of only zeros needs no data
+    if (init && v->mut && allZero(init))
+      init = nullptr;
+    Stmt* s = mkS(SK::Let, v->loc);
+    s->var = v;
+    s->e = init;
+    m.globals.push(s);
+  }
+  static bool allZero(Expr* e) {
+    if (e->k == EK::ArrayLit || e->k == EK::StructLit) {
+      for (Expr* x : e->args)
+        if (x && !allZero(x))
+          return false;
+      return true;
+    }
+    return (e->k == EK::Int || e->k == EK::Float) && !e->ival;
+  }
+  // "name" after a declarator names its symbol
+  Sym asmName(Sym s) {
+    if (acceptKey(K___asm__)) {
+      expect(T_LPAREN);
+      s = string()->sym;
+      expect(T_RPAREN);
+    }
+    return s;
+  }
+  Func* declareFunc(Declor& d, const Spec& sp) {
+    Type* ft = d.ty->elem;
+    Ent* old = get(names, d.name);
+    if (old && old->k == Ent::Func_ && old->ty != d.ty && !noproto(old->ty->elem) && !noproto(ft))
+      cError(d.loc, "'%s' is declared with another type", S(d.name));
+    Func* f = nullptr;
+    bool stat = sp.store == K_static || (old && old->k == Ent::Func_ && !old->fn->pub);
+    if (old && old->k == Ent::Func_)
+      f = old->fn;
+    Sym link = asmName(d.name);
+    attributes();
+    Extern* x = stat ? nullptr : ext(link);
+    if (!f && x && x->fn) {
+      f = x->fn;
+      // rivr's function, or the one of another file
+      if (f->ty != ft && !sameAbi(f->ty, ft))
+        cError(d.loc, "'%s' is defined with another type", S(link));
+    }
+    if (!f) {
+      f = A.make<Func>();
+      f->name = link;
+      f->loc = d.loc;
+      f->pub = !stat;
+    }
+    if (x && !x->fn) {
+      if (x->var)
+        cError(d.loc, "'%s' is a variable elsewhere", S(link));
+      x->fn = f;
+    }
+    if (!f->checked && (!f->ty || noproto(f->ty))) {
+      f->ty = ft;
+      f->ret = ft->elem;
+    }
+    Ent* e = bind(d.name, Ent::Func_, noproto(ft) && old && old->k == Ent::Func_ ? old->ty : d.ty, d.loc);
+    e->fn = f;
+    return f;
+  }
+  bool sameAbi(Type* a, Type* b) const {
+    if (noproto(a) || noproto(b))
+      return true;
+    auto same = [](Type* x, Type* y) {
+      if (isPtr(x) && isPtr(y))
+        return true;
+      return (x->kind == y->kind || (isInt(x) && isInt(y))) && x->size() == y->size();
+    };
+    if (a->params.n != b->params.n || !same(a->elem, b->elem))
+      return false;
+    for (u32 i = 0; i < a->params.n; i++)
+      if (!same(a->params[i], b->params[i]))
+        return false;
+    return true;
+  }
+  void define(Declor& d, const Spec& sp) {
+    Func* f = declareFunc(d, sp);
+    Extern* x = f->pub ? ext(f->name) : nullptr;
+    if (f->checked || (x && x->defined))
+      cError(d.loc, "redefinition of '%s'", S(d.name));
+    if (x)
+      x->defined = true;
+    Type* ft = d.ty->elem;
+    if (variadic(ft))
+      cError(d.loc, "definitions of functions with '...' are not supported yet");
+    if (noproto(ft)) {
+      Vec<Type*> none;
+      ft = types.fn(ft->elem, none);
+    }
+    // calls read before went through the type without a prototype
+    f->ty = ft;
+    f->ret = ft->elem;
+    f->loc = d.loc;
+    f->checked = true;
+    f->inlineHint = sp.inl;
+    addFunc(f);
+    fn = f;
+    jumps = false;
+    labels.clear();
+    hoisted.clear();
+    bitRefs.clear();
+    u32 mark = enter();
+    Vec<Param> ps;
+    for (Param_& p : d.params) {
+      needComplete(p.ty, p.loc);
+      noLongDouble(p.ty, p.loc);
+      Var* v = newVar(p.name, p.ty, p.loc);
+      v->param = true;
+      Param q;
+      q.name = p.name;
+      q.loc = p.loc;
+      q.var = v;
+      ps.push(q);
+      if (p.name) {
+        Ent* e = bind(p.name, Ent::Var_, p.ty, p.loc);
+        e->var = v;
+      }
+    }
+    f->params = A.slice(ps);
+    Stmt* body = block(false);
+    leave(mark);
+    Vec<Stmt*> ss;
+    for (Stmt* h : hoisted)
+      ss.push(h);
+    for (Stmt* s : body->body)
+      ss.push(s);
+    // 5.1.2.2.3 for main; elsewhere the value is not used by the caller
+    if (f->ret->kind != Type::Void) {
+      Stmt* r = mkS(SK::Return, body->end);
+      r->e = std::string_view(S(f->name)) == "main" ? num(0, f->ret, body->end) : zero(f->ret, body->end);
+      ss.push(r);
+    }
+    body->body = A.slice(ss);
+    f->body = body;
+    for (LabelRef& r : labels)
+      if (!r.defined)
+        cError(r.loc, "the label '%s' is not defined", S(r.name));
+    // a jump may enter any block, so variables are in memory until the
+    // optimizer gives them values again
+    if (jumps)
+      for (Var* v : f->vars)
+        v->mem = true;
+    fn = nullptr;
+  }
+
+  // true if a declaration was read; the statements of local ones in out
+  void declaration(Vec<Stmt*>* out) {
+    if (key() == K__Static_assert) {
+      staticAssert();
+      return;
+    }
+    Spec sp;
+    specifiers(sp);
+    if (accept(T_SEMI))
+      return;
+    for (bool first = true;; first = false) {
+      Declor d;
+      declarator(sp.ty, sp.cnst, d);
+      if (!d.name)
+        cError(d.loc, "expected a name, found '%s'", S(peek().s));
+      if (sp.store == K_typedef) {
+        attributes();
+        bind(d.name, Ent::Typedef, d.ty, d.loc)->cnst = d.cnst;
+      } else if (isFnType(d.ty)) {
+        if (first && !out && k() == T_LBRACE) {
+          define(d, sp);
+          return;
+        }
+        declareFunc(d, sp);
+      } else {
+        variable(d, sp, out);
+      }
+      if (!accept(T_COMMA))
+        break;
+    }
+    expect(T_SEMI);
+  }
+  void variable(Declor& d, const Spec& sp, Vec<Stmt*>* out) {
+    Sym link = asmName(d.name);
+    attributes();
+    noLongDouble(d.ty, d.loc);
+    if (d.ty->kind == Type::Void)
+      cError(d.loc, "'%s' is void", S(d.name));
+    if (out && sp.store != K_extern) {
+      localVar(d, sp, *out);
+      return;
+    }
+    bool stat = sp.store == K_static;
+    bool init = k() == T_ASSIGN;
+    Ent* old = get(names, d.name);
+    Extern* x = nullptr;
+    Var* v = nullptr;
+    if (old && old->k == Ent::Var_ && old->var->global && (old->depth == depth || out)) {
+      v = old->var;
+      stat |= !v->pub;
+    }
+    // static ones are completed at the end of their file too
+    x = stat ? (v ? staticOf(v) : nullptr) : ext(link);
+    if (!v && x)
+      v = x->var;
+    if (!v) {
+      v = global(link, d.ty, d.loc);
+      v->pub = !stat;
+    }
+    if (!x) {
+      x = A.make<Extern>();
+      x->name = link;
+      statObjs.push(x);
+    }
+    if (x->fn)
+      cError(d.loc, "'%s' is a function elsewhere", S(link));
+    x->var = v;
+    if (v->ty->kind == Type::Array && !v->ty->len && d.ty->kind == Type::Array)
+      v->ty = d.ty;
+    if (!(d.ty->kind == Type::Array && !d.ty->len) && d.ty->size() != v->ty->size())
+      cError(d.loc, "'%s' is declared with another type", S(d.name));
+    // the type as declared here, with the length known from before
+    Ent* e = bind(d.name, Ent::Var_, d.ty->kind == Type::Array && !d.ty->len ? v->ty : d.ty, d.loc);
+    e->var = v;
+    if (sp.align > v->align)
+      v->align = sp.align;
+    if (sp.store != K_extern || init)
+      x->tentative = true;
+    if (init) {
+      at++;
+      if (x->defined)
+        cError(d.loc, "redefinition of '%s'", S(d.name));
+      Type* t = d.ty;
+      x->init = constant(initializer(t, d.loc));
+      x->defined = true;
+      v->ty = e->ty = t;
+      v->mut = !d.cnst || t->anyVol();
+      v->loc = d.loc;
+    }
+  }
+  Vec<Extern*> statObjs;
+  Extern* staticOf(Var* v) {
+    for (Extern* x : statObjs)
+      if (x->var == v)
+        return x;
+    return nullptr;
+  }
+  void localVar(Declor& d, const Spec& sp, Vec<Stmt*>& out) {
+    if (sp.store == K_static) {
+      Var* v = global(strtab.internf("%s.%u", S(d.name), statics++), d.ty, d.loc);
+      Ent* e = bind(d.name, Ent::Var_, d.ty, d.loc);
+      e->var = v;
+      Expr* init = nullptr;
+      if (accept(T_ASSIGN)) {
+        init = constant(initializer(d.ty, d.loc));
+        v->ty = e->ty = d.ty;
+        v->mut = !d.cnst || d.ty->anyVol();
+      }
+      needComplete(v->ty, d.loc);
+      v->align = sp.align;
+      addGlobal(v, init);
+      return;
+    }
+    if (sp.align > d.ty->align())
+      cError(d.loc, "_Alignas of automatic variables is not supported yet");
+    Var* v = newVar(d.name, d.ty, d.loc);
+    Ent* e = bind(d.name, Ent::Var_, d.ty, d.loc);
+    e->var = v;
+    Expr* init = nullptr;
+    if (accept(T_ASSIGN)) {
+      init = initializer(d.ty, d.loc);
+      v->ty = e->ty = d.ty;
+    }
+    needComplete(d.ty, d.loc);
+    out.push(let(v, init, d.loc));
+  }
+
+  // --- statements (6.8) ---
+  Stmt* block(bool scope = true) {
+    Stmt* b = mkS(SK::Block, loc());
+    expect(T_LBRACE);
+    u32 mark = scope ? enter() : 0;
+    Vec<Stmt*> ss;
+    while (k() != T_RBRACE) {
+      if (at >= toks.n)
+        cError(b->loc, "'{' without '}'");
+      if ((isType() && k(1) != T_COLON) || key() == K__Static_assert)
+        declaration(&ss);
+      else
+        statement(ss);
+    }
+    b->end = loc();
+    at++;
+    if (scope)
+      leave(mark);
+    b->body = A.slice(ss);
+    return b;
+  }
+  Stmt* one() {
+    Vec<Stmt*> ss;
+    Loc l = loc();
+    u32 mark = enter();
+    statement(ss);
+    leave(mark);
+    if (ss.n == 1)
+      return ss[0];
+    Stmt* b = mkS(SK::Block, l);
+    b->body = A.slice(ss);
+    return b;
+  }
+  Stmt* loopBody() {
+    ctl.push(nullptr);
+    Stmt* s = one();
+    ctl.pop();
+    return s;
+  }
+  Expr* condition() {
+    expect(T_LPAREN);
+    Expr* e = isTrue(expr());
+    expect(T_RPAREN);
+    return e;
+  }
+  Stmt* effect(Expr* e) {
+    Stmt* s = exprStmt(rv(e));
+    dropValue(s);
+    return s;
+  }
+  LabelRef& labelRef(Sym s, const Loc& l) {
+    for (LabelRef& r : labels)
+      if (r.name == s)
+        return r;
+    LabelRef r{s, mkS(SK::Label, l), false, l};
+    labels.push(r);
+    jumps = true;
+    return labels.back();
+  }
+  Stmt* jump(Stmt* label, const Loc& l) {
+    Stmt* g = mkS(SK::Goto, l);
+    g->then_ = label;
+    return g;
+  }
+  void statement(Vec<Stmt*>& out) {
+    Loc l = loc();
+    attributes();
+    if (k() == T_LBRACE) {
+      out.push(block());
+      return;
+    }
+    if (accept(T_SEMI))
+      return;
+    if (k() == T_IDENT && !key() && k(1) == T_COLON) {
+      LabelRef& r = labelRef(peek().s, l);
+      if (r.defined)
+        cError(l, "the label '%s' is already defined", S(r.name));
+      r.defined = true;
+      r.label->loc = l;
+      out.push(r.label);
+      at += 2;
+      attributes();
+      if (k() != T_RBRACE)
+        statement(out);
+      return;
+    }
+    switch (key()) {
+    case K_if: {
+      at++;
+      Stmt* s = mkS(SK::If, l);
+      s->e = condition();
+      s->then_ = one();
+      if (acceptKey(K_else))
+        s->else_ = one();
+      out.push(s);
+      return;
+    }
+    case K_while: {
+      at++;
+      Stmt* s = mkS(SK::While, l);
+      s->e = condition();
+      s->then_ = loopBody();
+      out.push(s);
+      return;
+    }
+    case K_do: {
+      at++;
+      Stmt* s = mkS(SK::While, l);
+      s->tail = true;  // tested after the body
+      s->then_ = loopBody();
+      if (!acceptKey(K_while))
+        cError(loc(), "expected 'while' after the body of 'do'");
+      s->e = condition();
+      expect(T_SEMI);
+      out.push(s);
+      return;
+    }
+    case K_for: {
+      at++;
+      expect(T_LPAREN);
+      u32 mark = enter();
+      Vec<Stmt*> ss;
+      if (isType())
+        declaration(&ss);
+      else if (!accept(T_SEMI)) {
+        ss.push(effect(expr()));
+        expect(T_SEMI);
+      }
+      Stmt* s = mkS(SK::While, l);
+      s->e = k() == T_SEMI ? num(1, types.tbool, l) : isTrue(expr());
+      expect(T_SEMI);
+      if (k() != T_RPAREN)
+        s->else_ = effect(expr());
+      expect(T_RPAREN);
+      s->then_ = loopBody();
+      leave(mark);
+      ss.push(s);
+      Stmt* b = mkS(SK::Block, l);
+      b->body = A.slice(ss);
+      out.push(b);
+      return;
+    }
+    case K_switch: switchStmt(out); return;
+    case K_case:
+    case K_default: {
+      Sw* sw = nullptr;
+      for (u32 i = ctl.n; i-- > 0 && !sw;)
+        sw = ctl[i];
+      if (!sw)
+        cError(l, "'%s' outside a switch", S(peek().s));
+      typename Sw::Item it{nullptr, nullptr, mkS(SK::Label, l)};
+      if (acceptKey(K_case)) {
+        it.lo = num((u64)constInt("a case"), sw->ty, l);
+        if (accept(T_ELLIPSIS))
+          it.hi = num((u64)constInt("a case"), sw->ty, l);
+      } else {
+        at++;
+        for (auto& o : sw->items)
+          if (!o.lo)
+            cError(l, "a second 'default'");
+      }
+      expect(T_COLON);
+      sw->items.push(it);
+      out.push(it.label);
+      if (k() != T_RBRACE)
+        statement(out);
+      return;
+    }
+    case K_break: {
+      at++;
+      expect(T_SEMI);
+      if (!ctl.n)
+        cError(l, "'break' outside a loop or switch");
+      Stmt* s = mkS(SK::Break, l);
+      if (ctl.back())
+        ctl.back()->breaks.push(s);
+      out.push(s);
+      return;
+    }
+    case K_continue: {
+      at++;
+      expect(T_SEMI);
+      bool in = false;
+      for (Sw* c : ctl)
+        in |= !c;
+      if (!in)
+        cError(l, "'continue' outside a loop");
+      out.push(mkS(SK::Continue, l));
+      return;
+    }
+    case K_goto: {
+      at++;
+      Sym s = ident("a label");
+      out.push(jump(labelRef(s, l).label, l));
+      expect(T_SEMI);
+      return;
+    }
+    case K_return: {
+      at++;
+      Stmt* s = mkS(SK::Return, l);
+      if (k() != T_SEMI) {
+        Expr* e = expr();
+        if (fn->ret->kind == Type::Void)
+          out.push(effect(e));
+        else
+          s->e = convert(e, fn->ret, "return");
+      } else if (fn->ret->kind != Type::Void) {
+        s->e = zero(fn->ret, l);
+      }
+      expect(T_SEMI);
+      out.push(s);
+      return;
+    }
+    case K___asm__: cError(l, "inline assembly is not supported yet");
+    default: break;
+    }
+    Expr* e = expr();
+    out.push(valueDepth == depth && k(1) == T_RBRACE ? exprStmt(rv(e)) : effect(e));
+    expect(T_SEMI);
+  }
+  // control does not go on after s
+  static bool ends(Stmt* s) {
+    switch (s->k) {
+    case SK::Break:
+    case SK::Continue:
+    case SK::Return:
+    case SK::Goto: return true;
+    case SK::Block: return s->body.n && ends(s->body[s->body.n - 1]);
+    case SK::If: return s->else_ && ends(s->then_) && ends(s->else_);
+    default: return false;
+    }
+  }
+  void switchStmt(Vec<Stmt*>& out) {
+    Loc l = loc();
+    at++;
+    expect(T_LPAREN);
+    Expr* e = promote(expr());
+    expect(T_RPAREN);
+    if (!e->ty->isInt())
+      cError(l, "a switch on %s", tn(e->ty));
+    Sw sw;
+    sw.ty = e->ty->plain();
+    ctl.push(&sw);
+    Stmt* body = one();
+    ctl.pop();
+    Vec<Pair<i64, i64>> seen;
+    for (auto& i : sw.items)
+      if (i.lo) {
+        seen.push(makePair((i64)i.lo->ival, (i64)(i.hi ? i.hi : i.lo)->ival));
+        if (seen.back().second < seen.back().first && sw.ty->sign)
+          cError(i.lo->loc, "an empty range");
+      }
+    msort(seen, [](const Pair<i64, i64>& a, const Pair<i64, i64>& b) { return a.first < b.first; });
+    for (u32 i = 1; i < seen.n; i++)
+      if (seen[i].first <= seen[i - 1].second)
+        cError(l, "the case %lld is there twice", (long long)seen[i].first);
+    Stmt* s = mkS(SK::Switch, l);
+    s->e = e;
+    Vec<Case> cases;
+    auto label = [&](const typename Sw::Item& i) {
+      if (!i.hi)
+        return i.lo;
+      return mkBin(T_DOTDOT, i.lo, i.hi, sw.ty, i.lo->loc);
+    };
+    if (plainCases(sw, body)) {
+      // groups of labels, each with its statements
+      Slice<Stmt*> b = body->body;
+      for (u32 i = 0, at_ = 0; i < b.n;) {
+        Case c;
+        c.loc = b[i]->loc;
+        Vec<Expr*> ls;
+        bool def = false;
+        for (; i < b.n && b[i]->k == SK::Label; i++, at_++)
+          if (sw.items[at_].lo)
+            ls.push(label(sw.items[at_]));
+          else
+            def = true;
+        if (!def)
+          c.labels = A.slice(ls);
+        Vec<Stmt*> ss;
+        for (; i < b.n && b[i]->k != SK::Label; i++)
+          ss.push(b[i]);
+        c.body = mkS(SK::Block, c.loc);
+        c.body->body = A.slice(ss);
+        cases.push(c);
+      }
+      s->cases = A.slice(cases);
+      out.push(s);
+      return;
+    }
+    // any other form: jumps into the body
+    jumps = true;
+    Stmt* end = mkS(SK::Label, l);
+    bool def = false;
+    auto to = [&](Stmt* target, Expr* x) {
+      Case c;
+      c.loc = l;
+      if (x) {
+        Vec<Expr*> ls;
+        ls.push(x);
+        c.labels = A.slice(ls);
+      }
+      c.body = jump(target, l);
+      cases.push(c);
+    };
+    for (auto& i : sw.items) {
+      to(i.label, i.lo ? label(i) : nullptr);
+      def |= !i.lo;
+    }
+    if (!def)
+      to(end, nullptr);
+    s->cases = A.slice(cases);
+    for (Stmt* b : sw.breaks) {
+      b->k = SK::Goto;
+      b->then_ = end;
+    }
+    out.push(s);
+    out.push(body);
+    out.push(end);
+  }
+  // the cases are at the top of the body, without declarations there, and
+  // none falls through to the next
+  static bool plainCases(const Sw& sw, Stmt* body) {
+    if (body->k != SK::Block || !body->body.n)
+      return false;
+    Slice<Stmt*> b = body->body;
+    u32 n = 0;
+    for (u32 i = 0; i < b.n; i++) {
+      if (b[i]->k == SK::Let || (!i && b[i]->k != SK::Label))
+        return false;
+      if (b[i]->k != SK::Label)
+        continue;
+      if (n >= sw.items.n || sw.items[n++].label != b[i])
+        return false;
+      if (i && b[i - 1]->k != SK::Label && !ends(b[i - 1]))
+        return false;
+    }
+    return n == sw.items.n;
+  }
+
+  // --- files ---
+  void file(const char* path, std::string_view defs, const Vec<const char*>& dirs) {
+    toks.clear();
+    at = 0;
+    cPreprocess(path, defs, dirs, toks);
+    u32 mark = enter();
+    while (at < toks.n)
+      if (!accept(T_SEMI))
+        declaration(nullptr);
+    leave(mark);
+    for (Extern* x : statObjs)
+      finish(x);
+    statObjs.clear();
+  }
+  void finish(Extern* x) {
+    if (!x->var || (x->defined && !x->init))
+      return;
+    if (!x->tentative) {
+      if (!x->used)
+        return;
+      x->var->undef = true;
+    } else if (x->var->ty->kind == Type::Array && !x->var->ty->len) {
+      x->var->ty = types.array(x->var->ty->elem, 1);
+    } else {
+      needComplete(x->var->ty, x->var->loc);
+    }
+    addGlobal(x->var, x->init);
+  }
+  void finishAll() {
+    for (Extern* x : externs) {
+      if (!x)
+        continue;
+      finish(x);
+      // an executable has no other place for them
+      if (!object && x->used && !x->defined && !x->tentative)
+        errorAt(x->useLoc, "'%s' is not defined in the files given", S(x->name));
+    }
+    if (!object) {
+      bool any = false;
+      for (Func* f : m.funcs)
+        any |= std::string_view(S(f->name)) == "main" && f->body;
+      if (!any)
+        errorAt(noLoc, "no 'main' function");
+    }
+    exitOnErrors();
+  }
+};
+
+}  // namespace
+
+void cCompile(const Vec<const char*>& paths, const Target& T, const Vec<const char*>& dirs, const Vec<const char*>& defines,
+              bool object, Module& m) {
+  CParser p(T, m, object);
+  StrBuf d;
+  cPredefine(T, d);
+  for (std::string_view x : defines) {
+    size_t eq = x.find('=');
+    d.put(x.substr(0, eq)).put(' ').put(eq == std::string_view::npos ? std::string_view("1") : x.substr(eq + 1)).put('\n');
+  }
+  for (const char* path : paths)
+    p.file(path, d.sv(), dirs);
+  p.finishAll();
+}

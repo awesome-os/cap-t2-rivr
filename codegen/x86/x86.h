@@ -532,7 +532,7 @@ enum RelKind : u16 { REL_PC32,
                      REL_CALL32,
                      REL_ABS32 };
 
-inline constexpr u32 argRegs[] = {RDI, RSI, RDX, RCX, R8, R9};
+inline constexpr u32 argRegs[] = {RDI, RSI, RDX, RCX, R8, R9, RAX};  // RAX: al, of calls of '...'
 // the registers of integer results 0-6 (several results)
 inline constexpr u32 retRegs[] = {RAX, RDX, RDI, RSI, RCX, R8, R9};
 // system call arguments: syscall's, i386's int 0x80

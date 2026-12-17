@@ -27,6 +27,7 @@ struct CompileOptions {
   u64 noFeatures = 0;             // target features to replace by generic code
   bool freeAtExit = false;        // destroy what compile() allocates (leak checkers)
   Vec<const char*> importDirs;    // -I: where imports are looked for after the importer's directory
+  Vec<const char*> defines;       // -D: macros of C sources, NAME or NAME=VALUE
   const CpuModel* cpu = nullptr;  // --cpu: the list scheduler's model
   bool schedStats = false;        // print the model's cycle estimates of each function
   i32 unroll = -1;                // --unroll: runtime unrolling factor, -1: 4

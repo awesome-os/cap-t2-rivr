@@ -1,0 +1,72 @@
+/* C with the system's headers and library, as an object for the system's linker */
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char** environ;
+static int compares;
+
+static int byLength(const void* a, const void* b) {
+  const char *x = *(char* const*)a, *y = *(char* const*)b;
+  compares++;
+  size_t n = strlen(x), m = strlen(y);
+  return n != m ? (n > m) - (n < m) : strcmp(x, y);
+}
+
+typedef struct Entry {
+  struct Entry* next;
+  int count;
+  char word[];
+} Entry;
+static Entry* buckets[16];
+
+static Entry* lookup(const char* w) {
+  unsigned h = 5381;
+  for (const char* p = w; *p; p++)
+    h = h * 33 + (unsigned char)*p;
+  Entry** e = &buckets[h % 16];
+  while (*e && strcmp((*e)->word, w))
+    e = &(*e)->next;
+  if (!*e) {
+    *e = calloc(1, sizeof(Entry) + strlen(w) + 1);
+    if (!*e)
+      exit(1);
+    strcpy((*e)->word, w);
+  }
+  return *e;
+}
+
+int main(int argc, char** argv) {
+  printf("%s %d %c %5.2f %g %s\n", "args:", argc, 'x', 3.14159, 1e100, argv[1] ? argv[1] : "-");
+  printf("%d %d %d %d %d %d %d %f %f %f %f %f %f %f %f %f %f\n", 1, 2, 3, 4, 5, 6, 7, .1, .2, .3, .4, .5, .6, .7, .8, .9, 1.0);
+  char text[] = "the quick brown fox jumps over the lazy dog the end";
+  const char* words[20];
+  int n = 0;
+  for (char* w = strtok(text, " "); w; w = strtok(NULL, " ")) {
+    lookup(w)->count++;
+    words[n++] = w;
+  }
+  qsort(words, n, sizeof *words, byLength);
+  printf("%d compared %d, the: %d\n", n, compares > 10, lookup("the")->count);
+  for (int i = 0; i < n; i++)
+    printf("%s%c", words[i], i + 1 < n ? ' ' : '\n');
+  char buf[64];
+  int len = snprintf(buf, sizeof buf, "%08x|%-6s|%lld", 0xbeefu, "ab", -(1ll << 40));
+  for (int i = 0; i < len; i++)
+    buf[i] = toupper((unsigned char)buf[i]);
+  puts(buf);
+  printf("%.6f %.6f %.3f\n", sqrt(2.0), pow(2, 0.5), floor(-2.5));
+  errno = 0;
+  char* end;
+  long v = strtol("123456789012345678901234567890", &end, 10);
+  printf("%d %d %d\n", v > 0, errno == ERANGE, *end == 0);
+  printf("%d %d\n", environ != NULL, getpid() > 1);
+  fprintf(stderr, "%s", "");
+  fputs("done\n", stdout);
+  return fflush(stdout) ? EXIT_FAILURE : 0;
+}

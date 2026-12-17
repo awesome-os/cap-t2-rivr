@@ -1,0 +1,49 @@
+// rivr - C front end: tokens and the preprocessor's interface
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+#include "front/ast.h"
+
+struct IRModule;
+struct Target;
+
+// C's own tokens after those it shares with rivr (Tok)
+enum CTokKind : u16 {
+  C_NUM = T_COUNT,  // a preprocessing number
+  C_CHAR,
+  C_ARROW,
+  C_INC,
+  C_DEC,
+  C_QUEST,
+  C_HASH,
+  C_PASTE,
+  C_OTHER,  // a character that is no token
+};
+
+struct CTok {
+  u16 k = T_EOF;
+  bool nl = false;     // first of its line
+  bool sp = false;     // white space before it
+  bool noexp = false;  // a macro's name met within its own expansion
+  Sym s = 0;           // its spelling
+  Loc loc;
+};
+
+int cPrec(u16 k);             // of a binary operator, 0 for none
+u32 cEscape(const char*& p);  // the character of an escape sequence at p, p after it
+
+// the tokens of a file and the headers it includes, directives carried out
+// and macros expanded; defs: "NAME VALUE" lines defined before the file
+void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>& dirs, Vec<CTok>& out);
+
+// C sources (and the headers they name, looked for in dirs), typed and
+// checked, with defines (NAME or NAME=VALUE), appended to m after sema, which never sees them; rivr's pub
+// functions and globals are visible to them; what the sources declare but
+// nothing defines is an error, for an object a symbol the linker finds
+void cCompile(const Vec<const char*>& paths, const Target& T, const Vec<const char*>& dirs, const Vec<const char*>& defines,
+              bool object, Module& m);
+// the macros defined before a source's first line
+void cPredefine(const Target& T, StrBuf& out);
+bool cUnsignedChar(const Target& T);
+
+[[noreturn]] void cError(const Loc& l, const char* fmt, ...) __attribute__((format(printf, 2, 3)));

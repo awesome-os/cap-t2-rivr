@@ -947,6 +947,7 @@ struct Lower {
       a.ty = t->kind == Type::Void ? (u8)IT_VOID : t->isFloat() && t->bits == 16 ? (u8)IT_W
                                                                                  : ity(t);
       a.ptr = t->kind == Type::Ptr || t->kind == Type::Fn;
+      a.count = t == types.tcount;
       a.size = t->kind == Type::Void ? 0 : (u32)t->size();
       return;
     }
@@ -983,6 +984,20 @@ struct Lower {
       abiArg(ft->elem, r);
     abiSignature(M, ps, r, s);
   }
+  RIVR_NOINLINE static void callSig(AbiSig& s, CallSig& c) {
+    for (ArgLoc& l : s.locs)
+      c.locs.push(l);
+    for (ArgLoc& l : s.rets)
+      c.rets.push(l);
+    for (u32 x : s.locFirst)
+      c.locFirst.push(x);
+    if (s.retPtr)
+      c.retTy.push(IT_W);
+    for (const AbiPiece& p : s.ret.pieces)
+      c.retTy.push(p.ty);
+    c.argStack = s.argStack;
+    c.pop = s.pop;
+  }
   // the signature of calls through a function type, its locations in
   // M.sigs; arena allocated, nested calls add more while one is in use
   Vec<AbiSig*> typeSigs;
@@ -991,19 +1006,7 @@ struct Lower {
       AbiSig& s = *M.A.make<AbiSig>();
       typeSigs.push(&s);
       signature(ft, false, s);
-      CallSig& c = M.sigs.add();
-      for (ArgLoc& l : s.locs)
-        c.locs.push(l);
-      for (ArgLoc& l : s.rets)
-        c.rets.push(l);
-      for (u32 x : s.locFirst)
-        c.locFirst.push(x);
-      if (s.retPtr)
-        c.retTy.push(IT_W);
-      for (const AbiPiece& p : s.ret.pieces)
-        c.retTy.push(p.ty);
-      c.argStack = s.argStack;
-      c.pop = s.pop;
+      callSig(s, M.sigs.add());
       ft->sigIndex = M.sigs.n;
     }
     return ft->sigIndex - 1;
@@ -1159,8 +1162,9 @@ struct Lower {
         Global& g = M.globals[id];
         g.name = v->name;
         g.section = v->section;
-        g.align = v->ty->align();
+        g.align = v->align > v->ty->align() ? v->align : v->ty->align();
         g.exported = v->pub;
+        g.undef = v->undef;
         g.size = sz;
         g.sect = !v->mut ? (s->e && hasAddr(s->e) ? Global::RELRO : Global::RODATA) : s->e ? Global::DATA
                                                                                            : Global::BSS;
@@ -2256,6 +2260,11 @@ struct Lower {
       }
       u32 tm = tempDtors.n;
       Var* v = s->var;
+      if (s->tail) {
+        if (v->mem)
+          varSlot(v);
+        break;
+      }
       if (v->mem) {
         varSlot(v);
         if (s->e && (s->e->k == EK::ArrayLit || s->e->k == EK::StructLit)) {
@@ -2386,6 +2395,24 @@ struct Lower {
     case SK::While: {
       Block* e0 = cur;
       u32 d0 = defs;
+      if (s->tail) {
+        Block *body = newBlock(false), *test = newBlock(false), *exit = newBlock(false);
+        br(body);
+        cur = body;
+        loops.push(LoopCtx{test, exit, s, defers.n, scoped.n, tempDtors.n});
+        stmt(s->then_);
+        br(test);
+        loops.pop();
+        toEnd(test);
+        seal(test);
+        cur = test;
+        branch(s->e, body, exit);
+        seal(body);
+        region(e0, d0, exit);
+        seal(exit);
+        cur = exit;
+        break;
+      }
       Block *head = newBlock(false), *body = newBlock(false), *exit = newBlock(false);
       Block* step = s->else_ ? newBlock(false) : head;
       br(head);
@@ -2587,8 +2614,28 @@ struct Lower {
       runTempDtors(tm);
       break;
     }
+    case SK::Label: {
+      Block* b = labelBlock(s);
+      br(b);
+      toEnd(b);
+      cur = b;
+      break;
+    }
+    case SK::Goto:
+      br(labelBlock(s->then_));
+      deadBlock();
+      break;
     case SK::TypeSwitch: break;  // a Block after sema
     }
+  }
+  // jumps may still come from anywhere: sealed at the function's end
+  Vec<Pair<Stmt*, Block*>> labels;
+  RIVR_NOINLINE Block* labelBlock(Stmt* s) {
+    for (auto& l : labels)
+      if (l.first == s)
+        return l.second;
+    labels.push(makePair(s, newBlock(false)));
+    return labels.back().second;
   }
 
   IRFunc* lowerFn(Func* fnc) {
@@ -2634,18 +2681,7 @@ struct Lower {
     cur = newBlock(true);
     // the parameters as the calling convention passes them
     AbiSig& sig = sigOf(fn);
-    for (ArgLoc& l : sig.locs)
-      f->abi.locs.push(l);
-    for (ArgLoc& l : sig.rets)
-      f->abi.rets.push(l);
-    for (u32 x : sig.locFirst)
-      f->abi.locFirst.push(x);
-    if (sig.retPtr)
-      f->abi.retTy.push(IT_W);
-    for (const AbiPiece& p : sig.ret.pieces)
-      f->abi.retTy.push(p.ty);
-    f->abi.argStack = sig.argStack;
-    f->abi.pop = sig.pop;
+    callSig(sig, f->abi);
     Vec<Inst*> pargs;
     auto arg = [&](u8 ty) {
       Inst* a = emit(Op::Arg);
@@ -2737,6 +2773,9 @@ struct Lower {
       if (f->retVal && !mainVoid)
         r->imm = 1;  // missing return marker
     }
+    for (auto& l : labels)
+      seal(l.second);
+    labels.clear();
     irCleanup(f);
     for (Block* b : f->blocks) {
       Inst* t = b->term();
@@ -2761,6 +2800,9 @@ void lowerModule(Module& m, IRModule& M) {
       stub->loc = fn->loc;
       stub->index = fn->index;
       stub->exported = fn->pub;
+      // a C function another object defines
+      if (fn->used && fn->ty && !fn->body)
+        L.callSig(L.sigOf(fn), stub->abi);
       M.funcs.push(stub);
     } else {
       M.funcs.push(L.lowerFn(fn));

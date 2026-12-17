@@ -1,0 +1,22 @@
+// rivr - the C tests' output
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+import std;
+
+pub fn puti(i64 v) {
+    printf("%d ", v);
+}
+
+pub fn putu(u64 v) {
+    printf("%u ", v);
+}
+
+// the bits: the same in every implementation
+pub fn putd(f64 v) {
+    u64 b = bitcast(v);
+    printf("%x ", b);
+}
+
+pub fn putstr(*u8 s) {
+    printf("%s", s);
+}

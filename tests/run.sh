@@ -400,6 +400,8 @@ run_test() {
 	flags="$(sed -n 's,^// flags: *,,p' $t) $(sed -n "s,^// flags-$arch: *,,p" $t) $(target_flags $TARGET) -I ."
 	[ $arch = $TARGET ] || flags="$(sed -n "s,^// flags-$TARGET: *,,p" $t) $flags"
 	srcs="lib/sys/$TARGET.rv lib/std.rv $t"
+	# C: printing through tests/c/rt.rv, "// with: FILE" names a second source
+	case $t in *.c) srcs="$srcs tests/c/rt.rv $(sed -n 's,^// with: *,,p' $t)" ;; esac
 	# "// args: words" are the program's arguments (a batch runner passes none)
 	args=$(sed -n 's,^// args: *,,p' $t)
 	# "// driver: SCRIPT" runs the program (the words in PROG) on its own
@@ -464,12 +466,12 @@ check_test() {
 	if [ "$code" != "$want" ]; then
 		echo "FAIL $what $n (exit $code, expected $want)"; sed 's/^/  /' $OUT/$n.err | head -5; return 1
 	fi
-	exp=${t%.rv}.expect
+	exp=${t%.*}.expect
 	# a target of its own C layout (m68k) has its own output, also a mode
 	# of it (i386's x87 excess precision, not with SSE2 floats in ext)
 	for a in ${TARGET%-windows} $TARGET; do
-		[ -f ${t%.rv}.$a.expect ] && exp=${t%.rv}.$a.expect
-		[ -n "$MODE" ] && [ -f ${t%.rv}.$a-$MODE.expect ] && exp=${t%.rv}.$a-$MODE.expect
+		[ -f ${t%.*}.$a.expect ] && exp=${t%.*}.$a.expect
+		[ -n "$MODE" ] && [ -f ${t%.*}.$a-$MODE.expect ] && exp=${t%.*}.$a-$MODE.expect
 	done
 	if [ -f $exp ] && ! cmp -s $OUT/$n.out $exp; then
 		echo "FAIL $what $n (output)"; diff $exp $OUT/$n.out | head -20 | sed 's/^/  /'
@@ -514,10 +516,10 @@ tally() {
 # (all programs with ALL_MODES=1 or ALL=1)
 run_all() {
 	pending=
-	for t in tests/*.rv tests/opt/*.rv; do
+	for t in tests/*.rv tests/opt/*.rv $(ls tests/c/*.expect | sed 's/expect$/c/'); do
 		[ -e "$t" ] || continue
-		n=$(basename $t .rv)
-		case $t in tests/opt/*) n=opt-$n ;; esac
+		n=$(basename ${t%.*})
+		case $t in tests/opt/*) n=opt-$n ;; tests/c/*) n=c-$n ;; esac
 		[ -f tests/$TARGET.tests ] && ! grep -qx "$n" tests/$TARGET.tests && continue
 		only=$(sed -n 's,^// only: *,,p' $t)
 		[ -n "$only" ] && case " $only " in *" $TARGET "*) ;; *) continue ;; esac
@@ -568,7 +570,7 @@ part_plain() {
 		fi
 	fi
 
-	for t in tests/err/*.rv; do
+	for t in tests/err/*.rv tests/c/err/*.c; do
 		[ -e "$t" ] || continue
 		n=err-$(basename $t .rv)
 		# "// not-on: TARGET ..." leaves it out there
@@ -756,6 +758,13 @@ part_obj() {
 			&& cc -o $OUT/cmain tests/obj/main.c $OUT/libc.o && $OUT/cmain > $OUT/cmain.out
 		if cmp -s $OUT/cmain.out tests/obj/main.expect; then pass=$((pass+1)); else
 			echo "FAIL $TARGET $OPT obj C with libc"; diff tests/obj/main.expect $OUT/cmain.out | sed 's/^/  /'; fail=$((fail+1))
+		fi
+		# C with the system's headers, as the system's compiler has it
+		$RIVR -c --target $TARGET $OPT tests/c/libc.c -o $OUT/libc-c.o \
+			&& cc -o $OUT/libc-c $OUT/libc-c.o -lm && $OUT/libc-c a > $OUT/libc-c.out
+		cc -w -o $OUT/libc-cc tests/c/libc.c -lm && $OUT/libc-cc a > $OUT/libc-c.want
+		if cmp -s $OUT/libc-c.out $OUT/libc-c.want; then pass=$((pass+1)); else
+			echo "FAIL $TARGET $OPT C with the system's headers"; diff $OUT/libc-c.want $OUT/libc-c.out | sed 's/^/  /'; fail=$((fail+1))
 		fi
 	fi
 	$RIVR -c -g --target $TARGET $OPT lib/sys/$TARGET.rv lib/std.rv tests/debug.rv -o $OUT/debug-obj.o \

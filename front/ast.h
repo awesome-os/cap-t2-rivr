@@ -51,6 +51,7 @@ struct Types {
   Type *terr, *tvoid, *tbool, *ti8, *ti16, *ti32, *ti64, *tu8, *tu16, *tu32, *tu64;
   Type *tf16, *tf32, *tf64;
   Type *tisize, *tusize;
+  Type* tcount;       // the vector registers a C call of '...' uses (x86-64: in al)
   u32 ptrBytes = 8;  // target pointer size
   u32 maxAlign = 0;  // the largest scalar alignment, 0: their size
   void init(u32 ptrBytes, u32 maxAlign);
@@ -203,7 +204,9 @@ enum class SK : u8 { Let,
                      Inline,
                      TypeSwitch,
                      Throw,
-                     Asm };
+                     Asm,
+                     Label,
+                     Goto };
 
 struct AsmCode {
   Expr* e = nullptr;
@@ -246,7 +249,10 @@ struct Case {
 // the last deferred first; Inline: inline for, body a block per element
 // of the pack (continue goes to the next one, break past the last);
 // TypeSwitch: inline switch, the case matching e's type becomes a Block;
-// Throw: e, after sema the runtime's call that ends the program
+// Throw: e, after sema the runtime's call that ends the program;
+// only from C (front/c): Goto jumps to the Label then_, variables of functions
+// with labels live in memory; a While with tail set tests after the body, a
+// Let with tail set leaves the variable undefined
 struct Stmt {
   SK k = SK::Expr;
   bool mut = false;
@@ -382,6 +388,8 @@ struct Var {
   Stmt* decl = nullptr;   // a global's declaration, checked on first use
   u8 state = 0;           // global: 0 unchecked, 1 in progress, 2 done
   bool pub = false;       // global: exported, visible in every file
+  u32 align = 0;          // at least this alignment (C's _Alignas)
+  bool undef = false;     // global: declared only, a symbol another object defines
   Sym section = 0;        // custom ELF section name, 0 = default
   Var* nextSame = nullptr;
 };

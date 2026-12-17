@@ -28,6 +28,7 @@ struct AbiArg {
   bool unions = false;  // holds a union
   bool multi = false;   // several results: each in its own register, like arguments
   bool ptr = false;     // a pointer scalar
+  bool count = false;   // the vector registers used by a call of '...' (x86-64: in al)
   Vec<AbiLeaf> leaves;
 };
 

@@ -961,6 +961,24 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   addSymbols(e, o, textIdx, secIdx, 0, L0, funcSym, dataSym, &fSecOv, &fOffOv, &dSecOv, &dOffOv);
   addGlobals(e, o, textIdx, secIdx, 0, L0, STB_WEAK, funcSym, &dataSym, STV_DEFAULT, &fSecOv, &fOffOv, &dSecOv, &dOffOv,
              filterText ? 0u : ~0u);
+  // functions and data the code uses that another object defines, one
+  // symbol for the declarations of a name
+  Vec<u32> undefs;  // by name: its symbol
+  auto undefined = [&](u8 skind, u32 sym) {
+    bool fn = skind == RS_FUNC || skind == RS_FDESC;
+    if (fn ? o.funcs[sym].emitted || funcSym[sym] : skind != RS_DATA || o.dataSec[sym] != Global::NONE || dataSym[sym])
+      return;
+    ::Sym name = fn ? o.funcs[sym].name : o.dataName[sym];
+    if (undefs.n <= name)
+      undefs.resize(name + 1);
+    if (!undefs[name])
+      undefs[name] = e.globalIndex(e.globalC(S(name), STB_GLOBAL, STT_NOTYPE, 0, 0, 0));
+    (fn ? funcSym : dataSym)[sym] = undefs[name];
+  };
+  for (const Reloc& r : o.relocs)
+    undefined(r.skind, r.sym);
+  for (const DataReloc& r : o.dataRelocs)
+    undefined(r.skind, r.sym);
   // LS_GP is the linker's symbol (ppc64's .TOC.), undefined here
   u32 gpSym = 0;
   for (const Reloc& r : o.relocs)
@@ -999,7 +1017,7 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
         continue;
       }
       bool fn = r.skind != RS_DATA;
-      bool customD = !fn && dSecOv[r.sym] != 0;
+      bool customD = !fn && (dSecOv[r.sym] != 0 || o.dataSec[r.sym] == Global::NONE);
       bool own = !fn && (customD || (T.elfRel && dataSym[r.sym]));
       i64 a = r.addend + x.addend + (fn || own ? 0 : (i64)o.dataOff[r.sym]);
       u32 s = r.skind == RS_LAYOUT ? gpSym : fn ? funcSym[r.sym]
@@ -1026,7 +1044,7 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
       if (r.sect != sect)
         continue;
       bool fn = r.skind != RS_DATA;
-      bool customD = !fn && dSecOv[r.sym] != 0;
+      bool customD = !fn && (dSecOv[r.sym] != 0 || o.dataSec[r.sym] == Global::NONE);
       u32 type = r.skind == RS_FDESC ? T.elfFptrWord : T.elfAbsWord;
       u32 s = fn ? funcSym[r.sym] : customD ? dataSym[r.sym] : secSym[o.dataSec[r.sym]];
       i64 a = r.addend + (fn || customD ? 0 : (i64)o.dataOff[r.sym]);

@@ -532,6 +532,7 @@ struct Global {
   u8 sect = RODATA;
   u64 size = 0;
   bool exported = false;
+  bool undef = false;  // defined by another object
   bool near = false;  // in the window around gp (ObjTarget::gpWindow)
 };
 struct DbgGlobal {

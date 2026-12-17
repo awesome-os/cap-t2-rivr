@@ -197,6 +197,11 @@ struct Abi {
   // --- parameters ---
 
   RIVR_NOINLINE void param(const AbiArg& a, AbiPart& p) {
+    if (a.count) {
+      p.pieces.push(piece(IT_W, 8, false, 0));
+      loc(sig.locs, false, false, 6, 0);
+      return;
+    }
     if (a.ty != IT_VOID) {
       csize = a.size;
       scalar(a.ty, p);

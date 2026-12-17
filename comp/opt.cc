@@ -1600,9 +1600,10 @@ bool Opt::simplifyInst(Inst* i) {
     return shiftMaskZero(i->args[0], M.wordBits) || foldRemZero(i);
   if (i->op == Op::Load)
     return foldLoad(i);
-  // a call of a known function is direct (the types match, so the convention)
+  // a call of a known function is direct where the conventions match (C's
+  // pointer casts may change them)
   if (i->op == Op::CallInd) {
-    if (i->args[0]->op == Op::Func) {
+    if (i->args[0]->op == Op::Func && sameCallSig(M.funcs[(u32)i->args[0]->imm]->abi, M.sigs[(u32)i->imm])) {
       Inst* t = i->args[0];
       i->op = Op::Call;
       i->imm = t->imm;

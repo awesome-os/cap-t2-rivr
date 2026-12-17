@@ -1295,7 +1295,7 @@ struct Inliner {
           if (call->dead || !call->bb->reachable)
             continue;
           IRFunc* g = M.funcs[(u32)call->imm];
-          if (own[g->index] || coldFn[g->index])
+          if (own[g->index] || coldFn[g->index] || !g->blocks.n)
             continue;
           // don't pull a multi-page frame from a conditional call into the caller
           if (!g->inlineHint && !entry && slotBytes[g->index] >= 4096)
