@@ -1,0 +1,73 @@
+// writable globals by size, alignment and section: small ones lie around
+// the global pointer where a target has one (RV64), as many as it reaches
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// modes: base pic obj jit
+
+struct Rec {
+    u8 tag;
+    i64 sum;
+    [3]u16 part;
+}
+
+u8 flag = 1;
+i64 count;
+i32 step = 3;
+f64 scale = 0.5;
+f32 bias;
+u16 half = 0xfff0;
+bool seen;
+Rec rec = { .tag = 7, .sum = 100 };
+Rec zero;
+*i64 link = &count;
+
+// together more than the 4 KB in reach: the largest lie outside
+[64]i64 a;
+[100]i64 b;
+[150]i64 c = [5, 6];
+[200]i64 d;
+[1000]i64 far;
+
+fn i64 bump(*i64 p, i64 n) {
+    *p += n;
+    return *p;
+}
+
+fn fill(isize n) {
+    for (isize i = 0; i < n; i += 1) {
+        a[i & 63] += i as i64;
+        b[i % 100] = a[i & 63] + step as i64;
+        c[i % 150] += b[i % 100];
+        d[199 - i % 200] = c[i % 150] ^ i as i64;
+        far[i % 1000] += d[199 - i % 200];
+        count += 1;
+        step += 1;
+    }
+}
+
+// the index brings the address back into the array
+fn i64 behind(isize i) return b[i - 1000] + a[i - 1000];
+
+fn main() {
+    fill(1234);
+    printf("%d %d %d\n", count, step, *link);
+    printf("%d %d %d %d %d\n", a[63], b[99], c[149], d[0], far[999]);
+    printf("%d %d\n", behind(1000), behind(1063));
+
+    i64 sum = bump(&rec.sum, 11);
+    rec.sum += sum + rec.tag as i64;
+    rec.part[2] = half + 0x20;
+    zero.part[1] = 9;
+    zero.sum = bump(&count, 1);
+    zero.tag = flag + 255;
+    printf("%d %d %d %d %d\n", rec.sum, rec.part[2], zero.part[1], zero.sum, zero.tag);
+
+    bias += scale as f32 * 3.0;
+    scale = bias as f64 + scale;
+    seen = scale > 1.5;
+    flag += 254;
+    printf("%.2f %.2f %d %d\n", bias as f64, scale, seen as i64, flag);
+    link = &a[1];
+    *link = -5;
+    printf("%d %d\n", a[1], a[0]);
+}

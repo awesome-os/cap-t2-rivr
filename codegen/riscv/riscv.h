@@ -476,7 +476,11 @@ enum RelKind : u16 { REL_PCREL_PAIR,
                      REL_PCREL_LD,
                      REL_PCREL_ST,
                      REL_JAL,
-                     REL_ALIGN };
+                     REL_ALIGN,
+                     REL_GP_I,
+                     REL_GP_S };
+// byte d of global g is in reach of gp
+inline bool nearGp(const Global& g, i64 d) { return g.near && d >= 0 && (u64)d < g.size; }
 // a pair the linker may shorten to an access from gp
 const u16 REL_RELAX = 0x100;
 

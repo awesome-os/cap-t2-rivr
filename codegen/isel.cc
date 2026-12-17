@@ -1250,8 +1250,9 @@ void ISel::dataCount(Inst* i) {
       if (r.slot >= 0 || r.base->op != Op::Global)
         continue;
       bool scalar = (i->op == Op::Load || i->op == Op::Store) && !r.index;
-      dataUse(r.base, !scalar || !dataFold(r.base, r.disp, i->size) ? 2 : dataNear(r.disp, i->size) ? 1
-                                                                                                    : 0);
+      dataUse(r.base, !scalar || !dataFold(r.base, r.disp, i->size)             ? 2
+                      : dataNear(r.disp, i->size) && !dataShort(r.base, r.disp) ? 1
+                                                                                : 0);
     } else if (x->op == Op::Global && !(i->op == Op::Add && !j && isC(i->args[1]) && onlyAddresses(i))) {
       dataUse(x, 2);
     }

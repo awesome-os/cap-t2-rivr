@@ -9,6 +9,7 @@
 #include "codegen/cpu.h"
 #include "codegen/dwarf.h"
 #include "codegen/target.h"
+#include <algorithm>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -1164,6 +1165,53 @@ RIVR_NOINLINE static void compileBatch(IRModule& M, Target& T, const CompileOpti
       codegenFunc(M, T, opt, o, f);
 }
 
+// the small writable globals the code uses are placed around gp, the
+// smallest first, as many as the window holds
+RIVR_NOINLINE static void nearGlobals(IRModule& M, const Target& T, const Vec<u8>& done, Obj& o) {
+  Vec<u8> used;
+  used.assign(M.globals.n, 0);
+  for (const IRFunc* f : M.funcs)
+    if (done[f->index])
+      for (const Block* b : f->blocks)
+        for (const Inst* i : b->insts)
+          if (!i->dead && i->op != Op::DbgValue)
+            for (const Inst* a : i->args)
+              if (a->op == Op::Global)
+                used[(u32)a->imm] = 1;
+  Vec<Pair<u64, u32>> small;
+  for (u32 g = 0; g < M.globals.n; g++) {
+    const Global& gl = M.globals[g];
+    if (used[g] && !gl.section && (gl.sect == Global::BSS || gl.sect == Global::DATA) && gl.align <= SECT_ALIGN)
+      small.push(Pair<u64, u32>{alignUp(gl.size, gl.align), g});
+  }
+  std::sort(small.p, small.p + small.n, [](const Pair<u64, u32>& a, const Pair<u64, u32>& b) {
+    return a.first != b.first ? a.first < b.first : a.second < b.second;
+  });
+  // the padding before the first one and between data and zeroed data
+  u64 room = T.gpWindow - 2 * SECT_ALIGN;
+  for (const Pair<u64, u32>& s : small) {
+    if (s.first > room)
+      break;
+    room -= s.first;
+    M.globals[s.second].near = o.nearGp = true;
+  }
+}
+
+// the near globals end the data and begin the zeroed data, by falling
+// alignment: no padding between them
+static void dataOrder(const IRModule& M, Vec<u32>& order) {
+  Vec<u32> near, zeroed;
+  for (u32 g = 0; g < M.globals.n; g++)
+    (M.globals[g].near ? near : M.globals[g].sect == Global::BSS ? zeroed
+                                                                 : order)
+        .push(g);
+  std::stable_sort(near.p, near.p + near.n, [&](u32 a, u32 b) { return M.globals[a].align > M.globals[b].align; });
+  for (u32 g : near)
+    order.push(g);
+  for (u32 g : zeroed)
+    order.push(g);
+}
+
 RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const CompileOptions& opt, Obj& o, bool lib) {
   // the data neither the code nor the data kept refers to is left out
   // (constants used by value); libraries keep what they export
@@ -1209,8 +1257,7 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
       buildEhFrame(o, T, g.data, ehStarts);
     g.size = g.data.n;
   }
-  for (u32 gi = 0; gi < M.globals.n; gi++) {
-    Global& g = M.globals[gi];
+  for (Global& g : M.globals)
     if (g.sect == Global::DATA && !g.section && !g.refs.n && g.data.n == g.size) {
       bool zero = true;
       for (u32 k = 0; zero && k < g.data.n; k++)
@@ -1218,28 +1265,40 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
       if (zero)
         g.sect = Global::BSS;
     }
-    o.dataSec.push(keep[gi] ? g.sect : (u8)Global::NONE);
-    o.dataName.push(g.name);
-    bool small = opt.object && keep[gi] && !g.section && (g.sect == Global::BSS || g.sect == Global::DATA) && g.size <= T.smallData;
-    o.dataSection.push(!small ? g.section : strtab.intern(g.sect == Global::BSS ? ".sbss" : ".sdata"));
-    o.dataExport.push(g.exported);
-    if (!keep[gi]) {
-      o.dataOff.push(0);
-      o.dataSize.push(0);
-      continue;
+  o.dataSec.resize(M.globals.n);
+  o.dataName.resize(M.globals.n);
+  o.dataSection.resize(M.globals.n);
+  o.dataExport.resize(M.globals.n);
+  o.dataOff.assign(M.globals.n, 0);
+  o.dataSize.assign(M.globals.n, 0);
+  Vec<u32> order;
+  dataOrder(M, order);
+  bool first = true;
+  for (u32 gi : order) {
+    Global& g = M.globals[gi];
+    if (g.near && first) {
+      first = false;
+      o.nearOff = (g.sect == Global::BSS ? alignUp(o.data.n, SECT_ALIGN) : o.data.n) + T.gpWindow / 2;
     }
+    o.dataSec[gi] = keep[gi] ? g.sect : (u8)Global::NONE;
+    o.dataName[gi] = g.name;
+    bool small = opt.object && keep[gi] && !g.section && (g.sect == Global::BSS || g.sect == Global::DATA) && g.size <= T.smallData;
+    o.dataSection[gi] = !small ? g.section : strtab.intern(g.sect == Global::BSS ? ".sbss" : ".sdata");
+    o.dataExport[gi] = g.exported;
+    if (!keep[gi])
+      continue;
     if (g.sect == Global::BSS) {
       o.bss = alignUp(o.bss, g.align);
-      o.dataOff.push(o.bss);
-      o.dataSize.push(g.size);
+      o.dataOff[gi] = o.bss;
+      o.dataSize[gi] = g.size;
       o.bss += g.size;
       continue;
     }
     Vec<u8>& sec = g.sect == Global::RODATA ? o.rodata : g.sect == Global::RELRO ? o.relro
                                                                                  : o.data;
     padTo(sec, alignUp(sec.n, g.align));
-    o.dataOff.push(sec.n);
-    o.dataSize.push(g.data.n);
+    o.dataOff[gi] = sec.n;
+    o.dataSize[gi] = g.data.n;
     for (const GlobalRef& r : g.refs)
       o.dataRelocs.push(DataReloc{g.sect, sec.n + r.off, r.func ? (u8)(T.funcDesc ? RS_FDESC : RS_FUNC) : (u8)RS_DATA, r.index, r.addend});
     appendBytes(sec, g.data);
@@ -1391,6 +1450,8 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
         legalize(M, f);
     verifyIR(M, opt, "legalize", &done);
   }
+  if (T.gpWindow && opt.startStub && M.hasMain && !opt.object)
+    nearGlobals(M, T, done, o);
   // Fuse optimize -> expand -> isel -> releaseBody -> emit per function so
   // each function's IR arena is freed before the next function expands it.
   bool fuse = !opt.dumpIr && M.cc != CC_I386 && (M.features & FT_DIV);

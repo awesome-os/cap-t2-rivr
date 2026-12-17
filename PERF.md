@@ -477,7 +477,7 @@ integers and f16/f32: `vsetvli` with 64-bit elements sets `vill`, and
 widening from 32 to 64 bits is an illegal instruction. `+zve32f` keeps to
 that; exact sums of 32-bit lanes add their halves. That kernel keeps the
 vector registers over preemption by other vector processes, signal handlers
-with vector code, system calls and page faults. 217 of 219 test programs built
+with vector code, system calls and page faults. 218 of 220 test programs built
 with `--cpu c906` give the output of the RV64GC build under qemu there (not
 `stdfs` and `stdfsproc`, which check the date: the board's clock is in 1970).
 
@@ -540,7 +540,11 @@ counters there):
   for the alignment it uses, which GNU ld takes off `gp`'s range (404 to 400 to
   387 ms in a static program). Only in objects without `-g` and without a
   frame table (code that can throw), whose tables hold code lengths; ld.lld
-  aligns but does not shorten these pairs; rivr's own linker does not yet.
+  aligns but does not shorten these pairs.
+- The same in rivr's own executables, also with `-g` and frame tables: the small
+  writable globals the code uses, as many as fit 4 KB, lie around `gp`, so their
+  accesses and addresses are one instruction from the start, in loops too.
+  Richards linked by rivr 408 to 389 ms, its `auipc` 55 to 10.
 Understood and left:
 - `ycbcr`: its strided byte loads cost 0.5 cycles a pixel more over 4 MB than in
   the cache, its three output streams 8 of the 19: one store stream runs at 0.8 a

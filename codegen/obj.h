@@ -125,6 +125,8 @@ struct DataReloc {
   i64 addend;
 };
 
+const u32 SECT_ALIGN = 16;  // of the zeroed data after the writable data
+
 struct Obj {
   Vec<u8> text;
   Vec<u32> literalWords;  // offsets of inline data words for ELF mapping symbols
@@ -158,6 +160,8 @@ struct Obj {
   i32 got = -1;                  // ObjTarget::mipsDynamic: the global of the GOT's reserved words, its entries after
   u32 usedAlign = 4;             // the largest alignment the code placed relies on
   bool shrinks = false;          // the linker may shorten the text so far (ObjTarget::linkRelax)
+  bool nearGp = false;           // gp points into the writable data, nearOff bytes from its start
+  u64 nearOff = 0, gpVA = 0;     // gpVA: its address once linked
   i64 ehSyms = -1;               // relro offset of the frame table's word of the symbols' image, -1 none
   const IRModule* ir = nullptr;  // debug descriptions
 };
@@ -248,6 +252,9 @@ struct ObjTarget {
   // them; globals of at most smallData bytes go to .sdata and .sbss
   bool linkRelax = false;
   u32 smallData = 0;
+  // executables: the bytes around gp one instruction reaches, for the small
+  // globals of the program (0: none)
+  u32 gpWindow = 0;
   virtual void elfBranches(const Obj& o, u32 start, u32 end, Vec<ElfBranch>& out) {}
   // the COFF relocation type of r in an object; its field holds the addend
   // (changed here by what the type implies)

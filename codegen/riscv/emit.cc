@@ -828,6 +828,7 @@ RISCV::RISCV(bool krnl) {
   linkRelax = true;
   gpSym = "__global_pointer$";
   smallData = 8;
+  gpWindow = krnl ? 0 : 1 << 12;
   elfRelative = 3;  // R_RISCV_RELATIVE
   elfFlags = 4;     // EF_RISCV_FLOAT_ABI_DOUBLE: LP64D
   pageSize = 4096;
@@ -1649,6 +1650,13 @@ struct RvEmitter : Emitter {
     o.shrinks |= sh;
     return (u16)(kind | (sh ? REL_RELAX : 0));
   }
+  // one instruction relative to gp
+  bool shortData(const MInst& m, u16 kind) {
+    if (!o.nearGp || !nearGp(o.ir->globals[m.sym], m.op == P_LA ? 0 : m.imm))
+      return false;
+    reloc(kind, RS_DATA, m.sym, m.op == P_LA ? 0 : m.imm);
+    return true;
+  }
   // starts after code that may shrink by words keep their alignment:
   // R_RISCV_ALIGN removes what it needs of align - 4 bytes of nops
   u32 loopFuncAlign(u32 align) override { return o.shrinks && align < loopLine() ? loopLine() : align; }
@@ -1831,6 +1839,10 @@ struct RvEmitter : Emitter {
         break;
       }
       // auipc of the global (into an integer destination, else t2), the access at its low part
+      if (m.flags & MF_DATA && shortData(m, REL_GP_I)) {
+        b32(encI(in.opc, in.f3, m.r[0], GP, 0));
+        break;
+      }
       if (m.flags & MF_DATA) {
         u32 t = in.fmt == F_LD && m.r[0] < F0 ? m.r[0] : T2;
         reloc(pairKind(REL_PCREL_LD, here), RS_DATA, m.sym, m.imm);
@@ -1848,6 +1860,10 @@ struct RvEmitter : Emitter {
     case F_S:
       if (m.index || m.aux) {
         thMem(m, true);
+        break;
+      }
+      if (m.flags & MF_DATA && shortData(m, REL_GP_S)) {
+        b32(encS(in.opc, in.f3, GP, m.r[1], 0));
         break;
       }
       if (m.flags & MF_DATA) {
@@ -1979,6 +1995,11 @@ struct RvEmitter : Emitter {
         b32(encI(0x67, 0, ZERO, T1, 0));
         break;
       case P_LA:
+        if (shortData(m, REL_GP_I)) {
+          b32(encI(0x13, 0, m.r[0], GP, 0));
+          break;
+        }
+        [[fallthrough]];
       case P_LAF:
         reloc(m.op == P_LAF ? (u16)REL_PCREL_PAIR : pairKind(REL_PCREL_PAIR, here), m.op == P_LAF ? RS_FUNC : RS_DATA, m.sym);
         b32(encU(0x17, m.r[0], 0));
@@ -2006,8 +2027,8 @@ void RISCV::emit(MFunc& f, Obj& o) {
 void RISCV::emitStart(Obj& o, u32 mainIdx, u8 mainTy, bool args) {
   bool mainRet = mainTy != IT_VOID;
   o.startOff = o.text.n;
-  // the linker's shortened accesses are relative to gp
-  if (object) {
+  // the shortened accesses, the linker's in objects, are relative to gp
+  if (object || o.nearGp) {
     o.relocs.push(Reloc{o.text.n, REL_PCREL_PAIR, RS_LAYOUT, LS_GP, 0});
     put32(o.text, encU(0x17, GP, 0));
     put32(o.text, encI(0x13, 0, GP, GP, 0));
@@ -2070,6 +2091,14 @@ void RISCV::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
       fatal("relocation out of range");
     u32 w = (u32)getN(&o.text[r.off], 4, bigEndian);
     setN(&o.text[r.off], encJ((w >> 7) & 31, d), 4, bigEndian);
+    return;
+  }
+  if (r.kind == REL_GP_I || r.kind == REL_GP_S) {
+    d = (i64)(S - o.gpVA);
+    if (!fits12(d))
+      fatal("relocation out of range");
+    u32 w = (u32)getN(&o.text[r.off], 4, bigEndian), lo = (u32)d & 0xfff;
+    setN(&o.text[r.off], w | (r.kind == REL_GP_I ? lo << 20 : (lo & 0x1f) << 7 | (lo & 0xfe0) << 20), 4, bigEndian);
     return;
   }
   if (d < INT32_MIN || d > INT32_MAX - 0x800)

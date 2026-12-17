@@ -830,7 +830,8 @@ struct Sel : ISel {
   bool dispOk(i64 d) override { return d >= INT32_MIN && d <= 0x7ffff7ffLL; }
   bool dataNear(i64 d, u32) override { return fits12(d); }
   // auipc and the access with %pcrel_lo: any offset
-  bool dataFold(Inst*, i64, u32) override { return !curInLoop(); }
+  bool dataFold(Inst* g, i64 d, u32) override { return !curInLoop() || dataShort(g, d); }
+  bool dataShort(Inst* g, i64 d) override { return nearGp(M.globals[(u32)g->imm], d); }
 
   struct HiBase {
     u32 base, reg;

@@ -21,7 +21,7 @@ Layout harvardLayout(const Obj& o, u64 textVA, u64 dataVA, u32 align);
 inline u64 layoutAddr(const Obj& o, const Layout& L, u32 sym) {
   return sym == LS_LOAD ? L.loadVA : sym == LS_DATA ? L.roVA
                                  : sym == LS_BSS    ? L.bssVA
-                                 : sym == LS_GP     ? L.textVA
+                                 : sym == LS_GP     ? (o.nearGp ? L.dataVA + o.nearOff : L.textVA)
                                                     : L.bssVA + o.bss;
 }
 inline u64 funcAddr(const Obj& o, const Layout& L, u32 idx) { return L.textVA + o.funcs[idx].off; }

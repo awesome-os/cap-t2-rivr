@@ -283,7 +283,11 @@ struct ISel {
     u32 k = (u32)g->imm;
     return gMark[k] == stretch && gCost[k] > 2;
   }
-  bool dataFolded(Inst* g, i64 d, u32 size) { return dataFold(g, d, size) && (!shared(g) || !dataNear(d, size)); }
+  // an access of g plus d costs no more than one from a register (gp's window)
+  virtual bool dataShort(Inst* g, i64 d) { return false; }
+  bool dataFolded(Inst* g, i64 d, u32 size) {
+    return dataFold(g, d, size) && (!shared(g) || !dataNear(d, size) || dataShort(g, d));
+  }
   // the register of g's address shared in this stretch (0: none yet), its definition
   u32 dataReg(Inst* g) { return foldsData && g->op == Op::Global && shared(g) ? gReg[(u32)g->imm] : 0; }
   void dataDef(Inst* g, u32 r) {

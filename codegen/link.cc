@@ -10,7 +10,7 @@ Layout layoutAt(const Obj& o, u64 textVA, u64 page) {
   L.roVA = textVA + alignUp(o.text.n, page);
   L.relroVA = L.roVA + alignUp(o.rodata.n, 16);
   L.dataVA = L.roVA + alignUp(roBytes(o), page);
-  L.bssVA = L.dataVA + alignUp(o.data.n, 16);
+  L.bssVA = L.dataVA + alignUp(o.data.n, SECT_ALIGN);
   L.loadVA = L.roVA;
   return L;
 }
@@ -30,6 +30,7 @@ void link(Obj& o, ObjTarget& T, const Layout& L) {
   // a 32-bit target's addresses wrap: a displacement may point below its
   // symbol (an induction variable's bias) and is still an address
   u64 wrap = T.wordBits() == 32 ? 0xffffffffull : ~0ull;
+  o.gpVA = layoutAddr(o, L, LS_GP);
   for (const Reloc& r : o.relocs) {
     u64 P = L.textVA + r.off;
     u64 S = (symAddr(o, L, r.skind, r.sym) + r.addend) & wrap;

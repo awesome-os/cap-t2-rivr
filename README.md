@@ -335,7 +335,7 @@ SiFive P550 (EIC7700X, `rv64 --cpu p550`, `rivr -O2` vs `gcc 14.2`):
 
 T-Head C906 (Allwinner D1, `rv64 --cpu c906`, vs `gcc 13.1 -mcpu=thead-c906`, which has no XTheadVector: scalar code):
 
-- **Scalar, equal level**: SHA-256 1.57×, CoreMark 1.49×, sparse 1.19×, Monte Carlo 1.44×, SOR 1.04×, Richards 1.12× `gcc -O2` (1.00× `-O3`)
+- **Scalar, equal level**: SHA-256 1.57×, CoreMark 1.49×, sparse 1.19×, Monte Carlo 1.44×, SOR 1.04×, Richards 1.12× `gcc -O2` (1.00× `-O3`), small globals relative to `gp`
 - **UTF-8 / Adler-32 (RVV 0.7.1)**: `ascii` 2,048 MB/s (12.6×), `lead` 1,180 MB/s (1.26× `-O3`), `valid-m` 84 MB/s (1.24×); `bytes` 848 MB/s (4.5×), `sums` 786 MB/s (7.9×)
 - **Image / NN16 (RVV 0.7.1)**: 2.1× (`ycbcr`) to 8.6× (`thresh`), `rgba-y` 4.7×; half precision in lanes: `matmul` 487 MFLOPS, `gelu` 49 and `softmax` 45 Melem/s (5.4× and 7.5× rivr without vectors)
 
