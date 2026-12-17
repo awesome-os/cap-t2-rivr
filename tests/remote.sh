@@ -12,9 +12,10 @@ ssh_() {
 # -c: the CPU capabilities Linux lists in /proc/cpuinfo (SPARC: cpucaps,
 # Alpha: the cpu model, x86: flags)
 [ "$1" = -c ] && { ssh_ "sed -n 's/^cpucaps[^:]*: *//p; s/^cpu model[^:]*: *//p; s/^flags[^:]*: *//p' /proc/cpuinfo | head -1"; exit; }
-# the program's arguments are plain words, the remote shell splits them;
+# the program's arguments are plain words, the remote shell splits them; it
+# runs in a directory of its own with tmp/ as the project's (tests/stdfs.rv);
 # REMOTE_LOCK (a file there) runs each program under flock, between other
 # users' timed runs on a machine they share
 exe=$1
 shift
-ssh_ 'd=$(mktemp -d ~/.rivr-XXXXXX) || exit 125; cat > $d/x && chmod +x $d/x && (cd $d && '"${REMOTE_LOCK:+flock $REMOTE_LOCK} "'./x '"$*"'); r=$?; rm -rf $d; exit $r' < "$exe"
+ssh_ 'd=$(mktemp -d ~/.rivr-XXXXXX) && mkdir $d/tmp || exit 125; cat > $d/x && chmod +x $d/x && (cd $d && '"${REMOTE_LOCK:+flock $REMOTE_LOCK} "'./x '"$*"'); r=$?; rm -rf $d; exit $r' < "$exe"
