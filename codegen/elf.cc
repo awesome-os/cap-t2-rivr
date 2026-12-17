@@ -712,7 +712,8 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   u32 ownCRela = ownCCode + cCodeSyms.n;
   u32 ownCData = ownCRela + cCodeSyms.n;
   u32 ownBtf = ownCData + cDataSyms.n;
-  e.owned.resize(ownBtf + (emitBtf ? 2 : 0));  // sized up front, sections point into it
+  u32 ownCDataRela = ownBtf + (emitBtf ? 2 : 0);
+  e.owned.resize(ownCDataRela + cDataSyms.n);  // sized up front, sections point into it
 
   Vec<u16> fSecOv;
   Vec<u32> fOffOv;
@@ -764,10 +765,14 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   dOffOv.assign(o.dataOff.n, 0);
   for (u32 c = 0; c < cDataSyms.n; c++) {
     Vec<u8>& buf = e.owned[ownCData + c];
+    u32 secAl = 8;
     for (u32 g = 0; g < o.dataOff.n; g++) {
       if (o.dataSec[g] == Global::NONE || g >= o.dataSection.n || o.dataSection[g] != cDataSyms[c])
         continue;
-      while (buf.n & 7)
+      u32 al = (o.ir && g < o.ir->globals.n && o.ir->globals[g].align) ? o.ir->globals[g].align : 1;
+      if (al > secAl)
+        secAl = al;
+      while (buf.n & (al - 1))
         buf.push(0);
       dOffOv[g] = buf.n;
       u64 sz = o.dataSize[g];
@@ -775,11 +780,15 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
                            : o.dataSec[g] == Global::DATA  ? &o.data
                            : o.dataSec[g] == Global::RELRO ? &o.relro
                                                            : nullptr;
-      for (u64 b = 0; b < sz; b++)
-        buf.push(src ? (*src)[(u32)(o.dataOff[g] + b)] : 0);
+      u32 at = buf.n;
+      buf.resize(at + (u32)sz);
+      if (src && sz)
+        memcpy(&buf[at], &(*src)[(u32)o.dataOff[g]], (size_t)sz);
+      else if (sz)
+        memset(&buf[at], 0, (size_t)sz);
     }
     u64 fl = SHF_ALLOC | (cDataWrite[c] ? SHF_WRITE : 0);
-    u16 si = e.section(S(cDataSyms[c]), SHT_PROGBITS, fl, 0, buf.n, 8, &buf);
+    u16 si = e.section(S(cDataSyms[c]), SHT_PROGBITS, fl, 0, buf.n, secAl, &buf);
     cDataIdx.push(si);
     for (u32 g = 0; g < o.dataOff.n; g++)
       if (o.dataSec[g] != Global::NONE && g < o.dataSection.n && o.dataSection[g] == cDataSyms[c])
@@ -820,6 +829,28 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   u32 dbgSym[DS_COUNT] = {};
   for (u32 k = 0; k < dbg.n; k++)
     dbgSym[k] = e.local("", STT_SECTION, dbgIdx[k], 0, 0);
+  // section symbols of the custom code and data sections (DWARF relocation bases)
+  Vec<u32> cCodeSecSym, cDataSecSym;
+  for (u32 c = 0; c < cCodeIdx.n; c++)
+    cCodeSecSym.push(e.local("", STT_SECTION, cCodeIdx[c], 0, 0));
+  for (u32 c = 0; c < cDataIdx.n; c++)
+    cDataSecSym.push(e.local("", STT_SECTION, cDataIdx[c], 0, 0));
+  // the custom data section (index into cDataIdx) and output offset of an
+  // unfiltered (sect, off) data address, -1 when it is in a core section
+  auto routeData = [&](u8 sect, u64 off, i64& outOff) -> i32 {
+    if (!cDataIdx.n)
+      return -1;
+    for (u32 g = 0; g < o.dataOff.n; g++) {
+      if (!dSecOv[g] || o.dataSec[g] != sect || off < o.dataOff[g] || off >= o.dataOff[g] + o.dataSize[g])
+        continue;
+      for (u32 c = 0; c < cDataIdx.n; c++)
+        if (cDataIdx[c] == dSecOv[g]) {
+          outOff = (i64)(dOffOv[g] + (off - o.dataOff[g]));
+          return (i32)c;
+        }
+    }
+    return -1;
+  };
   // Helper to map an unfiltered o.text offset to its output section index and delta.
   struct FSpan {
     u32 off, end, fi;
@@ -930,7 +961,7 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   relaSec(".text", textIdx, e.owned[OWN_RELA_TEXT]);
   for (u32 c = 0; c < cCodeSyms.n; c++)
     relaSec(S(cCodeSyms[c]), cCodeIdx[c], e.owned[ownCRela + c]);
-  // address words in data
+  // address words in data (sites inside custom-section globals go to .rela<sec>)
   for (u32 k = 0; k < 2; k++) {
     u8 sect = k ? Global::RELRO : Global::DATA;
     Out rd{Vec<u8>(), e.be, e.is64};
@@ -942,17 +973,47 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
       u32 type = r.skind == RS_FDESC ? T.elfFptrWord : T.elfAbsWord;
       u32 s = fn ? funcSym[r.sym] : customD ? dataSym[r.sym] : secSym[o.dataSec[r.sym]];
       i64 a = r.addend + (fn || customD ? 0 : (i64)o.dataOff[r.sym]);
+      i64 siteOff = 0;
+      i32 sc = routeData(sect, r.off, siteOff);
+      if (sc >= 0) {
+        Out cr{std::move(e.owned[ownCDataRela + (u32)sc]), e.be, e.is64};
+        rela(cr, T, (u64)siteOff, s, type, a, e.owned[ownCData + (u32)sc], T.wordBits() / 8);
+        e.owned[ownCDataRela + (u32)sc] = std::move(cr.b);
+        continue;
+      }
       rela(rd, T, r.off, s, type, a, k ? o.relro : o.data, T.wordBits() / 8);
     }
     e.owned[OWN_RELA_DATA + k] = std::move(rd.b);
     relaSec(k ? ".data.rel.ro" : ".data", secIdx[sect], e.owned[OWN_RELA_DATA + k]);
   }
+  for (u32 c = 0; c < cDataIdx.n; c++)
+    relaSec(S(cDataSyms[c]), cDataIdx[c], e.owned[ownCDataRela + c]);
   for (u32 k = 0; k < dbg.n; k++) {
     Out rd{Vec<u8>(), e.be, e.is64};
     for (DwarfFix& f : dbg[k].fixes) {
-      u32 s = f.target == DS_TEXT ? textSym : f.target >= DS_RODATA ? secSym[f.target - DS_RODATA]
-                                                                    : dbgSym[f.target];
-      rela(rd, T, f.off, s, f.size == 4 ? T.elfAbs32 : T.elfAbsWord, f.addend, dbg[k].data, f.size);
+      u32 s;
+      i64 a = f.addend;
+      if (f.target == DS_TEXT) {
+        // remap unfiltered .text offsets into filtered .text or custom code sections
+        i32 ci;
+        i64 cd;
+        routeCode((u32)f.addend, ci, cd);
+        s = ci >= 0 ? cCodeSecSym[(u32)ci] : textSym;
+        a += cd;
+      } else if (f.target >= DS_RODATA) {
+        u8 sect = (u8)(f.target - DS_RODATA);
+        i64 off = 0;
+        i32 dc = routeData(sect, (u64)f.addend, off);
+        if (dc >= 0) {
+          s = cDataSecSym[(u32)dc];
+          a = off;
+        } else {
+          s = secSym[sect];
+        }
+      } else {
+        s = dbgSym[f.target];
+      }
+      rela(rd, T, f.off, s, f.size == 4 ? T.elfAbs32 : T.elfAbsWord, a, dbg[k].data, f.size);
     }
     e.owned[OWN_RELA_DBG + k] = std::move(rd.b);
     relaSec(dbg[k].name, dbgIdx[k], e.owned[OWN_RELA_DBG + k]);

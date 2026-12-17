@@ -111,6 +111,8 @@ struct Unroller {
         case Op::Syscall:
         case Op::MemCopy:
         case Op::MemSet:
+        case Op::AtomicRmw:
+        case Op::AtomicCmpXchg:
         case Op::Asm:
         case Op::Switch:
         case Op::JumpTable:

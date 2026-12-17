@@ -19,6 +19,7 @@
 // vregs to a subset of their class (byte registers of i386). Classes may
 // share registers (x86 xmm, AArch64 v: floats and vectors); the spill hooks
 // get the vreg's class, slots its size (vectors: the unit's width).
+#include <algorithm>
 #include <cmath>
 #include "codegen/cfg.h"
 #include "codegen/frame.h"
@@ -1057,7 +1058,7 @@ struct Allocator {
                                              u32& callsCur, double* cost);
   [[gnu::noinline]] void linearScan();
   [[gnu::noinline]] void rewriteLoopSpills(Vec<u8>& split);
-  [[gnu::noinline]] void computeSplitDbg(Vec<i32>& varMap, Vec<MInst>& dbgPool, Vec<Vec<i32>>& dbgIn, u32& nsv);
+  [[gnu::noinline]] void computeSplitDbg(Vec<i32>& varMap, Vec<MInst>& dbgPool, Vec<u32>& dbgHash, Vec<Vec<i32>>& dbgIn, u32& nsv);
   [[gnu::noinline]] void rewriteOperands();
 };
 
@@ -2233,18 +2234,45 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
   spillEverywhere(f, T, sp, split, remat, rdefIdx, rematDefs, slot, L, at, ltSplits);
 }
 
-static RIVR_NOINLINE i32 internDbg(Vec<MInst>& dbgPool, const MInst& dm) {
-  for (u32 k = 0; k < dbgPool.n; k++) {
-    const MInst& o = dbgPool[k];
-    if (o.sym == dm.sym && o.aux == dm.aux && o.r[0] == dm.r[0] && o.r[1] == dm.r[1] &&
-        o.imm == dm.imm && o.coff == dm.coff)
-      return (i32)k;
+// interns a debug marker's location in dbgPool, O(1) through an open-addressed
+// index (dbgHash, slot = pool index + 1, 0 empty) kept at most half full
+static RIVR_NOINLINE i32 internDbg(Vec<MInst>& dbgPool, Vec<u32>& dbgHash, const MInst& dm) {
+  auto hashOf = [](const MInst& m) -> u64 {
+    u64 h = 0x9e3779b97f4a7c15ull;
+    auto mix = [&](u64 v) { h = (h ^ v) * 0xff51afd7ed558ccdull; h ^= h >> 32; };
+    mix(m.sym);
+    mix(m.aux);
+    mix(((u64)m.r[0] << 32) | m.r[1]);
+    mix((u64)m.imm);
+    mix((u32)m.coff);
+    return h;
+  };
+  auto same = [](const MInst& o, const MInst& m) {
+    return o.sym == m.sym && o.aux == m.aux && o.r[0] == m.r[0] && o.r[1] == m.r[1] && o.imm == m.imm && o.coff == m.coff;
+  };
+  if (dbgHash.n < 2 * (dbgPool.n + 1)) {
+    u32 cap = dbgHash.n ? dbgHash.n * 2 : 64;
+    while (cap < 2 * (dbgPool.n + 1))
+      cap *= 2;
+    dbgHash.assign(cap, 0);
+    for (u32 k = 0; k < dbgPool.n; k++) {
+      u32 sl = (u32)hashOf(dbgPool[k]) & (cap - 1);
+      while (dbgHash[sl])
+        sl = (sl + 1) & (cap - 1);
+      dbgHash[sl] = k + 1;
+    }
   }
+  u32 mask = dbgHash.n - 1, sl = (u32)hashOf(dm) & mask;
+  for (; dbgHash[sl]; sl = (sl + 1) & mask)
+    if (same(dbgPool[dbgHash[sl] - 1], dm))
+      return (i32)dbgHash[sl] - 1;
   dbgPool.push(dm);
+  dbgHash[sl] = dbgPool.n;
   return (i32)dbgPool.n - 1;
 }
 
-RIVR_NOINLINE void Allocator::computeSplitDbg(Vec<i32>& varMap, Vec<MInst>& dbgPool, Vec<Vec<i32>>& dbgIn, u32& nsv) {
+RIVR_NOINLINE void Allocator::computeSplitDbg(Vec<i32>& varMap, Vec<MInst>& dbgPool, Vec<u32>& dbgHash,
+                                              Vec<Vec<i32>>& dbgIn, u32& nsv) {
   u32 maxVar = 0;
   for (const MBlock& mb : f.blocks)
     for (const MInst& m : mb.insts)
@@ -2277,6 +2305,13 @@ RIVR_NOINLINE void Allocator::computeSplitDbg(Vec<i32>& varMap, Vec<MInst>& dbgP
   }
   Vec<i32> st;
   st.resize(nsv);
+  // each block's markers of tracked variables, interned once: (variable, pool id)
+  Vec<Vec<Pair<u32, i32>>> blockDbg;
+  blockDbg.resize(nb);
+  for (u32 b = 0; b < nb; b++)
+    for (const MInst& m : f.blocks[b].insts)
+      if ((m.flags & MF_DBG) && m.sym < varMap.n && varMap[m.sym] >= 0)
+        blockDbg[b].push(makePair((u32)varMap[m.sym], internDbg(dbgPool, dbgHash, m)));
   for (bool changed = true; changed;) {
     changed = false;
     for (u32 b = 0; b < nb; b++) {
@@ -2295,9 +2330,8 @@ RIVR_NOINLINE void Allocator::computeSplitDbg(Vec<i32>& varMap, Vec<MInst>& dbgP
         continue;
       for (u32 k = 0; k < nsv; k++)
         dbgIn[b][k] = st[k];
-      for (const MInst& m : f.blocks[b].insts)
-        if ((m.flags & MF_DBG) && m.sym < varMap.n && varMap[m.sym] >= 0)
-          st[(u32)varMap[m.sym]] = internDbg(dbgPool, m);
+      for (const Pair<u32, i32>& d : blockDbg[b])
+        st[d.first] = d.second;
       bool diff = !done[b];
       for (u32 k = 0; k < nsv && !diff; k++)
         diff = dbgOut[b][k] != st[k];
@@ -2334,6 +2368,19 @@ void Allocator::rewriteOperands() {
   for (u32 x = 0; x < nv; x++)
     if (sc.callSplit[x] && assign[x] >= 0)
       splitVregs.push(x);
+  // call sites come in increasing position (pu = 2 * idx): a sweep over the
+  // split vregs by start, keeping the live ones and a range cursor each,
+  // finds those live across a call without scanning every split vreg
+  Vec<u32> svByStart, svActive, svCur;
+  u32 svNext = 0;
+  if (splitVregs.n) {
+    for (u32 k = 0; k < splitVregs.n; k++)
+      if (live[splitVregs[k]].n)
+        svByStart.push(k);
+    std::sort(svByStart.p, svByStart.p + svByStart.n,
+              [&](u32 a, u32 b) { return live[splitVregs[a]][0].s < live[splitVregs[b]][0].s; });
+    svCur.assign(splitVregs.n, 0);
+  }
 
   // Call saves live only from the store to the reload around one call.
   // Classes of equal size and alignment share a pool, sized by peak demand.
@@ -2351,10 +2398,11 @@ void Allocator::rewriteOperands() {
   // track active OP_DBG markers for variables referencing callSplit vregs
   Vec<i32> varMap;
   Vec<MInst> dbgPool;
+  Vec<u32> dbgHash;
   Vec<Vec<i32>> dbgIn;
   u32 nsv = 0;
   if (splitVregs.n)
-    computeSplitDbg(varMap, dbgPool, dbgIn, nsv);
+    computeSplitDbg(varMap, dbgPool, dbgHash, dbgIn, nsv);
   if (!anySpill && !splitVregs.n && !sp.isHome.n) {
     for (u32 b = 0; b < nb; b++) {
       MBlock& mb = f.blocks[b];
@@ -2429,7 +2477,7 @@ void Allocator::rewriteOperands() {
       // debug markers are no uses, their vregs map to the final location
       if (m.flags & MF_DBG) {
         if (nsv && m.sym < varMap.n && varMap[m.sym] >= 0)
-          curDbg[(u32)varMap[m.sym]] = internDbg(dbgPool, m);
+          curDbg[(u32)varMap[m.sym]] = internDbg(dbgPool, dbgHash, m);
         mapDbg(m, nullptr, callSlot);
         (after.n ? after : out).push(m);
         continue;
@@ -2441,16 +2489,32 @@ void Allocator::rewriteOperands() {
       if (splitVregs.n && csIdx < callSites.n && callSites[csIdx].idx == curIdx) {
         const CallSite& cs = callSites[csIdx++];
         u32 used[RC_COUNT] = {};
-        for (u32 x : splitVregs)
-          if (live[x].covers(cs.pu) && live[x].covers(cs.pd)) {
-            liveSplits.push(x);
-            if (remat[x])
-              continue;
-            u8 c = f.vclass[x], g = group[c];
-            if (used[g] == pool[g].n)
-              pool[g].push(allocSpillSlot(f, T, c));
-            callSlot[x] = pool[g][used[g]++];
-          }
+        while (svNext < svByStart.n && live[splitVregs[svByStart[svNext]]][0].s <= cs.pu)
+          svActive.push(svByStart[svNext++]);
+        u32 w = 0;
+        for (u32 k = 0; k < svActive.n; k++) {
+          u32 a = svActive[k];
+          const Ranges& R = live[splitVregs[a]];
+          if (R[R.n - 1].e < cs.pu)
+            continue;  // ended before this call: never live across a later one
+          svActive[w++] = a;
+          u32 c = svCur[a];
+          bool atU = R.coversFrom(cs.pu, c);
+          svCur[a] = c;
+          if (atU && R.coversFrom(cs.pd, c))
+            liveSplits.push(splitVregs[a]);
+        }
+        svActive.resize(w);
+        // the order of the full scan (ascending vreg): slot assignment unchanged
+        std::sort(liveSplits.p, liveSplits.p + liveSplits.n);
+        for (u32 x : liveSplits) {
+          if (remat[x])
+            continue;
+          u8 c = f.vclass[x], g = group[c];
+          if (used[g] == pool[g].n)
+            pool[g].push(allocSpillSlot(f, T, c));
+          callSlot[x] = pool[g][used[g]++];
+        }
       }
       // spill code of a home slot again on the register (or scratch) of its vreg
       if (m.flags & MF_FRAME && m.sym < sp.isHome.n && sp.isHome[m.sym] && isAccess(f, T, m)) {

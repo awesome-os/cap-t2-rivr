@@ -302,7 +302,7 @@ bool addressEscapes(Inst* x, Vec<Inst*>* uses) {
 void escapeAnalysis(IRModule& m, bool program) {
   m.escapes.resize(m.globals.n);
   for (u32 g = 0; g < m.globals.n; g++)
-    m.escapes[g] = !program && m.globals[g].exported;
+    m.escapes[g] = (!program && m.globals[g].exported) || m.globals[g].section;
   // an address in data escapes
   for (const Global& g : m.globals)
     for (const GlobalRef& r : g.refs)
@@ -1658,6 +1658,12 @@ void irPrint(IRModule& m, FILE* out, const Vec<u8>* only) {
           break;
         case Op::Load: fprintf(out, "%c%u%s", i->sign ? 's' : 'u', i->size * 8, i->vol ? " volatile" : ""); break;
         case Op::Store: fprintf(out, "%u%s", i->size * 8, i->vol ? " volatile" : ""); break;
+        case Op::AtomicRmw: {
+          const char* sub = i->imm == 0x00 ? "add" : i->imm == 0x40 ? "or" : i->imm == 0x50 ? "and" : i->imm == 0xa0 ? "xor" : i->imm == 0xe0 ? "xchg" : "?";
+          fprintf(out, "%u %s", i->size * 8, sub);
+          break;
+        }
+        case Op::AtomicCmpXchg: fprintf(out, "%u", i->size * 8); break;
         case Op::Crc32: fprintf(out, "%s%u", i->aux ? "c" : "", i->size * 8); break;
         case Op::Call:
         case Op::Func: fprintf(out, " %s", S(m.funcs[i->imm]->name)); break;

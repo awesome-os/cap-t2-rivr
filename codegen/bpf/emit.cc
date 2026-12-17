@@ -114,8 +114,8 @@ BPF::BPF(bool be) {
   elfMachine = 247;  // EM_BPF
   pageSize = 4096;
   baseAddr = 0x10000;
-  elfAbsWord = 1;  // R_BPF_64_64
-  elfAbs32 = 2;    // R_BPF_64_ABS32
+  elfAbsWord = 2;  // R_BPF_64_ABS64 (data words; R_BPF_64_64 is only for lddw)
+  elfAbs32 = 3;    // R_BPF_64_ABS32
   dwarfSP = R10;
   dwarfRA = 11;
   cfaEntry = 131072;

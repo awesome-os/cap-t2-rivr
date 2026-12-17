@@ -8,6 +8,7 @@
 // is a DW_TAG_inlined_subroutine with .debug_ranges, its variables inside.
 #include "codegen/dwarf.h"
 #include "codegen/link.h"
+#include <algorithm>
 #include <unistd.h>
 
 namespace {
@@ -643,6 +644,75 @@ void line(DebugSection& s, Obj& o, ObjTarget& T, const Layout& L) {
   }
   w.u8_(0);
   w.lengthEnd(hdr);
+  // with custom code sections (section("...")) functions land in different
+  // ELF sections: one sequence per function, each from its own set_address
+  bool split = false;
+  for (const ObjFunc& f : o.funcs)
+    split |= f.emitted && f.section;
+  if (split) {
+    struct Span {
+      u32 off, end;
+    };
+    Vec<Span> spans;
+    for (const ObjFunc& f : o.funcs)
+      if (f.emitted && f.size)
+        spans.push(Span{f.off, f.off + f.size});
+    std::sort(spans.p, spans.p + spans.n, [](const Span& a, const Span& b) { return a.off < b.off; });
+    u32 cur = 0;
+    bool open = false;
+    u64 addr = 0, end = 0;
+    u32 file = 1;
+    i64 ln = 1;
+    auto close = [&]() {
+      if (!open)
+        return;
+      if (end > addr) {
+        w.u8_(DW_LNS_advance_pc);
+        w.uleb(end - addr);
+      }
+      w.u8_(0);
+      w.uleb(1);
+      w.u8_(DW_LNE_end_sequence);
+      open = false;
+    };
+    for (LineRow& r : o.lines) {
+      while (cur < spans.n && spans[cur].end <= r.off)
+        cur++;
+      if (cur >= spans.n || r.off < spans[cur].off)
+        continue;  // outside any function (start code)
+      if (!open || end != spans[cur].end) {
+        close();
+        w.u8_(0);
+        w.uleb(1 + w.asz);
+        w.u8_(DW_LNE_set_address);
+        w.text(spans[cur].off);
+        addr = spans[cur].off;
+        end = spans[cur].end;
+        file = 1;
+        ln = 1;
+        open = true;
+      }
+      if (r.file + 1 != file) {
+        file = r.file + 1;
+        w.u8_(DW_LNS_set_file);
+        w.uleb(file);
+      }
+      if ((i64)r.line != ln) {
+        w.u8_(DW_LNS_advance_line);
+        w.sleb((i64)r.line - ln);
+        ln = r.line;
+      }
+      if (r.off != addr) {
+        w.u8_(DW_LNS_advance_pc);
+        w.uleb(r.off - addr);
+        addr = r.off;
+      }
+      w.u8_(DW_LNS_copy);
+    }
+    close();
+    w.lengthEnd(len);
+    return;
+  }
   w.u8_(0);
   w.uleb(1 + w.asz);
   w.u8_(DW_LNE_set_address);
