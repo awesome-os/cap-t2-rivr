@@ -69,4 +69,15 @@ fn main() {
     blur3x3(&o1[0], &c[0], 3, 3);
     sobel(&o2[0], &c[0], 3, 3);
     printf("%d\n", (hash(&o1[0], 3 * 3) * 3 + hash(&o2[0], 3 * 3)) as i64);
+    // absolute differences; motion vectors of 64 x 48 and 37 x 35 (partial blocks)
+    h = 0;
+    for (isize k = 0; k < countof(len); k += 1) {
+        isize n = len[k], o = k % 3;
+        absdiff(&o1[o], &a[o], &b[0], n);
+        h = h * 7 + hash(&o1[o], n);
+    }
+    printf("%d\n", h as i64);
+    motion(&o1[0], &a[0], &b[1], 64, 48);
+    motion(&o2[0], &c[3], &a[0], 37, 35);
+    printf("%d\n", (hash(&o1[0], 12) * 3 + hash(&o2[0], 4)) as i64);
 }

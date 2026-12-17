@@ -14,7 +14,9 @@
   void p##adds(uint8_t*, const uint8_t*, const uint8_t*, ptrdiff_t); \
   void p##threshold(uint8_t*, const uint8_t*, uint8_t, ptrdiff_t); \
   void p##blur3x3(uint8_t*, const uint8_t*, ptrdiff_t, ptrdiff_t); \
-  void p##sobel(uint8_t*, const uint8_t*, ptrdiff_t, ptrdiff_t);
+  void p##sobel(uint8_t*, const uint8_t*, ptrdiff_t, ptrdiff_t); \
+  void p##absdiff(uint8_t*, const uint8_t*, const uint8_t*, ptrdiff_t); \
+  void p##motion(uint8_t*, const uint8_t*, const uint8_t*, ptrdiff_t, ptrdiff_t);
 DECL()
 C_BUILDS(C_DECL)
 
@@ -28,10 +30,12 @@ struct Impl {
   void (*threshold)(uint8_t*, const uint8_t*, uint8_t, ptrdiff_t);
   void (*blur3x3)(uint8_t*, const uint8_t*, ptrdiff_t, ptrdiff_t);
   void (*sobel)(uint8_t*, const uint8_t*, ptrdiff_t, ptrdiff_t);
+  void (*absdiff)(uint8_t*, const uint8_t*, const uint8_t*, ptrdiff_t);
+  void (*motion)(uint8_t*, const uint8_t*, const uint8_t*, ptrdiff_t, ptrdiff_t);
 };
-#define IMPL(name, p) {name, p##rgba_gray, p##planar_gray, p##rgb_ycbcr, p##blend, p##adds, p##threshold, p##blur3x3, p##sobel}
+#define IMPL(name, p) {name, p##rgba_gray, p##planar_gray, p##rgb_ycbcr, p##blend, p##adds, p##threshold, p##blur3x3, p##sobel, p##absdiff, p##motion}
 
-enum { W = 1920, H = 1080, N = W * H, REPS = 20, KERNELS = 8 };
+enum { W = 1920, H = 1080, N = W * H, REPS = 20, KERNELS = 10 };
 static uint8_t rgba[4 * N], plane[3][N], out[3][N], ref[3][N];
 
 static void run(const struct Impl* m, int k, uint8_t (*o)[N]) {
@@ -43,7 +47,9 @@ static void run(const struct Impl* m, int k, uint8_t (*o)[N]) {
   case 4: m->adds(o[0], plane[0], plane[1], N); break;
   case 5: m->threshold(o[0], plane[0], 100, N); break;
   case 6: m->blur3x3(o[0], plane[0], W, H); break;
-  default: m->sobel(o[0], plane[0], W, H); break;
+  case 7: m->sobel(o[0], plane[0], W, H); break;
+  case 8: m->absdiff(o[0], plane[0], plane[1], N); break;
+  default: m->motion(o[0], plane[0], plane[1], W, H); break;
   }
 }
 
@@ -65,8 +71,8 @@ int main(int argc, char** argv) {
     }
   int c = argc > 2 && !strcmp(argv[2], "c");
   if (c)
-    printf("%-22s %8s %8s %8s %8s %8s %8s %8s %8s  (Mpixel/s)\n", "", "rgba-y", "planar-y", "ycbcr", "blend", "adds",
-           "thresh", "blur", "sobel");
+    printf("%-22s %8s %8s %8s %8s %8s %8s %8s %8s %8s %8s  (Mpixel/s)\n", "", "rgba-y", "planar-y", "ycbcr", "blend",
+           "adds", "thresh", "blur", "sobel", "absdiff", "motion");
   for (int m = 0; m < (c ? NBUILDS : 1); m++) {
     struct Timing times[KERNELS];
     printf("%-22s", impls[m].name);

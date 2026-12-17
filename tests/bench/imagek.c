@@ -83,3 +83,40 @@ void K(sobel)(uint8_t* out, const uint8_t* src, ptrdiff_t w, ptrdiff_t h) {
     }
   }
 }
+
+void K(absdiff)(uint8_t* out, const uint8_t* a, const uint8_t* b, ptrdiff_t n) {
+  for (ptrdiff_t i = 0; i < n; i++) out[i] = a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+}
+
+enum { MB = 16, MR = 2 };
+
+static uint32_t K(sad)(const uint8_t* a, const uint8_t* b, ptrdiff_t stride) {
+  uint32_t s = 0;
+  for (ptrdiff_t y = 0; y < MB; y++)
+    for (ptrdiff_t x = 0; x < MB; x++) {
+      int32_t d = a[y * stride + x] - b[y * stride + x];
+      s += d < 0 ? -d : d;
+    }
+  return s;
+}
+
+void K(motion)(uint8_t* out, const uint8_t* cur, const uint8_t* ref, ptrdiff_t w, ptrdiff_t h) {
+  ptrdiff_t k = 0;
+  for (ptrdiff_t by = 0; by + MB <= h; by += MB)
+    for (ptrdiff_t bx = 0; bx + MB <= w; bx += MB) {
+      uint32_t best = 0xffffffff;
+      ptrdiff_t bi = 0, j = 0;
+      for (ptrdiff_t dy = -MR; dy <= MR; dy++)
+        for (ptrdiff_t dx = -MR; dx <= MR; dx++, j++) {
+          ptrdiff_t y0 = by + dy, x0 = bx + dx;
+          if (y0 >= 0 && x0 >= 0 && y0 + MB <= h && x0 + MB <= w) {
+            uint32_t s = K(sad)(&cur[by * w + bx], &ref[y0 * w + x0], w);
+            if (s < best) {
+              best = s;
+              bi = j;
+            }
+          }
+        }
+      out[k++] = bi;
+    }
+}

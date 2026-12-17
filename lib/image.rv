@@ -1,6 +1,7 @@
 // rivr - 8-bit image kernels as plain loops: gray from RGBA and from
 // planes (BT.601), RGB to YCbCr (libjpeg's jccolor.c fixed point), alpha
-// blending, saturating add, threshold, 3x3 Gaussian blur and Sobel edges
+// blending, saturating add, threshold, 3x3 Gaussian blur, Sobel edges,
+// absolute differences and block motion search
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -94,6 +95,56 @@ pub fn sobel(*u8 out, *u8 src, isize w, isize h) {
                 i32 m = (if (gx < 0) -gx else gx) + (if (gy < 0) -gy else gy);
                 o[x] = (if (m > 255) 255 else m) as u8;
             }
+        }
+    }
+}
+
+// |a - b| of two planes (frame differences)
+pub fn absdiff(*u8 out, *u8 a, *u8 b, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        out[i] = if (a[i] > b[i]) a[i] - b[i] else b[i] - a[i];
+}
+
+const isize MB = 16;
+const isize MR = 2;
+
+// the sum of absolute differences of the MB x MB blocks at a and b
+fn u32 sad(*u8 a, *u8 b, isize stride) {
+    u32 s = 0;
+    for (isize y = 0; y < MB; y += 1) {
+        for (isize x = 0; x < MB; x += 1) {
+            i32 d = a[y * stride + x] as i32 - b[y * stride + x] as i32;
+            s += (if (d < 0) -d else d) as u32;
+        }
+    }
+    s
+}
+
+// block motion search: per MB x MB block of cur (in raster order) the
+// offset of ref within -MR..MR in both directions, inside the image, of the
+// least sum of absolute differences (the first in raster order of equal
+// ones) as its index (dy + MR) * (2 MR + 1) + dx + MR
+pub fn motion(*u8 out, *u8 cur, *u8 ref, isize w, isize h) {
+    isize k = 0;
+    for (isize by = 0; by + MB <= h; by += MB) {
+        for (isize bx = 0; bx + MB <= w; bx += MB) {
+            u32 best = 0xffffffff;
+            isize bi = 0, j = 0;
+            for (isize dy = -MR; dy <= MR; dy += 1) {
+                for (isize dx = -MR; dx <= MR; dx += 1) {
+                    isize y0 = by + dy, x0 = bx + dx;
+                    if y0 >= 0 && x0 >= 0 && y0 + MB <= h && x0 + MB <= w {
+                        u32 s = sad(&cur[by * w + bx], &ref[y0 * w + x0], w);
+                        if s < best {
+                            best = s;
+                            bi = j;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            out[k] = bi as u8;
+            k += 1;
         }
     }
 }
