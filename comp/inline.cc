@@ -755,7 +755,7 @@ struct Inliner {
       if (gc <= SMALL || gc > SPEC_MAX)
         continue;
       u64 mask = 0, branches = 0, forwarded = 0, repeated = 0;
-      bool bsp = false;
+      bool bsp = g->variadic;
       for (Block* b : g->blocks)
         for (Inst* i : b->insts) {
           if (i->dead)
@@ -931,7 +931,7 @@ struct Inliner {
     for (u32 gi = 0; gi < origN; gi++) {
       IRFunc* g = M.funcs[gi];
       if (rec[gi] || !internalCalls[gi] || inlineable[gi] || g->inlineHint || (M.hasMain && gi == M.mainIdx) ||
-          g->sret || g->abi.pop || g->abi.retTy.n > 1 || g->blocks.n < 3 || gCost[gi] <= SMALL)
+          g->sret || g->variadic || g->abi.pop || g->abi.retTy.n > 1 || g->blocks.n < 3 || gCost[gi] <= SMALL)
         continue;
       bool hasBsp = false;
       for (Block* b : g->blocks)
@@ -1252,7 +1252,7 @@ struct Inliner {
     // functions that read their register stack frame (Op::Bsp) keep it
     Vec<u8> own;
     for (IRFunc* f : M.funcs) {
-      bool b = false;
+      bool b = f->variadic;
       for (Block* x : f->blocks)
         for (Inst* i : x->insts)
           b |= !i->dead && i->op == Op::Bsp;

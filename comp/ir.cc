@@ -131,7 +131,8 @@ static constexpr char opNames[] =
     "uavg\0"
     "fp\0"
     "atomic_rmw\0"
-    "atomic_cmpxchg\0";
+    "atomic_cmpxchg\0"
+    "vastart\0";
 static_assert(countStrs(opNames) == (u32)Op::COUNT, "opNames out of sync");
 
 const char* opName(Op o) { return nthStr(opNames, (int)o); }
@@ -1660,7 +1661,11 @@ void irPrint(IRModule& m, FILE* out, const Vec<u8>* only) {
         case Op::Load: fprintf(out, "%c%u%s", i->sign ? 's' : 'u', i->size * 8, i->vol ? " volatile" : ""); break;
         case Op::Store: fprintf(out, "%u%s", i->size * 8, i->vol ? " volatile" : ""); break;
         case Op::AtomicRmw: {
-          const char* sub = i->imm == 0x00 ? "add" : i->imm == 0x40 ? "or" : i->imm == 0x50 ? "and" : i->imm == 0xa0 ? "xor" : i->imm == 0xe0 ? "xchg" : "?";
+          const char* sub = i->imm == 0x00 ? "add" : i->imm == 0x40 ? "or"
+                                                 : i->imm == 0x50   ? "and"
+                                                 : i->imm == 0xa0   ? "xor"
+                                                 : i->imm == 0xe0   ? "xchg"
+                                                                    : "?";
           fprintf(out, "%u %s", i->size * 8, sub);
           break;
         }

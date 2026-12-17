@@ -10,12 +10,13 @@
 
 namespace {
 
-#define C_KEYWORDS(X)                                                                                         \
+#define C_KEYWORDS(X)                                                                                               \
   X(auto) X(break) X(case) X(char) X(const) X(continue) X(default) X(do) X(double) X(else) X(enum) X(extern) \
   X(float) X(for) X(goto) X(if) X(inline) X(int) X(long) X(register) X(restrict) X(return) X(short) X(signed) \
   X(sizeof) X(static) X(struct) X(switch) X(typedef) X(union) X(unsigned) X(void) X(volatile) X(while) \
   X(_Alignas) X(_Alignof) X(_Bool) X(_Noreturn) X(_Static_assert) X(_Thread_local) X(_Atomic) X(_Complex) \
-  X(_Generic) X(__attribute__) X(__asm__) X(__extension__) X(__typeof__) X(__builtin_offsetof) X(__builtin_va_list) X(_Float16)
+  X(_Generic) X(__attribute__) X(__asm__) X(__extension__) X(__typeof__) X(__builtin_offsetof) X(__builtin_va_list) \
+  X(__builtin_va_start) X(__builtin_va_end) X(__builtin_va_arg) X(__builtin_va_copy) X(_Float16)
 
 enum Kw : u8 {
   K_NONE,
@@ -133,7 +134,7 @@ struct CParser {
   };
   Vec<Undo> undo;
   u32 depth = 0;
-  Type *tchar, *tlong, *tulong, *tdots, *tnoproto, *tldouble, *tvalist;
+  Type *tchar, *tlong, *tulong, *tdots, *tnoproto, *tldouble, *tvalist, *tvaTag = nullptr;
   Vec<Pair<Type*, Type*>> fnTypes;  // a function's type (void of elem) by its pointer's
   u32 statics = 0;
 
@@ -178,7 +179,39 @@ struct CParser {
     tldouble = types.A.make<Type>();
     tldouble->kind = Type::Float;
     tldouble->bits = 128;
-    tvalist = types.ptr(types.tvoid);
+    if (T.cc == CC_SYSV_X64) {
+      CStruct* vs = A.make<CStruct>();
+      vs->name = strtab.intern("__rivr_va_tag");
+      vs->size = 24;
+      vs->align = 8;
+      vs->state = 2;
+      Vec<Field> fs;
+      auto addF = [&](const char* nm, Type* fty, u64 off) {
+        Field f;
+        f.name = strtab.intern(nm);
+        f.ty = fty;
+        f.off = off;
+        fs.push(f);
+        Member_ mb;
+        mb.name = f.name;
+        mb.ty = fty;
+        mb.off = off;
+        mb.field = (i32)fs.n - 1;
+        vs->members.push(mb);
+      };
+      addF("gp_offset", types.tu32, 0);
+      addF("fp_offset", types.tu32, 4);
+      addF("overflow_arg_area", types.ptr(types.tu8), 8);
+      addF("reg_save_area", types.ptr(types.tu8), 16);
+      vs->fields = A.slice(fs);
+      tvaTag = types.A.make<Type>();
+      tvaTag->kind = Type::Struct;
+      tvaTag->sd = vs;
+      vs->ty = tvaTag;
+      tvalist = types.array(tvaTag, 1);
+    } else {
+      tvalist = types.ptr(types.tvoid);
+    }
     // rivr's exported functions and globals are visible to C
     for (Func* f : m.funcs)
       if (f->pub && f->checked && f->ty) {
@@ -657,7 +690,6 @@ struct CParser {
         Member_ x;
         x.name = dc.name;
         x.ty = dc.ty;
-        noLongDouble(x.ty, dc.loc);
         if (accept(T_COLON)) {
           i64 w = constInt("a bit-field's width");
           if (!isInt(x.ty) || w < 0 || w > (x.ty->kind == Type::Bool ? 1 : (i64)x.ty->bits) || (!w && x.name))
@@ -816,13 +848,13 @@ struct CParser {
       declarator(t, cnst, d);
       return;
     }
-    while (accept(T_STAR) || key()) {
-      if (key()) {
+    for (;;)
+      if (accept(T_STAR))
+        t = ptrTo(t);
+      else if (key() == K_const || key() == K_volatile || key() == K_restrict)
         at++;
-        continue;
-      }
-      t = ptrTo(t);
-    }
+      else
+        break;
     d.loc = loc();
     if (k() == T_IDENT)
       d.name = toks[at++].s;
@@ -2014,6 +2046,99 @@ struct CParser {
     case T_STR: return string();
     default: break;
     }
+    if (key() == K___builtin_va_start || key() == K___builtin_va_end ||
+        key() == K___builtin_va_copy || key() == K___builtin_va_arg) {
+      u8 bk = key();
+      at++;
+      expect(T_LPAREN);
+      if (T.cc != CC_SYSV_X64)
+        cError(l, "stdarg builtins are not supported on this target yet");
+      auto vaPtr = [&](Expr* e) -> Expr* {
+        e = rv(e);
+        if (e->ty->plain() != types.ptr(tvaTag))
+          cError(e->loc, "expected va_list");
+        return e;
+      };
+      auto vaField = [&](Var* pv, u32 idx) -> Expr* {
+        const Field& fd = tvaTag->sd->fields[idx];
+        Expr* f = mk(EK::Field, fd.ty, l);
+        f->a = nameOf(pv, l);
+        f->sym = fd.name;
+        f->ival = (i64)fd.off;
+        return f;
+      };
+      if (bk == K___builtin_va_start) {
+        if (!fn || !fn->variadic)
+          cError(l, "va_start used in a non-variadic function");
+        Expr* ap = vaPtr(assignment());
+        expect(T_COMMA);
+        assignment();
+        expect(T_RPAREN);
+        Expr* c = mk(EK::Call, types.tvoid, l);
+        c->builtin = BI_VASTART;
+        Vec<Expr*> a;
+        a.push(ap);
+        c->args = A.slice(a);
+        return c;
+      }
+      if (bk == K___builtin_va_end) {
+        Expr* ap = vaPtr(assignment());
+        expect(T_RPAREN);
+        return retypeVoid(ap);
+      }
+      if (bk == K___builtin_va_copy) {
+        Expr* d = vaPtr(assignment());
+        expect(T_COMMA);
+        Expr* s = vaPtr(assignment());
+        expect(T_RPAREN);
+        return retypeVoid(assign(deref(d, l), deref(s, l), l));
+      }
+      // __builtin_va_arg(ap, T): System V AMD64 ABI 3.5.7
+      Expr* ap = vaPtr(assignment());
+      expect(T_COMMA);
+      Type* ty = typeName_();
+      expect(T_RPAREN);
+      needComplete(ty, l);
+      noLongDouble(ty, l);
+      if (ty->kind == Type::Struct || ty->kind == Type::Array)
+        cError(l, "va_arg of aggregate type is not supported yet");
+      bool isFp = ty->isFloat();
+      u32 offField = isFp ? 1 : 0;
+      i64 limit = isFp ? 160 : 40;
+      i64 step = isFp ? 16 : 8;
+      Type* pu8 = types.ptr(types.tu8);
+      Vec<Stmt*> ss;
+      Var* pv = newVar(0, types.ptr(tvaTag), l);
+      ss.push(let(pv, ap, l));
+      Var* ov = newVar(0, types.tu32, l);
+      ss.push(let(ov, vaField(pv, offField), l));
+      Var* av = newVar(0, pu8, l);
+      ss.push(let(av, nullptr, l));
+      // then: a = p->reg_save_area + o; p->offset = o + step;
+      Vec<Stmt*> th;
+      Expr* ptrAdd = mk(EK::Binary, pu8, l);
+      ptrAdd->op = T_PLUS;
+      ptrAdd->a = vaField(pv, 3);
+      ptrAdd->b = cast(nameOf(ov, l), tintptr());
+      th.push(exprStmt(assign(nameOf(av, l), ptrAdd, l)));
+      th.push(exprStmt(assign(vaField(pv, offField), binary(T_PLUS, nameOf(ov, l), num(step, types.tu32, l), l), l)));
+      // else: a = p->overflow_arg_area; p->overflow_arg_area = a + 8;
+      Vec<Stmt*> el;
+      el.push(exprStmt(assign(nameOf(av, l), vaField(pv, 2), l)));
+      Expr* ovAdd = mk(EK::Binary, pu8, l);
+      ovAdd->op = T_PLUS;
+      ovAdd->a = nameOf(av, l);
+      ovAdd->b = num(8, tintptr(), l);
+      el.push(exprStmt(assign(vaField(pv, 2), ovAdd, l)));
+      Stmt* ifs = mkS(SK::If, l);
+      ifs->e = binary(T_LE, nameOf(ov, l), num(limit, types.tu32, l), l);
+      ifs->then_ = mkS(SK::Block, l);
+      ifs->then_->body = A.slice(th);
+      ifs->else_ = mkS(SK::Block, l);
+      ifs->else_->body = A.slice(el);
+      ss.push(ifs);
+      return seq(ss, deref(retype(nameOf(av, l), types.ptr(ty)), l));
+    }
     if (key() == K___builtin_offsetof) {
       at++;
       expect(T_LPAREN);
@@ -2162,7 +2287,13 @@ struct CParser {
                                                                                                        : UINT32_MAX; }
   static Type* subType(Type* t, u32 n) { return t->kind == Type::Struct ? ((CStruct*)t->sd)->members[n].ty : t->elem; }
   bool strInit(Type* t, Init* i) {
-    bool brace = k() == T_LBRACE && k(1) == T_STR && (k(2) == T_RBRACE || (k(2) == T_COMMA && k(3) == T_RBRACE));
+    bool brace = false;
+    if (k() == T_LBRACE && k(1) == T_STR) {
+      u32 j = 2;
+      while (k(j) == T_STR)
+        j++;
+      brace = k(j) == T_RBRACE || (k(j) == T_COMMA && k(j + 1) == T_RBRACE);
+    }
     if (t->kind != Type::Array || !isChar(t->elem) || (k() != T_STR && !brace))
       return false;
     at += brace;
@@ -2486,8 +2617,15 @@ struct CParser {
     if (x)
       x->defined = true;
     Type* ft = d.ty->elem;
-    if (variadic(ft))
-      cError(d.loc, "definitions of functions with '...' are not supported yet");
+    if (variadic(ft)) {
+      if (T.cc != CC_SYSV_X64)
+        cError(d.loc, "definitions of functions with '...' are not supported yet");
+      f->variadic = true;
+      Vec<Type*> fixed;
+      for (u32 k = 0; k + 1 < ft->params.n; k++)
+        fixed.push(ft->params[k]);
+      ft = types.fn(ft->elem, fixed);
+    }
     if (noproto(ft)) {
       Vec<Type*> none;
       ft = types.fn(ft->elem, none);

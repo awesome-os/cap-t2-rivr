@@ -51,7 +51,7 @@ struct Types {
   Type *terr, *tvoid, *tbool, *ti8, *ti16, *ti32, *ti64, *tu8, *tu16, *tu32, *tu64;
   Type *tf16, *tf32, *tf64;
   Type *tisize, *tusize;
-  Type* tcount;       // the vector registers a C call of '...' uses (x86-64: in al)
+  Type* tcount;      // the vector registers a C call of '...' uses (x86-64: in al)
   u32 ptrBytes = 8;  // target pointer size
   u32 maxAlign = 0;  // the largest scalar alignment, 0: their size
   void init(u32 ptrBytes, u32 maxAlign);
@@ -136,6 +136,7 @@ enum Builtin : u8 { BI_NONE,
                     BI_ATOMIC_XOR,
                     BI_ATOMIC_XCHG,
                     BI_ATOMIC_CMPXCHG,
+                    BI_VASTART,
                     BI_COUNT };
 enum class EK : u8 { Int,
                      Float,
@@ -423,6 +424,7 @@ struct Func {
   bool checked = false;
   bool inlineHint = false;   // 'inline fn'
   bool cConv = false;        // 'fn cdecl'
+  bool variadic = false;     // C function defined with '...'
   Sym section = 0;           // custom ELF section name, 0 = default
   bool pub = false;          // exported, visible in every file
   Func* nextSame = nullptr;  // other functions of the name, in other files

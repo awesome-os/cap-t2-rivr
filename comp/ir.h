@@ -217,6 +217,7 @@ enum class Op : u8 {
   Fp,             // as Sp, the frame pointer of a target that bases CFAs on it (IRModule::framePtr: RISC-V s0)
   AtomicRmw,      // args[0]=ptr, args[1]=val; size=4|8, imm=subOp (0x00 add, 0x40 or, 0x50 and, 0xa0 xor, 0xe0 xchg)
   AtomicCmpXchg,  // args[0]=ptr, args[1]=expected, args[2]=desired; size=4|8
+  VaStart,        // args[0]=va_list ptr, args[1]=vaSave slot ptr
   COUNT,
 };
 
@@ -484,6 +485,8 @@ struct IRFunc {
   bool exported = false;  // pub (and main): a global symbol, a root of objects
   bool cConv = false;     // 'fn cdecl': the C convention where the default is another
   bool sret = false;      // the result through memory, the first argument its address
+  bool variadic = false;  // C function defined with '...'
+  u32 vaSaveSlot = ~0u;   // stack slot holding the saved register arguments of a variadic function
   Vec<InlineSite> sites;  // Loc::site - 1
 
   ~IRFunc();
@@ -533,7 +536,7 @@ struct Global {
   u64 size = 0;
   bool exported = false;
   bool undef = false;  // defined by another object
-  bool near = false;  // in the window around gp (ObjTarget::gpWindow)
+  bool near = false;   // in the window around gp (ObjTarget::gpWindow)
 };
 struct DbgGlobal {
   Sym name;
@@ -871,8 +874,8 @@ struct IRModule {
 inline bool isCmp(Op o) { return o >= Op::Eq && o <= Op::LeU; }
 inline bool isCall(Op o) { return o == Op::Call || o == Op::CallInd; }
 inline bool isFCmp(Op o) { return o >= Op::FEq && o <= Op::FLe; }
-inline bool isMemWrite(Op o) { return o == Op::MemCopy || o == Op::MemSet || o == Op::AtomicRmw || o == Op::AtomicCmpXchg; }
-inline bool isMemOp(Op o) { return o == Op::MemCopy || o == Op::MemSet || o == Op::AtomicRmw || o == Op::AtomicCmpXchg; }
+inline bool isMemWrite(Op o) { return o == Op::MemCopy || o == Op::MemSet || o == Op::AtomicRmw || o == Op::AtomicCmpXchg || o == Op::VaStart; }
+inline bool isMemOp(Op o) { return o == Op::MemCopy || o == Op::MemSet || o == Op::AtomicRmw || o == Op::AtomicCmpXchg || o == Op::VaStart; }
 inline bool wantMemOp(const IRModule& m, Op o, i64 constLen) {
   (void)o;
   if (!(m.features & FT_REP_MEM))
@@ -895,7 +898,7 @@ inline bool isPure(Op o) {
            b(Op::Switch) | b(Op::JumpTable) | b(Op::CountSet) | b(Op::CountBr) |
            b(Op::VLen) | b(Op::VStore) | b(Op::VLoaded) | b(Op::Prefetch) |
            b(Op::BuildError) | b(Op::SlotEnd) | b(Op::Bsp) | b(Op::MemCopy) |
-           b(Op::MemSet) | b(Op::Asm) | b(Op::AtomicRmw) | b(Op::AtomicCmpXchg);
+           b(Op::MemSet) | b(Op::Asm) | b(Op::AtomicRmw) | b(Op::AtomicCmpXchg) | b(Op::VaStart);
   };
   static constexpr u64 IMPURE[2] = {m(0), m(1)};
   u32 v = (u32)o;
@@ -921,11 +924,11 @@ inline bool isMemOrAddrOp(Op o) {
   auto bitHi = [](Op x) constexpr -> u64 { return (u32)x >= 64 && (u32)x < 128 ? 1ull << ((u32)x - 64) : 0; };
   constexpr u64 lo = bit(Op::Load) | bit(Op::Store) | bit(Op::VLoad) | bit(Op::VStore) |
                      bit(Op::Call) | bit(Op::CallInd) | bit(Op::Syscall) | bit(Op::MemCopy) |
-                     bit(Op::MemSet) | bit(Op::Asm) | bit(Op::AtomicRmw) | bit(Op::AtomicCmpXchg) | bit(Op::Ret) | bit(Op::Slot) | bit(Op::Global) |
+                     bit(Op::MemSet) | bit(Op::Asm) | bit(Op::AtomicRmw) | bit(Op::AtomicCmpXchg) | bit(Op::VaStart) | bit(Op::Ret) | bit(Op::Slot) | bit(Op::Global) |
                      bit(Op::Add) | bit(Op::Sub) | bit(Op::Phi) | bit(Op::Select);
   constexpr u64 hi = bitHi(Op::Load) | bitHi(Op::Store) | bitHi(Op::VLoad) | bitHi(Op::VStore) |
                      bitHi(Op::Call) | bitHi(Op::CallInd) | bitHi(Op::Syscall) | bitHi(Op::MemCopy) |
-                     bitHi(Op::MemSet) | bitHi(Op::Asm) | bitHi(Op::AtomicRmw) | bitHi(Op::AtomicCmpXchg) | bitHi(Op::Ret) | bitHi(Op::Slot) | bitHi(Op::Global) |
+                     bitHi(Op::MemSet) | bitHi(Op::Asm) | bitHi(Op::AtomicRmw) | bitHi(Op::AtomicCmpXchg) | bitHi(Op::VaStart) | bitHi(Op::Ret) | bitHi(Op::Slot) | bitHi(Op::Global) |
                      bitHi(Op::Add) | bitHi(Op::Sub) | bitHi(Op::Phi) | bitHi(Op::Select);
   u32 k = (u32)o;
   return k < 64 ? ((lo >> k) & 1) != 0 : k < 128 ? ((hi >> (k - 64)) & 1) != 0

@@ -386,6 +386,14 @@ struct Lower {
       }
       return vnEmit(Op::Global, nullptr, nullptr, IT_W, M.ehFrame);
     }
+    if (e->builtin == BI_VASTART) {
+      Inst* ap = rval(e->args[0]);
+      Inst* s = emit(Op::VaStart, ap, vaSave);
+      s->ty = IT_VOID;
+      memSync();
+      mem.clear();
+      return nullptr;
+    }
     if (e->builtin == BI_STACK_POINTER || e->builtin == BI_PROGRAM_COUNTER)
       return emit(e->builtin == BI_STACK_POINTER ? Op::Sp : Op::Pc);
     // flushes the register stack or windows; the backing store (IA-64) or 0
@@ -916,6 +924,7 @@ struct Lower {
   Vec<AbiSig> sigs;
   Vec<u8> sigDone;
   Inst* sretPtr = nullptr;  // the hidden result pointer of this function
+  Inst* vaSave = nullptr;   // register save area slot of a variadic function
 
   // scalar fields of an aggregate at their offsets, overlapping in unions;
   // depth 1 are its own fields, in marks those within arrays (1) and unions (2)
@@ -2646,6 +2655,7 @@ struct Lower {
     f->loc = curLoc = fn->loc;
     f->index = fn->index;
     f->cConv = fn->cConv;
+    f->variadic = fn->variadic;
     f->nparams = fn->params.n;
     f->inlineHint = fn->inlineHint;
     f->exported = fn->pub;
@@ -2692,6 +2702,13 @@ struct Lower {
     };
     sretPtr = sig.sret ? arg(IT_W) : nullptr;
     f->sret = sig.sret;
+    vaSave = nullptr;
+    if (f->variadic) {
+      u32 id = f->slots.n;
+      f->slots.push(Slot{176, 16});
+      f->vaSaveSlot = id;
+      vaSave = slotAt(id);
+    }
     for (AbiPart& p : sig.params)
       for (AbiPiece& x : p.pieces)
         pargs.push(arg(x.ty));
