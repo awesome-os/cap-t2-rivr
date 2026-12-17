@@ -2043,11 +2043,44 @@ struct Sel : ISel {
         s.r[0] = _h1;
       }
       break;
-    // POWER8: the zero lanes' byte bits gathered by vbpermq with the bit
-    // numbers 8 j of the bytes in lane order j, the first by leading zeros
     case ::Op::VFirst: {
-      if (!vsx())
-        fatal("internal: VFirst without VSX");
+      if (!vsx()) {
+        // AltiVec: the zero lanes complemented through a slot, its words in
+        // memory order (lwbrx little endian); each word's leading zeros added
+        // while all before it are zero (the sum r is 32 j: (r + 128 - 32 j) >> 7)
+        u32 n = newV(RC_VEC), addr = newV(), r = 0, ra = reg(a);
+        putR(VNOR, n, ra, ra);
+        mf.slots.push(MSlot{16, 16, 0});
+        u32 sl = mf.slots.n - 1;
+        atSlot(putI(ADDI, addr, R1, 0), 0, sl);
+        putS(STVX, addr, n, 0);
+        for (u32 j = 0; j < 4; j++) {
+          u32 w = newV(), c = newV(), p = addr;
+          if (be) {
+            atSlot(putI(LWZ, w, R1, 0), j * 4, sl);
+          } else {
+            if (j)
+              putI(ADDI, p = newV(), addr, j * 4);
+            putI(LWBRX, w, p, 0);
+          }
+          putI(CNTLZW, c, w, 0);
+          if (!j) {
+            r = c;
+            continue;
+          }
+          u32 z = newV(), f = newV(), mk = newV(), t = newV(), s = newV();
+          putI(ADDI, z, r, 128 - 32 * j);
+          putI(SRWI, f, z, 7);
+          putI(NEG, mk, f, 0);
+          putR(AND, t, c, mk);
+          putR(ADD, s, r, t);
+          r = s;
+        }
+        putI(SRWI, v(i), r, 3 + k);
+        break;
+      }
+      // POWER8: the zero lanes' byte bits gathered by vbpermq with the bit
+      // numbers 8 j of the bytes in lane order j, the first by leading zeros
       u32 z = kreg(0), c = newV(RC_VEC), p = newV(RC_VEC), n = newV(RC_VEC), g = newV(RC_VEC), r = newV(), q = newV(), ra = reg(a);
       putI(LVSL, c, z, 0);
       if (!be) {

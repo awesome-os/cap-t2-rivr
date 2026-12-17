@@ -836,7 +836,7 @@ MInst PPC::addIndex(u32 d, u32 base, u32 index, u32 shift) {
   return mR(ADD, d, base, index);
 }
 
-// AltiVec (G4, 970): aligned accesses, integer lanes up to 32 bits, 16- and
+// AltiVec (G4, 970): aligned accesses (search loops too), integer lanes up to 32 bits, 16- and
 // 32-bit multiplication; f32 add, sub and mul (vmaddfp with -0), no division;
 // AltiVec may flush denormals. POWER8's VMX and VSX: misaligned accesses,
 // 64-bit lanes, 32-bit multiplication, f32 and f64 with division. Both:
@@ -883,6 +883,7 @@ bool PPC::enableExt(std::string_view name) {
     return true;
   }
   vec.align = 16;
+  vec.alignSearch = true;
   vec.realign = vec.unpack = true;
   for (u32 k = 0; k < 3; k++)
     vec.caps[k] = VC_INT | VC_ROT | VC_CMP | VC_LT | VC_LTU | VC_USAT | VC_SMIN | VC_UMIN | VC_RED | (k ? (u32)(VC_MUL | VC_WIDEN) : 0u) | (k < 2 ? (u32)VC_NARROW : 0u);

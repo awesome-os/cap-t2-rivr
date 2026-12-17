@@ -1,0 +1,35 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: cpu ext
+// a search loop on AltiVec, whose loads must be aligned: scalar steps to an
+// aligned index, aligned vectors, the first stopping lane (VFirst through
+// memory) at every offset and length; the byte's sign tested by andi.
+// ir-target: ppc
+// ir-flags: --cpu 7400
+// ir: vload
+// asm: andi.
+
+const isize N = 96;
+
+[N]u8 buf;
+
+fn isize ascii(*u8 p, isize n) {
+    isize i;
+    for (i = 0; i < n && (p[i] & 0x80) == 0; i += 1) {}
+    i
+}
+
+fn isize main() {
+    isize bad = 0;
+    for (isize off = 0; off < 18; off += 1) {
+        for (isize stop = 0; stop <= 70; stop += 1) {
+            for (isize i = 0; i < N; i += 1)
+                buf[i] = (0x20 + i % 90) as u8;
+            buf[off + stop] = 0xc3;
+            bad += (ascii(&buf[off], N - off) != stop) as isize;
+            bad += (ascii(&buf[off], stop) != stop) as isize;
+        }
+    }
+    bad
+}
