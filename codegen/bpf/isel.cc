@@ -107,10 +107,9 @@ struct Sel : ISel {
   RIVR_NOINLINE void store(Inst* i) {
     Inst* val = i->args[1];
     MInst m;
-    if (isC(val) && fits32(val->imm)) {
+    if (isC(val) && fits32w(val->imm, i->size < 8)) {
       m.op = i->size == 1 ? STB : i->size == 2 ? STH : i->size == 4 ? STW : STDW;
       addBase(m, i->args[0], i->size);
-      // immediate store: r[0] = base, imm = disp, aux-encoded? No: encode value in coff!
       // Keep disp in imm (so patchFrame adjusts it for MF_FRAME) and store value in coff.
       m.coff = (i32)val->imm;
       put(m);
@@ -128,9 +127,10 @@ struct Sel : ISel {
     if (commut && isC(a) && !isC(b))
       std::swap(a, b);
     u32 rd = v(d);
-    if (ri != OP_COUNT && isC(b) && fits32(b->imm)) {
+    bool w32 = d->imm == 32;
+    if (ri != OP_COUNT && isC(b) && fits32w(b->imm, w32)) {
       copyTo(rd, a);
-      put2i(ri, rd, b->imm);
+      put2i(ri, rd, (i32)b->imm);
       return;
     }
     u32 rb = reg(b);
@@ -191,7 +191,7 @@ struct Sel : ISel {
       u16 rr = rem ? (w32 ? SMOD32 : SMOD64) : (w32 ? SDIV32 : SDIV64);
       u16 ri = rem ? (w32 ? SMOD32I : SMOD64I) : (w32 ? SDIV32I : SDIV64I);
       alu(rr, ri, i, i->args[0], i->args[1], false);
-      if (w32)
+      if (w32 && !(i->lowBits && i->lowBits <= 32))
         putI(MOVSX, d, d, 32);
       return;
     }
@@ -247,25 +247,27 @@ struct Sel : ISel {
     }
   }
 
-  // Prepare compare operands (a cc b), moving a fits32 constant to the right.
+  // Prepare compare operands (a cc b), moving a fits32(w) constant to the right.
   // Also recognizes Eq/Ne of a folded And against 0 for native BPF_JSET.
   void prepCmp(Inst* c, Inst*& a, Inst*& b, u8& cc) {
     if (Inst* ta = tested(c)) {
       a = ta->args[0];
       b = ta->args[1];
       cc = c->op == ::Op::Eq ? CNSET : CSET;
-      if (ta->imm == 32 || c->imm == 32)
+      bool w32 = ta->imm == 32 || c->imm == 32;
+      if (w32)
         cc |= CW32;
-      if (isC(a) && fits32(a->imm) && !(isC(b) && fits32(b->imm)))
+      if (isC(a) && fits32w(a->imm, w32) && !(isC(b) && fits32w(b->imm, w32)))
         std::swap(a, b);
       return;
     }
     a = c->args[0];
     b = c->args[1];
     cc = cmpCond(c->op);
-    if (c->imm == 32)
+    bool w32 = c->imm == 32;
+    if (w32)
       cc |= CW32;
-    if (isC(a) && fits32(a->imm) && !(isC(b) && fits32(b->imm))) {
+    if (isC(a) && fits32w(a->imm, w32) && !(isC(b) && fits32w(b->imm, w32))) {
       std::swap(a, b);
       cc = swapCond(cc);
     }
@@ -276,9 +278,9 @@ struct Sel : ISel {
     u8 cc;
     prepCmp(c, a, b, cc);
     u32 rd = v(c);
-    if (isC(b) && fits32(b->imm)) {
+    if (isC(b) && fits32w(b->imm, (cc & CW32) != 0)) {
       u32 ra = reg(a);
-      MInst m = mI(SETCCI, rd, ra, b->imm);
+      MInst m = mI(SETCCI, rd, ra, (i32)b->imm);
       m.aux = cc;
       put(m);
     } else {
@@ -291,11 +293,11 @@ struct Sel : ISel {
 
   RIVR_NOINLINE void emitJcc(Inst* a, Inst* b, u8 cc, u32 tgt) {
     MInst j;
-    if (isC(b) && fits32(b->imm)) {
+    if (isC(b) && fits32w(b->imm, (cc & CW32) != 0)) {
       j.op = JCCI;
       j.nu = 1;
       j.r[0] = reg(a);
-      j.imm = b->imm;
+      j.imm = (i32)b->imm;
     } else {
       j.op = JCC;
       j.nu = 2;
@@ -344,7 +346,10 @@ struct Sel : ISel {
 
   static bool isZeroExt32(Inst* x) {
     switch (x->op) {
+    case ::Op::Const: return (u64)x->imm <= UINT32_MAX;
     case ::Op::Load: return !x->sign && x->size <= 4;
+    case ::Op::AtomicRmw:
+    case ::Op::AtomicCmpXchg: return x->size == 4;
     case ::Op::ZExt: return x->imm <= 32;
     case ::Op::Bswap: return x->imm && x->imm <= 32;
     case ::Op::Eq:
@@ -378,14 +383,21 @@ struct Sel : ISel {
     }
     if (i->op == ::Op::ZExt) {
       if (bits == 32) {
-        if (isZeroExt32(i->args[0]))
+        if (isC(i->args[0]))
+          putU(MOV32I, d, (i32)(u32)i->args[0]->imm);
+        else if (isZeroExt32(i->args[0]))
           putI(P_MV, d, reg(i->args[0]));
         else
           putI(MOV32, d, reg(i->args[0]));
         return;
       }
       copyTo(d, i->args[0]);
-      put2i(AND64I, d, (1ll << bits) - 1);
+      if (bits < 32) {
+        put2i(AND64I, d, (i64)((1ull << bits) - 1));
+      } else {
+        put2i(LSH64I, d, 64 - bits);
+        put2i(RSH64I, d, 64 - bits);
+      }
       return;
     }
     if ((exts & EXT_V4) && (bits == 8 || bits == 16 || bits == 32)) {
@@ -411,6 +423,7 @@ struct Sel : ISel {
   void abiMoveArg(const ArgLoc& l, u32 val, u8, bool) override { putI(P_MV, R1 + l.reg, val); }
   void abiMoveRet(u32 dst, const ArgLoc& l, u8) override { putI(P_MV, dst, R0 + l.reg); }
   u32 abiRetReg(const ArgLoc& l) override { return R0 + l.reg; }
+  u32 abiRetBit(const ArgLoc& l) override { return bit(R0 + l.reg); }
   void call(Inst* i) { stdCall(i, P_CALL, P_CALLR); }
   bool tailOk(Inst*) override { return true; }
   void tailCall(Inst* i) override { stdTailCall(i, P_TAIL); }
@@ -521,7 +534,7 @@ struct Sel : ISel {
         prepCmp(c, a, b, cc);
         u32 ra = reg(a), tv = reg(i->args[1]), fv = reg(i->args[2]);
         MInst m;
-        if (isC(b) && fits32(b->imm)) {
+        if (isC(b) && fits32w(b->imm, (cc & CW32) != 0)) {
           m.op = SELECTCCI;
           m.nd = 1;
           m.nu = 3;
@@ -529,7 +542,7 @@ struct Sel : ISel {
           m.r[1] = ra;
           m.r[2] = tv;
           m.r[3] = fv;
-          m.imm = b->imm;
+          m.imm = (i32)b->imm;
           m.aux = cc;
         } else {
           u32 rb = reg(b);

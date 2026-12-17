@@ -3,6 +3,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "codegen/link.h"
+#include <algorithm>
 #include "codegen/dwarf.h"
 #include <sys/stat.h>
 
@@ -310,9 +311,10 @@ void addSymbols(ElfFile& e, const Obj& o, u16 textIdx, const u16* secIdx, u64 te
 void addGlobals(ElfFile& e, const Obj& o, u16 textIdx, const u16* secIdx, u64 textVA, const Layout& L, u8 startBind,
                 Vec<u32>& funcSym, Vec<u32>* dataSym, u8 funcOther = STV_DEFAULT,
                 const Vec<u16>* fSecOv = nullptr, const Vec<u32>* fOffOv = nullptr,
-                const Vec<u16>* dSecOv = nullptr, const Vec<u64>* dOffOv = nullptr) {
+                const Vec<u16>* dSecOv = nullptr, const Vec<u64>* dOffOv = nullptr,
+                u32 startOffOv = ~0u) {
   if (o.startSize)
-    e.globalC(e.T.startSym, startBind, STT_FUNC, textIdx, textVA + o.startOff, o.startSize);
+    e.globalC(e.T.startSym, startBind, STT_FUNC, textIdx, textVA + (startOffOv != ~0u ? startOffOv : o.startOff), o.startSize);
   for (u32 g = 0; g < o.dataOff.n; g++)
     if (o.dataExport[g] && o.dataSec[g] != Global::NONE) {
       u16 si = (dSecOv && (*dSecOv)[g]) ? (*dSecOv)[g] : secIdx[o.dataSec[g]];
@@ -430,11 +432,46 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
   Out types{Vec<u8>(), T.bigEndian, true};
   Vec<u8> strs;
   strs.push(0);
+  // Deduplicated BTF string table (prevents repeating file/section names per LineRow).
+  struct StrEnt {
+    u32 hash, off;
+  };
+  Vec<StrEnt> strTab;
   auto addStr = [&](const char* s) -> u32 {
+    if (!*s)
+      return 0;
+    u32 h = 2166136261u;
+    for (const char* p = s; *p; p++)
+      h = (h ^ (u8)*p) * 16777619u;
+    if (strTab.n) {
+      u32 mask = strTab.n - 1;
+      for (u32 slot = h & mask; strTab[slot].off; slot = (slot + 1) & mask)
+        if (strTab[slot].hash == h && strcmp((const char*)&strs[strTab[slot].off], s) == 0)
+          return strTab[slot].off;
+    }
     u32 off = strs.n;
-    for (; *s; s++)
-      strs.push((u8)*s);
+    for (const char* p = s; *p; p++)
+      strs.push((u8)*p);
     strs.push(0);
+    if (!strTab.n || (strs.n > strTab.n * 8)) {
+      u32 cap = strTab.n ? strTab.n * 2 : 64;
+      Vec<StrEnt> nt;
+      nt.assign(cap, StrEnt{0, 0});
+      u32 mask = cap - 1;
+      for (const StrEnt& e : strTab)
+        if (e.off) {
+          u32 sl = e.hash & mask;
+          while (nt[sl].off)
+            sl = (sl + 1) & mask;
+          nt[sl] = e;
+        }
+      strTab = std::move(nt);
+    }
+    u32 mask = strTab.n - 1;
+    u32 sl = h & mask;
+    while (strTab[sl].off)
+      sl = (sl + 1) & mask;
+    strTab[sl] = StrEnt{h, off};
     return off;
   };
   auto btfType = [&](u32 nameOff, u32 kind, u32 vlen, u32 sizeOrType) {
@@ -526,41 +563,60 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
   for (u32 c = 0; c < customCodeSyms.n; c++)
     emitSecFuncs(S(customCodeSyms[c]), customCodeIdx[c], false);
 
-  // .BTF.ext line_info grouped by code section when -g line rows are present
+  // .BTF.ext line_info grouped by code section in O(L log F) when -g line rows are present
   Out linfo{Vec<u8>(), T.bigEndian, true};
   if (o.lines.n) {
     linfo.u32_(16);  // line_info_rec_size = sizeof(bpf_line_info)
-    auto emitSecLines = [&](const char* secName, u16 matchIdx, bool isText) {
-      struct LRec {
-        u32 off, fileOff, line;
-      };
-      Vec<LRec> recs;
-      for (const LineRow& l : o.lines) {
-        for (u32 fi = 0; fi < o.funcs.n; fi++) {
-          if (!o.funcs[fi].emitted || l.off < o.funcs[fi].off || l.off >= o.funcs[fi].off + o.funcs[fi].size)
-            continue;
-          bool inSec = isText ? (fSecOv[fi] == 0) : (fSecOv[fi] == matchIdx);
-          if (inSec) {
-            const char* fn = (l.file < srcFiles.n) ? srcFiles[l.file].name : "";
-            recs.push(LRec{fOffOv[fi] + (l.off - o.funcs[fi].off), addStr(fn), l.line});
+    struct BSpan {
+      u32 off, end, fi, secBucket;
+    };
+    Vec<BSpan> spans;
+    for (u32 fi = 0; fi < o.funcs.n; fi++) {
+      if (!o.funcs[fi].emitted)
+        continue;
+      u32 bk = 0;
+      if (fSecOv[fi])
+        for (u32 c = 0; c < customCodeIdx.n; c++)
+          if (customCodeIdx[c] == fSecOv[fi]) {
+            bk = c + 1;
+            break;
           }
-          break;
-        }
+      spans.push(BSpan{o.funcs[fi].off, o.funcs[fi].off + o.funcs[fi].size, fi, bk});
+    }
+    std::sort(spans.p, spans.p + spans.n, [](const BSpan& a, const BSpan& b) { return a.off < b.off; });
+    struct LRec {
+      u32 off, fileOff, line;
+    };
+    Vec<Vec<LRec>> buckets;
+    buckets.resize(1 + customCodeSyms.n);
+    for (const LineRow& l : o.lines) {
+      u32 lo = 0, hi = spans.n;
+      while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (spans[mid].end <= l.off)
+          lo = mid + 1;
+        else
+          hi = mid;
       }
-      if (!recs.n)
-        return;
+      if (lo < spans.n && l.off >= spans[lo].off && l.off < spans[lo].end) {
+        u32 fi = spans[lo].fi;
+        const char* fn = (l.file < srcFiles.n) ? srcFiles[l.file].name : "";
+        buckets[spans[lo].secBucket].push(LRec{fOffOv[fi] + (l.off - o.funcs[fi].off), addStr(fn), l.line});
+      }
+    }
+    for (u32 bk = 0; bk < buckets.n; bk++) {
+      if (!buckets[bk].n)
+        continue;
+      const char* secName = bk == 0 ? ".text" : S(customCodeSyms[bk - 1]);
       linfo.u32_(addStr(secName));
-      linfo.u32_(recs.n);
-      for (const LRec& r : recs) {
+      linfo.u32_(buckets[bk].n);
+      for (const LRec& r : buckets[bk]) {
         linfo.u32_(r.off);
         linfo.u32_(r.fileOff);
-        linfo.u32_(0);           // line_off (optional source text)
-        linfo.u32_(r.line << 10);  // line_col = (line << 10) | col
+        linfo.u32_(0);
+        linfo.u32_(r.line << 10);
       }
-    };
-    emitSecLines(".text", 0, true);
-    for (u32 c = 0; c < customCodeSyms.n; c++)
-      emitSecLines(S(customCodeSyms[c]), customCodeIdx[c], false);
+    }
   }
 
   // Assemble .BTF header (24 bytes) + types + strings
@@ -573,10 +629,12 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
   btf.u32_(types.b.n);
   btf.u32_(types.b.n);  // str_off
   btf.u32_(strs.n);
-  for (u8 b : types.b)
-    btf.u8_(b);
-  for (u8 b : strs)
-    btf.u8_(b);
+  u32 bOff = btf.b.n;
+  btf.b.resize(bOff + types.b.n + strs.n);
+  if (types.b.n)
+    memcpy(&btf.b[bOff], types.b.p, types.b.n);
+  if (strs.n)
+    memcpy(&btf.b[bOff + types.b.n], strs.p, strs.n);
   btfOut = std::move(btf.b);
 
   // Assemble .BTF.ext header (32 bytes) + func_info + line_info
@@ -584,17 +642,19 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
   ext.u16_(0xeb9f);
   ext.u8_(1);
   ext.u8_(0);
-  ext.u32_(32);                       // hdr_len
-  ext.u32_(0);                        // func_info_off
-  ext.u32_(finfo.b.n);                // func_info_len
-  ext.u32_(finfo.b.n);                // line_info_off
-  ext.u32_(linfo.b.n);                // line_info_len
-  ext.u32_(finfo.b.n + linfo.b.n);    // core_relo_off
-  ext.u32_(0);                        // core_relo_len
-  for (u8 b : finfo.b)
-    ext.u8_(b);
-  for (u8 b : linfo.b)
-    ext.u8_(b);
+  ext.u32_(32);                     // hdr_len
+  ext.u32_(0);                      // func_info_off
+  ext.u32_(finfo.b.n);              // func_info_len
+  ext.u32_(finfo.b.n);              // line_info_off
+  ext.u32_(linfo.b.n);              // line_info_len
+  ext.u32_(finfo.b.n + linfo.b.n);  // core_relo_off
+  ext.u32_(0);                      // core_relo_len
+  u32 eOff = ext.b.n;
+  ext.b.resize(eOff + finfo.b.n + linfo.b.n);
+  if (finfo.b.n)
+    memcpy(&ext.b[eOff], finfo.b.p, finfo.b.n);
+  if (linfo.b.n)
+    memcpy(&ext.b[eOff + finfo.b.n], linfo.b.p, linfo.b.n);
   extOut = std::move(ext.b);
 }
 
@@ -726,6 +786,20 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
         dSecOv[g] = si;
   }
 
+  // Clear core data sections that contain only custom-section globals so libbpf
+  // does not see spurious .data/.rodata/.bss sections.
+  if (cDataSyms.n) {
+    bool hasCore[Global::NONE] = {};
+    for (u32 g = 0; g < o.dataOff.n; g++)
+      if (o.dataSec[g] != Global::NONE && !dSecOv[g])
+        hasCore[o.dataSec[g]] = true;
+    for (u32 k = 0; k < Global::NONE; k++)
+      if (secIdx[k] && !hasCore[k]) {
+        e.secs[secIdx[k]].data = nullptr;
+        e.secs[secIdx[k]].size = 0;
+      }
+  }
+
   u16 dbgIdx[DS_COUNT] = {};
   for (u32 k = 0; k < dbg.n; k++)
     dbgIdx[k] = e.section(dbg[k].name, SHT_PROGBITS, 0, 0, dbg[k].data.n, 1, &dbg[k].data);
@@ -746,6 +820,46 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   u32 dbgSym[DS_COUNT] = {};
   for (u32 k = 0; k < dbg.n; k++)
     dbgSym[k] = e.local("", STT_SECTION, dbgIdx[k], 0, 0);
+  // Helper to map an unfiltered o.text offset to its output section index and delta.
+  struct FSpan {
+    u32 off, end, fi;
+    i32 cIdx;
+  };
+  Vec<FSpan> fSpans;
+  if (filterText) {
+    for (u32 fi = 0; fi < o.funcs.n; fi++) {
+      if (!o.funcs[fi].emitted)
+        continue;
+      i32 cIdx = -1;
+      if (fSecOv[fi])
+        for (u32 c = 0; c < cCodeIdx.n; c++)
+          if (cCodeIdx[c] == fSecOv[fi]) {
+            cIdx = (i32)c;
+            break;
+          }
+      fSpans.push(FSpan{o.funcs[fi].off, o.funcs[fi].off + o.funcs[fi].size, fi, cIdx});
+    }
+    std::sort(fSpans.p, fSpans.p + fSpans.n, [](const FSpan& a, const FSpan& b) { return a.off < b.off; });
+  }
+  auto routeCode = [&](u32 off, i32& cIdx, i64& cDelta) {
+    cIdx = -1;
+    cDelta = 0;
+    if (!filterText)
+      return;
+    u32 lo = 0, hi = fSpans.n;
+    while (lo < hi) {
+      u32 mid = lo + (hi - lo) / 2;
+      if (fSpans[mid].end <= off)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (lo < fSpans.n && off >= fSpans[lo].off && off < fSpans[lo].end) {
+      cIdx = fSpans[lo].cIdx;
+      cDelta = (i64)fOffOv[fSpans[lo].fi] - (i64)fSpans[lo].off;
+    }
+  };
+
   Vec<Vec<ElfReloc>> perReloc;
   Vec<u32> label;
   perReloc.resize(o.relocs.n);
@@ -754,15 +868,20 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     T.elfRelocs(o.relocs[i], perReloc[i]);
     for (ElfReloc& x : perReloc[i])
       if (x.atLabel && !label[i]) {
+        i32 cIdx;
+        i64 cDelta;
+        routeCode(o.relocs[i].off, cIdx, cDelta);
         StrBuf name;
         name.put(".Lpcrel_hi").putU64(i);
-        label[i] = e.local(name.c_str(), STT_NOTYPE, textIdx, o.relocs[i].off, 0);
+        label[i] = e.local(name.c_str(), STT_NOTYPE, cIdx >= 0 ? cCodeIdx[(u32)cIdx] : textIdx,
+                           (u64)((i64)o.relocs[i].off + cDelta), 0);
       }
   }
   Vec<u32> funcSym;
   Vec<u32> dataSym;
   addSymbols(e, o, textIdx, secIdx, 0, L0, funcSym, dataSym, &fSecOv, &fOffOv, &dSecOv, &dOffOv);
-  addGlobals(e, o, textIdx, secIdx, 0, L0, STB_WEAK, funcSym, &dataSym, STV_DEFAULT, &fSecOv, &fOffOv, &dSecOv, &dOffOv);
+  addGlobals(e, o, textIdx, secIdx, 0, L0, STB_WEAK, funcSym, &dataSym, STV_DEFAULT, &fSecOv, &fOffOv, &dSecOv, &dOffOv,
+             filterText ? 0u : ~0u);
   // LS_GP is the linker's symbol (ppc64's .TOC.), undefined here
   u32 gpSym = 0;
   for (const Reloc& r : o.relocs)
@@ -784,20 +903,9 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   Out rt{Vec<u8>(), e.be, e.is64};
   for (u32 i = 0; i < o.relocs.n; i++) {
     const Reloc& r = o.relocs[i];
-    // Route relocations inside custom-section (or filtered .text) functions to their section.
-    i32 cIdx = -1;
-    i64 cDelta = 0;
-    for (u32 fi = 0; fi < o.funcs.n; fi++)
-      if (o.funcs[fi].emitted && r.off >= o.funcs[fi].off && r.off < o.funcs[fi].off + o.funcs[fi].size) {
-        cDelta = (i64)fOffOv[fi] - (i64)o.funcs[fi].off;
-        if (fSecOv[fi])
-          for (u32 c = 0; c < cCodeIdx.n; c++)
-            if (cCodeIdx[c] == fSecOv[fi]) {
-              cIdx = (i32)c;
-              break;
-            }
-        break;
-      }
+    i32 cIdx;
+    i64 cDelta;
+    routeCode(r.off, cIdx, cDelta);
     Out cTmp{cIdx >= 0 ? std::move(e.owned[ownCRela + (u32)cIdx]) : Vec<u8>(), e.be, e.is64};
     Out& dstR = cIdx >= 0 ? cTmp : rt;
     Vec<u8>& dstBytes = cIdx >= 0 ? e.owned[ownCCode + (u32)cIdx] : (filterText ? e.owned[ownText] : o.text);
@@ -830,9 +938,11 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
       if (r.sect != sect)
         continue;
       bool fn = r.skind != RS_DATA;
+      bool customD = !fn && dSecOv[r.sym] != 0;
       u32 type = r.skind == RS_FDESC ? T.elfFptrWord : T.elfAbsWord;
-      rela(rd, T, r.off, fn ? funcSym[r.sym] : secSym[o.dataSec[r.sym]], type, r.addend + (fn ? 0 : (i64)o.dataOff[r.sym]),
-           k ? o.relro : o.data, T.wordBits() / 8);
+      u32 s = fn ? funcSym[r.sym] : customD ? dataSym[r.sym] : secSym[o.dataSec[r.sym]];
+      i64 a = r.addend + (fn || customD ? 0 : (i64)o.dataOff[r.sym]);
+      rela(rd, T, r.off, s, type, a, k ? o.relro : o.data, T.wordBits() / 8);
     }
     e.owned[OWN_RELA_DATA + k] = std::move(rd.b);
     relaSec(k ? ".data.rel.ro" : ".data", secIdx[sect], e.owned[OWN_RELA_DATA + k]);

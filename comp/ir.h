@@ -855,8 +855,8 @@ struct IRModule {
 inline bool isCmp(Op o) { return o >= Op::Eq && o <= Op::LeU; }
 inline bool isCall(Op o) { return o == Op::Call || o == Op::CallInd; }
 inline bool isFCmp(Op o) { return o >= Op::FEq && o <= Op::FLe; }
-inline bool isMemWrite(Op o) { return o == Op::MemCopy || o == Op::MemSet; }
-inline bool isMemOp(Op o) { return o == Op::MemCopy || o == Op::MemSet; }
+inline bool isMemWrite(Op o) { return o == Op::MemCopy || o == Op::MemSet || o == Op::AtomicRmw || o == Op::AtomicCmpXchg; }
+inline bool isMemOp(Op o) { return o == Op::MemCopy || o == Op::MemSet || o == Op::AtomicRmw || o == Op::AtomicCmpXchg; }
 inline bool wantMemOp(const IRModule& m, Op o, i64 constLen) {
   (void)o;
   if (!(m.features & FT_REP_MEM))

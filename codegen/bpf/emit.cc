@@ -199,9 +199,19 @@ void BPF::finalize(MFunc& f) {
   f.frameSize = alignUp(off, maxAl);
   if ((ext & EXT_KERNEL) && f.frameSize > 512)
     fatal("bpf(+kernel): stack frame of '%s' exceeds 512-byte verifier limit (%lld)", S(f.name), (long long)f.frameSize);
-  // Reserve 8 bytes at [r10 - 8] as a temporary save slot when rewriting
-  // out-of-range (>32 KiB) frame loads/stores.
-  bool large = f.frameSize > 32768;
+  // Reserve 8 bytes at [r10 - 8] as a temporary save slot if any frame access
+  // (including negative peeled displacements) exceeds signed 16-bit range.
+  auto needsLarge = [&]() -> bool {
+    if (f.frameSize > 32768)
+      return true;
+    for (const MBlock& b : f.blocks)
+      for (const MInst& m : b.insts)
+        if (!(m.flags & MF_DBG) && (m.flags & MF_FRAME) && m.op != LASLOT)
+          if (!fits16(f.slots[m.sym].offset - f.frameSize + m.imm))
+            return true;
+    return false;
+  };
+  bool large = needsLarge();
   if (large) {
     f.frameSize = alignUp(f.frameSize + 8, maxAl);
     if (!fits32(-f.frameSize))
@@ -504,10 +514,10 @@ struct BpfEmitter : Emitter {
     }
     case SELECT: {
       u32 d = m.r[0], c = m.r[1], tv = m.r[2], fv = m.r[3];
-      if (d == tv && d != c) {
+      if (d == tv) {
         insn(BPF_JMP | CNE | BPF_K, c, 0, 1, 0);
         insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
-      } else if (d == fv && d != c) {
+      } else if (d == fv) {
         insn(BPF_JMP | CEQ | BPF_K, c, 0, 1, 0);
         insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
       } else if (d != c && d != fv) {
@@ -539,10 +549,10 @@ struct BpfEmitter : Emitter {
         std::swap(tv, fv);
       }
       bool aliasCmp = d == a || (regSrc && d == b);
-      if (d == tv && !aliasCmp) {
+      if (d == tv) {
         insn((u8)(jcls | cond | (regSrc ? BPF_X : BPF_K)), a, b, 1, imm);
         insn(BPF_ALU64 | 0xb0 | BPF_X, d, fv, 0, 0);
-      } else if (d == fv && !aliasCmp && cond != CSET) {
+      } else if (d == fv && cond != CSET) {
         insn((u8)(jcls | (invCond(cond) & ~CW32) | (regSrc ? BPF_X : BPF_K)), a, b, 1, imm);
         insn(BPF_ALU64 | 0xb0 | BPF_X, d, tv, 0, 0);
       } else if (!aliasCmp && d != fv) {
@@ -650,8 +660,8 @@ void BPF::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
 void BPF::elfRelocs(const Reloc& r, Vec<ElfReloc>& out) {
   switch (r.kind) {
   case REL_ABS64: out.push(ElfReloc{r.off, 1 /* R_BPF_64_64 */, 0, false}); break;
-  case REL_CALL:
-  case REL_JA: out.push(ElfReloc{r.off, 10 /* R_BPF_64_32 */, 0, false}); break;
+  case REL_CALL: out.push(ElfReloc{r.off, 10 /* R_BPF_64_32 */, 0, false}); break;
+  case REL_JA: fatal("bpf: baseline tail call in relocatable object requires --cpu +v4");
   default: fatal("internal: bpf elf reloc %u", r.kind);
   }
 }

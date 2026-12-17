@@ -90,13 +90,15 @@ struct VM {
   }
 
   u8* map(u64 addr, u64 len) {
-    if (addr >= STACK_BASE && addr + len <= STACK_BASE + STACK_SIZE)
+    if (addr >= STACK_BASE && len <= STACK_SIZE && addr - STACK_BASE <= STACK_SIZE - len)
       return &stack[addr - STACK_BASE];
-    if (addr >= HEAP_BASE && addr + len <= HEAP_BASE + HEAP_SIZE)
+    if (addr >= HEAP_BASE && len <= HEAP_SIZE && addr - HEAP_BASE <= HEAP_SIZE - len)
       return &heap[addr - HEAP_BASE];
-    for (Seg& s : segs)
-      if (addr >= s.va && addr + len <= s.end)
+    for (Seg& s : segs) {
+      u64 sz = s.end - s.va;
+      if (addr >= s.va && len <= sz && addr - s.va <= sz - len)
         return &s.data[addr - s.va];
+    }
     fprintf(stderr, "bpfrun: fault at 0x%llx (len %llu)\n", (unsigned long long)addr, (unsigned long long)len);
     std::exit(139);
   }
@@ -156,8 +158,10 @@ struct VM {
     case 215:  // NR_MUNMAP
       return 0;
     case 222: {  // NR_MMAP (r1=addr, r2=len, r3=prot, r4=flags, r5=fd)
+      if (r2 > HEAP_SIZE - heapBrk)
+        return -12;  // ENOMEM
       u64 sz = (r2 + 4095) & ~4095ull;
-      if (heapBrk + sz > HEAP_SIZE)
+      if (sz < r2 || sz > HEAP_SIZE - heapBrk)
         return -12;  // ENOMEM
       u64 a = HEAP_BASE + heapBrk;
       memset(&heap[heapBrk], 0, (size_t)sz);
@@ -216,11 +220,28 @@ struct VM {
       }
     };
 
+    // Cache the primary code segment containing entry for fast instruction fetch.
+    u64 textVa = 0, textSz = 0;
+    const u8* textPtr = nullptr;
+    for (const Seg& s : segs)
+      if (entry >= s.va && entry < s.end) {
+        textVa = s.va;
+        textSz = s.end - s.va;
+        textPtr = s.data.data();
+        break;
+      }
+
     for (;;) {
-      u8* ip = map(pc, 8);
+      const u8* ip = (textPtr && pc >= textVa && textSz >= 8 && pc - textVa <= textSz - 8)
+                         ? &textPtr[pc - textVa]
+                         : map(pc, 8);
       u8 opc = ip[0];
       u8 dst = be ? (ip[1] >> 4) : (ip[1] & 15);
       u8 src = be ? (ip[1] & 15) : (ip[1] >> 4);
+      if (dst >= 11 || src >= 11) {
+        fprintf(stderr, "bpfrun: invalid register dst=%u src=%u at 0x%llx\n", dst, src, (unsigned long long)pc);
+        return 132;
+      }
       i16 off = (i16)rd16(ip + 2, be);
       i32 imm = (i32)rd32(ip + 4, be);
       pc += 8;
@@ -312,7 +333,7 @@ struct VM {
           case 0x50: r[dst] = a & b; break;
           case 0x60: r[dst] = a << (b & 63); break;
           case 0x70: r[dst] = a >> (b & 63); break;
-          case 0x80: r[dst] = (u64)(-(i64)a); break;
+          case 0x80: r[dst] = 0ull - a; break;
           case 0x90:
             if (!b)
               r[dst] = a;
@@ -344,7 +365,7 @@ struct VM {
           case 0x50: r[dst] = a & b; break;
           case 0x60: r[dst] = a << (b & 31); break;
           case 0x70: r[dst] = a >> (b & 31); break;
-          case 0x80: r[dst] = (u32)(-(i32)a); break;
+          case 0x80: r[dst] = (u32)(0u - a); break;
           case 0x90:
             if (!b)
               r[dst] = a;

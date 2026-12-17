@@ -195,6 +195,7 @@ enum RelKind : u16 {
 
 inline bool fits16(i64 v) { return v >= -32768 && v <= 32767; }
 inline bool fits32(i64 v) { return v >= INT32_MIN && v <= INT32_MAX; }
+inline bool fits32w(i64 v, bool w32) { return w32 ? (fits32(v) || (u64)v <= UINT32_MAX) : fits32(v); }
 
 struct BPF : Target {
   explicit BPF(bool be = false);
@@ -207,6 +208,9 @@ struct BPF : Target {
   bool isCopy(const MInst& m, u32& d, u32& s) override;
   bool remat(const MInst& m) override {
     return (m.op == MOV64I || m.op == MOV32I || m.op == LDDW || m.op == LA || m.op == LAF) && m.nd == 1 && m.nu == 0;
+  }
+  u32 rematCost(const MInst& m) override {
+    return (m.op == LDDW || m.op == LA || m.op == LAF || m.op == LASLOT) ? 2 : 1;
   }
   bool invariant(const MInst& m) override { return remat(m) || m.op == LASLOT; }
   void finalize(MFunc& f) override;

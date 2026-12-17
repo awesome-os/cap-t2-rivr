@@ -1965,24 +1965,50 @@ void ISel::phiCopies(Block* b) {
         continue;
       copies.push(Copy{p, a, nullptr, dst, sv, false});
     }
-    for (u32 rem = copies.n; rem;) {
-      u32 ready = copies.n;
-      for (u32 j = 0; j < copies.n; j++) {
-        if (copies[j].done)
-          continue;
-        bool busy = false;
-        for (u32 k = 0; k < copies.n; k++)
-          if (!copies[k].done && copies[k].srcV == copies[j].dst) {
-            busy = true;
-            break;
-          }
-        if (!busy) {
-          ready = j;
-          break;
-        }
+    // O(P) parallel-copy sequentialization via destination-use reference counts.
+    u32 n = copies.n;
+    u32 cap = 16;
+    while (cap < n * 2)
+      cap <<= 1;
+    u32 mask = cap - 1;
+    Vec<u32> htKey, htVal;
+    htKey.assign(cap, ~0u);
+    htVal.assign(cap, ~0u);
+    for (u32 j = 0; j < n; j++) {
+      u32 sl = (copies[j].dst * 2654435761u) & mask;
+      while (htKey[sl] != ~0u)
+        sl = (sl + 1) & mask;
+      htKey[sl] = copies[j].dst;
+      htVal[sl] = j;
+    }
+    auto findDst = [&](u32 v) -> u32 {
+      u32 sl = (v * 2654435761u) & mask;
+      while (htKey[sl] != ~0u) {
+        if (htKey[sl] == v)
+          return htVal[sl];
+        sl = (sl + 1) & mask;
       }
-      if (ready < copies.n) {
-        Copy& c = copies[ready];
+      return ~0u;
+    };
+    Vec<u32> busy;
+    busy.assign(n, 0);
+    for (u32 j = 0; j < n; j++) {
+      u32 d = findDst(copies[j].srcV);
+      if (d != ~0u)
+        busy[d]++;
+    }
+    Vec<u32> readyQ;
+    for (u32 j = 0; j < n; j++)
+      if (!busy[j])
+        readyQ.push(j);
+    u32 scan = 0;
+    for (u32 rem = n; rem;) {
+      if (readyQ.n) {
+        u32 idx = readyQ.back();
+        readyQ.pop();
+        Copy& c = copies[idx];
+        if (c.done)
+          continue;
         if (c.src) {
           emitCopy(c.phi, c.dst, c.src);
         } else {
@@ -1993,18 +2019,23 @@ void ISel::phiCopies(Block* b) {
         }
         c.done = true;
         rem--;
+        u32 d = findDst(c.srcV);
+        if (d != ~0u && !copies[d].done && --busy[d] == 0)
+          readyQ.push(d);
       } else {
-        u32 j = 0;
-        while (copies[j].done)
-          j++;
-        Inst* src = copies[j].src;
-        u32 sv = copies[j].srcV, t = newV(cls(src));
+        while (copies[scan].done)
+          scan++;
+        Inst* src = copies[scan].src;
+        u32 sv = copies[scan].srcV, t = newV(cls(src));
         copyTo(t, src);
+        u32 d = findDst(sv);
         for (Copy& c : copies)
           if (!c.done && c.srcV == sv) {
             c.srcPhi = src;
             c.src = nullptr;
             c.srcV = t;
+            if (d != ~0u && !copies[d].done && --busy[d] == 0)
+              readyQ.push(d);
           }
       }
     }
