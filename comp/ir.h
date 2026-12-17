@@ -213,7 +213,7 @@ enum class Op : u8 {
   // inline assembly (M.asms[imm]): raw machine bytes with explicit register
   // inputs (args), outputs (result + CallRes), and clobbers
   Asm,
-  UAvg,  // unsigned rounded average of byte or halfword lanes, (a + b + 1) >> 1
+  UAvg,           // unsigned rounded average of byte or halfword lanes, (a + b + 1) >> 1
   Fp,             // as Sp, the frame pointer of a target that bases CFAs on it (IRModule::framePtr: RISC-V s0)
   AtomicRmw,      // args[0]=ptr, args[1]=val; size=4|8, imm=subOp (0x00 add, 0x40 or, 0x50 and, 0xa0 xor, 0xe0 xchg)
   AtomicCmpXchg,  // args[0]=ptr, args[1]=expected, args[2]=desired; size=4|8
@@ -605,6 +605,7 @@ enum Feature : u64 {
   FT_ERMS = 1ull << 42,     // x86 Enhanced REP MOVSB/STOSB
   FT_FSRM = 1ull << 43,     // x86 Fast Short REP MOVSB/STOSB
   FT_CCMP = 1ull << 44,     // compares under the condition of the one before (And, Or of compares)
+  FT_ANDN = 1ull << 45,     // and with a complement (And of a Not)
 };
 // a fused multiply-add instruction for float type ty
 inline bool hasFMA(u64 features, u8 ty) { return (features & FT_FMA) || (ty == IT_F32 && (features & FT_FMAF)); }
@@ -696,8 +697,11 @@ struct AddrModes {
   i32 fpDispLo = 0, fpDispHi = 0;  // float displacement range when narrower (0, 0: same)
   u8 post = 0, pre = 0, postReg = 0, preReg = 0;
   i16 updLo = 0, updHi = 0;
-  u8 intRegs = 16;  // allocatable integer registers (pointers beside them)
-  u8 fpRegs = 16;   // allocatable float registers (the x87 stack without others)
+  u8 updShift = 0;       // steps also by updLo .. updHi << 1 .. updShift
+  bool intStep = false;  // no update forms of float accesses
+  u8 fpNoIndex = 0;      // float sizes (bit log2) without index forms
+  u8 intRegs = 16;       // allocatable integer registers (pointers beside them)
+  u8 fpRegs = 16;        // allocatable float registers (the x87 stack without others)
   u32 log2(u32 size) const {
     u32 k = 0;
     while (k + 1 < countof(shifts) && (1u << k) < size)
@@ -712,7 +716,9 @@ struct AddrModes {
   u32 shiftsOf(u32 size) const { return shifts[log2(size)]; }
   // of a load or store of a value of type ty
   u32 shiftsOf(u32 size, u8 ty, bool store = false) const {
-    return (fpIndex || (store && noIntStoreIndex)) && !isFloatTy(ty) ? 0 : shifts[log2(size)];
+    if (isFloatTy(ty) ? fpNoIndex >> log2(size) & 1 : fpIndex || (store && noIntStoreIndex))
+      return 0;
+    return shifts[log2(size)];
   }
   bool dispFits(i64 d, bool fp = false) const {
     bool narrow = fp && (fpDispLo || fpDispHi);
@@ -721,11 +727,14 @@ struct AddrModes {
   // an update form of an access of size bytes stepping by c
   bool update(u32 size, bool store, i64 c, bool pre_, bool fp = false) const {
     u32 k = log2(size);
-    if (k > 3 || !((pre_ ? pre : post) >> (k + (store ? 4 : 0)) & 1))
+    if (k > 3 || (fp && intStep) || !((pre_ ? pre : post) >> (k + (store ? 4 : 0)) & 1))
       return false;
     if ((!updLo && !updHi) || (fp && fpStep))
       return c == (pre_ ? -(i64)size : (i64)size);
-    return c && c >= updLo && c <= updHi;
+    for (u32 s = 0; s <= updShift; s++)
+      if (!(c & ((1 << s) - 1)) && c >> s >= updLo && c >> s <= updHi)
+        return c != 0;
+    return false;
   }
   bool updateReg(u32 size, bool store, bool pre_, bool fp = false) const {
     u32 k = log2(size);
@@ -761,11 +770,11 @@ struct VecUnit {
   enum Dot4 : u8 { NONE,
                    U8S8,
                    U8U8 } dot4 = NONE;  // four products accumulated in a word
-  bool permPart = false;     // VStore aux 4 of fewer bytes than a block
-  bool slp = false;          // 2-wide f64 SLP (VPack, VSwap, 2-lane VLoad/VStore)
-  bool permMem = false;      // VPerm reads a constant control from memory (no register)
-  bool earlyUnroll = false;  // unroll fixed-width EarlyExit loops 4x
-  u8 entry = 0;              // bytes of an EarlyExit loop's single vectors ahead of its aligned loop, 0 = bytes
+  bool permPart = false;                // VStore aux 4 of fewer bytes than a block
+  bool slp = false;                     // 2-wide f64 SLP (VPack, VSwap, 2-lane VLoad/VStore)
+  bool permMem = false;                 // VPerm reads a constant control from memory (no register)
+  bool earlyUnroll = false;             // unroll fixed-width EarlyExit loops 4x
+  u8 entry = 0;                         // bytes of an EarlyExit loop's single vectors ahead of its aligned loop, 0 = bytes
   u32 width(u8 ty) const { return isVecFloat(ty) && fpBytes ? (u32)fpBytes : bytes; }
   u32 maxBytes() const { return fpBytes > bytes ? (u32)fpBytes : bytes; }
 };
@@ -850,6 +859,7 @@ struct IRModule {
   bool framePtr = false;            // Op::Fp reads the frame pointer (frame_pointer(), else 0)
   bool balance = false;             // sums as balanced trees (wide in-order issue)
   u8 unroll = 0;                    // runtime unrolling of small loops by up to this factor (--unroll)
+  bool unrollKnown = false;         // only those of constant trip counts
   i8 mainCalled = -1;               // -1 unknown, 0 main never called/addressed, 1 called/addressed
 };
 

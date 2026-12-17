@@ -1,0 +1,70 @@
+// T-Head's scalar extensions as the C906 has them: indexed and stepping
+// loads and stores, shift and add, bit fields, rotates, byte reversal,
+// leading zeros, multiply-add and conditional moves
+// ir-target: rv64
+// ir-flags: --cpu c906
+// asm: fld	fa0 <- a0, a1 << 3
+// asm: lw	a0 <- a0, a1 << 10
+// asm: th.addsl	a0 <- a0, a1, 2
+// asm: th.extu	a0 <- a0, 1157
+// asm: th.srriw	a0 <- a0, 7
+// asm: th.mula	a0 <- a0, a1, a2
+// asm: th.muls	a0 <- a0, a1, a2
+// asm: th.mvnez	a2 <- a2, a1, a0
+// asm: lbu	a1, a0 <- a0, 1
+// asm-not: addiw	a0 <- a0
+import std;
+
+pub fn f64 at(*f64 p, i32 i) {
+    p[i as isize]
+}
+
+pub fn u32 atu(*u32 p, u32 i) {
+    p[i as isize]
+}
+
+pub fn put(*u16 p, isize i, u16 v) {
+    p[i] = v;
+}
+
+pub fn u64 scaled(u64 a, u64 b) {
+    a + b * 4
+}
+
+pub fn u64 field(u64 x) {
+    x >> 5 & 0x3fff
+}
+
+pub fn u32 rot(u32 x) {
+    x >>> 7
+}
+
+pub fn u64 madd(u64 a, u64 b, u64 c) {
+    a + b * c
+}
+
+pub fn u64 msub(u64 a, u64 b, u64 c) {
+    a - b * c
+}
+
+pub fn i64 pick(i64 c, i64 a, i64 b) {
+    if (c != 0) a else b
+}
+
+pub fn u64 sum(*u8 p, isize n) {
+    u64 s = 0;
+    isize i;
+    for (i = 0; i < n; i += 1)
+        s = s * 31 + p[i] as u64;
+    s
+}
+
+fn main() {
+    [4]f64 d = [1.5, 2.5, 3.5, 4.5];
+    [4]u32 u = [1, 2, 3, 0x80000001];
+    [4]u16 h = [0, 0, 0, 0];
+    put(&h[0], 2, 77);
+    printf("%g %u %u\n", at(&d[0], 3), atu(&u[0], 3), h[2] as u32);
+    printf("%u %u %u\n", scaled(5, 7), field(0x123456789), rot(0x81));
+    printf("%u %u %d %d\n", madd(1, 2, 3), msub(10, 2, 3), pick(0, 1, 2), pick(9, 1, 2));
+}

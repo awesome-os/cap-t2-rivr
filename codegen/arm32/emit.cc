@@ -208,7 +208,7 @@ ARM32::ARM32() {
   shAdd = 0xfffffffe;  // add with a shifted register
   shAddCls = OC_SHIFT;
   features = FT_MUL | FT_ROT32 | FT_BSWAP | FT_MISALIGNED | FT_SELECT | FT_FSQRT | FT_FMINMAX | FT_FMOVE |
-             FT_INDEXED | FT_FDIV | FT_CARRY | FT_CLZ | FT_CTZ | FT_BITREV;
+             FT_INDEXED | FT_FDIV | FT_CARRY | FT_CLZ | FT_CTZ | FT_BITREV | FT_ANDN;
   // ldr/ldrb any shift of the index, ldrh unscaled; immediates of ldrh, ldrd: 8 bits
   addr.index(0);
   addr.shifts[0] = addr.shifts[2] = 0xff;

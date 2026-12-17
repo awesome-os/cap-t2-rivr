@@ -842,8 +842,8 @@ RIVR_NOINLINE static void configureIRModule(IRModule& M, Target& T, const Compil
     u8 tn = opt.cpu->tune;
     T.spreadRegs = opt.cpu->ooo && !opt.cpu->group ? ((tn & CT_VEC_INORDER ? 1 << RC_VEC : 0) | (tn & CT_FP_INORDER ? 1 << RC_FP : 0) | (tn & CT_SPREAD ? 1 << RC_INT : 0)) : 0xff;
   }
-  M.unroll = opt.unroll >= 0 ? (u8)opt.unroll : opt.cpu && opt.cpu->tune & CT_NO_UNROLL ? 0
-                                                                                        : 4;
+  M.unroll = opt.unroll >= 0 ? (u8)opt.unroll : 4;
+  M.unrollKnown = opt.unroll < 0 && opt.cpu && opt.cpu->tune & CT_NO_UNROLL;
   u8 md = opt.cpu && opt.cpu->cost ? opt.cpu->mulDigits(OC_MUL, T.shAddCls) : 0;
   M.mulDigits = opt.optSize && (features & FT_MUL) ? 0 : T.mulDigits > md ? T.mulDigits
                                                                           : md;

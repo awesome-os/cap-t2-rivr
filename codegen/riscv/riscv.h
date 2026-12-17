@@ -167,6 +167,23 @@ enum Op : u16 {
   BCLRI,
   BINVI,
   BEXTI,
+  // T-Head XTheadBa, XTheadBb, XTheadCondMov: d = a + (b << imm), rotates,
+  // bit fields (imm = msb << 6 | lsb), byte reversal, leading zeros; XTheadMac
+  // too: d = r[1], replaced by a where b is zero (nonzero) / plus or minus a * b
+  TH_ADDSL,
+  TH_SRRI,
+  TH_SRRIW,
+  TH_EXT,
+  TH_EXTU,
+  TH_REV,
+  TH_REVW,
+  TH_FF1,
+  TH_MVEQZ,
+  TH_MVNEZ,
+  TH_MULA,
+  TH_MULAW,
+  TH_MULS,
+  TH_MULSW,
   // V: vsetvli rd, rs1, imm = vtype; loads d, base and stores base, value
   VSETVLI,
   VLE8,
@@ -372,6 +389,7 @@ inline u8 fpFmt(u8 ty) { return ty == IT_F32 ? FMT_S : ty == IT_F64 ? FMT_D
                                                                     : FMT_Q; }
 
 // F_R1: R-type with one source and a fixed rs2 field
+// F_THA: R-type with imm added to funct7, F_THX: imm as the whole immediate, F_THT: sources r[2], r[3]
 // F_VSET vsetvli, F_VL/F_VS vector loads and stores, F_V OP-V arithmetic, F_VU splats
 // F_VM a mask unary (vs1 field fixed in rs2), F_VLS/F_VSS strided loads and stores (stride rs2 last)
 // F_VWR whole register loads and stores (nf from imm)
@@ -388,6 +406,9 @@ enum Fmt : u8 { F_R,
                 F_FP,
                 F_P,
                 F_R1,
+                F_THA,
+                F_THX,
+                F_THT,
                 F_VSET,
                 F_VL,
                 F_VS,
@@ -413,7 +434,13 @@ enum Ext : u32 { EXT_ZBA = 1u << 0,
                  EXT_XTHEADVECTOR = 1u << 11,
                  EXT_ZBC = 1u << 12,
                  EXT_ZCB = 1u << 13,
-                 EXT_ZVE32F = 1u << 14 };  // vector lanes of at most 32 bits
+                 EXT_ZVE32F = 1u << 14,  // vector lanes of at most 32 bits
+                 EXT_THBA = 1u << 15,
+                 EXT_THBB = 1u << 16,
+                 EXT_THCONDMOV = 1u << 17,
+                 EXT_THMAC = 1u << 18,
+                 EXT_THMEMIDX = 1u << 19,
+                 EXT_THFMEMIDX = 1u << 20 };
 
 struct OpInfo {
   u8 fmt, opc, f3, f7, rs2 = 0;
@@ -470,7 +497,7 @@ struct RISCV : Target {
     return true;
   }
   bool dispFits(const MInst& m, i64 d) override {
-    if ((m.flags & (MF_FRAME | MF_INARG | MF_DATA)) || !fits12(d))
+    if ((m.flags & (MF_FRAME | MF_INARG | MF_DATA)) || m.index || m.aux || !fits12(d))
       return false;
     u8 fmt = info[m.op].fmt;
     return fmt == F_LD || fmt == F_S;

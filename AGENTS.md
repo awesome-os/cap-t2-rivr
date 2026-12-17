@@ -122,7 +122,7 @@ settled: follow them, do not re-ask. README.md describes the current state.
 - RISC-V's models are such classes: `generic` an in-order dual-issue
   core and rv64's default schedule without `--cpu` (costs only, no
   extensions), `c906` an in-order single-issue core with the RVV 0.7.1 unit
-  (XTheadVector, lanes of at most 32 bits), `p550` an out-of-order
+  (XTheadVector, lanes of at most 32 bits) and T-Head's scalar extensions, `p550` an out-of-order
   three-wide core without vectors, `rva23` an out-of-order four-wide core
   with the RVA23U64 extensions. rv64's baseline is RV64GC (as gcc's and the Linux distributions');
   `--cpu -EXT` removes an extension (`-c`: RV64G), `+EXT` adds one.

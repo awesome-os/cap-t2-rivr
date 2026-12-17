@@ -183,6 +183,7 @@ const char* featureName(u64 bit) {
   case FT_ERMS: return "erms";
   case FT_FSRM: return "fsrm";
   case FT_CCMP: return "ccmp";
+  case FT_ANDN: return "andn";
   default: return "?";
   }
 }

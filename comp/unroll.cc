@@ -849,6 +849,8 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
     if (!u.analyze(h))
       continue;
     u64 ctc = u.constTrips();
+    if (m.unrollKnown && !ctc)
+      continue;
     bool exact = ctc >= 2 && u.ops <= UNROLL_CONST_BODY;
     if (!exact && (free || u.ops > UNROLL_BODY))
       continue;

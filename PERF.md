@@ -450,24 +450,25 @@ byte in both compilers, one branch per cycle. Misaligned accesses trap and are
 emulated.
 
 On a T-Head C906 (Allwinner D1, MangoPi MQ Pro, one in-order core, Linux
-6.1-rc3 with vector patches), gcc 13.1, whose default is RV64GC as rivr's
-baseline and which has no XTheadVector (its rows are scalar code without
-half precision; `--cpu c906` has both, so its vector and nn16 rows do not
-compare equal levels):
+6.1-rc3 with vector patches), gcc 13.1. The first column is the RV64GC
+baseline; the others have the core's scalar extensions (`--cpu c906`, gcc
+`-mcpu=thead-c906`). gcc 13.1 has neither XTheadVector nor half precision
+there: its rows are scalar code, so rivr's vector rows (UTF-8, Adler-32,
+image, nn16) do not compare equal levels, the others do:
 
-| C906 (`rv64`) | rivr `-O2` | rivr `-O2 --cpu c906` | gcc `-O2` | gcc `-O3` native |
+| C906 (`rv64`) | rivr `-O2` | rivr `-O2 --cpu c906` | gcc `-O2` | gcc `-O3` |
 |---|---:|---:|---:|---:|
-| SHA-256 (MB/s) | 16.8 (1.53x) | — | 11.0 | — |
-| UTF-8 ascii / count / lead (MB/s) | 244 / 276 / 1109 | 2048 / 2421 / 1184 | 164 / 123 / 139 | 164 / 123 / 935 |
-| UTF-8 latin1 / valid-a / valid-m | 336 / 196 / 82 | 820 / 1983 / 78 | 192 / 164 / 70 | 192 / 164 / 79 |
-| Adler-32 bytes / sums (MB/s) | 277 / 151 | 849 / 456 | 196 / 99 | 196 / 99 (zlib 303) |
-| image rgba-y / planar-y / ycbcr / blend | 55 / 54 / 27 / 49 | 71 / 120 / 56 / 110 | 51 / 43 / 25 / 47 | 51 / 43 / 25 / 47 |
-| image adds / thresh / blur / sobel | 108 / 151 / 36 / 25 | 572 / 1204 / 111 / 157 | 72 / 140 / 36 / 26 | 72 / 140 / 36 / 26 |
-| LINPACK 100 / 100-u / 500 / 500-u | 117 / 121 / 153 / 149 | 128 / 123 / 155 / 151 | 119 / 108 / 136 / 124 | 119 / 108 / 136 / 124 |
-| SciMark FFT / SOR / MC / sparse / LU | 140 / 261 / 51 / 90 / 109 | 143 / 282 / 53 / 108 / 117 | 123 / 272 / 45 / 115 / 106 | 123 / 258 / 45 / 115 / 106 |
-| CoreMark workloads (iter/s) | 3139 | 3212 | 2397 | 2516 |
-| Richards (ms, lower is better) | 426.3 | 423.8 | 433.5 | 436.4 |
-| nn16 matvec / matmul / relu / gelu / sm | 50 / 49 / 31 / 6 / 4 | 456 / 486 / 1965 / 8 / 6 | 22 / 22 / 18 / 3 / 2 | 22 / 22 / 18 / 3 / 2 |
+| SHA-256 (MB/s) | 16.8 | 21.8 (1.57x) | 13.8 | — |
+| UTF-8 ascii / count / lead (MB/s) | 244 / 276 / 1109 | 2055 / 2447 / 1203 | 164 / 123 / 139 | 164 / 123 / 944 |
+| UTF-8 latin1 / valid-a / valid-m | 336 / 196 / 82 | 831 / 2023 / 86 | 188 / 164 / 70 | 192 / 164 / 78 |
+| Adler-32 bytes / sums (MB/s) | 277 / 151 | 851 / 457 | 195 / 99 | 196 / 99 (zlib 303) |
+| image rgba-y / planar-y / ycbcr / blend | 55 / 54 / 27 / 49 | 71 / 120 / 56 / 110 | 51 / 45 / 27 / 47 | 51 / 45 / 27 / 47 |
+| image adds / thresh / blur / sobel | 108 / 151 / 36 / 25 | 569 / 1204 / 111 / 158 | 67 / 140 / 36 / 25 | 72 / 140 / 36 / 26 |
+| LINPACK 100 / 100-u / 500 / 500-u | 117 / 121 / 153 / 149 | 127 / 122 / 155 / 152 | 119 / 108 / 136 / 125 | 115 / 108 / 138 / 124 |
+| SciMark FFT / SOR / MC / sparse / LU | 140 / 261 / 51 / 90 / 109 | 144 / 284 / 72 / 138 / 124 | 123 / 273 / 50 / 112 / 103 | 123 / 258 / 50 / 112 / 106 |
+| CoreMark workloads (iter/s) | 3139 | 3659 | 2462 | 2601 |
+| Richards (ms, lower is better) | 426.3 | 416.4 | 435.9 | 388.1 |
+| nn16 matvec / matmul / relu / gelu / sm | 50 / 49 / 31 / 6 / 4 | 455 / 487 / 1957 / 8 / 7 | 22 / 22 / 18 / 3 / 2 | 22 / 22 / 18 / 3 / 2 |
 
 Samples spread by about 10% on this board; Dhrystone's by 15-38% (not
 listed). The vector unit (RVV 0.7.1, VLEN 128) has lanes of at most 32 bits,
@@ -475,7 +476,7 @@ integers and f16/f32: `vsetvli` with 64-bit elements sets `vill`, and
 widening from 32 to 64 bits is an illegal instruction. `+zve32f` keeps to
 that; exact sums of 32-bit lanes add their halves. That kernel keeps the
 vector registers over preemption by other vector processes, signal handlers
-with vector code, system calls and page faults. 145 test programs built with
+with vector code, system calls and page faults. 146 test programs built with
 `--cpu c906` give their expected output there.
 
 What closed the gaps (cycles at 1.008 GHz, timed loops; no performance
@@ -491,9 +492,21 @@ counters there):
 - valid-m 67 to 78 MB/s: the search's scalar steps leave the loop directly
   instead of through the original step, the first two without set-up, and a
   vector attempt waits for 26 of them.
-Open: sparse 0.94x of gcc; `valid-m` 0.95x of the scalar code, mostly with
-random run lengths (a branch miss is about 6 cycles); Adler-32 `sums` 456
-against 486 with the `generic` schedule; cache misses not measured.
+- T-Head's scalar extensions (XTheadBa, Bb, CondMov, Mac, MemIdx, FMemIdx),
+  timed there: shift-and-add, rotates, bit fields, byte reversal, leading
+  zeros and conditional moves 1 cycle; an indexed or stepping load costs what
+  `ld` does (the sum with it); `th.mula` 3 against 4 of `mul` and `add`;
+  paired loads and stores take 2, nothing gained (not used). sparse 108 to 138
+  MFLOPS (6 instructions an element), CoreMark 3212 to 3659, Monte Carlo 53
+  to 72, valid-m 78 to 86.
+- SHA-256 16.8 to 21.8 MB/s: rotates, and misaligned loads in hardware (one
+  cycle more where they cross 8 bytes), so a big-endian word is `lwu` and
+  `th.revw`. Loops of known trip counts unroll (the rounds' register moves).
+Open: Richards 0.93x of gcc `-O3`; `valid-m` 0.97x of the scalar code (89);
+Adler-32 `sums` 457 against 486 with the `generic` schedule; scalar byte loops
+of unknown trip counts run at 0.6 to 0.7x of their unrolled form (count 164
+against 276 MB/s), which the model gives up for short rows as sparse's; cache
+misses not measured.
 
 On the same SpacemiT K3 (`spacemit,x100`, 8 cores, 2.4 GHz, `PIN=1`, RVA23 +
 `zfh` + `zvfh` + `zvbb`), master `20a26b6` (GCC 16.1.0 reference rows from

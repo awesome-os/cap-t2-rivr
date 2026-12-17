@@ -138,6 +138,20 @@ static constexpr char opNames[] =
     "bclri\0"
     "binvi\0"
     "bexti\0"
+    "th.addsl\0"
+    "th.srri\0"
+    "th.srriw\0"
+    "th.ext\0"
+    "th.extu\0"
+    "th.rev\0"
+    "th.revw\0"
+    "th.ff1\0"
+    "th.mveqz\0"
+    "th.mvnez\0"
+    "th.mula\0"
+    "th.mulaw\0"
+    "th.muls\0"
+    "th.mulsw\0"
     "vsetvli\0"
     "vle8.v\0"
     "vle16.v\0"
@@ -455,6 +469,21 @@ const OpInfo info[] = {
     {F_SH, 0x13, 1, 0x12},
     {F_SH, 0x13, 1, 0x1a},
     {F_SH, 0x13, 5, 0x12},
+    // T-Head's custom-0 (T-Head Extension Specification)
+    {F_THA, 0x0b, 1, 0x00},
+    {F_SH, 0x0b, 1, 0x04},
+    {F_SH, 0x0b, 1, 0x05},
+    {F_THX, 0x0b, 2, 0},
+    {F_THX, 0x0b, 3, 0},
+    {F_R1, 0x0b, 1, 0x41, 0},
+    {F_R1, 0x0b, 1, 0x48, 0},
+    {F_R1, 0x0b, 1, 0x43, 0},
+    {F_THT, 0x0b, 1, 0x20},
+    {F_THT, 0x0b, 1, 0x21},
+    {F_THT, 0x0b, 1, 0x10},
+    {F_THT, 0x0b, 1, 0x12},
+    {F_THT, 0x0b, 1, 0x11},
+    {F_THT, 0x0b, 1, 0x13},
     // f3: the width of loads and stores, the OP-V category of arithmetic; f7: funct6
     {F_VSET, 0x57, 7, 0},
     {F_VL, 0x07, 0, 0},
@@ -658,7 +687,7 @@ static_assert(countStrs(abiNames) == 32, "abiNames");
 bool RISCV::enableExt(std::string_view name) {
   static const ExtEntry exts[] = {
       {"zba", EXT_ZBA, 0},
-      {"zbb", EXT_ZBB, FT_ROT32 | FT_ROT64 | FT_BSWAP | FT_CLZ | FT_CTZ | FT_POPCNT | FT_MINMAX | FT_ABS},
+      {"zbb", EXT_ZBB, FT_ROT32 | FT_ROT64 | FT_BSWAP | FT_CLZ | FT_CTZ | FT_POPCNT | FT_MINMAX | FT_ABS | FT_ANDN},
       {"zbc", EXT_ZBC, FT_CLMUL},
       {"zbs", EXT_ZBS, 0},
       {"zcb", EXT_ZCB, 0},
@@ -671,9 +700,30 @@ bool RISCV::enableExt(std::string_view name) {
       {"zvfhmin", EXT_ZVFHMIN, 0},
       {"zvfh", EXT_ZVFHMIN | EXT_ZVFH, FT_F16CVT},
   };
-  bool all = name == "all", hit = enableExtTable(name, exts, countof(exts));
-  if (ext & EXT_ZBA)
+  // by name only: no CPU has them all
+  static const ExtEntry vendor[] = {
+      {"xtheadba", EXT_THBA, 0},
+      {"xtheadbb", EXT_THBB, FT_ROT32 | FT_ROT64 | FT_BSWAP | FT_CLZ},
+      {"xtheadcondmov", EXT_THCONDMOV, FT_SELECT},
+      {"xtheadmac", EXT_THMAC, 0},
+      {"xtheadmemidx", EXT_THMEMIDX, FT_INDEXED},
+      {"xtheadfmemidx", EXT_THMEMIDX | EXT_THFMEMIDX, FT_INDEXED},
+  };
+  bool all = name == "all", hit = enableExtTable(name, exts, countof(exts)) || enableExtTable(name, vendor, countof(vendor), false);
+  if (ext & (EXT_ZBA | EXT_THBA))
     shAdd = 0xe;
+  if (ext & EXT_THMEMIDX) {
+    // an index shifted by 0 to 3; steps of -16 to 15 times 1, 2, 4 or 8, not
+    // of float registers; no index for binary16
+    for (u32 k = 0; k < 4; k++)
+      addr.shifts[k] = 15;
+    addr.fpNoIndex = ext & EXT_THFMEMIDX ? 1u << 1 : 0xff;
+    addr.post = addr.pre = 0xff;
+    addr.updLo = -16;
+    addr.updHi = 15;
+    addr.updShift = 3;
+    addr.intStep = true;
+  }
   // scalable vectors: integer lanes of 8 to 64 bits, f32 and f64; lane
   // compares into v0 and fault-only-first loads for search loops
   // lanes of at most 32 bits (ELEN 32, as the T-Head C906), of RVV 1.0 or
@@ -859,6 +909,10 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
       {SRLW, scOp(OC_SHIFT)},
       {SRAW, scOp(OC_SHIFT)},
       {SLLIUW, scOp(OC_SHIFT)},
+      {TH_MULA, scOp(OC_MUL)},
+      {TH_MULAW, scOp(OC_MUL)},
+      {TH_MULS, scOp(OC_MUL)},
+      {TH_MULSW, scOp(OC_MUL)},
       {ADD, scOp(OC_ALU)},
       {SUB, scOp(OC_ALU)},
       {SLT, scOp(OC_ALU)},
@@ -992,8 +1046,14 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
   };
   if (m.op >= VSETVLI && m.op <= VSSE64 && (m.op != VMV1R_V || (ext & EXT_XTHEADVECTOR)))
     s.uses.push(VL);
-  if (applySched(m, s, tbl.e, OP_COUNT))
+  if (applySched(m, s, tbl.e, OP_COUNT)) {
+    // a step: the base after the results
+    if ((s.load || s.store) && m.aux && !m.index && m.nd + m.nu == 3) {
+      s.base = s.store ? 1 : 2;
+      s.addr = (u8)(1 << s.base);
+    }
     return;
+  }
   if (m.op == PREFETCH) {
     s.cls = OC_LOAD;
     s.addr = 1;
@@ -1002,7 +1062,7 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
     s.uses.push(V0);
   } else if (m.op >= ROL && m.op <= RORIW)
     s.cls = OC_SHIFT;
-  else if (m.op >= ANDN && m.op <= BEXTI)
+  else if (m.op >= ANDN && m.op <= TH_MVNEZ)
     s.cls = OC_ALU;
   else if (m.op >= FADD && m.op <= FROUND)
     s.cls = OC_FADD;
@@ -1587,6 +1647,24 @@ struct RvEmitter : Emitter {
     b16(h);
   }
 
+  // XTheadMemIdx, XTheadFMemIdx: base + (index << shift), the index zero
+  // extended from 32 bits (shift bit 3); aux 1 and 2: the step imm after, before
+  RIVR_NOINLINE void thMem(const MInst& m, bool store) {
+    const OpInfo& in = info[m.op];
+    bool fl = in.opc == 0x07 || in.opc == 0x27;
+    u32 f3 = (fl ? 6 : 4) + store, f7 = (in.f3 & 3u) << 4 | (in.f3 >> 2 & 1u) << 6;
+    if (m.index) {
+      b32((f7 | (m.shift & 11u)) << 25 | (m.r[m.index] & 31) << 20 | (m.r[m.base] & 31) << 15 | f3 << 12 |
+          (m.r[store] & 31) << 7 | 0x0b);
+      return;
+    }
+    u32 s = 0;
+    while (m.imm & ((1 << s) - 1) || m.imm >> s < -16 || m.imm >> s > 15)
+      s++;
+    b32((f7 | (m.aux == 1 ? 12u : 4u) | s) << 25 | (u32)(m.imm >> s & 31) << 20 | (m.r[store ? 0 : 1] & 31) << 15 |
+        f3 << 12 | (m.r[store ? 2 : 0] & 31) << 7 | 0x0b);
+  }
+
   // offsets beyond 12 bits go through t2
   RIVR_NOINLINE void bigImm(const MInst& m) {
     i64 hi, lo;
@@ -1612,6 +1690,9 @@ struct RvEmitter : Emitter {
     switch (in.fmt) {
     case F_R: b32(encR(in, m.r[0], m.r[1], m.r[2])); break;
     case F_R1: b32(encR(in, m.r[0], m.r[1], in.rs2)); break;
+    case F_THA: b32(encR(in, m.r[0], m.r[1], m.r[2]) | (u32)(m.imm & 3) << 25); break;
+    case F_THX: b32(encI(in.opc, in.f3, m.r[0], m.r[1], m.imm)); break;
+    case F_THT: b32(encR(in, m.r[0], m.r[2], m.r[3])); break;
     case F_VSET: b32((u32)(m.imm & 0x7ff) << 20 | (m.r[1] & 31) << 15 | 7u << 12 | (m.r[0] & 31) << 7 | 0x57); break;
     // unit stride, unmasked (XTheadVector: bit 28 signs narrower loads)
     case F_VL: b32((m.imm ? 1u << 28 : 0u) | 1u << 25 | (u32)in.rs2 << 20 | (m.r[1] & 31) << 15 | (u32)in.f3 << 12 | (m.r[0] & 31) << 7 | in.opc); break;
@@ -1675,6 +1756,10 @@ struct RvEmitter : Emitter {
     }
     case F_I:
     case F_LD:
+      if (m.index || m.aux) {
+        thMem(m, false);
+        break;
+      }
       // auipc of the global (into an integer destination, else t2), the access at its low part
       if (m.flags & MF_DATA) {
         u32 t = in.fmt == F_LD && m.r[0] < F0 ? m.r[0] : T2;
@@ -1691,6 +1776,10 @@ struct RvEmitter : Emitter {
       break;
     case F_SH: b32(encI(in.opc, in.f3, m.r[0], m.r[1], ((i64)in.f7 << 6) | (m.imm & 63))); break;
     case F_S:
+      if (m.index || m.aux) {
+        thMem(m, true);
+        break;
+      }
       if (m.flags & MF_DATA) {
         reloc(REL_PCREL_ST, RS_DATA, m.sym, m.imm);
         b32(encU(0x17, T2, 0));

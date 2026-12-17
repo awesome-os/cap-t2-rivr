@@ -304,12 +304,12 @@ Alpha::Alpha() {
   dwarfRA = RA;
   abiExt = ABI_EXT_SEXT32;
   cc = CC_ALPHA;
-  shAdd = shSub = 0xc;                      // s4addq, s8addq, s4subq, s8subq
-  features = FT_MUL | FT_SELECT | FT_FDIV;  // EV56: no division, FIX adds sqrt and register moves
-  elfAbs32 = 1;                             // R_ALPHA_REFLONG
-  elfAbsWord = 2;                           // R_ALPHA_REFQUAD
-  elfRelative = 27;                         // R_ALPHA_RELATIVE (glibc adds the base to the word, the addend unused)
-  hashEnt = 8;                              // BFD's alpha_elf_size_info, glibc's Elf_Symndx of Linux/Alpha
+  shAdd = shSub = 0xc;                                // s4addq, s8addq, s4subq, s8subq
+  features = FT_MUL | FT_SELECT | FT_FDIV | FT_ANDN;  // EV56: no division, FIX adds sqrt and register moves
+  elfAbs32 = 1;                                       // R_ALPHA_REFLONG
+  elfAbsWord = 2;                                     // R_ALPHA_REFQUAD
+  elfRelative = 27;                                   // R_ALPHA_RELATIVE (glibc adds the base to the word, the addend unused)
+  hashEnt = 8;                                        // BFD's alpha_elf_size_info, glibc's Elf_Symndx of Linux/Alpha
   pageSize = 8192;
   // the 21164's 32-byte Dcache blocks (21164 Hardware Reference Manual 2.1.6.1)
   prefetchAhead = 256;

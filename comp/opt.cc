@@ -1511,6 +1511,29 @@ RIVR_NOINLINE bool Opt::simplifyPhi(Inst* i) {
   return false;
 }
 
+// (x & y) ^ (~x & z) -> ((y ^ z) & x) ^ z (also of an or): one operation
+// less where no instruction ands a complement
+RIVR_NOINLINE bool Opt::choose(Inst* i) {
+  if (!expanded || (M.features & FT_ANDN))
+    return false;
+  auto only = [](Inst* x, Op op) { return x->op == op && x->ty == IT_W && irRealUsers(x, 2) == 1; };
+  for (u32 k = 0; k < 2; k++) {
+    Inst *p = i->args[k], *q = i->args[1 - k];
+    if (p == q || !only(p, Op::And) || !only(q, Op::And))
+      continue;
+    for (u32 j = 0; j < 4; j++) {
+      Inst *x = p->args[j & 1], *y = p->args[~j & 1], *n = q->args[j >> 1], *z = q->args[~j >> 1 & 1];
+      if (!only(n, Op::Not) || n->args[0] != x || isC(y) || isC(z))
+        continue;
+      u32 at = indexOf(i->bb, i);
+      Inst* t = insertAt(i->bb, at, Op::Xor, IT_W, i->loc, y, z);
+      Inst* u = insertAt(i->bb, at + 1, Op::And, IT_W, i->loc, t, x);
+      return mutate2(i, Op::Xor, u, z);
+    }
+  }
+  return false;
+}
+
 bool Opt::simplifyInst(Inst* i) {
   i64 r;
   if (knownBits(i))
@@ -1777,6 +1800,8 @@ bool Opt::simplifyInst(Inst* i) {
     case Op::Or:
       if (i->ty != IT_W)
         break;
+      if (choose(i))
+        return true;
       // A following OR restores every bit the AND could clear.
       if (isC(b) && a->op == Op::And && isC(a->args[1]) && !(bounds(a->args[0]).uMask() & ~(u64)(a->args[1]->imm | b->imm)))
         return mutate2(i, Op::Or, a->args[0], b);
@@ -1864,6 +1889,8 @@ bool Opt::simplifyInst(Inst* i) {
            (a->op == Op::Sub && a->ty == IT_W && isK(a->args[1], 1))))
         return toUnary(i, Op::Neg, a->args[0]);
       if (isK(b, 1) && invertCmp())
+        return true;
+      if (i->ty == IT_W && choose(i))
         return true;
       break;
     case Op::Shl:
