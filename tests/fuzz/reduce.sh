@@ -6,6 +6,7 @@
 # and on the target itself (so the reduced program still means the same
 # everywhere); with PATTERN it is a compile that fails with PATTERN in its
 # messages.
+# INPUT: the argument of the runs (run.sh's input that shows the failure).
 # usage: tests/fuzz/reduce.sh FILE.rv CONFIGURATION [PATTERN]   (FILE.rv is reduced in place)
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
@@ -16,6 +17,7 @@ if [ "$1" != --test ]; then
 	cd "$(dirname "$0")/../.." || exit 1
 	. tests/fuzz/common.sh
 	build_tool rvreduce
+	[ -n "$REMOTE" ] && { REMOTE_M=$(tests/remote.sh -m) || exit 1; export REMOTE REMOTE_M; }
 	exec build/rvreduce "$f" "RIVR='${RIVR:-build/rivr}' tests/fuzz/reduce.sh --test '$f' '$1' '$2'"
 fi
 
@@ -33,7 +35,7 @@ if [ -n "$pat" ]; then
 fi
 timeout 60 $RIVR_BIN --target $t -O0 -w $f -o $f.b 2> /dev/null || exit 1
 timeout ${RIVR_TIMEOUT:-300} $RIVR_BIN --target $t $o -w $FUZZ_FLAGS $f -o $f.c 2> /dev/null || exit 1
-timeout 10 $f.a > $f.ao 2> /dev/null || exit 1
-timeout 30 $(runner $t "$o") $f.b > $f.bo 2> /dev/null || exit 1
-timeout 30 $(runner $t "$o") $f.c > $f.co 2> /dev/null || exit 1
+timeout 10 $f.a $INPUT > $f.ao 2> /dev/null || exit 1
+timeout 30 $(runner $t "$o") $f.b $INPUT > $f.bo 2> /dev/null || exit 1
+timeout 30 $(runner $t "$o") $f.c $INPUT > $f.co 2> /dev/null || exit 1
 cmp -s $f.ao $f.bo && ! cmp -s $f.ao $f.co

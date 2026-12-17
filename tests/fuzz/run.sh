@@ -163,7 +163,7 @@ for cfg in $CFGS; do
 		st=fail; continue
 	else
 		for i in $INPUTS; do
-			cmp -s $ref.out.$i $n.out.$i || { echo "seed $seed: DIFF $cfg (input $i): tests/fuzz/reduce.sh $d/p.rv $cfg"; st=fail; break; }
+			cmp -s $ref.out.$i $n.out.$i || { echo "seed $seed: DIFF $cfg (input $i): INPUT=$i tests/fuzz/reduce.sh $d/p.rv $cfg"; st=fail; break; }
 		done
 	fi
 	# the program with blocks that no run reaches prints the same
