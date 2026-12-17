@@ -1562,14 +1562,15 @@ RIVR_NOINLINE u8 X86::flagsRW(const MInst& m) {
     return m32 && m.r[1] >= 4 ? 2 : 0;
   if (m.op == XCMP)
     return m.aux ? 2 : 0;
-  if (m.op >= OP_COUNT)
+  // the i386 operations too (AHOP tests ah after fnstsw)
+  if (m.op >= OP32_END)
     return 0;
-  static u8 cache[OP_COUNT];
+  static u8 cache[OP32_END];
   static bool init = false;
   if (!init) {
     init = true;
     SchedInfo s;
-    for (u32 op = 0; op < OP_COUNT; op++) {
+    for (u32 op = 0; op < OP32_END; op++) {
       switch (op) {
       case P_CALL:
       case P_CALLR:

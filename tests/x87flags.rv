@@ -1,0 +1,15 @@
+// i386: optCompare took the flags of a 64-bit difference's sbb for its high
+// word's test across a float compare's fnstsw and test ah, which set them
+// flags: -O1
+// exit: 0
+volatile u64 vh = 5560857540703583593;
+u32 g = 1804698327;
+const [8]u32 kt = [0x92f6, 4294967295, 7237, 0x5c435dc6, 1, 0x22, 0x86c8c8b1, 8147211];
+bool r = false;
+
+fn isize main(isize argc, **u8 argv) {
+    u64 h = vh;
+    for (isize i = 0; i < 6; i += 2)
+        r = (h - (if (kt[i] != g) h else (54 - h))) > (((i as f32) != 271.0) as u64);
+    r as isize
+}
