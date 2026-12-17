@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // exit: 0
 // modes: cpu ext
+// flags-i386: -mieee
 // AltiVec's vmaddfp rounds once (AltiVec PEM table 4-8): contracted f32
 // lanes, a negated addend through vxor; the same bits as the scalar fmadds
 // ir-target: ppc
