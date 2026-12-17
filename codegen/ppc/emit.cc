@@ -871,8 +871,8 @@ bool PPC::enableExt(std::string_view name) {
   vec.bytes = 16;
   vec.avg = true;
   vec.dot4 = VecUnit::U8U8;
-  // AltiVec and VSX: 28 of v2..v31 (v20..v31 saved by the callees)
-  vec.regs = 28;
+  // AltiVec and VSX: v2..v31 (v20..v31 saved by the callees)
+  vec.regs = 30;
   if (ext & EXT_VSX) {
     for (u32 k = 0; k < 4; k++)
       vec.caps[k] = VC_INT | VC_ROT | VC_CMP | VC_LT | VC_LTU | VC_SMIN | VC_UMIN | (k < 3 ? (u32)(VC_USAT | VC_RED) : 0u) | (k == 1 || k == 2 ? (u32)VC_MUL : 0u) | (k ? (u32)VC_WIDEN : 0u);
