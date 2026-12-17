@@ -247,7 +247,7 @@ host_ext() {
 # other vector lengths and other vector units
 vector_variants() {
 	case $1 in
-	rv64) echo "all/rv64,v=true,zvbb=true,zicond=true,zfa=true,zicbop=true,zfh=true,zvfh=true,zcb=true,vlen=256 all/rv64,v=true,zvbb=true,zicond=true,zfa=true,zicbop=true,zfh=true,zvfh=true,zcb=true,vlen=1024" ;;
+	rv64) echo "all/rv64,v=true,zvbb=true,zicond=true,zfa=true,zicbop=true,zfh=true,zvfh=true,zcb=true,vlen=256 all/rv64,v=true,zvbb=true,zicond=true,zfa=true,zicbop=true,zfh=true,zvfh=true,zcb=true,vlen=1024 zve32f/rv64,v=false,zve32f=true,vlen=128" ;;
 	arm64) echo "all/max,sve-default-vector-length=16 all/max,sve-default-vector-length=256" ;;
 	x86-64) echo "avx2/ mmx/ 3dnow/phenom 3dnowext/phenom ssse3/Conroe sse4.1/Penryn avx/SandyBridge" ;;
 	# AltiVec without VSX: the 970, POWER7 for little endian
@@ -697,7 +697,7 @@ part_ext() {
 		# opt/vapprox: -ffast-math estimates of division and square root;
 		# vecspill: vector values spilled to the stack; opt/vperm: structures
 		# permuted (pshufb, vperm); opt/emms: emms after MMX code
-		for vt in vector vec16 vsearch utf8 realign vecspill opt/neon opt/vfloat opt/vapprox opt/vperm opt/emms opt/avx1vec; do
+		for vt in vector vec16 sum32 vsearch utf8 realign vecspill opt/neon opt/vfloat opt/vapprox opt/vperm opt/emms opt/avx1vec; do
 			tally run_test tests/$vt.rv ${vt#opt/}-$k
 		done
 		[ -n "$cpu" ] && unset QEMU_CPU

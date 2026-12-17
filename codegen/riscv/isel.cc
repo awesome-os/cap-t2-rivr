@@ -1485,9 +1485,31 @@ struct Sel : ISel {
   // VRed aux 1: the exact sum of lanes of SEW 8 << s by vwredsumu.vs (2 *
   // SEW: at most 2^15 lanes of 16 bits for VLEN 65536); bytes as 16-bit
   // lanes of their pairs' sums, the lanes past vl zero (tail undisturbed);
-  // vl and vtype restored after (RVV 1.0 14.2, 3.4.3)
+  // vl and vtype restored after (RVV 1.0 14.2, 3.4.3). 32-bit lanes without
+  // 64-bit ones: the sums of their halves, each below 2^32
   RIVR_NOINLINE void exactSum(Inst* i, u32 s) {
-    u32 x = reg(i->args[0]), vl = newV(), zz = newV(RC_VEC);
+    u32 x = reg(i->args[0]);
+    if (s == 2 && exts & EXT_ZVE32F) {
+      u32 sum[2], m = newV();
+      putU(LUI, m, 16);
+      putI(ADDI, m, m, -1);
+      for (u32 k = 0; k < 2; k++) {
+        u32 h = newV(RC_VEC), z = newV(RC_VEC), r = newV(RC_VEC), w = newV();
+        if (k)
+          putI(VSRL_VI, h, x, 16);
+        else
+          putR(VAND_VX, h, x, m);
+        putI(VMV_S_X, z, ZERO, 0);
+        putR(VREDSUM_VS, r, h, z);
+        putI(VMV_X_S, w, r, 0);
+        sum[k] = newV();
+        putI(SLLI, w, w, 32);
+        putI(SRLI, sum[k], w, k ? 16 : 32);
+      }
+      putR(ADD, v(i), sum[0], sum[1]);
+      return;
+    }
+    u32 vl = newV(), zz = newV(RC_VEC);
     putI(CSRR_VL, vl, ZERO, (i64)0xC20 - 4096);
     auto zero = [&](u32 d) {
       MInst& z = putP(VMV_V_I);

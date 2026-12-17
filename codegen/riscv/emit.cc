@@ -676,12 +676,19 @@ bool RISCV::enableExt(std::string_view name) {
     shAdd = 0xe;
   // scalable vectors: integer lanes of 8 to 64 bits, f32 and f64; lane
   // compares into v0 and fault-only-first loads for search loops
-  if (all || name == "v" || name == "zvbb" || name == "xtheadvector") {
+  // lanes of at most 32 bits (ELEN 32, as the T-Head C906), of RVV 1.0 or
+  // XTheadVector
+  bool elen32 = name == "zve32f";
+  if (elen32)
+    ext |= EXT_ZVE32F;
+  else if (all || name == "v")
+    ext &= ~EXT_ZVE32F;
+  if (all || name == "v" || name == "zvbb" || name == "xtheadvector" || elen32) {
     hit = true;
     if (name == "xtheadvector") {
       ext = (ext & ~(EXT_ZVBB | EXT_ZVFHMIN | EXT_ZVFH)) | EXT_XTHEADVECTOR;
       vec.caps[6] = 0;
-    } else {
+    } else if (!elen32) {
       ext &= ~EXT_XTHEADVECTOR;
     }
     ext |= EXT_V;
@@ -706,6 +713,8 @@ bool RISCV::enableExt(std::string_view name) {
     for (u32 k = 0; k < 4; k++)
       vec.caps[k] |= VC_ROT;
   }
+  if (ext & EXT_ZVE32F)
+    vec.caps[3] = vec.caps[5] = 0;
   if ((ext & EXT_V) && !(ext & EXT_XTHEADVECTOR) && (ext & EXT_ZVFHMIN))
     vec.caps[4] |= VC_HALF;
   if ((ext & EXT_V) && !(ext & EXT_XTHEADVECTOR) && (ext & EXT_ZVFH))
