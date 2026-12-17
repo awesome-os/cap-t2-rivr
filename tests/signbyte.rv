@@ -1,0 +1,29 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// a signed byte's sign: as a branch condition PowerPC tests bit 7 of the
+// zero-extended byte (andi.), as a value (in a product or sum) it takes the
+// extended byte (once the unextended one: 0 for -2)
+
+i8 g = -2;
+volatile i64 k = 5;
+[5]i8 b = [-2, 3, -100, 0, 127];
+
+fn i64 product(i64 p) {
+    (((0 as i8) > g) as i64) * p
+}
+
+fn i64 sum(i64 p) {
+    ((g < 0) as i64) + p
+}
+
+fn isize branch(*i8 p) {
+    if (*p < 0) 7 else 9
+}
+
+fn isize main() {
+    isize bad = (product(k) != 5) as isize + (sum(k) != 6) as isize;
+    for (isize i = 0; i < countof(b); i += 1)
+        bad += (branch(&b[i]) != if (b[i] < 0) 7 else 9) as isize;
+    bad
+}

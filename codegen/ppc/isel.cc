@@ -1178,12 +1178,15 @@ struct Sel : ISel {
     i64 K = (ca ? a : b)->imm;
     return K >= -128 && K <= 127 && ((ca == lt) || K + 128 > 0);
   }
-  // a signed byte load whose only user is a condition x < 0: lbz, andi. of the sign bit (gt)
+  // a signed byte load whose only user is x < 0, the branch condition of its
+  // block (not a value: those take the extended byte): lbz, andi. of the sign bit (gt)
   bool signTestLoad(Inst* ld) {
     if (ld->op != ::Op::Load || ld->size != 1 || !ld->sign || isFloatTy(ld->ty))
       return false;
     Inst* c = realUsers(ld) == 1 ? realUser(ld) : nullptr;
-    return c && c->bb == ld->bb && folded[c->id] == F_COND && c->op == ::Op::LtS && c->args[0] == ld && isK0(c->args[1]);
+    Inst* u = c && realUsers(c) == 1 ? realUser(c) : nullptr;
+    return u && u == c->bb->term() && u->op == ::Op::CondBr && c->bb == ld->bb && folded[c->id] == F_COND && c->op == ::Op::LtS &&
+           c->args[0] == ld && isK0(c->args[1]);
   }
   // unsigned compare with 16-bit constant where addic/subfic sets CA directly to the result
   static bool immCarry(i64 k, bool ca, bool lt, u16& op, i64& imm) {
