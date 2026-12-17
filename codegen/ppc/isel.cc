@@ -576,6 +576,12 @@ struct Sel : ISel {
                                                         : *bit;
     }
     u32 ra = reg(a);
+    if (bit && signTestLoad(a)) {
+      putI(ANDI, newV(), ra, 0x80).flags |= MF_VOL;
+      *bit = CR_GT;
+      flagsSet(c, (u8)*bit);
+      return;
+    }
     if (isK0(b) && recorded(ra)) {
       if (bit)
         flagsSet(c, (u8)*bit);
@@ -799,9 +805,9 @@ struct Sel : ISel {
     if (w32 && op == LWA)
       op = LWZ;
     // microcoded lwa and lha (Cell): the zero-extending load, then extsw or extsh
-    u16 ext = !isFloatTy(i->ty) && i->sign ? (k == 0 ? (rawByteLoad(i) ? 0 : EXTSB) : sx && op == LWA ? EXTSW
-                                                                                  : sx && op == LHA   ? EXTSH
-                                                                                                      : 0)
+    u16 ext = !isFloatTy(i->ty) && i->sign ? (k == 0 ? (rawByteLoad(i) || signTestLoad(i) ? 0 : EXTSB) : sx && op == LWA ? EXTSW
+                                                                                                     : sx && op == LHA   ? EXTSH
+                                                                                                                         : 0)
                                            : 0;
     if (ext == EXTSW || ext == EXTSH)
       op = op == LWA ? LWZ : LHZ;
@@ -1163,6 +1169,13 @@ struct Sel : ISel {
     bool ca = isC(a), lt = c->op == ::Op::LtS;
     i64 K = (ca ? a : b)->imm;
     return K >= -128 && K <= 127 && ((ca == lt) || K + 128 > 0);
+  }
+  // a signed byte load whose only user is a condition x < 0: lbz, andi. of the sign bit (gt)
+  bool signTestLoad(Inst* ld) {
+    if (ld->op != ::Op::Load || ld->size != 1 || !ld->sign || isFloatTy(ld->ty))
+      return false;
+    Inst* c = realUsers(ld) == 1 ? realUser(ld) : nullptr;
+    return c && c->bb == ld->bb && folded[c->id] == F_COND && c->op == ::Op::LtS && c->args[0] == ld && isK0(c->args[1]);
   }
   // unsigned compare with 16-bit constant where addic/subfic sets CA directly to the result
   static bool immCarry(i64 k, bool ca, bool lt, u16& op, i64& imm) {
