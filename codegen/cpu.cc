@@ -321,7 +321,10 @@ static const OpCost p6s[OC_COUNT] = {
 
 // e5500: the e5500RM (rev. 4) table 10-4 and 10.4.2, upper ends: two simple
 // units, the complex one multiplies (mulld 7 every 4, mulli 5 every 2) and
-// divides, one LSU, FPU and branch unit, two per cycle
+// divides, one LSU, FPU and branch unit, two per cycle; scheduled in order:
+// only the GPR queue (with the e5500's loads and stores) issues out of order,
+// from its bottom two entries, the FP queue and the e6500's load/store queue in
+// order (e5500RM 10.2, figure 10-1; E6500RM 10.2, figure 1-3)
 enum { E55_SFX = 3,
        E55_CFX = 4,
        E55_LSU = 8,
@@ -1179,10 +1182,10 @@ static const CpuModel models[] = {
     {"power4", "ppc64 ppc64be", "fsqrt", true, 5, 0, false, p4, 0, 0, 0, false, false, 0, 32, 32, 0, 0, false, 0, false, 5, 6, 4, 20},
     {"970", "ppc64be ppc64-krnl", "fsqrt,altivec", true, 5, 0, false, g5, 0, 0, 0, false, false, 0, 32, 32, 0, 0, false, 0, false, 5, 6, 4, 20},
     {"power6", "ppc64 ppc64be", "fsqrt,altivec,fprnd", false, 5, 0, false, p6s, 0, 0, 0, false, false, 0},
-    {"e5500", "ppc64be", "isel,popcntd,ldbrx", true, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
-    {"e6500", "ppc64be", "isel,popcntd,ldbrx,altivec", true, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
-    {"e5500", "ppc ppc-krnl", "isel,popcntd", true, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
-    {"e6500", "ppc ppc-krnl", "isel,popcntd,altivec", true, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e5500", "ppc64be", "isel,popcntd,ldbrx", false, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e6500", "ppc64be", "isel,popcntd,ldbrx,altivec", false, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e5500", "ppc ppc-krnl", "isel,popcntd", false, 2, 0, false, e55, 0, 0, 0, false, false, 0, 0, 0, 64},
+    {"e6500", "ppc ppc-krnl", "isel,popcntd,altivec", false, 2, 0, false, e65, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"cell", "ppc64be", "fsqrt,altivec", false, 2, 3, false, cell, 8, 4, 0, true, true, 0},
     {"power8", "ppc64 ppc64be", "fsqrt,isel,fpcvt,popcntd,ldbrx,vsx,fprnd", true, 8, 0, true, p8, 0, 0, 0, false, false, 0},
     {"power10", "ppc64 ppc64be", "fsqrt,isel,fpcvt,popcntd,ldbrx,vsx,fprnd,isa3,isa31", true, 8, 0, false, p10, 0, 0, 0, false, false, 0},
