@@ -47,10 +47,11 @@ fn f32 srsqrt(f32 a, f32 b) {
     1.0 / sqrt(b)
 }
 
-// positive normal values: 1, powers of two, large and small ones
+// positive normal values: 1, powers of two, large and small ones, all results
+// normal (AltiVec flushes denormals to zero, its lanes follow the unit)
 const isize N = 16;
 const [N]f32 B = [1.0, 2.0, 0.5, 4.0, 3.0, 7.0, 0.1, 10.0, 123456.79, 0.0078125, 1.0e30, 1.0e-30,
-    1.0e38, 2.0e-38, 65535.0, 1.5];
+    1.0e37, 2.0e-38, 65535.0, 1.5];
 const [N]f32 A = [1.0, 1.0, 3.0, -5.0, 9.0, 2.0, 0.3, -7.5, 1.0e10, 1.0e-10, 2.0e8, 3.0e-8, 0.5,
     1.0e30, -65535.0, 6.0];
 

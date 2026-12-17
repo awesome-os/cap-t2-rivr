@@ -250,6 +250,9 @@ static constexpr char names[] =
     "vcmpgefp\0"
     "vcfsx\0"
     "vctsxs\0"
+    "vrefp\0"
+    "vrsqrtefp\0"
+    "vnmsubfp\0"
     "vmaddfp\0"
     "vmladduhm\0"
     "vmsumubm\0"
@@ -681,6 +684,9 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {VCMPGEFP, scOp(OC_VALU)},
       {VCFSX, scOp(OC_VFP)},
       {VCTSXS, scOp(OC_VFP)},
+      {VREFP, scOp(OC_VFP)},
+      {VRSQRTEFP, scOp(OC_VFP)},
+      {VNMSUBFP, scOp(OC_VFP)},
       {VMADDFP, scOp(OC_VFP)},
       {XVMADDA, scOp(OC_VFP)},
   };
@@ -851,7 +857,8 @@ MInst PPC::addIndex(u32 d, u32 base, u32 index, u32 shift) {
 }
 
 // AltiVec (G4, 970): aligned accesses (search loops too), integer lanes up to 32 bits, 16- and
-// 32-bit multiplication; f32 add, sub and mul (vmaddfp with -0), no division;
+// 32-bit multiplication; f32 add, sub and mul (vmaddfp with -0), division and
+// square root only by refined estimates (-ffast-math);
 // AltiVec may flush denormals. POWER8's VMX and VSX: misaligned accesses,
 // 64-bit lanes, 32-bit multiplication, f32 and f64 with division. Both:
 // integer lane compares, extending loads and truncating stores (VC_WIDEN);
@@ -903,7 +910,7 @@ bool PPC::enableExt(std::string_view name) {
   vec.realign = vec.unpack = true;
   for (u32 k = 0; k < 3; k++)
     vec.caps[k] = VC_INT | VC_ROT | VC_CMP | VC_LT | VC_LTU | VC_USAT | VC_SMIN | VC_UMIN | VC_RED | (k ? (u32)(VC_MUL | VC_WIDEN) : 0u) | (k < 2 ? (u32)VC_NARROW : 0u);
-  vec.caps[4] = VC_FADD | VC_FMUL | VC_FMA | VC_LOGIC | VC_CMP | VC_LT | VC_FMIN | VC_CVT | VC_FTOI;
+  vec.caps[4] = VC_FADD | VC_FMUL | VC_FMA | VC_LOGIC | VC_CMP | VC_LT | VC_FMIN | VC_CVT | VC_FTOI | VC_FAPPROX;
   return true;
 }
 
@@ -1357,6 +1364,8 @@ struct PpcEmitter : Emitter {
         {VCMPGEFP, 454, EF_VC},
         {VCFSX, 842, EF_VXI1},
         {VCTSXS, 970, EF_VXI1},
+        {VREFP, 266, EF_VX1},
+        {VRSQRTEFP, 330, EF_VX1},
         {VCMPEQUB, 6, EF_VC},
         {VCMPEQUH, 70, EF_VC},
         {VCMPEQUW, 134, EF_VC},
@@ -1590,7 +1599,8 @@ struct PpcEmitter : Emitter {
       break;
     }
     // VA-form: vmaddfp computes A * C + B
-    case VMADDFP: b32(4u << 26 | (d & 31) << 21 | (a & 31) << 16 | (m.r[3] & 31) << 11 | (b & 31) << 6 | 46u); break;
+    case VMADDFP:
+    case VNMSUBFP: b32(4u << 26 | (d & 31) << 21 | (a & 31) << 16 | (m.r[3] & 31) << 11 | (b & 31) << 6 | (m.op == VMADDFP ? 46u : 47u)); break;
     case LVSL:
     case LVSR: b32(31u << 26 | (d & 31) << 21 | (a & 31) << 11 | (m.op == LVSL ? 6u : 38u) << 1); break;
     case LVX:

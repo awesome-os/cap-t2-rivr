@@ -1452,6 +1452,41 @@ struct Sel : ISel {
     putR(VSLW, t, o, o);
     return t;
   }
+  // 1.0 / 2^s in every f32 lane: a splatted word 1 converted (vcfsx scales)
+  RIVR_NOINLINE u32 fpow2(u32 s) {
+    u32 t = newV(RC_VEC);
+    putI(VCFSX, t, vsplti(2, 1), s);
+    return t;
+  }
+  // estimates refined by a Newton-Raphson step (AltiVec PEM 4.2.2.1):
+  // y0 + y0 (1 - b y0), and y0 + y0 / 2 (1 - (b y0) y0) for 1 / sqrt(b),
+  // b y0 first: y0^2 of a large b flushes to 0 where the unit has no denormals
+  RIVR_NOINLINE u32 recip(u32 b) {
+    u32 y0 = newV(RC_VEC), t = newV(RC_VEC), y1 = newV(RC_VEC);
+    putI(VREFP, y0, b, 0);
+    putR3(VNMSUBFP, t, y0, b, fpow2(0));
+    putR3(VMADDFP, y1, y0, t, y0);
+    return y1;
+  }
+  RIVR_NOINLINE u32 rsqrt(u32 b) {
+    u32 y0 = newV(RC_VEC), s = newV(RC_VEC), h = newV(RC_VEC), t = newV(RC_VEC), y1 = newV(RC_VEC), z = signMask();
+    putI(VRSQRTEFP, y0, b, 0);
+    putR3(VMADDFP, s, b, y0, z);
+    putR3(VMADDFP, h, y0, fpow2(1), z);
+    putR3(VNMSUBFP, t, s, y0, fpow2(0));
+    putR3(VMADDFP, y1, t, h, y0);
+    return y1;
+  }
+  // a square root only a division of its block divides by: 1 / sqrt in it
+  RIVR_NOINLINE bool rsqrtOf(Inst* x) {
+    if (x->op != ::Op::FSqrt || realUsers(x) != 1)
+      return false;
+    Inst* u = realUser(x);
+    return u->op == ::Op::FDiv && u->bb == x->bb && u->args[1] == x && u->args[0] != x;
+  }
+  static bool fone(Inst* x) {
+    return x->op == ::Op::VSplat && x->args[0]->op == ::Op::Const && (u32)x->args[0]->imm == 0x3f800000u;
+  }
   // a shift count in every lane: vspltis with counts modulo the lane width
   RIVR_NOINLINE u32 vcount(u32 k, u32 c) {
     if (k < 3)
@@ -2222,6 +2257,25 @@ struct Sel : ISel {
       MInst& m = putR3(XVMADDA, v(i), v(i), ra, rb);
       m.imm = i->ty == IT_VF64;
       m.aux = neg >> 1;
+      break;
+    }
+    // AltiVec -ffast-math (VC_FAPPROX): a * 1/b, x * 1/sqrt(x) (0 where x <= 0)
+    case ::Op::FDiv:
+    case ::Op::FSqrt: {
+      if (rsqrtOf(i))
+        break;
+      if (i->op == ::Op::FSqrt) {
+        u32 rx = reg(a), p = newV(RC_VEC), m = newV(RC_VEC);
+        putR3(VMADDFP, p, rx, rsqrt(rx), signMask());
+        putR(VCMPGTFP, m, rx, vsplti(2, 0));
+        putR(VAND, v(i), p, m);
+        break;
+      }
+      u32 r = rsqrtOf(b) ? rsqrt(reg(b->args[0])) : recip(reg(b));
+      if (fone(a))
+        putR(VOR, v(i), r, r);
+      else
+        putR3(VMADDFP, v(i), reg(a), r, signMask());
       break;
     }
     // AltiVec: a * b + -0, a ^ -0
