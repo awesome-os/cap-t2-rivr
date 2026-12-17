@@ -255,8 +255,9 @@ struct Sel : ISel {
   bool unswappedSrc(Inst* x) const {
     return unswappedVLoad(x) || (x->op == ::Op::Not && unswappedVLoad(x->args[0]));
   }
-  // fmsub, xvmsuba (fnmadd and fnmsub negate the rounded result: other signed zeros)
-  u32 fmaNegs(u8 ty) override { return 2; }
+  // fmsub, xvmsuba (fnmadd and fnmsub negate the rounded result: other signed
+  // zeros); AltiVec has vmaddfp alone (vnmsubfp: the same)
+  u32 fmaNegs(u8 ty) override { return isVecTy(ty) && !(ext & EXT_VSX) ? 0 : 2; }
   bool notForms() override { return true; }
   // x & ~y, x | ~y, x ^ ~y as andc, orc, eqv
   RIVR_NOINLINE bool notOperand(Inst* i) {
@@ -2156,9 +2157,13 @@ struct Sel : ISel {
       }
       break;
     }
-    // VSX: the addend copied into d, xvmadda d, a, b (xvmsuba)
+    // VSX: the addend copied into d, xvmadda d, a, b (xvmsuba); AltiVec vmaddfp
     case ::Op::FMA: {
       u32 neg = 0, ra = reg(fmaArg(i, 0, neg)), rb = reg(fmaArg(i, 1, neg)), rc = reg(fmaArg(i, 2, neg));
+      if (!(ext & EXT_VSX)) {
+        putR3(VMADDFP, v(i), ra, rb, rc);
+        break;
+      }
       putR(VOR, v(i), rc, rc);
       MInst& m = putR3(XVMADDA, v(i), v(i), ra, rb);
       m.imm = i->ty == IT_VF64;
