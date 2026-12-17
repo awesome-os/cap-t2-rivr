@@ -27,7 +27,7 @@ Licensed under the GNU General Public License, version 2 ([COPYING](COPYING)).
 ```
 
 - **Front end (`front/`)**: C-like declarations, Rust-like precedence, `if`/`switch` expressions, RAII (`defer`, destructors, destructive `move` + local escape checking), single inheritance & virtual dispatch, monomorphized generics & variadics, inline `asm` (raw bytes/words with register constraints & clobbers), clang-style diagnostics (including `-Wnull-dereference`, `-Warray-bounds`, `-Wuse-after-free`, `-Wdangling`, `-Wsizeof-pointer`, `-Wself-assign`, `-Wduplicated-branches`), and a built-in formatter (`rivr --format`).
-- **Optimizer (`comp/`)**: SSA value numbering, constant/algebraic folding, TBAA (`-fstrict-aliasing`, including read-only `TC_RO`), SROA, load/store forwarding, Load PRE, dead store elimination, inlining, bounded specialization across nested calls for integer and boolean constants that control branches (from `-O2`), unused parameter elimination for generated functions, propagation of conditional values through comparisons and shifts, branch-to-select conversion that accounts for dependent selects, argument promotion, loop rotation/unswitching/LICM/IV reduction/LFTR/unrolling (including unswitching invariant comparisons in mixed conditions, eliminating redundant extensions of guarded counters, guarded unit-step countdowns and multi-accumulator reduction splitting), bulk `MemCopy`/`MemSet` idiom lowering, size optimization (`-Os`, `-Oz`), binary SSA IR serialization/loading (`--emit-ir`, `.rvir` input for AOT and `--jit`), generic target-feature expansion & 64-bit legalization, and a loop + early-exit + 2/4-wide SLP vectorizer.
+- **Optimizer (`comp/`)**: SSA value numbering, constant/algebraic folding, TBAA (`-fstrict-aliasing`, including read-only `TC_RO`), SROA, load/store forwarding, Load PRE, dead store elimination, inlining, bounded specialization across nested calls for integer and boolean constants that control branches (from `-O2`), unused parameter elimination for generated functions, propagation of conditional values through comparisons and shifts, branch-to-select conversion that accounts for dependent selects, argument promotion, loop rotation/unswitching/LICM/IV reduction/LFTR/unrolling (including short loops with early exits, trip counts chosen by a join, unswitching invariant comparisons in mixed conditions, eliminating redundant extensions of guarded counters, guarded unit-step countdowns and multi-accumulator reduction splitting), bulk `MemCopy`/`MemSet` idiom lowering, size optimization (`-Os`, `-Oz`), binary SSA IR serialization/loading (`--emit-ir`, `.rvir` input for AOT and `--jit`), generic target-feature expansion & 64-bit legalization, and a loop + early-exit + 2/4-wide SLP vectorizer.
 - **Code generator (`codegen/`)**: shared instruction selection driver, linear-scan register allocator with splitting/coalescing/rematerialization, machine LICM/CSE, shrink-wrapping, sibling tail calls, CPU-model list scheduler, delay-slot filler, ELF/DWARF/unwinder emitter, and JIT (with gdb JIT debug registration).
 - **Standard library & tools (`lib/`, `tests/tools/`)**: freestanding Linux syscall runtime, memory/collections, `fmt`/`printf`, `regex` (lazy DFAs with a Pike VM for groups; POSIX, Perl and UTF-8 syntax), `deflate`, `crypto`/`tls`, `net`/`http2`, `uring`, IEEE `math`, and 131 Unix utilities (`sh`, `awk`, `sed`, `grep`, `vi`, `tmux`, `rurl`, `ssh`, `tar`, `gzip`, `make`, `fdisk`, …).
 
@@ -151,7 +151,7 @@ a long-lived value to avoid a save around a call.
 | `arm64` / `arm64-krnl` | AArch64 + NEON (`ccmp` condition joining); optional FP16, FHM, MOPS (`cpyfp`/`setp`), SVE, SVE2 | ELF64, `.o`, `.so`, JIT |
 | `arm64-macos` | Apple Silicon AArch64 + NEON (`ccmp` condition joining); optional FP16, FHM, MOPS (Darwin/XNU ABI & syscalls, ad-hoc SHA-256 signing, `-g` `__DWARF`) | Mach-O 64, `.o`, `.dylib`, `MAP_JIT` |
 | `arm` | ARMv7-A (A32) + VFPv3-D16 (`gnueabihf`); optional idiv, VFPv4 (FMA and native f16 ↔ f32 conversions), FP-ARMv8 rounding (`fpv8`), NEON | ELF32, `.o`, `.so`, JIT |
-| `rv64` / `rv64-krnl` | RISC-V 64 (RV64GC); optional Zba/Zbb/Zbs, Zcb, Zicond, Zfa, Zfh, V, Zvbb, Zvfh | ELF64, `.o`, `.so`, JIT |
+| `rv64` / `rv64-krnl` | RISC-V 64 (RV64GC, narrow logic lanes in doublewords); optional Zba/Zbb/Zbs, Zcb, Zicond, Zfa, Zfh, V, Zvbb, Zvfh | ELF64, `.o`, `.so`, JIT |
 | `ppc64` / `ppc64be` | PowerPC 64 LE/BE (POWER4 baseline); optional AltiVec, POWER8 VSX, POWER10 ISA 3.0/3.1 (`isa31`) | ELF64 (ELFv2), `.o`, `.so`, JIT |
 | `ppc` / `ppc-krnl` | 32-bit PowerPC BE (G3/G4 FPU); optional AltiVec | ELF32, `.o`, `.so`, JIT |
 | `mips` / `mipsel` | MIPS II o32 BE/LE + FPU; optional MIPS32 / MIPS32r2 | ELF32, `.o`, `.so`, JIT |
@@ -326,6 +326,12 @@ SpacemiT K3 (`spacemit,x100`, `rv64 --cpu rva23 --cpu +zfh+zvfh`, `rivr -O2` vs 
 - **Adler-32** (RVV): `bytes` 3,496 MB/s (4.72× `gcc -O3`, 2.90× `zlib`), `sums` 1,008 MB/s (1.70× `gcc -O3`)
 - **LINPACK / SciMark / CoreMark / Richards**: 4/4 LINPACK wins (1.17–2.32×), SciMark composite 1.59× (1.13× `-O2`; `FFT` 688 vs 660), CoreMark 1.56× (1.12× `-O2`), Richards 1.23× faster (1.10× `-O2`)
 - **Image / UTF-8 / NN16**: 7/8 image wins (`rgba-y` 1,084, `planar-y` 2,420 = 2.24×, `blend` 3.71×, `adds` 2.06×), 6/6 UTF-8 wins (up to 18.0×), 5/5 non-assoc NN16 wins (1.19–3.28×)
+
+SiFive P550 (EIC7700X, `rv64 --cpu p550`, `rivr -O2` vs `gcc 14.2`):
+
+- **SHA-256 / Dhrystone / CoreMark**: 1.47× / 2.4× `gcc -O2` / 15,592 iter/s (1.26× `gcc -O3 -march=native`)
+- **UTF-8 / Adler-32**: `lead` 8.8 GB/s (1.84× `gcc -O3`, on doublewords without V), `valid-m` 212 MB/s (1.02×), `sums` 913 MB/s (1.70×)
+- **SciMark / LINPACK / NN16**: composite 1.10× / 1.02–1.10× / 1.5–3.4× `gcc -O3`; image 0.90× (`ycbcr`) to 1.50×, Richards 0.98× `gcc -O2`
 
 See [HISTORY.md](HISTORY.md) for detailed per-target benchmarks across x86-64, i386, AArch64, RISC-V, PowerPC, IA-64, Alpha, SPARC, PA-RISC, MIPS, m68k, SH-4, i860, and Blackfin.
 

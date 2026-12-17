@@ -1,0 +1,66 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// logic on narrow lanes, in integer registers where a target has no vector
+// unit: arrays aligned alike and apart, lengths 0 to 40, splats of constants
+// and of values, with the bytes around the result
+// modes: soft ext
+
+fn mask8(*u8 c, *u8 a, u8 v, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        c[i] = (a[i] & 0xdf) ^ v;
+}
+
+fn mix8(*u8 c, *u8 a, *u8 b, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        c[i] = (a[i] & b[i]) | ~c[i];
+}
+
+fn mix16(*u16 c, *u16 a, u16 v, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        c[i] = (a[i] | v) ^ 0x8001;
+}
+
+fn mix32(*u32 c, *u32 a, u32 v, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        c[i] = (a[i] & v) ^ ~c[i];
+}
+
+const isize N = 64;
+[N]u8 a8;
+[N]u8 b8;
+[N]u8 c8;
+[N]u16 a16;
+[N]u16 c16;
+[N]u32 a32;
+[N]u32 c32;
+
+fn main() {
+    u64 h = 0;
+    for (isize i = 0; i < N; i += 1) {
+        a8[i] = (i * 167 + 13) as u8;
+        b8[i] = (i * 59 + 201) as u8;
+        a16[i] = (i * 40503 + 7) as u16;
+        a32[i] = (i * 0x10dcd + 99) as u32;
+    }
+    for (isize n = 0; n <= 40; n += 1) {
+        for (isize o = 0; o < 9; o += 1) {
+            for (isize i = 0; i < N; i += 1) {
+                c8[i] = (i * 29 + n) as u8;
+                c16[i] = (i * 977 + o) as u16;
+                c32[i] = (i * 0x9e377 - n) as u32;
+            }
+            mask8(&c8[o], &a8[o], (n * 37) as u8, n);
+            mask8(&c8[o + 4], &a8[3], 0x80, n);
+            mix8(&c8[8 + o], &a8[o], &b8[8 - o], n);
+            mix16(&c16[o], &a16[o], (n * 4099) as u16, n);
+            mix16(&c16[2], &a16[o], 0x00f0, n);
+            mix32(&c32[o], &a32[o], (n * 0x1010123) as u32, n);
+            mix32(&c32[4], &a32[o], 0xff00ff, n);
+            for (isize i = 0; i < N; i += 1)
+                h = h * 31 + c8[i] as u64 + (c16[i] as u64 << 8) + (c32[i] as u64 << 24);
+        }
+        if (n == 1 || n == 16)
+            printf("%d\n", h as i64);
+    }
+    printf("%d\n", h as i64);
+}

@@ -392,6 +392,52 @@ expansion, and RISC-V shifts a 32-bit zero extended value right by
 | gcc `-O2 -fno-inline` | 12.8 M | 7308 | 0.66x |
 | gcc `-O2 -fno-inline`, byte string loops | 7.6 M | 4304 | 0.39x |
 
+On a SiFive Performance P550 (ESWIN EIC7700X, four cores, 1.8 GHz, `PIN=2`,
+RV64GC with Zba and Zbb, no V), gcc 14.2, whose default is RV64GC as rivr's
+baseline; `--cpu p550` and gcc `-O3 -march=native` add Zba and Zbb:
+
+| SiFive P550 (`rv64`) | rivr `-O2` | rivr `-O2 --cpu p550` | gcc `-O2` | gcc `-O3` native |
+|---|---:|---:|---:|---:|
+| SHA-256 (MB/s) | 100.2 (1.47x) | — | 68.2 | — |
+| Dhrystone (cycles per run, perf) | 38.2 (2.4x) | — | 91.5 | — |
+| UTF-8 ascii / count / lead (MB/s) | 898 / 1437 / 8812 | 898 / 1437 / 8815 | 898 / 765 / 769 | 898 / 765 / 4783 |
+| UTF-8 latin1 / valid-a / valid-m | 1642 / 898 / 212 | 1639 / 898 / 212 | 1071 / 898 / 179 | 1072 / 898 / 208 |
+| Adler-32 bytes / sums (MB/s) | 1433 / 921 | 1534 / 913 | 1066 / 537 | 1066 / 537 (zlib 1686) |
+| image rgba-y / planar-y / ycbcr / blend | 383 / 335 / 147 / 315 | 383 / 334 / 146 / 312 | 315 / 267 / 160 / 293 | 298 / 267 / 162 / 293 |
+| image adds / thresh / blur / sobel | 669 / 1128 / 170 / 120 | 667 / 1127 / 171 / 147 | 160 / 767 / 170 / 88 | 446 / 767 / 172 / 139 |
+| LINPACK 100 / 100-u / 500 / 500-u | 1218 / 1209 / 1184 / 1180 | 1215 / 1213 / 1187 / 1190 | 1117 / 1175 / 1079 / 1169 | 1119 / 1171 / 1079 / 1164 |
+| SciMark composite (MFLOPS) | 841 | 874 | 716 | 793 |
+| CoreMark workloads (iter/s) | 15199 | 15592 | 11197 | 12398 |
+| Richards (ms, lower is better) | 145.6 | 141.3 | 138.6 | 142.4 |
+| nn16 matvec / matmul / relu / gelu / sm | 272 / 266 / 122 / 27 / 16 | 272 / 266 / 120 / 27 / 17 | 128 / 127 / 60 / 8 / 12 | 135 / 132 / 61 / 8 / 11 |
+
+What closed the gaps (cycles per element by perf):
+
+- `lead` 1133 to **8812 MB/s** (1.59 to 0.21 cycles per byte, gcc `-O3`
+  0.30): without V, loops of bitwise logic on 8, 16 and 32-bit lanes run on
+  doublewords in integer registers, as on PA-RISC and Alpha, where the arrays
+  are aligned alike.
+- `valid` on mixed text 188 to **212 MB/s** (9.8 to 8.5 cycles per byte, gcc
+  `-O3` 8.9): the blocks after the choice of a sequence's length are copied
+  per length (`splitTrips`), and short counted loops left early unroll whole
+  with an exit per copy. The time follows the mispredictions (0.40 to 0.35 a
+  byte).
+- Richards 264 to 259 cycles per idle task run: of two pointers already
+  dereferenced, the next one is chosen by a branch where there is no select
+  instruction, instead of by five dependent operations. Holding constants in
+  saved registers over calls and returning in place of jumps to a lone `ret`
+  took 12 instructions off and changed no cycles (not kept).
+- `--cpu p550` schedules for the core's measured costs (`tests/bench/rvlat.cc
+  -DSCALAR`). It is out of order, but the order still matters:
+  `adler32_sums` takes 10 cycles per 4 bytes in source order and 7.8
+  scheduled.
+
+Open: `ycbcr` at 0.90x of gcc (12.3 cycles per pixel scheduled, 11.4 in
+source order, with the same 32 instructions), Richards at 259
+cycles against 247 to 251 (gcc `-O3` took 136.4 and 142.4 ms in two runs). `ascii` and valid ASCII end
+at two branches per byte in both compilers, one branch per cycle. Misaligned
+accesses trap and are emulated.
+
 On the same SpacemiT K3 (`spacemit,x100`, 8 cores, 2.4 GHz, `PIN=1`, RVA23 +
 `zfh` + `zvfh` + `zvbb`), master `20a26b6` (GCC 16.1.0 reference rows from
 `21cf735` on the same machine), rivr `-O2 --cpu rva23 --cpu +zfh+zvfh` (scalar

@@ -685,7 +685,7 @@ bool RISCV::enableExt(std::string_view name) {
       ext &= ~EXT_XTHEADVECTOR;
     }
     ext |= EXT_V;
-    features |= FT_VEC;
+    vec.bytes = vec.align = 0;
     vec.partial = true;
     vec.ff = true;
     vec.slp = !(ext & EXT_XTHEADVECTOR);
@@ -745,6 +745,11 @@ RISCV::RISCV(bool krnl) {
   cc = CC_LP64D;
   features = FT_MUL | FT_DIV | FT_REM | FT_FSQRT | FT_FMA | FT_FMOVE | FT_FDIV | FT_MULHS;  // RV64G (C: baseExts); Zbb adds rotates and byte reversal
   features |= FT_DIV32;                                                                     // divw, divuw, remw, remuw
+  // bitwise logic of 8, 16 and 32-bit lanes in doublewords, until V
+  features |= FT_VEC;
+  vec.bytes = vec.align = 8;
+  vec.regs = 12;
+  vec.caps[0] = vec.caps[1] = vec.caps[2] = VC_LOGIC;
   addr.dispLo = -2048;
   addr.dispHi = 2047;
   elfAbs32 = 1;     // R_RISCV_32

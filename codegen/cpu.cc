@@ -859,6 +859,36 @@ static const OpCost rvooo[OC_COUNT] = {
     {5, 1, 1, K3_VEC},
 };
 
+// SiFive Performance P550, measured on the EIC7700X by tests/bench/rvlat.cc -DSCALAR:
+// out of order, but the order matters (adler32_sums 10 to 7.8 cycles): scheduled (ooo false)
+enum { P55_ALU = 7,
+       P55_MUL = 8,
+       P55_DIV = 16,
+       P55_LD = 32,
+       P55_ST = 64,
+       P55_BR = 128,
+       P55_FPU = 768,
+       P55_FDIV = 1024 };
+static const OpCost p550[OC_COUNT] = {
+    {},
+    {1, 1, 1, P55_ALU},
+    {1, 1, 1, P55_ALU},
+    {3, 1, 1, P55_MUL},
+    {3, 1, 1, P55_MUL},
+    {21, 21, 1, P55_DIV},
+    {39, 39, 1, P55_DIV},
+    {4, 1, 1, P55_LD},
+    {5, 1, 1, P55_LD},
+    {1, 1, 1, P55_ST},
+    {1, 1, 1, P55_BR},
+    {4, 1, 1, P55_FPU},
+    {4, 1, 1, P55_FPU},
+    {33, 33, 1, P55_FDIV},
+    {},
+    {},
+    {},
+};
+
 // Cortex-A53 (Arm DDI 0500), dual issue in order. Raspberry Pi 3 timings
 // (ocxtal/insn_bench_aarch64) and Pine A64+: FP load to fcvt 5, fcvt 4,
 // fmadd through the forwarded accumulator 4. One load/store per cycle.
@@ -1139,6 +1169,7 @@ static const CpuModel models[] = {
     {"ev5", "alpha", "prefetch", false, 4, 0, false, ev5, 0, 0, 0, false, false, 0},
     {"ev6", "alpha", "fix,mvi,prefetch", true, 4, 0, false, ev6, 0, 0, 0, false, false, 0, 0, 0, 64},
     {"generic", "rv64 rv64-krnl", "", false, 2, 1, false, rvio, 8, 6, 0, false, false, 0},
+    {"p550", "rv64 rv64-krnl", "c,zba,zbb", false, 3, 0, false, p550, 8, 6, 0, false, false, 0},
     {"rva22", "rv64 rv64-krnl", "c,zba,zbb,zbs,zicbop,zicclsm,zfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
     {"rva23", "rv64 rv64-krnl", "c,zcb,zba,zbb,zbs,zicond,zicbop,zicclsm,zfa,zfhmin,v,zvbb,zvfhmin", true, 4, 0, false, rvooo, 0, 0, 0, false, false, 0, 0, 0, 0, 0, false, 0, 1},
     {"cortex-a53", "arm64 arm64-krnl", "crc", false, 2, 0, false, a53, 0, 0, 0, false, false, 0},

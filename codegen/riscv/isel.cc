@@ -183,7 +183,7 @@ namespace {
 struct Sel : ISel {
   Sel(IRModule& m, IRFunc& fn, MFunc& out, u32 e, RISCV* t) : ISel(m, fn, out), exts(e), T(t) {
     vec = vecForms;
-    nvec = countof(vecForms);
+    nvec = rvv() ? countof(vecForms) : 0;
     foldsData = true;
     findLoops();
     if (f.nextId) {
@@ -494,7 +494,7 @@ struct Sel : ISel {
   }
 
   void copyTo(u32 dst, Inst* a) override {
-    if (isVecTy(a->ty)) {
+    if (isVecTy(a->ty) && rvv()) {
       putI(VMV1R_V, dst, reg(a), (1 << lmul) - 1);
       return;
     }
@@ -976,6 +976,46 @@ struct Sel : ISel {
     case REMUW: return true;
     case P_MV: return !last;
     default: return false;
+    }
+  }
+
+  // --- without V: doublewords of lanes in integer registers, logic only ---
+  bool rvv() const { return exts & EXT_V; }
+  u8 cls(Inst* i) override { return isVecTy(i->ty) && !rvv() ? (u8)RC_INT : ISel::cls(i); }
+  RIVR_NOINLINE void lanes64(Inst* i) {
+    Inst *a = i->args[0], *b = i->args.n > 1 ? i->args[1] : nullptr;
+    switch (i->op) {
+    case ::Op::VLoad: {
+      MInst m = mI(LD, v(i), 0, 0);
+      addrMode(a, m, 1, 8);
+      put(m);
+      break;
+    }
+    case ::Op::VStore: {
+      MInst m = mS(SD, 0, reg(b), 0);
+      addrMode(a, m, 0, 8);
+      put(m);
+      break;
+    }
+    case ::Op::VSplat: {
+      u32 bits = 8 * laneBytes(i->ty);
+      u64 low = (1ull << bits) - 1, ones = ~0ull / low;
+      if (isC(a)) {
+        li(cb->insts, v(i), (i64)(((u64)a->imm & low) * ones), zbs(), zba());
+        break;
+      }
+      u32 t = newV(), k = newV();
+      putI(SLLI, t, reg(a), 64 - bits);
+      putI(SRLI, t, t, 64 - bits);
+      li(cb->insts, k, (i64)ones, zbs(), zba());
+      putR(MUL, v(i), t, k);
+      break;
+    }
+    case ::Op::And: putR(AND, v(i), reg(a), reg(b)); break;
+    case ::Op::Or: putR(OR, v(i), reg(a), reg(b)); break;
+    case ::Op::Xor: putR(XOR, v(i), reg(a), reg(b)); break;
+    case ::Op::Not: putI(XORI, v(i), reg(a), -1); break;
+    default: fatal("internal: no RV64 form of vector '%s'", opName(i->op));
     }
   }
 
@@ -1900,7 +1940,7 @@ struct Sel : ISel {
   void inst(Inst* i) override {
     if (isVecTy(i->ty) || i->op == ::Op::VLen || i->op == ::Op::VStore || i->op == ::Op::VAll ||
         i->op == ::Op::VFirst || i->op == ::Op::VLoaded || i->op == ::Op::VRed) {
-      vinst(i);
+      rvv() ? vinst(i) : lanes64(i);
       return;
     }
     Inst* a = i->args.n > 0 ? i->args[0] : nullptr;
@@ -2779,7 +2819,7 @@ RIVR_NOINLINE void elimRedundantVsetvli(MFunc& mf, bool preAlloc) {
 void RISCV::isel(IRModule& m, IRFunc& f, MFunc& mf) {
   Sel s(m, f, mf, ext, this);
   // the largest register groups the function's simultaneous live vector values fit in
-  u32 need = vecMaxLive(f, s);
+  u32 need = s.rvv() ? vecMaxLive(f, s) : 0;
   if (need) {
     static const u32 groups[] = {31, 15, 7, 3};
     u32 l = countof(groups) - 1;

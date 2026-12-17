@@ -779,17 +779,21 @@ RIVR_NOINLINE bool Opt::memoryAt(KnownMem& km) {
 // its format) is unfolded by its static control as in partial evaluation
 // (Jones, Gomard and Sestoft 1993): the budget is then of the copies'
 // operations that do not fold, the evaluation bounded at 16 times that.
+// A branch out of the loop on an unknown value stays as an exit of each copy
+// (few iterations and instructions then).
 static Vec<u32> unrollInMark;
 static u32 unrollInGen = 0;
 
 RIVR_NOINLINE bool Opt::unroll(Block* H) {
   const u32 MAXIT = 128, MAXINSTS = M.level >= 3 ? 1200 : 600;
-  bool driven = false;
+  const u32 SIDEIT = 8, SIDEINSTS = M.level >= 3 ? 128 : 64;
+  bool driven = false, side = false;
   static Vec<Block*> latches, outside, work, loop, path;
   Vec<u32>& inMark = unrollInMark;
   u32& inGen = unrollInGen;
   static Vec<EVal> phis;
   static Vec<u32> starts;
+  static Vec<i8> stay;  // per path block: the target an undecided branch stays in the loop by, or -1
   struct UnrollTrim {
     ~UnrollTrim() {
       trimScratchVec(latches);
@@ -799,6 +803,7 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
       trimScratchVec(path);
       trimScratchVec(phis);
       trimScratchVec(starts);
+      trimScratchVec(stay);
     }
   } unrollTrim;
   auto bumpGen = [&]() {
@@ -982,6 +987,7 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
   phis.clear();
   path.clear();
   starts.clear();
+  stay.clear();
   Block *exitFrom = nullptr, *exitTo = nullptr;
   u32 insts = 0, residual = 0;  // residual: copied operations of unknown value
   for (u32 it = 0; it < MAXIT && !exitTo; it++) {
@@ -991,6 +997,7 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
       if (path.n > (driven ? 16 * MAXINSTS : MAXINSTS))
         return false;
       path.push(b);
+      stay.push(-1);
       u32 pk = 0;
       while (b->preds[pk] != from)
         pk++;
@@ -1012,7 +1019,7 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
           return false;
         env[i->id] = evalInst(i, inMark, inGen, env);
         residual += i != b->term() && !isC(i) && env[i->id].k == EV_NONE;
-        if (residual > MAXINSTS)
+        if (residual > (side ? SIDEINSTS : MAXINSTS))
           return false;
       }
       Inst* t = b->term();
@@ -1021,10 +1028,18 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
       Block* next = t->tgt[0];
       if (t->op == Op::CondBr || t->op == Op::Switch) {
         EVal c = evalOf(t->args[0], inMark, inGen, env);
-        if (c.k != EV_CONST)
-          return false;
-        driven |= c.data;
-        next = decided(t, c.v);
+        if (c.k == EV_CONST) {
+          driven |= c.data;
+          next = decided(t, c.v);
+        } else {
+          auto in = [&](Block* x) { return inMark[x->id] == inGen; };
+          if (t->op != Op::CondBr || in(t->tgt[0]) == in(t->tgt[1]) || it >= SIDEIT)
+            return false;
+          side = true;
+          residual++;
+          stay.back() = in(t->tgt[0]) ? 0 : 1;
+          next = t->tgt[(u32)stay.back()];
+        }
       }
       if (next == H) {
         if (b != L)
@@ -1040,7 +1055,7 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
       b = next;
     }
   }
-  if (!exitTo)
+  if (!exitTo || (side && (starts.n > SIDEIT || residual > SIDEINSTS)))
     return false;
   // -Os, -Oz, -O1: only where the copies are no larger than the loop (its
   // branches included), what evaluates to constants folds away
@@ -1088,6 +1103,12 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
     slotOf[outsideUsed[k]->id] = (i32)k;
   auto mapped = [&](Inst* a) { return a->bb->id < inMark.n && inMark[a->bb->id] == inGen && map[a->id] ? map[a->id] : a; };
   Block* prev = P;
+  u32 way = 0;  // prev's target that continues
+  auto link = [&](Block* to) {
+    prev->term()->tgt[way] = to;
+    prev->succs[way] = to;
+    to->preds.push(prev);
+  };
   Vec<Inst*> vals;
   for (u32 it = 0; it + 1 < starts.n; it++) {
     Block* from = it ? L : P;
@@ -1122,14 +1143,30 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
           defs[(u32)slotOf[i->id]].push(makePair(nb, c));
       }
       // the jump from the previous copy
-      if (prev == P) {
+      if (prev == P)
         moveEdge(f, P, H, nb);
+      else
+        link(nb);
+      Inst* t = b->term();
+      if (stay[j] < 0) {
+        f->emitEnd(nb, Op::Br, IT_VOID, t->loc);
+        nb->succs.push(nullptr);
+        way = 0;
       } else {
-        prev->term()->tgt[0] = nb;
-        prev->succs.push(nb);
-        nb->preds.push(prev);
+        way = (u32)stay[j];
+        Block* out = t->tgt[way ^ 1];
+        Inst* nt = clone(t, nb);
+        addArg(nt, mapped(t->args[0]));
+        nb->succs.push(out);
+        nb->succs.push(out);
+        u32 ok = 0;
+        while (out->preds[ok] != b)
+          ok++;
+        out->preds.push(nb);
+        for (Inst* x : out->insts)
+          if (!x->dead && x->op == Op::Phi)
+            addArg(x, mapped(x->args[ok]));
       }
-      f->emitEnd(nb, Op::Br, IT_VOID, b->term()->loc);
       prev = nb;
       from = b;
     }
@@ -1141,9 +1178,7 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
   for (Inst* x : exitTo->insts)
     if (!x->dead && x->op == Op::Phi)
       addArg(x, mapped(x->args[xk]));
-  prev->term()->tgt[0] = exitTo;
-  prev->succs.push(exitTo);
-  exitTo->preds.push(prev);
+  link(exitTo);
   // the original loop has no way in left; its edges out go, and so do
   // those of outside blocks left unreachable (an exit the copies do not
   // take, also cycles behind it), before the repair walks predecessors
@@ -1182,6 +1217,146 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
         r.define(d.first, d.second);
       r.rewrite(v, &skip);
     }
+  }
+  changed = true;
+  return true;
+}
+
+// The bound of a short counted loop is a phi of constants in J, a join
+// before it: the blocks J dominates are copied per predecessor of J, where
+// the loop's trips and the tests of J's other constants are decided. Their
+// values leave the region through phis only, so there is no SSA repair.
+RIVR_NOINLINE bool Opt::splitTrips() {
+  const u32 MAXTRIPS = 8, MAXWAYS = 4, MAXINSTS = M.level >= 3 ? 400 : 160;
+  ensureLoopHeaders();
+  // x = h's counter or the counter plus a constant, from a constant up: its start
+  auto counter = [&](Inst* x, Block* h, i64& i0) {
+    i64 off = 0;
+    if (x->op == Op::Add && isC(x->args[1])) {
+      off = x->args[1]->imm;
+      x = x->args[0];
+    }
+    if (x->op != Op::Phi || x->bb != h)
+      return false;
+    bool init = false, up = false;
+    for (Inst* a : x->args)
+      if (isC(a)) {
+        i0 = a->imm + off;
+        init = !init;
+      } else
+        up = a->op == Op::Add && a->args[0] == x && isC(a->args[1]) && a->args[1]->imm > 0;
+    return init && up && x->args.n == 2;
+  };
+  // a constant, or a phi of such (nested joins, split in turn), at most hi
+  auto atMost = [](auto& self, Inst* x, i64 hi, u32 depth) -> bool {
+    if (isC(x))
+      return x->imm >= 0 && x->imm <= hi;
+    if (x->op != Op::Phi || !depth)
+      return false;
+    for (Inst* a : x->args)
+      if (!self(self, a, hi, depth - 1))
+        return false;
+    return true;
+  };
+  Block* J = nullptr;
+  for (Block* h : loopHeaders) {
+    Inst* t = h->term();
+    Inst* c = t && t->op == Op::CondBr ? t->args[0] : nullptr;
+    if (!c || (c->op != Op::LtS && c->op != Op::LtU) || c->args[1]->op != Op::Phi)
+      continue;
+    Inst* n = c->args[1];
+    i64 i0;
+    if (n->bb == h || !dominates(n->bb, h) || !counter(c->args[0], h, i0) || i0 < 0)
+      continue;
+    if (n->bb->preds.n >= 2 && n->bb->preds.n <= MAXWAYS && atMost(atMost, n, i0 + MAXTRIPS, MAXWAYS)) {
+      J = n->bb;
+      break;
+    }
+  }
+  if (!J)
+    return false;
+  for (u32 k = 0; k < J->preds.n; k++) {
+    Block* p = J->preds[k];
+    Inst* t = p->term();
+    if (order[p->id] < 0 || dominates(J, p) || !t || !hasTgt(t->op))
+      return false;
+    for (u32 q = 0; q < k; q++)
+      if (J->preds[q] == p)
+        return false;
+  }
+  Vec<Block*> region;
+  Vec<i32> at;
+  at.assign(f->blocks.n, -1);
+  u32 ops = 0;
+  for (Block* b : rpo) {
+    if (!dominates(J, b))
+      continue;
+    Inst* t = b->term();
+    if (!t || (t->op != Op::Br && t->op != Op::CondBr && t->op != Op::Ret) || (b->succs.n == 2 && b->succs[0] == b->succs[1]))
+      return false;
+    for (Block* p : b->preds)
+      if (order[p->id] < 0)
+        return false;
+    for (Inst* i : b->insts) {
+      if (i->dead || i->op == Op::DbgValue)
+        continue;
+      if (isCall(i->op) || i->op == Op::CallRes || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op))
+        return false;
+      ops += i->op != Op::Phi && !isC(i);
+    }
+    at[b->id] = (i32)region.n;
+    region.push(b);
+  }
+  if (ops * (J->preds.n - 1) > MAXINSTS)
+    return false;
+  while (J->preds.n > 1) {
+    Block* from = J->preds.back();
+    Vec<Block*> copy;
+    Vec<Inst*> map;
+    map.resize(f->nextId);
+    for (u32 r = 0; r < region.n; r++)
+      copy.push(f->newBlock());
+    auto mapped = [&](Inst* x) { return x->id < map.n && map[x->id] ? map[x->id] : x; };
+    auto in = [&](Block* b) { return b->id < at.n && at[b->id] >= 0; };
+    for (u32 r = 0; r < region.n; r++)
+      for (Inst* i : region[r]->insts) {
+        if (i->dead)
+          continue;
+        Inst* c = !r && i->op == Op::Phi ? i->args.back() : clone(i, copy[r]);
+        map[i->id] = c;
+      }
+    for (u32 r = 0; r < region.n; r++) {
+      Block *b = region[r], *d = copy[r];
+      for (Inst* i : b->insts) {
+        if (i->dead || (!r && i->op == Op::Phi))
+          continue;
+        Inst* c = map[i->id];
+        for (Inst* a : i->args)
+          addArg(c, mapped(a));
+        if (hasTgt(c->op))
+          for (Block*& x : c->tgt)
+            if (x && in(x))
+              x = copy[(u32)at[x->id]];
+      }
+      if (r)
+        for (Block* p : b->preds)
+          d->preds.push(copy[(u32)at[p->id]]);
+      for (Block* x : b->succs) {
+        if (in(x)) {
+          d->succs.push(copy[(u32)at[x->id]]);
+          continue;
+        }
+        d->succs.push(x);
+        u32 k = 0;
+        while (x->preds[k] != b)
+          k++;
+        x->preds.push(d);
+        for (Inst* i : x->insts)
+          if (!i->dead && i->op == Op::Phi)
+            addArg(i, mapped(i->args[k]));
+      }
+    }
+    moveEdge(f, from, J, copy[0]);
   }
   changed = true;
   return true;

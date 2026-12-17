@@ -2733,6 +2733,21 @@ static RIVR_NOINLINE u32 selectDepth(Block* side, Inst* v) {
   return d + (v->op == Op::Select);
 }
 
+// x is the address of an access (plus a constant)
+static RIVR_NOINLINE bool dereferenced(Inst* x) {
+  for (Inst* u : x->users) {
+    if (u->dead)
+      continue;
+    if ((u->op == Op::Load || u->op == Op::Store) && u->args[0] == x)
+      return true;
+    if (u->op == Op::Add && u->args[0] == x && u->args[1]->op == Op::Const)
+      for (Inst* w : u->users)
+        if (!w->dead && (w->op == Op::Load || w->op == Op::Store) && w->args[0] == u)
+          return true;
+  }
+  return false;
+}
+
 void Opt::ifConvert() {
   if (f->blocks.n <= 1)
     return;
@@ -2852,6 +2867,9 @@ void Opt::ifConvert() {
           break;
         }
         ok &= p->ty == IT_W || fminmax(p, p->args[k0], p->args[k1]) || fsel(p);
+        // of two objects, the next one followed would wait for the compare
+        // and its mask operations: a predicted branch does not
+        ok &= p->ty != IT_W || (M.features & FT_SELECT) || !dereferenced(p->args[k0]) || !dereferenced(p->args[k1]);
         Inst* q[8] = {p};
         u32 qh = 0, qt = 1;
         while (qh < qt && ok) {
@@ -8182,6 +8200,11 @@ void Opt::run() {
     }
   }
   if (((M.features & (FT_CRC32 | FT_CRC32C)) || (!lean() && M.level >= 2)) && recognizeCrc32()) {
+    irCleanup(f, false);
+    fixpoint();
+    dirty = true;
+  }
+  for (u32 k = 0; k < 4 && !lean() && M.level >= 2 && splitTrips(); k++) {
     irCleanup(f, false);
     fixpoint();
     dirty = true;

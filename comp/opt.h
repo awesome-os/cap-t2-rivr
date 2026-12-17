@@ -489,6 +489,7 @@ struct Opt : OptEpochs {
   Vec<u8> objMark;
   bool memoryAt(KnownMem& km);
   bool unroll(Block* H);
+  bool splitTrips();
   bool unrollLoops();
   bool recognizeCrc32Bit(bool& hasCrc);
   bool widenCrc32Loops();
