@@ -420,6 +420,23 @@ struct Unroller {
     return cur[0];
   }
 
+  // a floating-point value each step computes from the last one that does
+  // not split (no reassociation): copies wait on it as the steps do, the
+  // recurrence bounds them (Rau, "Iterative modulo scheduling", 1994)
+  RIVR_NOINLINE bool fpRecurrence() {
+    for (Inst* p : H->insts) {
+      Op comb;
+      if (p->dead || p->op != Op::Phi || (p->ty != IT_F32 && p->ty != IT_F64) || reductionOp(p, comb))
+        continue;
+      Inst* acc = p->args[lk];
+      if (acc && inLoop(acc) && (acc->op == Op::FAdd || acc->op == Op::FSub || acc->op == Op::FMul || acc->op == Op::FMA))
+        for (Inst* a : acc->args)
+          if (a == p)
+            return true;
+    }
+    return false;
+  }
+
   RIVR_NOINLINE void findReductions(const Vec<Inst*>& hphis, u32 K, i32 room, Vec<Op>& redOp) {
     redOp.assign(hphis.n, Op::Const);
     u32 nSplit = 0, nInt = 0;
@@ -856,7 +873,7 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
     if (m.unrollKnown && !ctc)
       continue;
     bool exact = ctc >= 2 && u.ops <= UNROLL_CONST_BODY;
-    if (!exact && (free || u.ops > UNROLL_BODY))
+    if (!exact && (free || u.ops > UNROLL_BODY || u.fpRecurrence()))
       continue;
     u32 maxOps = exact ? UNROLL_CONST_OPS : UNROLL_OPS;
     u32 K = m.unroll;
