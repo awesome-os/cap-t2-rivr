@@ -3529,6 +3529,13 @@ struct Sel : ISel {
         vbin(POR, v(i), d, reg(i->args[2]));
       break;
     }
+    // VAccW: psadbw sums each 8 bytes (or their absolute differences) into a quadword
+    case ::Op::VAccW: {
+      u32 s = newV(RC_VEC);
+      vbin(PSADBW, s, reg(b), i->args.n > 2 ? reg(i->args[2]) : vconst(VZERO));
+      vbin(PADDQ, v(i), reg(a), s);
+      break;
+    }
     case ::Op::VDotB: {
       bool st4 = i->imm == 4;
       bool vnni = st4 && (unit & EXT_AVX512VNNI);

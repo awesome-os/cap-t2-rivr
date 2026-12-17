@@ -145,6 +145,9 @@ static constexpr char names[] =
     "zip1.v\0"
     "uzp1.v\0"
     "udot.v\0"
+    "uadalp.v\0"
+    "uabal.v\0"
+    "uabal2.v\0"
     "rev64.v\0"
     "ext.v\0"
     "cmeq.v\0"
@@ -328,6 +331,8 @@ ARM::ARM(bool macos, bool krnl) {
   vec.seg = 4;  // ld2-ld4, st2-st4 into v28-v31
   vec.avg = true;
   vec.abd = 1 | 2 | 4;
+  vec.accw = 2;
+  vec.sad = true;
   vec.splatLocal = true;
   vec.unpack = true;
   vec.slp = true;
@@ -531,6 +536,9 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {VZIP1, scOp(OC_VALU)},
       {VUZP1, scOp(OC_VALU)},
       {VUDOT, scOp(OC_VMUL)},
+      {VUADALP, scOp(OC_VALU)},
+      {VUABAL, scOp(OC_VALU)},
+      {VUABAL2, scOp(OC_VALU)},
       {VREV64, scOp(OC_VALU)},
       {VEXT, scOp(OC_VALU)},
       {VCMEQ, scOp(OC_VALU)},
@@ -840,6 +848,8 @@ bool ARM::enableExt(std::string_view name) {
   vec.bytes = 0;
   vec.avg = false;
   vec.abd = 0;
+  vec.accw = 0;
+  vec.sad = false;
   vec.dot4 = VecUnit::NONE;
   vec.reverse = false;
   vec.unpack = false;
@@ -1458,6 +1468,7 @@ struct A64Emitter : Emitter {
     EF_RN0,
     EF_RD_RM1,
     EF_R320,
+    EF_R20,
     EF_VLONG,
     EF_VADDV,
     EF_VDUP,
@@ -1526,6 +1537,10 @@ struct A64Emitter : Emitter {
         {VZIP1, 0x4E003800, EF_RD_RN_RM_SZ},
         {VUZP1, 0x4E001800, EF_RD_RN_RM_SZ},
         {VUDOT, 0x6E809400, EF_R320},
+        // uadalp v.8h, v.16b; uabal(2) v.8h, v.8b (16b): bytes into halfwords
+        {VUADALP, 0x6E206800, EF_R20},
+        {VUABAL, 0x2E205000, EF_R320},
+        {VUABAL2, 0x6E205000, EF_R320},
         {VREV64, 0x4E200800, EF_RD_RN_SZ},
         {VCMEQ, 0x6E208C00, EF_RD_RN_RM_SZ},
         {VCMGT, 0x4E203400, EF_RD_RN_RM_SZ},
@@ -1724,6 +1739,7 @@ struct A64Emitter : Emitter {
       }
       case EF_RN0: w |= E(m.r[0]) << 5; break;
       case EF_RD_RM1: w |= E(m.r[1]) << 16 | E(m.r[0]); break;
+      case EF_R20: w |= E(m.r[2]) << 5 | E(m.r[0]); break;
       case EF_R320:
         if (m.op != VBSL)
           w |= (u32)(m.imm & 3) << 22 | (u32)(m.imm >> 4 & 1) << (m.op == VMLA ? 29 : 13);

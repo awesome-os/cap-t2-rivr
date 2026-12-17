@@ -1,0 +1,79 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: cpu ext
+// sums of bytes and of their absolute differences in byte lanes, added
+// into wider accumulator lanes (VAccW: psadbw, vmsumubm, uadalp, uabal),
+// flushed where those lanes would wrap below the sum's bits: 16-, 32- and
+// 64-bit sums of buffers of bytes up to 255, long enough for several
+// flushes, at misaligned starts
+// ir-target: x86-64
+// asm: psadbw
+
+const isize N = 9000;
+
+[N + 16]u8 a;
+[N + 16]u8 b;
+
+fn u32 sum32(*u8 p, isize n) {
+    u32 s = 0;
+    for (isize i = 0; i < n; i += 1)
+        s += p[i] as u32;
+    s
+}
+
+fn u16 sum16(*u8 p, isize n) {
+    u16 s = 0;
+    for (isize i = 0; i < n; i += 1)
+        s += p[i] as u16;
+    s
+}
+
+fn u64 sum64(*u8 p, isize n) {
+    u64 s = 0;
+    for (isize i = 0; i < n; i += 1)
+        s += p[i] as u64;
+    s
+}
+
+fn u32 sad32(*u8 p, *u8 q, isize n) {
+    u32 s = 0;
+    for (isize i = 0; i < n; i += 1) {
+        i32 d = p[i] as i32 - q[i] as i32;
+        s += (if (d < 0) -d else d) as u32;
+    }
+    s
+}
+
+fn u64 sad64(*u8 p, *u8 q, isize n) {
+    u64 s = 0;
+    for (isize i = 0; i < n; i += 1)
+        s += if (p[i] > q[i]) (p[i] - q[i]) as u64 else (q[i] - p[i]) as u64;
+    s
+}
+
+fn isize main() {
+    isize bad = 0;
+    for (isize k = 0; k < 3; k += 1) {
+        // all 255 and 0 (the bounds of the flushes), then mixed bytes
+        for (isize i = 0; i < N + 16; i += 1) {
+            a[i] = if (k == 0) 255 else ((i * 167 + k) % 256) as u8;
+            b[i] = if (k == 0) 0 else ((i * 59) % 256) as u8;
+        }
+        for (isize o = 0; o < 4; o += 1)
+            for (isize n = N - 3; n > 0; n = n / 3) {
+                i64 s = 0, t = 0;
+                for (isize i = n; i > 0; i -= 1) {
+                    i64 x = a[o + i - 1] as i64, y = b[i - 1] as i64;
+                    s += x;
+                    t += if (x > y) x - y else y - x;
+                }
+                bad += (sum32(&a[o], n) as i64 != (s & 0xffffffff)) as isize;
+                bad += (sum16(&a[o], n) as i64 != (s & 0xffff)) as isize;
+                bad += (sum64(&a[o], n) as i64 != s) as isize;
+                bad += (sad32(&a[o], &b[0], n) as i64 != (t & 0xffffffff)) as isize;
+                bad += (sad64(&a[o], &b[0], n) as i64 != t) as isize;
+            }
+    }
+    bad
+}

@@ -420,6 +420,8 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows) {
   vec.bytes = 16;
   vec.reverse = true;
   vec.avg = vec.mulhi16 = true;
+  vec.accw = 8;
+  vec.sad = true;
   // the register file: its spill scratch pair is allocated where nothing spills
   vec.regs = 16;
   vec.splatLocal = true;
@@ -1500,6 +1502,8 @@ bool X86::enableExt64(std::string_view name) {
     vec.caps[4] |= VC_HALF;
   }
   vec.avg = vec.mulhi16 = !p->isMmx;
+  vec.accw = p->isMmx ? 0 : 8;
+  vec.sad = !p->isMmx;
   vec.dot4 = !p->isMmx && (ext & EXT_AVX512VNNI) ? VecUnit::U8S8 : VecUnit::NONE;
   if (p->isMmx) {
     ext = (ext & (EXT_SCALAR | EXT_PCLMUL)) | p->extAdd;

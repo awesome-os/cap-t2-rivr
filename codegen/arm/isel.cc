@@ -2081,6 +2081,19 @@ struct Sel : ISel {
       c.imm = sz;
       break;
     }
+    // VAccW: halfwords plus pairs of bytes (uadalp) or their absolute
+    // differences (uabal, uabal2)
+    case ::Op::VAccW: {
+      u32 d = v(i);
+      vmove(d, reg(a));
+      if (i->args.n > 2) {
+        putR3(VUABAL, d, d, reg(b), reg(i->args[2]));
+        putR3(VUABAL2, d, d, reg(b), reg(i->args[2]));
+      } else {
+        putR(VUADALP, d, d, reg(b));
+      }
+      break;
+    }
     case ::Op::VDotB: {
       // UZP1 keeps the low half of each word in pixel order.
       u32 coeff = reg(i->args[2]);

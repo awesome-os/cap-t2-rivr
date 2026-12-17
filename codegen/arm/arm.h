@@ -173,7 +173,10 @@ enum Op : u16 {
   VDUPE,  // d from a general register / element 0 of n
   VZIP1,  // d, n, m: zip1 vd.<T>, vn.<T>, vm.<T> (imm = log2 lane bytes)
   VUZP1,
-  VUDOT,  // d, d, n, m: four unsigned byte products per word
+  VUDOT,    // d, d, n, m: four unsigned byte products per word
+  VUADALP,  // d, d, n: each halfword plus a pair of bytes
+  VUABAL,   // d, d, n, m: halfwords plus the low bytes' absolute differences
+  VUABAL2,  // the high bytes'
   VREV64,
   VEXT,   // d, n, m: ext vd.16b, vn.16b, vm.16b, #imm
   VCMEQ,  // d, n, m: lane masks of equality

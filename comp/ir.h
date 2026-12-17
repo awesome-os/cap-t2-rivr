@@ -222,6 +222,9 @@ enum class Op : u8 {
   StackSave,      // returns current stack pointer (IT_W)
   StackRestore,   // args[0]=saved stack pointer (IT_W), restores SP
   UAbd,           // unsigned absolute difference of integer lanes, |a - b| (VecUnit::abd)
+  // VAccW(acc, v[, b]): acc plus v's byte lanes (or their absolute differences
+  // from b's), each of acc's wider lanes a group of them, modulo its width (VecUnit::accw)
+  VAccW,
   COUNT,
 };
 
@@ -791,6 +794,8 @@ struct VecUnit {
   bool reverse = false;      // VReverse of full fixed-width vectors
   bool avg = false;          // UAvg on 8- and 16-bit lanes
   u8 abd = 0;                // UAbd on lanes of these bytes (1 | 2 | 4)
+  u8 accw = 0;               // VAccW: byte lanes summed into lanes of these bytes (0 none)
+  bool sad = false;          // VAccW of the absolute differences of two byte vectors
   bool mulhi16 = false;      // MulHU on 16-bit lanes
   enum Dot4 : u8 { NONE,
                    U8S8,

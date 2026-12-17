@@ -899,6 +899,7 @@ bool PPC::enableExt(std::string_view name) {
   vec.bytes = 16;
   vec.avg = true;
   vec.abd = ext & EXT_ABSDU ? 1 | 2 | 4 : 0;
+  vec.accw = 4;
   vec.dot4 = VecUnit::U8U8;
   // AltiVec and VSX: v2..v31 (v20..v31 saved by the callees)
   vec.regs = 30;
