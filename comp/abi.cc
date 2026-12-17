@@ -83,6 +83,7 @@ struct Abi {
   }
 
   u32 ngpr() const { return M.cc == CC_SYSV_X64 ? 6 : M.cc == CC_MS_X64 ? 4
+                                                    : M.cc == CC_BPF    ? 5
                                                                         : 8; }
   u32 nfpr() const { return M.cc == CC_ELFV2 ? 13 : 8; }
   static u32 words(u32 size) { return (size + 7) / 8; }
@@ -453,6 +454,17 @@ struct Abi {
         bfinWord(g++);
       }
       return;
+    case CC_BPF:
+      if (!a.size || a.size > 8) {
+        indirect(p);
+        return;
+      }
+      p.pieces.push(piece(IT_W, (u8)a.size, false, 0));
+      if (g < 5)
+        loc(sig.locs, false, false, g++, 0);
+      else
+        stackSlot(8, false);
+      return;
     default:  // CC_PPC32, CC_SPARC32
       indirect(p);
       return;
@@ -811,6 +823,15 @@ struct Abi {
       } else
         bfinWord(g++);
       return;
+    case CC_BPF:
+      if (fp)
+        x.ty = IT_W;
+      p.pieces.push(x);
+      if (g < 5)
+        loc(sig.locs, false, false, g++, 0);
+      else
+        stackSlot(8, false);
+      return;
     case CC_AVR: {
       p.pieces.push(x);
       u32 s = csize ? csize : ty == IT_I64 || ty == IT_F64 ? 8
@@ -1097,6 +1118,11 @@ struct Abi {
       for (u32 k = 0; k < (a.size + 3) / 4; k++)
         p.pieces.push(piece(IT_W, a.size < 4 ? (u8)a.size : 4, false, 4 * k));
       return true;
+    case CC_BPF:
+      if (!a.size || a.size > 8)
+        return false;
+      p.pieces.push(piece(IT_W, (u8)a.size, false, 0));
+      return true;
     default:
       return false;
     }
@@ -1110,12 +1136,13 @@ struct Abi {
   // f12, f14); more, or 64-bit integers of 32-bit targets, through memory
   RIVR_NOINLINE bool retMulti(const AbiArg& a, AbiPart& p) {
     bool sparc = M.cc == CC_SPARC32 || M.cc == CC_SPARC64, m68k = M.cc == CC_M68K || M.cc == CC_SH4;
-    bool i860 = M.cc == CC_I860, avr = M.cc == CC_AVR, i386 = M.cc == CC_I386, bfin = M.cc == CC_BFIN;
+    bool i860 = M.cc == CC_I860, avr = M.cc == CC_AVR, i386 = M.cc == CC_I386, bfin = M.cc == CC_BFIN, bpf = M.cc == CC_BPF;
     u32 ni = 0, nf = 0, maxi = M.cc == CC_SYSV_X64 || M.cc == CC_ALPHA ? 7 : M.cc == CC_IA64 || M.cc == CC_AAPCS32 || avr ? 4
                                                                          : sparc                                          ? 6
                                                                          : m68k                                           ? 2
                                                                          : i860                                           ? 12
                                                                          : i386 || bfin                                   ? 3
+                                                                         : bpf                                            ? 5
                                                                                                                           : 8;
     // Microsoft x64: rax, rdx, rcx, r8, r9 and xmm0-xmm3
     u32 maxf = M.cc == CC_MS_X64 ? 4 : 8;
@@ -1137,7 +1164,7 @@ struct Abi {
     }
     vfp = 0;
     return fits && ni <= maxi && nf <= (m68k ? 2u : i860      ? 4u
-                                                : avr || bfin ? 0u
+                                                : avr || bfin || bpf ? 0u
                                                 : i386        ? 1u
                                                               : maxf) &&
            vfpOk;
@@ -1247,7 +1274,7 @@ struct Abi {
         ri += 2;
         continue;
       }
-      bool fp = isFloatTy(x.ty) && M.cc != CC_BFIN;
+      bool fp = isFloatTy(x.ty) && M.cc != CC_BFIN && M.cc != CC_BPF;
       if (fp && M.cc == CC_AAPCS32) {
         vfpLoc(sig.rets, (u32)vfpAlloc(1, x.size), x.size);
         continue;

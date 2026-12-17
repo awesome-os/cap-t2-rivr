@@ -85,6 +85,7 @@ runner() {
 		case " $NORUN " in *" $1 "*) echo -; return ;; esac
 		case $(uname -s) in MINGW*|MSYS*|CYGWIN*) echo "" ;; *) echo "${WINE:-wine}" ;; esac; return ;;
 	bfin) echo "build/bfinrun -t 300"; return ;;
+	bpf|bpfel|bpfeb) echo "build/bpfrun -t 300"; return ;;
 	esac
 	# "-": compile only, for targets nothing here runs (and those in NORUN)
 	case " $NORUN " in *" $1 "*) echo -; return ;; esac
@@ -292,7 +293,7 @@ obj_ld() {
 	i860) echo "$I860_CROSS/i860-unknown-linux-gnu-ld" ;;
 	hppa64) echo "${HPPA64_CROSS}ld -e _start --no-dynamic-linker" ;;
 	bfin) echo "$BFIN_LD" ;;
-	avr) ;;
+	avr|bpf|bpfel|bpfeb) ;;
 	x86-64-windows|i386-windows) [ -n "$WIN_LIBS" ] && echo winld ;;
 	*) echo ld.lld ;;
 	esac
@@ -1023,6 +1024,9 @@ case " $TARGETS " in *" avr "*)
 esac
 case " $TARGETS " in *" bfin "*)
 	[ build/bfinrun -nt tests/bfinrun.cc ] || ${CXX:-g++} -O2 -std=c++17 -Wall -o build/bfinrun tests/bfinrun.cc || exit 1 ;;
+esac
+case " $TARGETS " in *" bpf "*|*" bpfel "*|*" bpfeb "*)
+	[ build/bpfrun -nt tests/bpfrun.cc ] || ${CXX:-g++} -O2 -std=c++17 -Wall -o build/bpfrun tests/bpfrun.cc || exit 1 ;;
 esac
 
 # the jobs in the order of the sequential run; a remote target's in one job,

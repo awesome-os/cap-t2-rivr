@@ -417,6 +417,7 @@ enum CallConv : u8 { CC_SYSV_X64,
                      CC_AVR,
                      CC_I386,
                      CC_BFIN,
+                     CC_BPF,
                      CC_MS_X64 };
 
 struct FuncArena {

@@ -790,7 +790,14 @@ RIVR_NOINLINE static void loadPreludes(Module& m, Target& T, u64 features, bool&
   }
   if (T.softFloat) {
     extern const char* preludeSoftFloat;
-    parseSource(m, "<builtin>", preludeSoftFloat, (u32)std::string_view(preludeSoftFloat).size());
+    if (W == 64) {
+      extern const char* preludeSoftFloat64;
+      StrBuf sf;
+      sf.put(preludeSoftFloat).put(preludeSoftFloat64);
+      parseSource(m, "<builtin>", dupStr(sf.c_str(), sf.size()), sf.size(), true);
+    } else {
+      parseSource(m, "<builtin>", preludeSoftFloat, (u32)std::string_view(preludeSoftFloat).size());
+    }
   }
 }
 

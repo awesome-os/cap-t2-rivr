@@ -377,6 +377,60 @@ fn u64 __rv_i32_to_f64(i32 a) {
 }
 )RIVR";
 
+const char* preludeSoftFloat64 = R"RIVR(
+fn u64 __floatundidf(u64 a) {
+    if a == 0 { return 0; }
+    i32 e = 1023 + 63;
+    u64 x = a;
+    while (x & 0x8000_0000_0000_0000) == 0 { x <<= 1; e -= 1; }
+    u64 sig = (x >> 8) | (if (x & 0xff) != 0 { 1 } else { 0 });
+    __rv_round64(0, e, sig)
+}
+
+fn u64 __floatdidf(i64 a) {
+    if a == 0 { return 0; }
+    if a < 0 { return 0x8000_0000_0000_0000 | __floatundidf(0 - (a as u64)); }
+    __floatundidf(a as u64)
+}
+
+fn u32 __floatundisf(u64 a) {
+    if a == 0 { return 0; }
+    i32 e = 127 + 63;
+    u64 x = a;
+    while (x & 0x8000_0000_0000_0000) == 0 { x <<= 1; e -= 1; }
+    u32 sig = ((x >> 37) as u32) | (if (x & 0x1f_ffff_ffff) != 0 { 1 } else { 0 });
+    __rv_round32(0, e, sig)
+}
+
+fn u32 __floatdisf(i64 a) {
+    if a == 0 { return 0; }
+    if a < 0 { return 0x80000000 | __floatundisf(0 - (a as u64)); }
+    __floatundisf(a as u64)
+}
+
+fn u64 __fixunsdfdi(u64 a) {
+    if (a >> 63) != 0 { return 0; }
+    i32 e = ((a >> 52) & 0x7ff) as i32 - 1023;
+    if e < 0 { return 0; }
+    if e >= 64 { return 0xffff_ffff_ffff_ffff; }
+    u64 m = (a & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000;
+    if e >= 52 { m << ((e - 52) as u32) } else { m >> ((52 - e) as u32) }
+}
+
+fn i64 __fixdfdi(u64 a) {
+    u64 s = a >> 63;
+    i32 e = ((a >> 52) & 0x7ff) as i32 - 1023;
+    if e < 0 { return 0; }
+    if e >= 63 { return if s != 0 { -9223372036854775807 - 1 } else { 9223372036854775807 }; }
+    u64 m = (a & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000;
+    u64 r = if e >= 52 { m << ((e - 52) as u32) } else { m >> ((52 - e) as u32) };
+    if s != 0 { (0 - r) as i64 } else { r as i64 }
+}
+
+fn u64 __fixunssfdi(u32 a) { __fixunsdfdi(__rv_f32_to_f64(a)) }
+fn i64 __fixsfdi(u32 a) { __fixdfdi(__rv_f32_to_f64(a)) }
+)RIVR";
+
 namespace {
 
 struct SoftFP {

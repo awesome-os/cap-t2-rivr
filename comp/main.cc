@@ -59,7 +59,7 @@ static void usage() {
           "                ppc64be, ppc, ia64, arm, alpha,\n"
           "                mips64el (n64), sparc, sparc64, m68k, hppa, hppa64 (PA 2.0 wide\n"
           "                mode, untested), sh4, i860, avr (ATmega2560, freestanding),\n"
-          "                bfin (ADSP-BF5xx) (default: this host, else rv64)\n"
+          "                bfin (ADSP-BF5xx), bpf/bpfel/bpfeb (eBPF) (default: this host, else rv64)\n"
           "  --image-base A  load address of the executable image\n"
           "  --win-manifest FILE  Windows targets: the manifest of the executable or\n"
           "                DLL in place of rivr's (an empty file: none)\n"

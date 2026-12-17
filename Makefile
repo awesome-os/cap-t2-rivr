@@ -6,7 +6,7 @@ CXX ?= g++
 CXXFLAGS ?= -O2 -g
 CXXFLAGS += -I. -Icomp -std=c++17 -Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-asynchronous-unwind-tables
 
-ALL_BACKENDS := alpha arm arm32 avr bfin hppa i860 ia64 m68k mips ppc riscv sh sparc x86
+ALL_BACKENDS := alpha arm arm32 avr bfin bpf hppa i860 ia64 m68k mips ppc riscv sh sparc x86
 BACKENDS ?= $(ALL_BACKENDS)
 CXXFLAGS += $(addprefix -DRIVR_BACKEND_,$(shell echo $(BACKENDS) | tr a-z A-Z))
 

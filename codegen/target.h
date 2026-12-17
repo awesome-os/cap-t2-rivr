@@ -256,6 +256,8 @@ Target* targetI860();
 Target* targetHPPA64();
 Target* targetAVR();
 Target* targetBFIN();
+Target* targetBPF();
+Target* targetBPFEB();
 Target* targetByName(std::string_view name);
 void regalloc(MFunc& f, Target& T);
 // moves invariant constants and addresses out of loops (codegen/licm.cc)

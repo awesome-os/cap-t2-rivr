@@ -1318,6 +1318,15 @@ Target* targetByName(std::string_view name) {
 #else
       {"bfin", "bfin", nullptr},
 #endif
+#ifdef RIVR_BACKEND_BPF
+      {"bpf", "bpf", targetBPF},
+      {"bpfel", "bpf", targetBPF},
+      {"bpfeb", "bpf", targetBPFEB},
+#else
+      {"bpf", "bpf", nullptr},
+      {"bpfel", "bpf", nullptr},
+      {"bpfeb", "bpf", nullptr},
+#endif
   };
   for (const auto& t : targets)
     if (name == t.name) {
