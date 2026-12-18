@@ -252,6 +252,7 @@ enum Op : u16 {
   ZUABD,
   ZURHADD,
   ZUMULH,  // d, d, m under p0, after movprfx d, n (urhadd: SVE2; umulh: the high halves)
+  ZUDOT,   // d, d, n, m: four unsigned byte products per word (udot)
   ZMUL,
   ZFDIV,    // d, d, m under p0, after movprfx d, n
   MOVPRFX,  // d, n

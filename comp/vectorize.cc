@@ -2152,7 +2152,7 @@ struct Vectorizer : VecBase {
         continue;
       }
       // a sum of bytes into wider accumulator lanes (VAccW) adds no lanes itself
-      bool wide = r.op->op == Op::Add && S == 1 && U.accw && U.bytes && bits < M.wordBits;
+      bool wide = r.op->op == Op::Add && S == 1 && U.accw && bits < M.wordBits;
       if (isVecFloat(lane) || (!(c & (add ? VC_ADD : VC_LOGIC)) && !wide) || (!U.bytes && !(c & VC_RED)))
         return false;
       if (r.dep != ~0u && !U.bytes && (!(c & VC_MUL) || !(c & VC_IOTA)))
@@ -3631,7 +3631,11 @@ struct Vectorizer : VecBase {
     while (t && isExt(t))
       t = t->args[0];
     if (t && dotDead.n && dotDead[t->id] && absDiff(t, p, q)) {
-      r.acc = make(b, Op::VAccW, r.accTy, r.acc, vec(p), vec(q));
+      // (a scalable unit's partial step: the differences' exact sum onto the word)
+      if (isVecTy(r.acc->ty))
+        r.acc = make(b, Op::VAccW, r.accTy, r.acc, vec(p), vec(q));
+      else
+        r.acc = mkW(b, Op::Add, r.acc, sum(b, absDiffInst(b, t), curVl));
       return;
     }
     Op op = comb(r);
@@ -3708,7 +3712,7 @@ struct Vectorizer : VecBase {
     }
     Inst* s = make(b, Op::VRed, ty, v, curVl);
     s->imm = (i64)comb(r);
-    s->aux = flushAt ? 1 : 0;
+    s->aux = flushAt || r.accTy ? 1 : 0;
     s = redWord(b, r, s);
     r.acc = r.minMax() ? minMax(b, op, ty, s, r.acc) : make(b, op, ty, r.acc, s);
   }

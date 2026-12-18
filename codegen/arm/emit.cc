@@ -222,6 +222,7 @@ static constexpr char names[] =
     "uabd.z\0"
     "urhadd.z\0"
     "umulh.z\0"
+    "udot.z\0"
     "mul.z\0"
     "fdiv.z\0"
     "movprfx\0"
@@ -665,6 +666,7 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {ZUABD, scOp(OC_VALU)},
       {ZURHADD, scOp(OC_VALU)},
       {ZUMULH, scOp(OC_VMUL)},
+      {ZUDOT, scOp(OC_VMUL)},
       {ZFMLA, scOp(OC_VFP, 2, 0)},
       {ZMLA, scOp(OC_VMUL, 2, 0)},
       {ZFADDV, scOp(OC_VFP, 2, 0)},
@@ -911,11 +913,11 @@ bool ARM::enableExt(std::string_view name) {
     return false;
   ext |= EXT_SVE | (sve2 ? (u32)EXT_SVE2 : 0u);
   vec.bytes = 0;
-  // urhadd (SVE2), uabd; no VAccW (fixed width units only)
+  // urhadd (SVE2), uabd; VAccW into words by udot
   vec.avg = sve2;
   vec.abd = 1 | 2 | 4;
-  vec.accw = 0;
-  vec.sad = false;
+  vec.accw = 4;
+  vec.sad = true;
   vec.dot4 = VecUnit::NONE;
   vec.reverse = false;
   vec.unpack = false;
@@ -1702,6 +1704,7 @@ struct A64Emitter : Emitter {
         {ZUABD, 0x040D0000, EF_RD_R2_SZ},
         {ZURHADD, 0x44158000, EF_RD_R2_SZ},
         {ZUMULH, 0x04130000, EF_RD_R2_SZ},
+        {ZUDOT, 0x44800400, EF_R320},
         {ZMUL, 0x04100000, EF_RD_R2_SZ},
         {ZFDIV, 0x658D8000, EF_RD_R2_SZ},
         {MOVPRFX, 0x0420BC00, EF_RD_RN},

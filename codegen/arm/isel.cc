@@ -2115,6 +2115,19 @@ struct Sel : ISel {
     case ::Op::VAccW: {
       u32 d = v(i);
       vmove(d, reg(a));
+      // SVE: words plus groups of four bytes (or uabd's), udot by ones
+      if (sve) {
+        u32 x = reg(b), t = newV(), one = newV(RC_VEC);
+        if (i->args.n > 2) {
+          x = newV(RC_VEC);
+          putI(MOVPRFX, x, reg(b), 0);
+          putR(ZUABD, x, x, reg(i->args[2])).imm = 0;
+        }
+        li(cb->insts, t, 1);
+        putI(ZDUPR, one, t, 0);
+        putR3(ZUDOT, d, d, x, one);
+        break;
+      }
       if (i->args.n > 2) {
         putR3(VUABAL, d, d, reg(b), reg(i->args[2]));
         putR3(VUABAL2, d, d, reg(b), reg(i->args[2]));
