@@ -1893,7 +1893,7 @@ struct CParser {
       if (dots)
         varArgs(av, ts, np, l);
       Type* t = types.fn(ft->elem, ts);
-      if (dots && isFnName(f) && !f->fn->checked)
+      if (dots && isFnName(f) && !f->fn->checked && f->fn->pub)
         e->fn = variant(f->fn, t);
       else
         e->a = retype(f, t);

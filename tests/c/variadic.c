@@ -58,6 +58,8 @@ static long long mixed(const char *tag, ...) {
   return a + (long long)d + (long long)s[0] + (long long)tag[0];
 }
 
+static long long fwd_sum(int n, ...);
+
 int main(void) {
   static const char *const opts[] = { "a", "b", "c", 0 };
   /* 9 ints (>6 GP regs -> exercises overflow_arg_area) */
@@ -68,6 +70,15 @@ int main(void) {
   I(count_opts(opts));
   I((int)sizeof(union MaxAlign));
   I(DBL_MAX_10_EXP);
+  I(fwd_sum(4, 10, 20, 30, 40));
   NL;
   return 0;
+}
+
+static long long fwd_sum(int n, ...) {
+  va_list ap;
+  va_start(ap, n);
+  long long s = vsum_i(n, ap);
+  va_end(ap);
+  return s;
 }
