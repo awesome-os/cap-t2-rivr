@@ -255,6 +255,7 @@ enum Op : u16 {
   XVABSDP,
   XVSQRTSP,
   XVSQRTDP,
+  XVRPI,  // d, a: lanes rounded; imm = FRoundMode | 8 for f64
   XSCVDPSPN,
   XSCVSPDPN,  // d, b
   XVMADDA,    // d, d, a, b: d = a * b + d; imm: doubles, aux 1: a * b - d (xvmsuba)
@@ -269,6 +270,7 @@ enum Op : u16 {
   VSUBFP,  // d, a, b (AltiVec f32)
   VMINFP,
   VMAXFP,
+  VRFI,  // d, a: f32 lanes rounded; imm = FRoundMode (no FR_ROUND)
   VCMPEQFP,
   VCMPGTFP,
   VCMPGEFP,  // d, a, b: f32 lane masks

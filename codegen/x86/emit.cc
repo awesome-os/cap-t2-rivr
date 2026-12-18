@@ -234,6 +234,8 @@ static constexpr char names[] =
     "cvttps2dq\0"
     "sqrtps\0"
     "sqrtpd\0"
+    "roundps\0"
+    "roundpd\0"
     "pminsb\0"
     "pminsd\0"
     "pminuw\0"
@@ -788,6 +790,8 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
       {DIVPD, scOp(OC_FDIV)},
       {SQRTPS, scOp(OC_FDIV)},
       {SQRTPD, scOp(OC_FDIV)},
+      {ROUNDPS, scOp(OC_FADD)},
+      {ROUNDPD, scOp(OC_FADD)},
       {UCOMI, scOp(OC_FADD, 0, 1)},
       {ADDPS, scOp(OC_VFP)},
       {SUBPS, scOp(OC_VFP)},
@@ -1529,6 +1533,9 @@ bool X86::enableExt64(std::string_view name) {
   vec.permPart = p->permPart;
   vec.permMem = p->permPart;
   features |= p->featAdd;
+  // SSE4.1 roundps/roundpd: all modes but halves away from zero (not on
+  // AVX-512's vrndscale, untested)
+  vec.fround[0] = vec.fround[1] = (features & FT_FROUND) && p->bytes <= 32 ? 0x17 : 0;
   if (!p->bytes) {
     ext = (ext & (EXT_SCALAR | EXT_PCLMUL | EXT_SSSE3 | EXT_SSE41 | EXT_SSE42 | EXT_AVX | EXT_FMA4)) | p->extAdd;
     for (u32 k = 0; k < 3; k++)
@@ -3116,6 +3123,8 @@ struct X64Emitter : Emitter {
         {CVTTPS2DQ, vxB(0xF3, 1, 0x5B), (9 << 4) | 1},
         {SQRTPS, vxB(0, 1, 0x51), (9 << 4) | 1},
         {SQRTPD, vxB(0x66, 1, 0x51), (9 << 4) | 1},
+        {ROUNDPS, vxB(0x66, 3, 0x08), (9 << 4) | 5},
+        {ROUNDPD, vxB(0x66, 3, 0x09), (9 << 4) | 5},
         {SHUFPS, vxB(0, 1, 0xC6), (9 << 4) | 4},
         {VSHUFF32X4, vxB(0x66, 3, 0x23), (9 << 4) | 4},
         {VSHUFI32X4, vxB(0x66, 3, 0x43), (9 << 4) | 4},

@@ -134,6 +134,11 @@ static constexpr char names[] =
     "fneg.v\0"
     "fabs.v\0"
     "fsqrt.v\0"
+    "frintn.v\0"
+    "frintp.v\0"
+    "frintm.v\0"
+    "frintz.v\0"
+    "frinta.v\0"
     "fcvtzs.v\0"
     "shl.v\0"
     "ushr.v\0"
@@ -333,6 +338,8 @@ ARM::ARM(bool macos, bool krnl) {
   vec.abd = 1 | 2 | 4;
   vec.accw = 2;
   vec.sad = true;
+  // frintz, frintm, frintp, frinta, frintn
+  vec.fround[0] = vec.fround[1] = 0x1f;
   vec.splatLocal = true;
   vec.unpack = true;
   vec.slp = true;
@@ -510,6 +517,11 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {FSQRT, scOp(OC_FDIV)},
       {VFDIV, scOp(OC_FDIV)},
       {VFSQRT, scOp(OC_FDIV)},
+      {VFRINTN, scOp(OC_FADD)},
+      {VFRINTP, scOp(OC_FADD)},
+      {VFRINTM, scOp(OC_FADD)},
+      {VFRINTZ, scOp(OC_FADD)},
+      {VFRINTA, scOp(OC_FADD)},
       {VADD, scOp(OC_VALU)},
       {VUQADD, scOp(OC_VALU)},
       {VURHADD, scOp(OC_VALU)},
@@ -850,6 +862,7 @@ bool ARM::enableExt(std::string_view name) {
   vec.abd = 0;
   vec.accw = 0;
   vec.sad = false;
+  vec.fround[0] = vec.fround[1] = 0;
   vec.dot4 = VecUnit::NONE;
   vec.reverse = false;
   vec.unpack = false;
@@ -1561,6 +1574,11 @@ struct A64Emitter : Emitter {
         {VFNEG, 0x6EA0F800, EF_VFP1},
         {VFABS, 0x4EA0F800, EF_VFP1},
         {VFSQRT, 0x6EA1F800, EF_VFP1},
+        {VFRINTN, 0x4E218800, EF_VFP1},
+        {VFRINTP, 0x4EA18800, EF_VFP1},
+        {VFRINTM, 0x4E219800, EF_VFP1},
+        {VFRINTZ, 0x4EA19800, EF_VFP1},
+        {VFRINTA, 0x6E218800, EF_VFP1},
         {VUSHR, 0x6F000400, EF_VSHR},
         {VSSHR, 0x4F000400, EF_VSHR},
         {VSRI, 0x6F004400, EF_VSHR},

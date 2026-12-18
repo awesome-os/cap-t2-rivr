@@ -234,6 +234,7 @@ static constexpr char names[] =
     "xvabsdp\0"
     "xvsqrtsp\0"
     "xvsqrtdp\0"
+    "xvr.pi\0"
     "xscvdpspn\0"
     "xscvspdpn\0"
     "xvmadda\0"
@@ -248,6 +249,7 @@ static constexpr char names[] =
     "vsubfp\0"
     "vminfp\0"
     "vmaxfp\0"
+    "vrfi\0"
     "vcmpeqfp\0"
     "vcmpgtfp\0"
     "vcmpgefp\0"
@@ -644,6 +646,7 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {XVDIVDP, scOp(OC_FDIV)},
       {XVSQRTSP, scOp(OC_FDIV)},
       {XVSQRTDP, scOp(OC_FDIV)},
+      {XVRPI, scOp(OC_VFP)},
       {MTVSRD, scOp(OC_VALU)},
       {MFVSRD, scOp(OC_VALU)},
       {MTVSRWZ, scOp(OC_VALU)},
@@ -682,6 +685,7 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {VSUBFP, scOp(OC_VFP)},
       {VMINFP, scOp(OC_VALU)},
       {VMAXFP, scOp(OC_VALU)},
+      {VRFI, scOp(OC_VFP)},
       {VCMPEQFP, scOp(OC_VALU)},
       {VCMPGTFP, scOp(OC_VALU)},
       {VCMPGEFP, scOp(OC_VALU)},
@@ -908,6 +912,7 @@ bool PPC::enableExt(std::string_view name) {
       vec.caps[k] = VC_INT | VC_ROT | VC_CMP | VC_LT | VC_LTU | VC_SMIN | VC_UMIN | (k < 3 ? (u32)(VC_USAT | VC_RED) : 0u) | (k == 1 || k == 2 ? (u32)VC_MUL : 0u) | (k ? (u32)VC_WIDEN : 0u);
     vec.caps[4] = vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMA | VC_LOGIC;
     vec.caps[4] |= VC_CMP | VC_LT | VC_FMIN | VC_CVT | VC_FTOI;
+    vec.fround[0] = vec.fround[1] = 0x1f;
     // vperm of 16 bytes, misaligned loads (lxvd2x) of the blocks
     vec.perm = 16;
     vec.permPart = vec.unpack = vec.earlyUnroll = vec.slp = true;
@@ -919,6 +924,7 @@ bool PPC::enableExt(std::string_view name) {
   for (u32 k = 0; k < 3; k++)
     vec.caps[k] = VC_INT | VC_ROT | VC_CMP | VC_LT | VC_LTU | VC_USAT | VC_SMIN | VC_UMIN | VC_RED | (k ? (u32)(VC_MUL | VC_WIDEN) : 0u) | (k < 2 ? (u32)VC_NARROW : 0u);
   vec.caps[4] = VC_FADD | VC_FMUL | VC_FMA | VC_LOGIC | VC_CMP | VC_LT | VC_FMIN | VC_CVT | VC_FTOI | VC_FAPPROX;
+  vec.fround[0] = 0x17;
   return true;
 }
 
@@ -1370,6 +1376,7 @@ struct PpcEmitter : Emitter {
         {VSUBFP, 74, EF_VX},
         {VMINFP, 1098, EF_VX},
         {VMAXFP, 1034, EF_VX},
+        {VRFI, 1, EF_VX1},
         {VCMPEQFP, 198, EF_VC},
         {VCMPGTFP, 710, EF_VC},
         {VCMPGEFP, 454, EF_VC},
@@ -1420,6 +1427,7 @@ struct PpcEmitter : Emitter {
         {XVABSDP, 473, EF_XX2},
         {XVSQRTSP, 139, EF_XX2},
         {XVSQRTDP, 203, EF_XX2},
+        {XVRPI, 1, EF_XX2},
         {XSCVDPSPN, 267, EF_XX2},
         {XSCVSPDPN, 331, EF_XX2},
         {MFLR, 0x7C0802A6, EF_SPR},
@@ -1434,6 +1442,12 @@ struct PpcEmitter : Emitter {
     };
     if (m.op < OP_COUNT && encTab.fmt[m.op]) {
       u32 v = encTab.base[m.op], w = 0;
+      // the rounding mode's extended opcode: toward zero, down, up, away, to even
+      // (xvrspi*, xvrdpi* 64 on; vrfi*: none away; Power ISA 3.1C, VSX and Vector Round)
+      if (m.op == XVRPI || m.op == VRFI) {
+        static const u16 xvr[] = {153, 185, 169, 137, 171}, vrfi[] = {586, 714, 650, 0, 522};
+        v = m.op == VRFI ? vrfi[m.imm & 7] : xvr[m.imm & 7] + (m.imm >> 3) * 64;
+      }
       switch (encTab.fmt[m.op]) {
       case EF_MEM: {
         u32 fl = v >> 19, r = fl & 1 ? a : d;

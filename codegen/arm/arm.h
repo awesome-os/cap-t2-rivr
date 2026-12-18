@@ -163,6 +163,11 @@ enum Op : u16 {
   VFNEG,  // d, n
   VFABS,
   VFSQRT,
+  VFRINTN,  // d, n; imm = 1 for f64 lanes
+  VFRINTP,
+  VFRINTM,
+  VFRINTZ,
+  VFRINTA,
   VFCVTZS,
   VSHL,
   VUSHR,

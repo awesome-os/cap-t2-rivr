@@ -2002,6 +2002,11 @@ struct Sel : ISel {
       putR3(VSEL, v(i), re, rt, reg(bl.m));
       return;
     }
+    // xvrspi*, xvrdpi* (VSX), vrfi* (AltiVec f32)
+    if (i->op == ::Op::FRound) {
+      putI(vsx() ? XVRPI : VRFI, v(i), reg(i->args[0]), i->imm | (i->ty == IT_VF64 ? 8 : 0));
+      return;
+    }
     if (vecForm(i))
       return;
     Inst* a = i->args.n > 0 ? i->args[0] : nullptr;

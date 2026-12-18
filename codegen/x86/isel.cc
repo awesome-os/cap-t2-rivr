@@ -3505,6 +3505,12 @@ struct Sel : ISel {
     }
     if (!(i->op == ::Op::And && (andNot(a) || andNot(b))) && vecForm(i))
       return;
+    // roundps, roundpd: toward zero, down, up and to even (precision exception suppressed)
+    if (i->op == ::Op::FRound) {
+      static const u8 rc[] = {3, 1, 2, 0, 0};
+      putVmRRi(i->ty == IT_VF64 ? ROUNDPD : ROUNDPS, v(i), reg(a), 8 | rc[i->imm]).aux |= fpSize(i);
+      return;
+    }
     switch (i->op) {
     case ::Op::VLoad:
     case ::Op::VStore: vmem(i, a, b, t, fl); break;

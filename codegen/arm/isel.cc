@@ -2048,6 +2048,12 @@ struct Sel : ISel {
       putIA(VXTL, v(i), reg(a->args[0]), s | q << 2 | k << 3, a->sign);
       return;
     }
+    // frintz, frintm, frintp, frinta, frintn of the lanes (NEON)
+    if (i->op == ::Op::FRound) {
+      static const u16 fr[] = {VFRINTZ, VFRINTM, VFRINTP, VFRINTA, VFRINTN};
+      putI(fr[i->imm], v(i), reg(a), i->ty == IT_VF64);
+      return;
+    }
     if (vecForm(i))
       return;
     u8 t = i->op == ::Op::VStore ? b->ty : i->op == ::Op::VAll || i->op == ::Op::VFirst || i->op == ::Op::VRed ? a->ty

@@ -1,0 +1,135 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// rounding to integral values in float lanes (roundps/roundpd, frint*,
+// vrfi*, xvr*pi*) in each mode, against the scalar result: halves, negative
+// values, values beyond 2^23 and 2^52 and zeros of both signs
+// modes: cpu ext
+// ir-target: x86-64
+// ir-flags: --cpu x86-64-v2
+// asm: roundps
+// asm: roundpd
+
+const isize N = 203;
+
+[N]f32 a;
+[N]f64 b;
+[N]f32 o;
+[N]f64 p;
+
+fn trunc32(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = fround(a[i], 0);
+}
+
+fn floor32(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = fround(a[i], 1);
+}
+
+fn ceil32(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = fround(a[i], 2);
+}
+
+fn round32(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = fround(a[i], 3);
+}
+
+fn rint32(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = fround(a[i], 4);
+}
+
+fn trunc64(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        p[i] = fround(b[i], 0);
+}
+
+fn floor64(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        p[i] = fround(b[i], 1);
+}
+
+fn ceil64(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        p[i] = fround(b[i], 2);
+}
+
+fn round64(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        p[i] = fround(b[i], 3);
+}
+
+fn rint64(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        p[i] = fround(b[i], 4);
+}
+
+// the scalar results, one element per call
+fn f32 one32(f32 x, i32 m) {
+    if (m == 0)
+        return fround(x, 0);
+    if (m == 1)
+        return fround(x, 1);
+    if (m == 2)
+        return fround(x, 2);
+    if (m == 3)
+        return fround(x, 3);
+    fround(x, 4)
+}
+
+fn f64 one64(f64 x, i32 m) {
+    if (m == 0)
+        return fround(x, 0);
+    if (m == 1)
+        return fround(x, 1);
+    if (m == 2)
+        return fround(x, 2);
+    if (m == 3)
+        return fround(x, 3);
+    fround(x, 4)
+}
+
+volatile fn f32(f32, i32) s32 = one32;
+volatile fn f64(f64, i32) s64 = one64;
+
+fn isize main() {
+    for (isize i = 0; i < N; i += 1) {
+        f64 x = ((i - N / 2) as f64) * 0.25 + (if (i % 7 == 0) 0.5 else 0.0);
+        if (i % 11 == 0)
+            x = x * 3.0e7;
+        if (i == 3)
+            x = -0.0;
+        if (i == 4)
+            x = -0.25;
+        a[i] = x as f32;
+        b[i] = if (i % 13 == 0) x * 1.0e10 + 0.5 else x;
+    }
+    isize bad = 0;
+    for (i32 m = 0; m < 5; m += 1) {
+        if m == 0 {
+            trunc32(N);
+            trunc64(N);
+        } else if m == 1 {
+            floor32(N);
+            floor64(N);
+        } else if m == 2 {
+            ceil32(N);
+            ceil64(N);
+        } else if m == 3 {
+            round32(N);
+            round64(N);
+        } else {
+            rint32(N);
+            rint64(N);
+        }
+        for (isize i = 0; i < N; i += 1) {
+            u32 e = bitcast(s32(a[i], m)), g = bitcast(o[i]);
+            u64 f = bitcast(s64(b[i], m)), h = bitcast(p[i]);
+            bad += (e != g) as isize + (f != h) as isize;
+        }
+    }
+    bad
+}
