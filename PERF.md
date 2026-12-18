@@ -320,9 +320,11 @@ and `+fp16` vs gcc 16.1.0): SHA-256 **350.5 MB/s** (1.77x gcc `-O2`), Dhrystone
 valid-m **102234 / 100911 / 57648 / 37206 / 101659 / 572 MB/s** (3.37x / 26.6x
 / 1.02x / 1.00x / 3.35x / 1.27x gcc `-O3`), Adler-32 bytes / sums **7986 /
 13319 MB/s** (2.71x gcc `-O3`, 2.14x zlib / 1.55x), image rgba-y / planar-y /
-ycbcr / blend / adds / thresh / blur / sobel **15013 / 26974 / 2952 / 21392 /
-38075 / 58165 / 9141 / 6287 Mpixel/s** (`ycbcr` +10.3% from 2677 via
-`shlNarrow` keeping `r`/`b` in `umull`/`umlal`/`ushll #15`), LINPACK 100 /
+ycbcr / blend / adds / thresh / blur / sobel **14961 / 26935 / 3342 / 21390 /
+37875 / 58039 / 9668 / 7668 Mpixel/s** (8/8 wins vs gcc `-O3`; `ycbcr` +24.8%
+from 2677 via `shlNarrow` + store-major deferred 16B `strq` packing, `sobel`
++22.6% from 6257 via NEON `umlal`/`umlsl` shift-accumulate fusion, `blur` +5.9%
+from 9129), LINPACK 100 /
 100-u / 500 / 500-u **11795 / 12856 / 10937 / 11541 MFLOPS**, SciMark composite
 **5454 MFLOPS** (1.17x gcc `-O3` 4678, 1.38x `-O2` 3964; LU 12291), CoreMark
 **60119 iter/s** (1.20x `-O3`, 1.35x `-O2`), Richards **28.1 ms** (1.12x faster

@@ -135,8 +135,13 @@ struct Sel : ISel {
     u32 src, dst;
     u8 w, sign, q;
   };
+  struct ShlSplat {
+    u32 dst;
+    u8 sz, k;
+  };
   MBlock* xtlBlock = nullptr;
   Vec<XtlEntry> xtlCache;
+  Vec<ShlSplat> shlSplatCache;
 
   static bool narrowFit(Inst* x, u32 L, bool sgn) { return neonNarrowFit(x, L, sgn); }
   RIVR_NOINLINE static bool isNarrowSrc(Inst* x) {
@@ -267,6 +272,14 @@ struct Sel : ISel {
               if (!pick || (wmul[m->id] && !wmul[pick->id]))
                 pick = m;
             }
+            if (!pick && (i->ty == IT_V16 || i->ty == IT_V32))
+              for (u32 k = i->op == ::Op::Sub ? 1 : 0; k < 2 && !pick; k++) {
+                Inst* m = i->args[k];
+                if (m->op == ::Op::Shl && m->ty == i->ty && m->bb == b && realUsers(m) == 1 && !vmulFused[m->id] &&
+                    vnarrow[m->args[0]->id] && shlNarrow(m->args[0], m) &&
+                    m->args[1]->imm < (i64)(4u * laneBytes(i->ty) - (m->args[0]->sign ? 1u : 0u)))
+                  pick = m;
+              }
             if (pick) {
               vmulFused[pick->id] = 1;
               vmlaMul[i->id] = pick;
@@ -300,6 +313,11 @@ struct Sel : ISel {
               if (u->op == ::Op::DbgValue)
                 continue;
               wmul[u->id] = 0;
+              if (u->op == ::Op::Shl && vmulFused[u->id]) {
+                vmulFused[u->id] = 0;
+                if (Inst* p = realUser(u))
+                  vmlaMul[p->id] = nullptr;
+              }
               if (wadd[u->id])
                 wadd[u->id] = pickWadd(u);
             }
@@ -1979,6 +1997,29 @@ struct Sel : ISel {
       vmove(v(i), reg(o));
       if (sve) {
         putR3(ZMLA, v(i), v(i), reg(m->args[0]), reg(m->args[1])).imm = sz | (u32)sub << 4;
+      } else if (m->op == ::Op::Shl) {
+        u8 dsz = (u8)(sz - 1), sk = (u8)m->args[1]->imm;
+        if (xtlBlock != cb) {
+          xtlBlock = cb;
+          xtlCache.clear();
+          shlSplatCache.clear();
+        }
+        u32 vk = 0;
+        for (const ShlSplat& e : shlSplatCache)
+          if (e.sz == dsz && e.k == sk) {
+            vk = e.dst;
+            break;
+          }
+        if (!vk) {
+          u32 rk = newV(RC_INT);
+          vk = newV(RC_VEC);
+          li(cb->insts, rk, 1ll << sk);
+          putI(VDUPR, vk, rk, dsz);
+          shlSplatCache.push(ShlSplat{vk, dsz, sk});
+        }
+        Inst* ns = m->args[0];
+        putR3(VMLAL, v(i), v(i), reg(ns), vk).imm =
+            dsz | ((u32)!ns->sign << 2) | ((u32)sub << 3) | (narrowQ(ns) << 4);
       } else {
         u32 wm = wmul[m->id], uns = (wm & 3) == 1 ? 1u : 0u, q = wm >> 2 & 1;
         putR3(wm ? VMLAL : VMLA, v(i), v(i), reg(m->args[0]), reg(m->args[1])).imm =
@@ -2067,6 +2108,7 @@ struct Sel : ISel {
       if (xtlBlock != cb) {
         xtlBlock = cb;
         xtlCache.clear();
+        shlSplatCache.clear();
       }
       for (u32 w = s; w < end; w++) {
         u32 q = (part >> (sz - 1 - w)) & 1u, hit = 0;

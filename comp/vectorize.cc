@@ -210,7 +210,11 @@ struct VecBase {
     if (x->imm == 32 && !(eq ? both(32, false) || both(32, true) : both(32, !uns)))
       return false;
     u32 bits = 8 * S;
-    return eq ? both(bits, false) || both(bits, true) : both(bits, !uns);
+    if (eq)
+      return both(bits, false) || both(bits, true);
+    if (!uns && bits < 32 && both(bits, false))
+      return true;
+    return both(bits, !uns);
   }
   RIVR_NOINLINE void stripDisp(Inst*& a, i64& disp) {
     while (a->op == Op::Add && isC(a->args[1]) && inLoop(a)) {
@@ -294,14 +298,17 @@ struct VecBase {
         splats[x->id] = mkV(hoistB, Op::VSplat, k(hoistB, v));
       return splats[x->id];
     };
-    if (x->op == Op::LeS) {
+    bool asUns = x->op == Op::LtU || x->op == Op::LeU ||
+                 ((x->op == Op::LtS || x->op == Op::LeS) && bits < 32 && fitsVal(a, bits, false) &&
+                  fitsVal(c, bits, false) && !(fitsVal(a, bits, true) && fitsVal(c, bits, true)));
+    if (!asUns && x->op == Op::LeS) {
       if (a->op == Op::Const && a->imm > smin)
         return mkV(b, Op::LtS, splatAdj(a, a->imm - 1), vec(c));
       if (c->op == Op::Const && c->imm < smax)
         return mkV(b, Op::LtS, vec(a), splatAdj(c, c->imm + 1));
     }
-    if (x->op == Op::LtU || x->op == Op::LeU) {
-      bool le = x->op == Op::LeU;
+    if (asUns) {
+      bool le = x->op == Op::LeU || x->op == Op::LeS;
       if (caps() & VC_LTU) {
         if (le && a->op == Op::Const && (u64)a->imm > 0)
           return mkV(b, Op::LtU, splatAdj(a, (i64)((u64)a->imm - 1)), vec(c));
@@ -4156,10 +4163,13 @@ struct Vectorizer : VecBase {
     batch = copies;
     if (copies <= 1 || hasDep() || ralOk)
       return false;
-    // Byte dot groups only read. Their strided ranges passed the alias checks.
-    for (const Group& g : groups)
-      if (!g.dotb)
+    bool hasReadGrp = false;
+    for (const Group& g : groups) {
+      if (g.store)
         return false;
+      if (!g.dotb)
+        hasReadGrp = true;
+    }
     u32 nstores = 0;
     for (u32 j = 0; j < mem.n; j++) {
       if (mem[j].op->op == Op::Store) {
@@ -4172,6 +4182,8 @@ struct Vectorizer : VecBase {
         return false;
       }
     }
+    if (hasReadGrp && nstores <= 1)
+      return false;
     while (batch > 1 && regNeed + nstores * batch + 2 > U.regs)
       batch /= 2;
     return nstores && batch > 1;
@@ -4405,8 +4417,15 @@ struct Vectorizer : VecBase {
         Inst* cidx = x.whole && j ? mkW(x.b, Op::Add, idx, j == 1 ? x.lv : mkW(x.b, Op::Mul, x.lv, k(x.b, j))) : idx;
         body(x.b, cidx, x.whole ? 0 : (i64)j * lanes, x.vl);
         if (deferStores && (j + 1) % batch == 0) {
-          for (Inst* st : deferredStores)
-            x.b->insts.push(st);
+          u32 ns = deferredStores.n / batch;
+          if (ns > 1 && ns * batch == deferredStores.n) {
+            for (u32 s = 0; s < ns; s++)
+              for (u32 c = 0; c < batch; c++)
+                x.b->insts.push(deferredStores[c * ns + s]);
+          } else {
+            for (Inst* st : deferredStores)
+              x.b->insts.push(st);
+          }
           deferredStores.clear();
         }
         for (u32 q = 0; q < reds.n; q++)
