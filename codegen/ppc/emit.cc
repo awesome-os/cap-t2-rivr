@@ -690,6 +690,8 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
   }
   if ((m.aux & 1) && ppcRecordable(m.op))
     s.defs.push(CR0);
+  if (m.op == ATOMIC_RMW || m.op == ATOMIC_CAS)
+    s.defs.push(CR0);
   // dispatch groups (970FX User's Manual 2.2.7.3, 6.1, 6.2): cracked update
   // forms, X-form integer stores, algebraic loads, andi., divides, addc and
   // subfc; divides, addc, subfc, mtspr, mfspr and CR logicals first in a
@@ -765,7 +767,7 @@ void PPC::afterAlloc(MFunc& f) {
     }
     bool isBarrier(u16 op) override {
       return op == P_CALL || op == P_CALLR || op == SC || op == P_TAIL || op == P_RET || op == P_J || op == BC ||
-             op == P_JR;
+             op == P_JR || op == OP_ASM || op == ATOMIC_RMW || op == ATOMIC_CAS;
     }
     int tryFold(MBlock& mb, const Vec<u8>& kill, u32 j, u32 k, bool defsFlags) override {
       MInst& p = mb.insts[j];

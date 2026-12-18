@@ -482,7 +482,7 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows) {
       P_ENTRY, P_TAIL, P_CALL, P_CALLR, WINCALL, SYSCALL, INT80,
       SHL, SHR, SAR, ROL, ROR, BLENDVPS, BLENDVPD, PBLENDVB,
       CQO, IDIV, DIV, MULW, IMULW, REPMOVSB, REPMOVSW, REPSTOSB,
-      REPSTOSW, ATOMIC_RMW, ATOMIC_CAS, XCMP, PUSH, POP, P_RET};
+      REPSTOSW, ATOMIC_RMW, ATOMIC_CAS, WINPROBE, XCMP, PUSH, POP, P_RET};
   impOpBits = x64ImpOps.w;
 }
 
@@ -602,14 +602,24 @@ void X86::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobber
   case ATOMIC_RMW:
     up[un++] = RDI;
     up[un++] = RCX;
-    dp[dn++] = RAX;
-    dp[dn++] = RDX;
+    if (!(m.aux & 0x10)) {
+      dp[dn++] = RAX;
+      dp[dn++] = RDX;
+    }
     break;
   case ATOMIC_CAS:
     up[un++] = RDI;
     up[un++] = RAX;
     up[un++] = RCX;
     dp[dn++] = RAX;
+    break;
+  case WINPROBE:
+    if (!m.imm) {
+      up[un++] = RAX;
+      up[un++] = RSP;
+      dp[dn++] = RAX;
+      dp[dn++] = RSP;
+    }
     break;
   // fnstsw ax
   case XCMP:
@@ -926,6 +936,8 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
   if (applySched(m, s, tbl.e, OP_COUNT, true)) {
     if ((m.aux & (X_MASK | X_KMASK)) && s.cls == OC_VALU)
       s.cls = OC_NONE;
+    if (m.op == P_TLS && pic)
+      s.defs.push(FLAGS);
   } else {
     switch (m.op) {
     case IMUL:
@@ -1600,7 +1612,11 @@ RIVR_NOINLINE u8 X86::flagsRW(const MInst& m) {
       case SYSCALL:
       case WINCALL:
       case INT80:
-      case KORTESTQ: cache[op] = 2; continue;
+      case KORTESTQ:
+      case WINPROBE:
+      case MFENCE:
+      case ATOMIC_RMW:
+      case ATOMIC_CAS: cache[op] = 2; continue;
       default: break;
       }
       MInst probe{};
@@ -2791,6 +2807,12 @@ struct X64Emitter : Emitter {
       callEnd(m);
       return true;
     case WINPROBE: {
+      if (!m.imm) {
+        static const u8 dyn[] = {0x3D, 0x00, 0x10, 0x00, 0x00, 0x76, 0x10, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00, 0x85,
+                                 0x04, 0x24, 0x2D, 0x00, 0x10, 0x00, 0x00, 0xEB, 0xE9, 0x29, 0xC4, 0x85, 0x04, 0x24};
+        appendBytes(*buf, dyn, sizeof(dyn));
+        return true;
+      }
       u32 n = (u32)m.imm;
       b8(0x50);  // push eax (i386 passes arg0 in eax; also probes [esp - 4])
       b8(0xB8);
@@ -3398,9 +3420,22 @@ struct X64Emitter : Emitter {
       break;
     }
     case ATOMIC_RMW: {
-      u32 sz = m.aux;
+      u32 sz = m.aux & 0xf;
       if (m32 && sz == 8)
         fatal("internal: 64-bit atomic on i386");
+      if (m.aux & 0x10) {
+        u8 op = m.imm == 0x00 ? 0x00 : m.imm == 0x40 ? 0x08
+                                   : m.imm == 0x50   ? 0x20
+                                                     : 0x30;
+        b8(0xF0);
+        if (sz == 2)
+          b8(0x66);
+        if (sz == 8)
+          b8(0x48);
+        b8(sz == 1 ? op : (u8)(op + 1));
+        b8(0x0F);  // [rdi], r/ecx (or cl)
+        break;
+      }
       if (m.imm == 0x00 || m.imm == 0xe0) {
         if (sz == 8)
           b8(0x48);
@@ -3805,6 +3840,12 @@ struct X64Emitter : Emitter {
       b32(0);
       break;
     case WINPROBE: {
+      if (!m.imm) {
+        static const u8 dyn[] = {0x48, 0x3D, 0x00, 0x10, 0x00, 0x00, 0x76, 0x12, 0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00, 0x85,
+                                 0x04, 0x24, 0x48, 0x2D, 0x00, 0x10, 0x00, 0x00, 0xEB, 0xE6, 0x48, 0x29, 0xC4, 0x85, 0x04, 0x24};
+        appendBytes(*buf, dyn, sizeof(dyn));
+        break;
+      }
       u32 n = (u32)m.imm;
       static const u8 p1[] = {0x48, 0xC7, 0xC0};
       static const u8 p2[] = {0x48, 0x89, 0x24, 0x04, 0x48, 0x2D};
@@ -3839,6 +3880,8 @@ struct X64Emitter : Emitter {
       b32(0);
       break;
     case P_TLS:
+      if (m32 || macos)
+        fatal("TLS is only supported on x86-64 Linux ELF");
       b8(0x64);  // mov %fs:0, %reg
       rex(true, r0, 0);
       b8(0x8B);

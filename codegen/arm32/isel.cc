@@ -464,6 +464,8 @@ struct Sel : ISel {
     }
     case ::Op::Global:
     case ::Op::Func: {
+      if (i->op == ::Op::Global && M.globals[(u32)i->imm].tls)
+        fatal("TLS is not supported on this target");
       u32 t = newV();
       putSym(i->op == ::Op::Func ? P_LAF : P_LA, t, (u32)i->imm);
       return t;

@@ -120,6 +120,8 @@ struct Sel : ISel {
     }
     case ::Op::Global:
     case ::Op::Func: {
+      if (i->op == ::Op::Global && M.globals[(u32)i->imm].tls)
+        fatal("TLS is not supported on this target");
       u8 kind = i->op == ::Op::Func;
       bool here = kind && (u32)i->imm == FUNC_HERE;
       if (!here)

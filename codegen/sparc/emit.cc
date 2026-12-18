@@ -515,7 +515,7 @@ void SPARC::finalize(MFunc& f) {
     }
     bool isBarrier(u16 op) override {
       return op == P_CALL || op == P_CALLR || op == TA || op == P_TAIL || op == P_RET || op == P_J || op == BICC ||
-             op == BPR || op == CBCOND || op == P_JR;
+             op == BPR || op == CBCOND || op == P_JR || op == OP_ASM;
     }
     int tryFold(MBlock& mb, const Vec<u8>&, u32 j, u32 k, bool defsFlags) override {
       if (defsFlags)

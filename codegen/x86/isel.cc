@@ -481,6 +481,8 @@ struct Sel : ISel {
     }
     case ::Op::Global:
     case ::Op::Func: {
+      if (i->op == ::Op::Global && M.globals[(u32)i->imm].tls && (m32 || tgt->pe || tgt->macho))
+        fatal("TLS is only supported on x86-64 Linux ELF");
       if (laBlock != cb) {
         laBlock = cb;
         laCache.clear();
@@ -2925,7 +2927,10 @@ struct Sel : ISel {
   }
 
   // a permute control loaded from a global, read by the permutes from memory
-  bool ctlMem(Inst* c) const { return !evex() && !pcb && c->op == ::Op::VLoad && c->aux == 2 && c->args[0]->op == ::Op::Global; }
+  bool ctlMem(Inst* c) const {
+    return !evex() && !pcb && c->op == ::Op::VLoad && c->aux == 2 && c->args[0]->op == ::Op::Global &&
+           !M.globals[(u32)c->args[0]->imm].tls;
+  }
   RIVR_NOINLINE static bool onlyCtl(Inst* c) {
     for (Inst* u : c->users)
       if (u->op != ::Op::DbgValue && (u->op != ::Op::VPerm || u->args[0] == c || (u->args.n > 2 && u->args[2] == c)))
@@ -3924,26 +3929,33 @@ struct Sel : ISel {
       putMov(sz, reg(a));
       put2i(ADDI, sz, 15 + (i64)out);
       put2i(ANDI, sz, -16);
-      put2(SUB, RSP, sz);
+      if (tgt->pe) {
+        putMov(RAX, sz);
+        putP(WINPROBE).flags |= MF_SIDE;
+      } else {
+        put2(SUB, RSP, sz).flags |= MF_SIDE;
+      }
       putMov(v(i), RSP);
       if (out)
         put2i(ADDI, v(i), out);
       break;
     }
     case ::Op::StackSave: putMov(v(i), RSP); break;
-    case ::Op::StackRestore: putMov(RSP, reg(a)); break;
+    case ::Op::StackRestore: putMov(RSP, reg(a)).flags |= MF_SIDE; break;
     case ::Op::AtomicRmw: {
       if (i->imm == 0xf0) {
         putP(MFENCE);
         break;
       }
+      bool dead = i->imm != 0xe0 && !i->users.n;
       u32 ptr = reg(a), val = reg(b);
       putMov(RDI, ptr);
       putMov(RCX, val);
       MInst& m = putP(ATOMIC_RMW);
-      m.aux = i->size;
+      m.aux = (u16)(i->size | (dead ? 0x10 : 0));
       m.imm = i->imm;
-      putMov(v(i), RAX);
+      if (!dead)
+        putMov(v(i), RAX);
       break;
     }
     case ::Op::AtomicCmpXchg: {

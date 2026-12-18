@@ -309,7 +309,8 @@ enum Ext : u32 { EXT_SVE = 1u << 0,
                  EXT_FP16 = 1u << 2,
                  EXT_FHM = 1u << 3,
                  EXT_MOPS = 1u << 4,
-                 EXT_DOTPROD = 1u << 5 };
+                 EXT_DOTPROD = 1u << 5,
+                 EXT_LSE = 1u << 6 };
 
 enum Cond : u8 { EQ = 0,
                  NE = 1,

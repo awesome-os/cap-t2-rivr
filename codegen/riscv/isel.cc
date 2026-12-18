@@ -2127,7 +2127,7 @@ struct Sel : ISel {
       u32 t = newV(), sz = newV();
       putI(ADDI, t, reg(a), 15 + (i64)out);
       putI(ANDI, sz, t, -16);
-      putR(SUB, SP, SP, sz);
+      putR(SUB, SP, SP, sz).flags |= MF_SIDE;
       if (out)
         putI(ADDI, v(i), SP, out);
       else
@@ -2135,7 +2135,7 @@ struct Sel : ISel {
       break;
     }
     case ::Op::StackSave: putMov(v(i), SP); break;
-    case ::Op::StackRestore: putMov(SP, reg(a)); break;
+    case ::Op::StackRestore: putMov(SP, reg(a)).flags |= MF_SIDE; break;
     case ::Op::AtomicRmw: {
       if (i->imm == 0xf0) {
         MInst& m = putP(ATOMIC_RMW);

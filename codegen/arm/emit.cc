@@ -821,6 +821,7 @@ bool ARM::enableExt(std::string_view name) {
       {"fhm", EXT_FHM, 0},
       {"dotprod", EXT_DOTPROD, 0},
       {"mops", EXT_MOPS, FT_REP_MEM | FT_ERMS},
+      {"lse", EXT_LSE, 0},
   };
   bool hit = enableExtTable(name, exts, countof(exts));
   if ((ext & EXT_DOTPROD) && !(ext & EXT_SVE))
@@ -898,7 +899,7 @@ void ARM::afterAlloc(MFunc& f) {
     }
     bool isBarrier(u16 op) override {
       return op == P_CALL || op == P_CALLR || op == SVC || op == P_TAIL || op == P_RET || op == P_J || op == BCC ||
-             op == CBZ || op == CBNZ || op == TBZ || op == TBNZ || op == BRR;
+             op == CBZ || op == CBNZ || op == TBZ || op == TBNZ || op == BRR || op == OP_ASM;
     }
     int tryFold(MBlock& mb, const Vec<u8>&, u32 j, u32 k, bool defsFlags) override {
       if (defsFlags)
@@ -1183,7 +1184,7 @@ void ARM::finalize(MFunc& f) {
         if (m.flags & MF_FRAME)
           m.imm += f.slots[m.sym].offset;
         else if (m.flags & MF_INARG) {
-          pushI(out, ADDI, X15, SP, fr.F + m.imm);
+          pushI(out, ADDI, X15, f.hasAlloca ? X29 : SP, fr.F + m.imm);
           pushI(out, ADDVL, X15, X15, nVec);
           m.r[isStore(m.op) ? 0 : 1] = X15;
           m.imm = 0;
@@ -1285,6 +1286,8 @@ void ARM::finalize(MFunc& f) {
     emitStandardFrame(f, fr, StdFrameOps{ADDI, STRX, LDRX, STRD, LDRD, STRX, LDRX, P_RET, P_TAIL, SP, X30, true});
     return;
   }
+  if (f.hasAlloca && fr.need.n)
+    fr.need[0] = 1;
   Vec<MInst> pro, epi;
   pushI(pro, ADDVL, SP, SP, -nVec);
   if (fr.F)
@@ -1293,6 +1296,10 @@ void ARM::finalize(MFunc& f) {
     markCfiSave(pushS(pro, STRX, SP, X30, fr.raOff), dwarfReg(X30), fr.raOff - fr.F);
   for (auto& s : fr.saved)
     markCfiSave(pushS(pro, ri.cls[s.first] == RC_FP ? STRD : STRX, SP, s.first, s.second), dwarfReg(s.first), s.second - fr.F);
+  if (f.hasAlloca) {
+    markCfiCfaReg(pushI(pro, ADDI, X29, SP, 0), dwarfReg(X29), fr.F);
+    markCfiCfaReg(pushI(epi, ADDI, SP, X29, 0), dwarfReg(SP), fr.F);
+  }
   for (auto& s : fr.saved)
     markCfiRestore(pushI(epi, ri.cls[s.first] == RC_FP ? LDRD : LDRX, s.first, SP, s.second), dwarfReg(s.first));
   if (fr.raOff >= 0)
@@ -1311,8 +1318,8 @@ static bool fits26(i64 d) { return d >= -(1 << 27) && d < (1 << 27); }
 
 namespace {
 struct A64Emitter : Emitter {
-  bool macos;
-  A64Emitter(MFunc& fn, Obj& ob, bool m) : Emitter(fn, ob), macos(m) {}
+  bool macos, lse;
+  A64Emitter(MFunc& fn, Obj& ob, bool m, bool l) : Emitter(fn, ob), macos(m), lse(l) {}
   // loops start a 32-byte fetch block
   u32 loopAlign() override { return 32; }
   u32 loopPad() override { return 28; }
@@ -2001,6 +2008,23 @@ struct A64Emitter : Emitter {
                           : sz == 4   ? 2u
                                       : 3u;
       u32 sf = sz == 8 ? 0x80000000u : 0u;
+      if (lse) {
+        u32 rs = 1u, opc;
+        if (m.imm == 0x00)
+          opc = 0x0000u;  // ldaddal
+        else if (m.imm == 0x40)
+          opc = 0x3000u;  // ldsetal
+        else if (m.imm == 0x50) {
+          b32(sf | 0x2A2003E0u | 1u << 16 | 2u);  // mvn w2/x2, w1/x1
+          rs = 2u;
+          opc = 0x1000u;  // ldclral
+        } else if (m.imm == 0xa0)
+          opc = 0x2000u;  // ldeoral
+        else
+          opc = 0x8000u;                                         // swpal
+        b32(sb << 30 | 0x38E00000u | rs << 16 | opc | 0u << 5);  // ld*al/swpal rs, x0, [x0]
+        break;
+      }
       b32(sb << 30 | 0x085FFC00u | 0u << 5 | 2u);  // ldaxr{b,h,,} w2/x2, [x0]
       if (m.imm == 0x00)
         b32(sf | 0x0B000000u | 1u << 16 | 2u << 5 | 3u);  // add w3/x3, w2/x2, w1/x1
@@ -2022,6 +2046,12 @@ struct A64Emitter : Emitter {
       u32 sb = sz == 1 ? 0u : sz == 2 ? 1u
                           : sz == 4   ? 2u
                                       : 3u;
+      if (lse) {
+        b32(0xAA0003E0u | 1u << 16 | 3u);                       // mov x3, x1
+        b32(sb << 30 | 0x08E0FC00u | 3u << 16 | 0u << 5 | 2u);  // casal{b,h,,} w3/x3, w2/x2, [x0]
+        b32(0xAA0003E0u | 3u << 16 | 0u);                       // mov x0, x3
+        break;
+      }
       u32 sf = sz == 8 ? 0x80000000u : 0u;
       u32 cmpReg = 1u;
       if (sz == 1) {
@@ -2094,7 +2124,7 @@ struct A64Emitter : Emitter {
 }  // namespace
 
 void ARM::emit(MFunc& f, Obj& o) {
-  A64Emitter e(f, o, macho);
+  A64Emitter e(f, o, macho, ext & (EXT_LSE | EXT_FP16 | EXT_SVE));
   e.run();
 }
 

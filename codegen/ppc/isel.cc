@@ -490,6 +490,8 @@ struct Sel : ISel {
     }
     case ::Op::Global:
     case ::Op::Func: {
+      if (i->op == ::Op::Global && M.globals[(u32)i->imm].tls)
+        fatal("TLS is not supported on this target");
       if (u32 s = dataReg(i))
         return s;
       u32 t = newV();
@@ -2219,7 +2221,7 @@ struct Sel : ISel {
       putI(ADDI, t, reg(a), 15 + hdr);
       putMaskRot(sz, t, 4, (w32 ? 32 : 64) - 4);
       putI(w32 ? LWZ : LD, bc, R1, 0);
-      putR(SUBF, R1, sz, R1);
+      putR(SUBF, R1, sz, R1).flags |= MF_SIDE;
       putS(w32 ? STW : STD, R1, bc, 0);
       putI(ADDI, v(i), R1, hdr);
       break;
@@ -2228,7 +2230,7 @@ struct Sel : ISel {
     case ::Op::StackRestore: {
       u32 bc = newV();
       putI(w32 ? LWZ : LD, bc, R1, 0);
-      putMov(R1, reg(a));
+      putMov(R1, reg(a)).flags |= MF_SIDE;
       putS(w32 ? STW : STD, R1, bc, 0);
       break;
     }

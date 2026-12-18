@@ -927,7 +927,7 @@ void ARM32::afterAlloc(MFunc& f) {
     }
     bool isBarrier(u16 op) override {
       return op == P_CALL || op == P_CALLR || op == SVC || op == P_TAIL || op == P_RET || op == P_J || op == BCC ||
-             op == P_JR;
+             op == P_JR || op == OP_ASM;
     }
     int tryFold(MBlock& mb, const Vec<u8>&, u32 j, u32 k, bool defsFlags) override {
       if (defsFlags)
