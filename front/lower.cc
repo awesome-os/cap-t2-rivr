@@ -434,6 +434,13 @@ struct Lower {
       p->imm = rw && isC(rw) ? rw->imm : 0;
       return nullptr;
     }
+    if (e->builtin == BI_UNREACHABLE) {
+      Inst* r = emit(Op::Ret);
+      r->ty = IT_VOID;
+      r->imm = RET_NEVER;
+      deadBlock();
+      return nullptr;
+    }
     if (e->builtin == BI_CRC32 || e->builtin == BI_CRC32C) {
       Inst* crc = rval(e->args[0]);
       Inst* val = rval(e->args[1]);

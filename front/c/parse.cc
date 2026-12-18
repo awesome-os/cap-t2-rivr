@@ -2337,6 +2337,30 @@ struct CParser {
       expect(T_RPAREN);
       return e;
     }
+    if (s == "__builtin_prefetch") {
+      at++;
+      expect(T_LPAREN);
+      Vec<Expr*> args;
+      args.push(convert(assignment(), types.ptr(types.tu8), "argument"));
+      if (accept(T_COMMA)) {
+        args.push(convert(assignment(), types.ti32, "argument"));
+        if (accept(T_COMMA))
+          assignment();
+      }
+      expect(T_RPAREN);
+      Expr* e = mk(EK::Call, types.tvoid, l);
+      e->builtin = BI_PREFETCH;
+      e->args = A.slice(args);
+      return e;
+    }
+    if (s == "__builtin_unreachable") {
+      at++;
+      expect(T_LPAREN);
+      expect(T_RPAREN);
+      Expr* e = mk(EK::Call, types.tvoid, l);
+      e->builtin = BI_UNREACHABLE;
+      return e;
+    }
     if (k(1) == T_LPAREN)
       cError(l, "a call of '%s', which is not declared", S(t.s));
     cError(l, "'%s' is not declared", S(t.s));
@@ -3202,12 +3226,109 @@ struct CParser {
       out.push(s);
       return;
     }
-    case K___asm__: cError(l, "inline assembly is not supported yet");
+    case K___asm__: {
+      cAsmStmt(l, out);
+      return;
+    }
     default: break;
     }
     Expr* e = expr();
     out.push(valueDepth == depth && k(1) == T_RBRACE ? exprStmt(rv(e)) : effect(e));
     expect(T_SEMI);
+  }
+  void cAsmStmt(Loc l, Vec<Stmt*>& out) {
+    at++;
+    bool vol = false;
+    while (key() == K_volatile || key() == K_inline) {
+      vol |= key() == K_volatile;
+      at++;
+    }
+    expect(T_LPAREN);
+    std::string_view tmpl = S(string()->sym);
+    while (tmpl.size() && (tmpl[0] == ' ' || tmpl[0] == '\t' || tmpl[0] == '\n' || tmpl[0] == '\r'))
+      tmpl.remove_prefix(1);
+    while (tmpl.size() && (tmpl.back() == ' ' || tmpl.back() == '\t' || tmpl.back() == '\n' || tmpl.back() == '\r'))
+      tmpl.remove_suffix(1);
+    bool isEmpty = tmpl.empty();
+    bool isCpuid = tmpl == "cpuid" && (T.cc == CC_SYSV_X64 || T.cc == CC_I386);
+    if (!isEmpty && !isCpuid)
+      cError(l, "inline assembly is not supported yet");
+    AsmStmt* a = A.make<AsmStmt>();
+    a->vol = vol || isEmpty;
+    Vec<AsmCode> code;
+    Vec<AsmOp> outs, ins;
+    Vec<AsmClob> clobs;
+    if (isCpuid) {
+      code.push(AsmCode{nullptr, 0x0F, 1});
+      code.push(AsmCode{nullptr, 0xA2, 1});
+    }
+    auto mapX86Reg = [&](std::string_view r, Loc rl) -> u32 {
+      while (r.size() && (r[0] == '=' || r[0] == '+' || r[0] == '&' || r[0] == '%'))
+        r.remove_prefix(1);
+      bool x64 = T.cc == CC_SYSV_X64;
+      std::string_view rn = r;
+      if (r == "a" || r == "eax" || r == "rax")
+        rn = x64 ? "rax" : "eax";
+      else if (r == "b" || r == "ebx" || r == "rbx")
+        rn = x64 ? "rbx" : "ebx";
+      else if (r == "c" || r == "ecx" || r == "rcx")
+        rn = x64 ? "rcx" : "ecx";
+      else if (r == "d" || r == "edx" || r == "rdx")
+        rn = x64 ? "rdx" : "edx";
+      u32 p = T.regByName(rn);
+      if (p == ~0u)
+        cError(rl, "unsupported inline assembly register '%.*s'", (int)r.size(), r.data());
+      return p;
+    };
+    auto parseOps = [&](Vec<AsmOp>& dst, bool isOut) {
+      if (k() == T_COLON || k() == T_RPAREN)
+        return;
+      do {
+        Loc ol = loc();
+        std::string_view cs = S(string()->sym);
+        expect(T_LPAREN);
+        Expr* e = assignment();
+        expect(T_RPAREN);
+        if (!isOut)
+          e = rv(e);
+        u32 phys = mapX86Reg(cs, ol);
+        dst.push(AsmOp{strtab.intern(cs), ol, e, phys});
+      } while (accept(T_COMMA));
+    };
+    if (accept(T_COLON)) {
+      parseOps(outs, true);
+      if (accept(T_COLON)) {
+        parseOps(ins, false);
+        if (accept(T_COLON)) {
+          if (k() != T_RPAREN) {
+            do {
+              Loc cl = loc();
+              Sym nm = string()->sym;
+              std::string_view cs = S(nm);
+              if (cs == "memory") {
+                a->clobMem = true;
+                clobs.push(AsmClob{nm, cl, 0});
+              } else if (cs == "cc") {
+                a->clobCC = true;
+                clobs.push(AsmClob{nm, cl, 0});
+              } else {
+                u32 phys = mapX86Reg(cs, cl);
+                clobs.push(AsmClob{nm, cl, phys});
+              }
+            } while (accept(T_COMMA));
+          }
+        }
+      }
+    }
+    expect(T_RPAREN);
+    expect(T_SEMI);
+    a->code = A.slice(code);
+    a->outs = A.slice(outs);
+    a->ins = A.slice(ins);
+    a->clobs = A.slice(clobs);
+    Stmt* s = mkS(SK::Asm, l);
+    s->asm_ = a;
+    out.push(s);
   }
   // control does not go on after s
   static bool ends(Stmt* s) {

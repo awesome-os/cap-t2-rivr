@@ -82,6 +82,10 @@ int main(int argc, char** argv) {
   printf("%d %d %d\n", v > 0, errno == ERANGE, *end == 0);
   printf("%d %d\n", environ != NULL, getpid() > 1);
   fprintf(stderr, "%s", "");
+  __builtin_prefetch(&al_glob, 0, 3);
+  __asm__ volatile("" ::: "memory");
+  if (al_glob < 0)
+    __builtin_unreachable();
   printf("attrs %zu %zu %zu %zu %d %d\n", sizeof(struct PkPre), sizeof(struct PkSuf), sizeof(struct AlMem),
          _Alignof(struct AlMem), ((uintptr_t)&al_glob & 63) == 0, add1(41));
   printf("ctor %d\n", ctor_sum);
