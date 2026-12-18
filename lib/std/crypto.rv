@@ -484,3 +484,113 @@ pub fn bool p256_ecdh(*u8 priv, *u8 peer_pub, *u8 shared) {
     fe_to_be(&x, shared);
     true
 }
+
+fn u64 sub_n_once(*Fe r) {
+    u64 borrow = 0;
+    for (isize i = 0; i < 8; i += 1) {
+        u64 av = r.v[i] as u64, bv = P256_N[i] as u64 + borrow;
+        r.v[i] = (av - bv) as u32;
+        borrow = if (av < bv) 1 else 0;
+    }
+    borrow
+}
+
+fn fn_add(*Fe r, *Fe a, *Fe b) {
+    u64 c = 0;
+    for (isize i = 0; i < 8; i += 1) {
+        c += a.v[i] as u64 + b.v[i] as u64;
+        r.v[i] = c as u32;
+        c >>= 32;
+    }
+    while (c != 0 || limbs_ge(&r.v[0], &P256_N[0]))
+        c -= sub_n_once(r);
+}
+
+fn fn_mul(*Fe r, *Fe a, *Fe b) {
+    Fe acc;
+    fe_zero(&acc);
+    for (isize i = 7; i >= 0; i -= 1) {
+        u32 w = b.v[i];
+        for (isize bit = 31; bit >= 0; bit -= 1) {
+            fn_add(&acc, &acc, &acc);
+            if (((w >> bit as u32) & 1) != 0)
+                fn_add(&acc, &acc, a);
+        }
+    }
+    *r = acc;
+}
+
+// modular inverse a^(n-2) mod n
+fn fn_inv(*Fe r, *Fe a) {
+    Fe res, base = *a;
+    fe_one(&res);
+    for (isize i = 0; i < 8; i += 1) {
+        u32 w = if (i == 0) P256_N[0] - 2 else P256_N[i];
+        for (isize bit = 0; bit < 32; bit += 1) {
+            if (((w >> bit as u32) & 1) != 0)
+                fn_mul(&res, &res, &base);
+            fn_mul(&base, &base, &base);
+        }
+    }
+    *r = res;
+}
+
+// verify ECDSA P-256 signature (32-byte BE r, s) over hash using 65-byte uncompressed pubkey
+pub fn bool p256_ecdsa_verify_raw(*u8 pubkey, *u8 hash, isize hlen, *u8 r_be, *u8 s_be) {
+    if (hlen <= 0)
+        return false;
+    P256Point q;
+    if (!p256_point_from_bytes(&q, pubkey))
+        return false;
+    Fe r, s;
+    fe_from_be(&r, r_be);
+    fe_from_be(&s, s_be);
+    if (fe_is_zero(&r) || limbs_ge(&r.v[0], &P256_N[0]))
+        return false;
+    if (fe_is_zero(&s) || limbs_ge(&s.v[0], &P256_N[0]))
+        return false;
+
+    [P256_SIZE]u8 zb;
+    for (isize i = 0; i < P256_SIZE; i += 1)
+        zb[i] = 0;
+    if hlen >= P256_SIZE {
+        for (isize i = 0; i < P256_SIZE; i += 1)
+            zb[i] = hash[i];
+    } else {
+        isize pad = P256_SIZE - hlen;
+        for (isize i = 0; i < hlen; i += 1)
+            zb[pad + i] = hash[i];
+    }
+    Fe z;
+    fe_from_be(&z, &zb[0]);
+    if (limbs_ge(&z.v[0], &P256_N[0]))
+        sub_n_once(&z);
+
+    Fe w, u1, u2;
+    fn_inv(&w, &s);
+    fn_mul(&u1, &z, &w);
+    fn_mul(&u2, &r, &w);
+
+    [P256_SIZE]u8 u1_be, u2_be;
+    fe_to_be(&u1, &u1_be[0]);
+    fe_to_be(&u2, &u2_be[0]);
+
+    P256Point g, p1, p2, sum;
+    fe_from_const(&g.x, &P256_GX[0]);
+    fe_from_const(&g.y, &P256_GY[0]);
+    fe_one(&g.z);
+    g.inf = false;
+    p256_scalarmul(&p1, &u1_be[0], &g);
+    p256_scalarmul(&p2, &u2_be[0], &q);
+    p256_add(&sum, &p1, &p2);
+
+    Fe x1, y1;
+    if (!p256_to_affine(&sum, &x1, &y1))
+        return false;
+    if (limbs_ge(&x1.v[0], &P256_N[0]))
+        sub_n_once(&x1);
+    for (isize i = 0; i < 8; i += 1)
+        if (x1.v[i] != r.v[i])
+            return false;
+    true
+}

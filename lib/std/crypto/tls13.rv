@@ -264,7 +264,7 @@ pub fn isize tls13_build_client_hello(*u8 host, isize hlen, *u8 random32, *u8 x2
     p += 1;
     out[p] = 0x1d;
     p += 1;
-    // 4. signature_algorithms (0x000d): ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256
+    // 4. signature_algorithms (0x000d): ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pss_rsae_sha384
     out[p] = 0x00;
     p += 1;
     out[p] = 0x0d;
@@ -277,10 +277,6 @@ pub fn isize tls13_build_client_hello(*u8 host, isize hlen, *u8 random32, *u8 x2
     p += 1;
     out[p] = 0x06;
     p += 1;
-    out[p] = 0x08;
-    p += 1;
-    out[p] = 0x07;
-    p += 1;
     out[p] = 0x04;
     p += 1;
     out[p] = 0x03;
@@ -288,6 +284,10 @@ pub fn isize tls13_build_client_hello(*u8 host, isize hlen, *u8 random32, *u8 x2
     out[p] = 0x08;
     p += 1;
     out[p] = 0x04;
+    p += 1;
+    out[p] = 0x08;
+    p += 1;
+    out[p] = 0x05;
     p += 1;
     // 5. key_share (0x0033): x25519 (0x001d) + 32-byte public key
     out[p] = 0x00;

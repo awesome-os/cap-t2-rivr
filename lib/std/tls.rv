@@ -6,6 +6,7 @@
 import std.crypto;
 import std.crypto.chacha;
 import std.crypto.tls13;
+import std.crypto.x509;
 import std.int;
 import std.io;
 import std.net;
@@ -21,9 +22,11 @@ const u8 CT_APPDATA = 23;
 
 const u8 HS_CLIENT_HELLO = 1;
 const u8 HS_SERVER_HELLO = 2;
+const u8 HS_ENCRYPTED_EXTENSIONS = 8;
 const u8 HS_CERTIFICATE = 11;
 const u8 HS_SERVER_KEY_EXCHANGE = 12;
 const u8 HS_SERVER_HELLO_DONE = 14;
+const u8 HS_CERTIFICATE_VERIFY = 15;
 const u8 HS_CLIENT_KEY_EXCHANGE = 16;
 const u8 HS_FINISHED = 20;
 
@@ -44,7 +47,7 @@ pub struct TlsConn {
     u64 client_seq, server_seq;
     [TLS_MAX_CIPHER]u8 rbuf;
     isize rpos, rlen;
-    bool established, closed, alpn_h2, is_tls13;
+    bool established, closed, alpn_h2, is_tls13, insecure;
     [32]u8 t13_ckey, t13_skey;
     [12]u8 t13_civ, t13_siv;
     [32]u8 alpn_buf;
@@ -389,7 +392,8 @@ pub fn bool tls_connect(i64 fd, Str host, *TlsConn c) {
 
     bool got_sh = false, got_cert = false, got_ske = false, got_shd = false;
     [P256_PUB_SIZE]u8 srv_pub;
-    Vec<u8> msg;
+    Vec<u8> msg, cert_buf;
+    X509Cert leaf;
     while !got_shd {
         u8 htype = 0;
         if !hs.next_msg(&htype, &msg) {
@@ -477,15 +481,68 @@ pub fn bool tls_connect(i64 fd, Str host, *TlsConn c) {
                 c.err = "malformed Certificate";
                 return false;
             }
+            isize list_len = rd24(body);
+            if list_len <= 0 || 3 + list_len != blen {
+                c.err = "malformed Certificate list";
+                return false;
+            }
+            cert_buf.clear();
+            push_bytes(&cert_buf, &body[3], list_len);
+            Vec<DerSlice> certs;
+            isize off = 0;
+            while off < list_len {
+                if off + 3 > list_len {
+                    c.err = "truncated Certificate entry";
+                    return false;
+                }
+                isize clen = rd24(&cert_buf.data()[off]);
+                off += 3;
+                if clen <= 0 || off + clen > list_len {
+                    c.err = "malformed Certificate entry";
+                    return false;
+                }
+                DerSlice cs = { .p = &cert_buf.data()[off], .n = clen };
+                certs.push(cs);
+                off += clen;
+            }
+            if certs.len() == 0 || !x509_parse(certs.data()[0].p, certs.data()[0].n, &leaf) {
+                c.err = "invalid leaf certificate";
+                return false;
+            }
+            if !c.insecure {
+                X509TrustStore store;
+                if !store.load_system() {
+                    c.err = "failed to load system CA bundle";
+                    return false;
+                }
+                if (!x509_verify_chain(certs.data(), certs.len(), host, &store, x509_now(), &c.err))
+                    return false;
+            }
             got_cert = true;
         } else if htype == HS_SERVER_KEY_EXCHANGE {
             if !got_sh || !got_cert || got_ske {
                 c.err = "unexpected ServerKeyExchange";
                 return false;
             }
-            if blen < 4 + P256_PUB_SIZE || body[0] != 3 || load_be16(&body[1]) != GROUP_SECP256R1 ||
+            const isize PARAMS_LEN = 4 + P256_PUB_SIZE;
+            if blen < PARAMS_LEN + 4 || body[0] != 3 || load_be16(&body[1]) != GROUP_SECP256R1 ||
                     body[3] as isize != P256_PUB_SIZE {
                 c.err = "unsupported ECDHE parameters";
+                return false;
+            }
+            u16 sig_scheme = load_be16(&body[PARAMS_LEN]);
+            isize sig_len = load_be16(&body[PARAMS_LEN + 2]) as isize;
+            if PARAMS_LEN + 4 + sig_len != blen {
+                c.err = "malformed ServerKeyExchange signature";
+                return false;
+            }
+            [64 + PARAMS_LEN]u8 signed_data;
+            mem_copy(&signed_data[0], &client_random[0], 32);
+            mem_copy(&signed_data[32], &server_random[0], 32);
+            mem_copy(&signed_data[64], body, PARAMS_LEN);
+            if !x509_verify_tls_sig(&leaf, sig_scheme, &signed_data[0], sizeof(signed_data),
+                    &body[PARAMS_LEN + 4], sig_len) {
+                c.err = "ServerKeyExchange signature verification failed";
                 return false;
             }
             mem_copy(&srv_pub[0], &body[4], P256_PUB_SIZE);
@@ -603,9 +660,12 @@ pub fn bool tls_connect(i64 fd, Str host, *TlsConn c) {
 
 // RFC 8446 TLS 1.3 client handshake (X25519 + ChaCha20-Poly1305-SHA256)
 pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
+    bool insecure = c.insecure, alpn_h2 = c.alpn_h2;
     mem_set(c as *u8, 0, sizeof(TlsConn));
     c.fd = fd;
     c.is_tls13 = true;
+    c.insecure = insecure;
+    c.alpn_h2 = alpn_h2;
     if host.n < 0 || host.n > 255 {
         c.err = "invalid host name";
         return false;
@@ -660,9 +720,10 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
     tls13_derive_traffic_keys(&s_hs[0], &c.t13_skey[0], &c.t13_siv[0]);
 
     // Read encrypted server handshake flight until Finished (type 20)
-    Vec<u8> hs_buf;
+    Vec<u8> hs_buf, cert_buf;
+    X509Cert leaf;
     isize hs_pos = 0;
-    bool got_fin = false;
+    bool got_cert = false, got_cv = false, got_fin = false;
     while !got_fin {
         if hs_pos > 0 {
             isize rem = hs_buf.len() - hs_pos;
@@ -702,7 +763,120 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
             }
             if (hs_buf.len() - hs_pos < 4 + hlen)
                 break;
+            *u8 body = &p[4];
+            if htype == HS_CERTIFICATE {
+                if got_cert || got_cv {
+                    c.err = "unexpected TLS 1.3 Certificate";
+                    return false;
+                }
+                if hlen < 4 {
+                    c.err = "malformed TLS 1.3 Certificate";
+                    return false;
+                }
+                isize ctx_len = body[0] as isize;
+                if ctx_len != 0 || 1 + ctx_len + 3 > hlen {
+                    c.err = "malformed TLS 1.3 Certificate context";
+                    return false;
+                }
+                isize list_len = rd24(&body[1 + ctx_len]);
+                if list_len <= 0 || 1 + ctx_len + 3 + list_len != hlen {
+                    c.err = "malformed TLS 1.3 Certificate list";
+                    return false;
+                }
+                cert_buf.clear();
+                push_bytes(&cert_buf, &body[4 + ctx_len], list_len);
+                Vec<DerSlice> certs;
+                isize off = 0;
+                while off < list_len {
+                    if off + 3 > list_len {
+                        c.err = "truncated TLS 1.3 Certificate entry";
+                        return false;
+                    }
+                    isize clen = rd24(&cert_buf.data()[off]);
+                    off += 3;
+                    if clen <= 0 || off + clen + 2 > list_len {
+                        c.err = "malformed TLS 1.3 Certificate entry";
+                        return false;
+                    }
+                    DerSlice cs = { .p = &cert_buf.data()[off], .n = clen };
+                    certs.push(cs);
+                    off += clen;
+                    isize elen = load_be16(&cert_buf.data()[off]) as isize;
+                    off += 2;
+                    if off + elen > list_len {
+                        c.err = "truncated TLS 1.3 Certificate extensions";
+                        return false;
+                    }
+                    off += elen;
+                }
+                if certs.len() == 0 || !x509_parse(certs.data()[0].p, certs.data()[0].n, &leaf) {
+                    c.err = "invalid TLS 1.3 leaf certificate";
+                    return false;
+                }
+                if !c.insecure {
+                    X509TrustStore store;
+                    if !store.load_system() {
+                        c.err = "failed to load system CA bundle";
+                        return false;
+                    }
+                    if (!x509_verify_chain(certs.data(), certs.len(), host, &store, x509_now(),
+                            &c.err))
+                        return false;
+                }
+                got_cert = true;
+                transcript.update(p, 4 + hlen);
+                hs_pos += 4 + hlen;
+                continue;
+            }
+            if htype == HS_CERTIFICATE_VERIFY {
+                if !got_cert || got_cv {
+                    c.err = "unexpected TLS 1.3 CertificateVerify";
+                    return false;
+                }
+                if hlen < 4 {
+                    c.err = "malformed TLS 1.3 CertificateVerify";
+                    return false;
+                }
+                u16 sig_scheme = load_be16(&body[0]);
+                isize sig_len = load_be16(&body[2]) as isize;
+                if 4 + sig_len != hlen {
+                    c.err = "malformed TLS 1.3 CertificateVerify signature";
+                    return false;
+                }
+                // RFC 8446 Section 4.4.3 forbids RSASSA-PKCS1-v1_5 in CertificateVerify
+                if sig_scheme == TLS_SIG_RSA_PKCS1_SHA256 ||
+                        sig_scheme == TLS_SIG_RSA_PKCS1_SHA384 ||
+                        sig_scheme == TLS_SIG_RSA_PKCS1_SHA512 {
+                    c.err = "unsupported TLS 1.3 CertificateVerify scheme";
+                    return false;
+                }
+                [SHA256_SIZE]u8 pre_cv_hash;
+                Sha256 t_cv = transcript;
+                t_cv.finish(&pre_cv_hash[0]);
+
+                const *u8 CV_CTX = "TLS 1.3, server CertificateVerify";
+                const isize CV_CTX_LEN = 33;
+                [64 + CV_CTX_LEN + 1 + SHA256_SIZE]u8 cv_msg;
+                mem_set(&cv_msg[0], 0x20, 64);
+                mem_copy(&cv_msg[64], CV_CTX, CV_CTX_LEN);
+                cv_msg[64 + CV_CTX_LEN] = 0;
+                mem_copy(&cv_msg[64 + CV_CTX_LEN + 1], &pre_cv_hash[0], SHA256_SIZE);
+
+                if !x509_verify_tls_sig(&leaf, sig_scheme, &cv_msg[0], sizeof(cv_msg), &body[4],
+                        sig_len) {
+                    c.err = "TLS 1.3 CertificateVerify signature failed";
+                    return false;
+                }
+                got_cv = true;
+                transcript.update(p, 4 + hlen);
+                hs_pos += 4 + hlen;
+                continue;
+            }
             if htype == HS_FINISHED {
+                if !got_cert || !got_cv {
+                    c.err = "TLS 1.3 Finished before Certificate/CertificateVerify";
+                    return false;
+                }
                 [32]u8 pre_hash, fin_key, exp_fin;
                 [1]u8 empty;
                 Sha256 t_pre = transcript;

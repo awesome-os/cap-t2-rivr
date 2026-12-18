@@ -1,0 +1,1307 @@
+// rivr - std.crypto.x509: strict ASN.1 DER parser, X.509 v3 certificate
+// parsing, RSA PKCS#1 v1.5 / RSA-PSS / ECDSA P-256 verification, RFC 6125
+// hostname matching, and PEM CA bundle chain verification
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std.crypto;
+import std.crypto.aes;
+import std.crypto.sha;
+import std.int;
+import std.io;
+import std.ip;
+import std.string;
+import std.sys;
+import std.time;
+import std.vector;
+
+pub const u8 DER_BOOLEAN = 0x01;
+pub const u8 DER_INTEGER = 0x02;
+pub const u8 DER_BIT_STRING = 0x03;
+pub const u8 DER_OCTET_STRING = 0x04;
+pub const u8 DER_NULL = 0x05;
+pub const u8 DER_OID = 0x06;
+pub const u8 DER_UTF8_STRING = 0x0c;
+pub const u8 DER_PRINTABLE_STRING = 0x13;
+pub const u8 DER_IA5_STRING = 0x16;
+pub const u8 DER_UTC_TIME = 0x17;
+pub const u8 DER_GEN_TIME = 0x18;
+pub const u8 DER_SEQUENCE = 0x30;
+pub const u8 DER_SET = 0x31;
+
+pub const u8 X509_KEY_UNKNOWN = 0;
+pub const u8 X509_KEY_RSA = 1;
+pub const u8 X509_KEY_EC_P256 = 2;
+
+pub const u8 X509_SIG_UNKNOWN = 0;
+pub const u8 X509_SIG_RSA_SHA256 = 1;
+pub const u8 X509_SIG_RSA_SHA384 = 2;
+pub const u8 X509_SIG_RSA_SHA512 = 3;
+pub const u8 X509_SIG_RSA_PSS_SHA256 = 4;
+pub const u8 X509_SIG_RSA_PSS_SHA384 = 5;
+pub const u8 X509_SIG_ECDSA_SHA256 = 6;
+pub const u8 X509_SIG_ECDSA_SHA384 = 7;
+
+pub const u16 TLS_SIG_RSA_PKCS1_SHA256 = 0x0401;
+pub const u16 TLS_SIG_RSA_PKCS1_SHA384 = 0x0501;
+pub const u16 TLS_SIG_RSA_PKCS1_SHA512 = 0x0601;
+pub const u16 TLS_SIG_ECDSA_SECP256R1_SHA256 = 0x0403;
+pub const u16 TLS_SIG_ECDSA_SECP384R1_SHA384 = 0x0503;
+pub const u16 TLS_SIG_RSA_PSS_RSAE_SHA256 = 0x0804;
+pub const u16 TLS_SIG_RSA_PSS_RSAE_SHA384 = 0x0805;
+
+const isize RSA_MAX_BYTES = 512;
+const isize RSA_MAX_LIMBS = RSA_MAX_BYTES / 4;
+const isize MAX_CHAIN_DEPTH = 10;
+const i64 CLOCK_REALTIME = 0;
+const i64 EINTR = 4;
+
+// --- ASN.1 DER Reader ---
+
+pub struct DerSlice {
+    *u8 p;
+    isize n;
+}
+
+pub struct DerReader {
+    *u8 p;
+    isize len, pos;
+
+    fn bool eof() return pos >= len;
+    fn isize rem() return len - pos;
+}
+
+pub fn DerReader der_reader(*u8 p, isize len) {
+    DerReader r = { .p = p, .len = len, .pos = 0 };
+    r
+}
+
+pub fn DerReader der_sub(DerSlice s) {
+    DerReader r = { .p = s.p, .len = s.n, .pos = 0 };
+    r
+}
+
+pub fn bool der_eq(DerSlice a, DerSlice b) {
+    if (a.n != b.n)
+        return false;
+    for (isize i = 0; i < a.n; i += 1)
+        if (a.p[i] != b.p[i])
+            return false;
+    true
+}
+
+fn bool slice_eq_const(DerSlice a, *u8 b, isize bn) {
+    if (a.n != bn)
+        return false;
+    for (isize i = 0; i < bn; i += 1)
+        if (a.p[i] != b[i])
+            return false;
+    true
+}
+
+// strict DER TLV reader: rejects indefinite lengths, non-minimal lengths, and OOB reads
+pub fn bool der_read_tlv(*DerReader r, *u8 tag_out, *DerSlice val_out, *DerSlice raw_out) {
+    if (r.pos < 0 || r.pos >= r.len)
+        return false;
+    isize start = r.pos;
+    u8 tag = r.p[r.pos];
+    r.pos += 1;
+    if ((tag & 0x1f) == 0x1f || r.pos >= r.len)
+        return false;
+
+    u8 b0 = r.p[r.pos];
+    r.pos += 1;
+    isize vlen = 0;
+    if b0 < 0x80 {
+        vlen = b0 as isize;
+    } else if b0 == 0x80 {
+        return false;
+    } else {
+        isize nbytes = (b0 & 0x7f) as isize;
+        if (nbytes == 0 || nbytes > 4 || nbytes > r.len - r.pos)
+            return false;
+        if (r.p[r.pos] == 0)
+            return false;
+        u64 acc = 0;
+        for (isize i = 0; i < nbytes; i += 1) {
+            acc = (acc << 8) | r.p[r.pos] as u64;
+            r.pos += 1;
+        }
+        if (acc < 0x80 || acc > (r.len - r.pos) as u64)
+            return false;
+        vlen = acc as isize;
+    }
+
+    if (vlen < 0 || vlen > r.len - r.pos)
+        return false;
+    *tag_out = tag;
+    val_out.p = &r.p[r.pos];
+    val_out.n = vlen;
+    r.pos += vlen;
+    if raw_out != null {
+        raw_out.p = &r.p[start];
+        raw_out.n = r.pos - start;
+    }
+    true
+}
+
+pub fn bool der_expect(*DerReader r, u8 tag, *DerSlice val_out) {
+    u8 got = 0;
+    if (!der_read_tlv(r, &got, val_out, null))
+        return false;
+    got == tag
+}
+
+pub fn bool der_expect_raw(*DerReader r, u8 tag, *DerSlice val_out, *DerSlice raw_out) {
+    u8 got = 0;
+    if (!der_read_tlv(r, &got, val_out, raw_out))
+        return false;
+    got == tag
+}
+
+// read a non-negative DER INTEGER, stripping the single leading 0x00 sign byte if present
+pub fn bool der_read_uint(*DerReader r, *DerSlice out) {
+    DerSlice v;
+    if (!der_expect(r, DER_INTEGER, &v))
+        return false;
+    if (v.n <= 0 || (v.p[0] & 0x80) != 0)
+        return false;
+    if v.n > 1 && v.p[0] == 0 {
+        if ((v.p[1] & 0x80) == 0)
+            return false;
+        v.p = &v.p[1];
+        v.n -= 1;
+    }
+    *out = v;
+    true
+}
+
+// read a DER BIT STRING requiring 0 unused bits
+pub fn bool der_read_bit_string(*DerReader r, *DerSlice out) {
+    DerSlice v;
+    if (!der_expect(r, DER_BIT_STRING, &v))
+        return false;
+    if (v.n < 1 || v.p[0] != 0)
+        return false;
+    out.p = &v.p[1];
+    out.n = v.n - 1;
+    true
+}
+
+// --- Known OIDs (DER value bytes without tag/length) ---
+
+const [9]u8 OID_RSA_ENCRYPTION = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const [9]u8 OID_MGF1 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+const [9]u8 OID_RSA_PSS = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+const [9]u8 OID_RSA_SHA256 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const [9]u8 OID_RSA_SHA384 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+const [9]u8 OID_RSA_SHA512 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+
+const [7]u8 OID_EC_PUBLIC_KEY = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const [8]u8 OID_SECP256R1 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const [8]u8 OID_ECDSA_SHA256 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const [8]u8 OID_ECDSA_SHA384 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+
+const [9]u8 OID_SHA256 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const [9]u8 OID_SHA384 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+
+const [3]u8 OID_COMMON_NAME = [0x55, 0x04, 0x03];
+const [3]u8 OID_SAN = [0x55, 0x1d, 0x11];
+const [3]u8 OID_BASIC_CONSTRAINTS = [0x55, 0x1d, 0x13];
+
+// --- Big-Integer Montgomery Modular Exponentiation (up to 4096-bit RSA) ---
+
+fn bool bn_ge(*u32 a, *u32 b, isize nlimbs) {
+    for (isize i = nlimbs - 1; i >= 0; i -= 1)
+        if (a[i] != b[i])
+            return a[i] > b[i];
+    true
+}
+
+fn bn_sub(*u32 a, *u32 b, isize nlimbs) {
+    u64 borrow = 0;
+    for (isize i = 0; i < nlimbs; i += 1) {
+        u64 av = a[i] as u64, bv = b[i] as u64 + borrow;
+        a[i] = (av - bv) as u32;
+        borrow = if (av < bv) 1 else 0;
+    }
+}
+
+fn bn_from_be(*u32 limbs, isize nlimbs, *u8 be, isize len) {
+    for (isize i = 0; i < nlimbs; i += 1)
+        limbs[i] = 0;
+    for (isize i = 0; i < len; i += 1) {
+        isize bi = len - 1 - i;
+        limbs[bi / 4] |= (be[i] as u32) << ((bi % 4) * 8) as u32;
+    }
+}
+
+fn bn_to_be(*u32 limbs, *u8 be, isize len) {
+    for (isize i = 0; i < len; i += 1) {
+        isize bi = len - 1 - i;
+        be[i] = ((limbs[bi / 4] >> ((bi % 4) * 8) as u32) & 0xff) as u8;
+    }
+}
+
+// CIOS Montgomery multiplication: out = a * b * R^-1 mod n (Koc, Acar, Kaliski 1996)
+fn mon_mul(*u32 out, *u32 a, *u32 b, *u32 n, isize nlimbs, u32 n0_inv) {
+    [RSA_MAX_LIMBS + 2]u32 t;
+    for (isize i = 0; i < nlimbs + 2; i += 1)
+        t[i] = 0;
+
+    for (isize i = 0; i < nlimbs; i += 1) {
+        u64 carry = 0, ai = a[i] as u64;
+        for (isize j = 0; j < nlimbs; j += 1) {
+            carry += t[j] as u64 + ai * b[j] as u64;
+            t[j] = carry as u32;
+            carry >>= 32;
+        }
+        carry += t[nlimbs] as u64;
+        t[nlimbs] = carry as u32;
+        t[nlimbs + 1] = (carry >> 32) as u32;
+
+        u32 m = t[0] * n0_inv;
+        u64 c2 = (t[0] as u64 + m as u64 * n[0] as u64) >> 32;
+        for (isize j = 1; j < nlimbs; j += 1) {
+            c2 += t[j] as u64 + m as u64 * n[j] as u64;
+            t[j - 1] = c2 as u32;
+            c2 >>= 32;
+        }
+        c2 += t[nlimbs] as u64;
+        t[nlimbs - 1] = c2 as u32;
+        t[nlimbs] = t[nlimbs + 1] + (c2 >> 32) as u32;
+        t[nlimbs + 1] = 0;
+    }
+
+    if (t[nlimbs] != 0 || bn_ge(&t[0], n, nlimbs))
+        bn_sub(&t[0], n, nlimbs);
+    for (isize i = 0; i < nlimbs; i += 1)
+        out[i] = t[i];
+}
+
+// compute out = base^exp mod mod (all big-endian unsigned; odd modulus up to 4096 bits)
+pub fn bool rsa_modpow(*u8 out_be, *u8 base_be, isize base_len, *u8 exp_be, isize exp_len,
+        *u8 mod_be, isize mod_len) {
+    if (mod_len <= 0 || mod_len > RSA_MAX_BYTES || base_len <= 0 || base_len > mod_len ||
+            exp_len <= 0)
+        return false;
+    if ((mod_be[mod_len - 1] & 1) == 0)
+        return false;
+
+    isize nlimbs = (mod_len + 3) / 4;
+    [RSA_MAX_LIMBS]u32 n, base, r2, one, acc_m, base_m, res;
+    bn_from_be(&n[0], nlimbs, mod_be, mod_len);
+    bn_from_be(&base[0], nlimbs, base_be, base_len);
+    if (bn_ge(&base[0], &n[0], nlimbs))
+        return false;
+
+    // n0_inv = -n[0]^-1 mod 2^32 via Newton-Raphson
+    u32 inv = 1;
+    for (isize i = 0; i < 5; i += 1)
+        inv = inv * (2 - n[0] * inv);
+    u32 n0_inv = 0 - inv;
+
+    // r2 = R^2 mod n where R = 2^(32 * nlimbs)
+    for (isize i = 0; i < nlimbs; i += 1) {
+        r2[i] = 0;
+        one[i] = 0;
+    }
+    r2[0] = 1;
+    one[0] = 1;
+    for (isize step = 0; step < 64 * nlimbs; step += 1) {
+        u64 carry = 0;
+        for (isize i = 0; i < nlimbs; i += 1) {
+            carry += (r2[i] as u64) << 1;
+            r2[i] = carry as u32;
+            carry >>= 32;
+        }
+        if (carry != 0 || bn_ge(&r2[0], &n[0], nlimbs))
+            bn_sub(&r2[0], &n[0], nlimbs);
+    }
+
+    mon_mul(&base_m[0], &base[0], &r2[0], &n[0], nlimbs, n0_inv);
+    mon_mul(&acc_m[0], &one[0], &r2[0], &n[0], nlimbs, n0_inv);
+
+    for (isize i = 0; i < exp_len; i += 1) {
+        u8 eb = exp_be[i];
+        for (isize bit = 7; bit >= 0; bit -= 1) {
+            mon_mul(&acc_m[0], &acc_m[0], &acc_m[0], &n[0], nlimbs, n0_inv);
+            if (((eb >> bit as u8) & 1) != 0)
+                mon_mul(&acc_m[0], &acc_m[0], &base_m[0], &n[0], nlimbs, n0_inv);
+        }
+    }
+
+    mon_mul(&res[0], &acc_m[0], &one[0], &n[0], nlimbs, n0_inv);
+    bn_to_be(&res[0], out_be, mod_len);
+    true
+}
+
+// --- RSA PKCS#1 v1.5 and RSA-PSS Verification (RFC 8017) ---
+
+const [19]u8 DIGESTINFO_SHA256 = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+    0x05, 0x00, 0x04, 0x20,
+];
+
+const [19]u8 DIGESTINFO_SHA384 = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
+    0x05, 0x00, 0x04, 0x30,
+];
+
+const [19]u8 DIGESTINFO_SHA512 = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
+    0x05, 0x00, 0x04, 0x40,
+];
+
+pub fn bool rsa_pkcs1_verify(DerSlice n, DerSlice e, *u8 sig, isize sig_len, *u8 hash, isize hlen) {
+    if (sig_len != n.n || n.n <= 0 || n.n > RSA_MAX_BYTES)
+        return false;
+    *u8 prefix = null;
+    isize plen = 0;
+    if hlen == SHA256_SIZE {
+        prefix = &DIGESTINFO_SHA256[0];
+        plen = sizeof(DIGESTINFO_SHA256) as isize;
+    } else if hlen == SHA384_SIZE {
+        prefix = &DIGESTINFO_SHA384[0];
+        plen = sizeof(DIGESTINFO_SHA384) as isize;
+    } else if hlen == SHA512_SIZE {
+        prefix = &DIGESTINFO_SHA512[0];
+        plen = sizeof(DIGESTINFO_SHA512) as isize;
+    } else {
+        return false;
+    }
+
+    isize k = n.n;
+    if (k < 11 + plen + hlen)
+        return false;
+    [RSA_MAX_BYTES]u8 em;
+    if (!rsa_modpow(&em[0], sig, sig_len, e.p, e.n, n.p, n.n))
+        return false;
+
+    if (em[0] != 0x00 || em[1] != 0x01)
+        return false;
+    isize ps_len = k - 3 - plen - hlen;
+    for (isize i = 0; i < ps_len; i += 1)
+        if (em[2 + i] != 0xff)
+            return false;
+    if (em[2 + ps_len] != 0x00)
+        return false;
+    if (!ct_eq(&em[3 + ps_len], prefix, plen))
+        return false;
+    ct_eq(&em[3 + ps_len + plen], hash, hlen)
+}
+
+fn isize rsa_mod_bits(DerSlice n) {
+    if (n.n <= 0)
+        return 0;
+    u8 top = n.p[0];
+    isize bits = (n.n - 1) * 8;
+    while top != 0 {
+        bits += 1;
+        top >>= 1;
+    }
+    bits
+}
+
+fn mgf1_xor(*u8 dst, isize dst_len, *u8 seed, isize seed_len, bool use_sha384) {
+    isize hlen = if (use_sha384) SHA384_SIZE else SHA256_SIZE;
+    [SHA384_SIZE]u8 blk;
+    [4]u8 ctr_be;
+    isize off = 0;
+    u32 ctr = 0;
+    while off < dst_len {
+        store_be32(&ctr_be[0], ctr);
+        if use_sha384 {
+            Sha512 st;
+            st.init_384();
+            st.update(seed, seed_len);
+            st.update(&ctr_be[0], 4);
+            st.finish_384(&blk[0]);
+        } else {
+            Sha256 st;
+            st.init();
+            st.update(seed, seed_len);
+            st.update(&ctr_be[0], 4);
+            st.finish(&blk[0]);
+        }
+        isize rem = dst_len - off, take = if (rem < hlen) rem else hlen;
+        for (isize i = 0; i < take; i += 1)
+            dst[off + i] ^= blk[i];
+        off += take;
+        ctr += 1;
+    }
+}
+
+// RSA-PSS verification (RFC 8017 Section 9.1.2) with saltLen == hLen (SHA-256 or SHA-384)
+pub fn bool rsa_pss_verify(DerSlice n, DerSlice e, *u8 sig, isize sig_len, *u8 hash, isize hlen) {
+    if (sig_len != n.n || n.n <= 0 || n.n > RSA_MAX_BYTES)
+        return false;
+    if (hlen != SHA256_SIZE && hlen != SHA384_SIZE)
+        return false;
+    bool use_sha384 = hlen == SHA384_SIZE;
+    isize mod_bits = rsa_mod_bits(n);
+    if (mod_bits < 16)
+        return false;
+    isize em_bits = mod_bits - 1;
+    isize em_len = (em_bits + 7) / 8;
+    if (em_len < 2 * hlen + 2 || em_len > n.n)
+        return false;
+
+    [RSA_MAX_BYTES]u8 raw_em;
+    if (!rsa_modpow(&raw_em[0], sig, sig_len, e.p, e.n, n.p, n.n))
+        return false;
+
+    *u8 em = &raw_em[0];
+    if em_len < n.n {
+        if (raw_em[0] != 0)
+            return false;
+        em = &raw_em[1];
+    }
+
+    if (em[em_len - 1] != 0xbc)
+        return false;
+    isize db_len = em_len - hlen - 1;
+    *u8 h = &em[db_len];
+    isize pad_bits = 8 * em_len - em_bits;
+    u8 top_mask = (0xff as u32 >> pad_bits as u32) as u8;
+    if ((em[0] & ~top_mask) != 0)
+        return false;
+
+    [RSA_MAX_BYTES]u8 db;
+    mem_copy(&db[0], em, db_len);
+    mgf1_xor(&db[0], db_len, h, hlen, use_sha384);
+    db[0] &= top_mask;
+
+    isize ps_end = db_len - hlen - 1;
+    for (isize i = 0; i < ps_end; i += 1)
+        if (db[i] != 0)
+            return false;
+    if (db[ps_end] != 0x01)
+        return false;
+    *u8 salt = &db[ps_end + 1];
+
+    [8]u8 zeros;
+    mem_set(&zeros[0], 0, sizeof(zeros));
+    [SHA384_SIZE]u8 h_prime;
+    if use_sha384 {
+        Sha512 st;
+        st.init_384();
+        st.update(&zeros[0], sizeof(zeros));
+        st.update(hash, hlen);
+        st.update(salt, hlen);
+        st.finish_384(&h_prime[0]);
+    } else {
+        Sha256 st;
+        st.init();
+        st.update(&zeros[0], sizeof(zeros));
+        st.update(hash, hlen);
+        st.update(salt, hlen);
+        st.finish(&h_prime[0]);
+    }
+    ct_eq(&h_prime[0], h, hlen)
+}
+
+// verify DER-encoded ECDSA P-256 signature (SEQUENCE { INTEGER r, INTEGER s }) over hash
+pub fn bool ecdsa_p256_verify_der(*u8 pubkey, *u8 hash, isize hlen, *u8 sig_der, isize sig_len) {
+    DerReader r = der_reader(sig_der, sig_len);
+    DerSlice seq, rb, sb;
+    if (!der_expect(&r, DER_SEQUENCE, &seq) || !r.eof())
+        return false;
+    DerReader sr = der_sub(seq);
+    if (!der_read_uint(&sr, &rb) || !der_read_uint(&sr, &sb) || !sr.eof())
+        return false;
+    if (rb.n == 0 || rb.n > P256_SIZE || sb.n == 0 || sb.n > P256_SIZE)
+        return false;
+    [P256_SIZE]u8 r32, s32;
+    mem_set(&r32[0], 0, P256_SIZE);
+    mem_set(&s32[0], 0, P256_SIZE);
+    mem_copy(&r32[P256_SIZE - rb.n], rb.p, rb.n);
+    mem_copy(&s32[P256_SIZE - sb.n], sb.p, sb.n);
+    p256_ecdsa_verify_raw(pubkey, hash, hlen, &r32[0], &s32[0])
+}
+
+// --- X.509 v3 Certificate Parser ---
+
+pub struct X509Cert {
+    DerSlice tbs, sig, issuer, subject, subject_cn;
+    i64 not_before, not_after, path_len;
+    u8 sig_alg, key_type;
+    DerSlice rsa_n, rsa_e, ec_pub, san_ext;
+    bool is_ca, has_basic_constraints, has_path_len, has_san;
+}
+
+fn i64, bool parse_digits(*u8 p, isize n) {
+    i64 v = 0;
+    for (isize i = 0; i < n; i += 1) {
+        if (p[i] < '0' || p[i] > '9')
+            return 0, false;
+        v = v * 10 + (p[i] - '0') as i64;
+    }
+    return v, true;
+}
+
+fn i64 days_in_month(i64 y, i64 m) {
+    if (m == 2)
+        return if (is_leap_year(y)) 29 else 28;
+    if (m == 4 || m == 6 || m == 9 || m == 11)
+        return 30;
+    31
+}
+
+fn bool parse_x509_time(*DerReader r, *i64 out) {
+    u8 tag = 0;
+    DerSlice v;
+    if (!der_read_tlv(r, &tag, &v, null))
+        return false;
+    i64 yr = 0;
+    isize off = 0;
+    bool ok = false;
+    if tag == DER_UTC_TIME {
+        if (v.n != 13 || v.p[12] != 'Z')
+            return false;
+        i64 yy;
+        yy, ok = parse_digits(v.p, 2);
+        if (!ok)
+            return false;
+        yr = if (yy >= 50) 1900 + yy else 2000 + yy;
+        off = 2;
+    } else if tag == DER_GEN_TIME {
+        if (v.n != 15 || v.p[14] != 'Z')
+            return false;
+        yr, ok = parse_digits(v.p, 4);
+        if (!ok)
+            return false;
+        off = 4;
+    } else {
+        return false;
+    }
+
+    i64 mo, bool ok1 = parse_digits(&v.p[off], 2);
+    i64 da, bool ok2 = parse_digits(&v.p[off + 2], 2);
+    i64 hh, bool ok3 = parse_digits(&v.p[off + 4], 2);
+    i64 mi, bool ok4 = parse_digits(&v.p[off + 6], 2);
+    i64 ss, bool ok5 = parse_digits(&v.p[off + 8], 2);
+    if (!ok1 || !ok2 || !ok3 || !ok4 || !ok5)
+        return false;
+    if (mo < 1 || mo > 12 || da < 1 || da > days_in_month(yr, mo) || hh > 23 || mi > 59 || ss > 59)
+        return false;
+    *out = epoch_from_civil(yr, mo, da, hh, mi, ss);
+    true
+}
+
+fn u8 parse_pss_params(DerSlice params) {
+    DerReader pr = der_sub(params);
+    DerSlice seq;
+    if (!der_expect(&pr, DER_SEQUENCE, &seq) || !pr.eof())
+        return X509_SIG_UNKNOWN;
+    DerReader r = der_sub(seq);
+    u8 alg = X509_SIG_UNKNOWN;
+    isize salt_len = -1;
+    while !r.eof() {
+        u8 tag = 0;
+        DerSlice v;
+        if (!der_read_tlv(&r, &tag, &v, null))
+            return X509_SIG_UNKNOWN;
+        if tag == 0xa0 {
+            DerReader hr = der_sub(v);
+            DerSlice hseq, hoid;
+            if (!der_expect(&hr, DER_SEQUENCE, &hseq) || !hr.eof())
+                return X509_SIG_UNKNOWN;
+            DerReader hsr = der_sub(hseq);
+            if (!der_expect(&hsr, DER_OID, &hoid))
+                return X509_SIG_UNKNOWN;
+            if (slice_eq_const(hoid, &OID_SHA256[0], sizeof(OID_SHA256)))
+                alg = X509_SIG_RSA_PSS_SHA256;
+            else if (slice_eq_const(hoid, &OID_SHA384[0], sizeof(OID_SHA384)))
+                alg = X509_SIG_RSA_PSS_SHA384;
+            else
+                return X509_SIG_UNKNOWN;
+        } else if tag == 0xa1 {
+            DerReader mr = der_sub(v);
+            DerSlice mseq, moid, mhseq, mhoid;
+            if (!der_expect(&mr, DER_SEQUENCE, &mseq) || !mr.eof())
+                return X509_SIG_UNKNOWN;
+            DerReader msr = der_sub(mseq);
+            if (!der_expect(&msr, DER_OID, &moid) || !slice_eq_const(moid, &OID_MGF1[0],
+                    sizeof(OID_MGF1)))
+                return X509_SIG_UNKNOWN;
+            if (!der_expect(&msr, DER_SEQUENCE, &mhseq))
+                return X509_SIG_UNKNOWN;
+            DerReader mhsr = der_sub(mhseq);
+            if (!der_expect(&mhsr, DER_OID, &mhoid))
+                return X509_SIG_UNKNOWN;
+            if (alg == X509_SIG_RSA_PSS_SHA256 && !slice_eq_const(mhoid, &OID_SHA256[0],
+                    sizeof(OID_SHA256)))
+                return X509_SIG_UNKNOWN;
+            if (alg == X509_SIG_RSA_PSS_SHA384 && !slice_eq_const(mhoid, &OID_SHA384[0],
+                    sizeof(OID_SHA384)))
+                return X509_SIG_UNKNOWN;
+        } else if tag == 0xa2 {
+            DerReader sr = der_sub(v);
+            DerSlice sl;
+            if (!der_read_uint(&sr, &sl) || !sr.eof() || sl.n > 2)
+                return X509_SIG_UNKNOWN;
+            salt_len = 0;
+            for (isize i = 0; i < sl.n; i += 1)
+                salt_len = (salt_len << 8) | sl.p[i] as isize;
+        }
+    }
+    if (alg == X509_SIG_RSA_PSS_SHA256 && salt_len >= 0 && salt_len != SHA256_SIZE)
+        return X509_SIG_UNKNOWN;
+    if (alg == X509_SIG_RSA_PSS_SHA384 && salt_len >= 0 && salt_len != SHA384_SIZE)
+        return X509_SIG_UNKNOWN;
+    alg
+}
+
+fn bool parse_sig_alg(*DerReader r, *u8 alg_out) {
+    DerSlice seq, oid;
+    if (!der_expect(r, DER_SEQUENCE, &seq))
+        return false;
+    DerReader sr = der_sub(seq);
+    if (!der_expect(&sr, DER_OID, &oid))
+        return false;
+    if slice_eq_const(oid, &OID_RSA_SHA256[0], sizeof(OID_RSA_SHA256)) {
+        *alg_out = X509_SIG_RSA_SHA256;
+    } else if slice_eq_const(oid, &OID_RSA_SHA384[0], sizeof(OID_RSA_SHA384)) {
+        *alg_out = X509_SIG_RSA_SHA384;
+    } else if slice_eq_const(oid, &OID_RSA_SHA512[0], sizeof(OID_RSA_SHA512)) {
+        *alg_out = X509_SIG_RSA_SHA512;
+    } else if slice_eq_const(oid, &OID_ECDSA_SHA256[0], sizeof(OID_ECDSA_SHA256)) {
+        *alg_out = X509_SIG_ECDSA_SHA256;
+    } else if slice_eq_const(oid, &OID_ECDSA_SHA384[0], sizeof(OID_ECDSA_SHA384)) {
+        *alg_out = X509_SIG_ECDSA_SHA384;
+    } else if slice_eq_const(oid, &OID_RSA_PSS[0], sizeof(OID_RSA_PSS)) {
+        DerSlice rest = { .p = &sr.p[sr.pos], .n = sr.rem() };
+        *alg_out = parse_pss_params(rest);
+    } else {
+        *alg_out = X509_SIG_UNKNOWN;
+    }
+    true
+}
+
+fn extract_cn(DerSlice name_val, *DerSlice cn_out) {
+    DerReader r = der_sub(name_val);
+    while !r.eof() {
+        DerSlice rdn;
+        if (!der_expect(&r, DER_SET, &rdn))
+            return;
+        DerReader sr = der_sub(rdn);
+        while !sr.eof() {
+            DerSlice atv;
+            if (!der_expect(&sr, DER_SEQUENCE, &atv))
+                return;
+            DerReader ar = der_sub(atv);
+            DerSlice oid, val;
+            u8 vtag = 0;
+            if (!der_expect(&ar, DER_OID, &oid) || !der_read_tlv(&ar, &vtag, &val, null))
+                return;
+            if (slice_eq_const(oid, &OID_COMMON_NAME[0], sizeof(OID_COMMON_NAME)))
+                *cn_out = val;
+        }
+    }
+}
+
+fn bool parse_spki(*DerReader r, *X509Cert c) {
+    DerSlice seq, alg_seq, pub_bits, oid;
+    if (!der_expect(r, DER_SEQUENCE, &seq))
+        return false;
+    DerReader sr = der_sub(seq);
+    if (!der_expect(&sr, DER_SEQUENCE, &alg_seq) || !der_read_bit_string(&sr, &pub_bits) ||
+            !sr.eof())
+        return false;
+    DerReader ar = der_sub(alg_seq);
+    if (!der_expect(&ar, DER_OID, &oid))
+        return false;
+
+    if slice_eq_const(oid, &OID_RSA_ENCRYPTION[0], sizeof(OID_RSA_ENCRYPTION)) {
+        DerReader kr = der_sub(pub_bits);
+        DerSlice kseq, n, e;
+        if (!der_expect(&kr, DER_SEQUENCE, &kseq) || !kr.eof())
+            return false;
+        DerReader ksr = der_sub(kseq);
+        if (!der_read_uint(&ksr, &n) || !der_read_uint(&ksr, &e) || !ksr.eof())
+            return false;
+        if (n.n < 64 || n.n > RSA_MAX_BYTES || e.n == 0 || (n.p[n.n - 1] & 1) == 0)
+            return false;
+        c.key_type = X509_KEY_RSA;
+        c.rsa_n = n;
+        c.rsa_e = e;
+    } else if slice_eq_const(oid, &OID_EC_PUBLIC_KEY[0], sizeof(OID_EC_PUBLIC_KEY)) {
+        DerSlice curve;
+        if der_expect(&ar, DER_OID, &curve) && slice_eq_const(curve, &OID_SECP256R1[0],
+                sizeof(OID_SECP256R1)) && pub_bits.n == P256_PUB_SIZE && pub_bits.p[0] == 0x04 {
+            c.key_type = X509_KEY_EC_P256;
+            c.ec_pub = pub_bits;
+        }
+    }
+    true
+}
+
+fn bool parse_extensions(DerSlice ext_wrap, *X509Cert c) {
+    DerReader wr = der_sub(ext_wrap);
+    DerSlice exts;
+    if (!der_expect(&wr, DER_SEQUENCE, &exts) || !wr.eof())
+        return false;
+    DerReader r = der_sub(exts);
+    while !r.eof() {
+        DerSlice ext_seq, oid, val;
+        if (!der_expect(&r, DER_SEQUENCE, &ext_seq))
+            return false;
+        DerReader er = der_sub(ext_seq);
+        if (!der_expect(&er, DER_OID, &oid))
+            return false;
+        u8 tag = 0;
+        if (!der_read_tlv(&er, &tag, &val, null))
+            return false;
+        if tag == DER_BOOLEAN {
+            if (!der_expect(&er, DER_OCTET_STRING, &val))
+                return false;
+        } else if tag != DER_OCTET_STRING {
+            return false;
+        }
+        if (!er.eof())
+            return false;
+
+        if slice_eq_const(oid, &OID_BASIC_CONSTRAINTS[0], sizeof(OID_BASIC_CONSTRAINTS)) {
+            DerReader br = der_sub(val);
+            DerSlice bc_seq;
+            if (!der_expect(&br, DER_SEQUENCE, &bc_seq) || !br.eof())
+                return false;
+            c.has_basic_constraints = true;
+            c.is_ca = false;
+            c.has_path_len = false;
+            DerReader bsr = der_sub(bc_seq);
+            while !bsr.eof() {
+                u8 btag = 0;
+                DerSlice bv;
+                if (!der_read_tlv(&bsr, &btag, &bv, null))
+                    return false;
+                if btag == DER_BOOLEAN {
+                    if (bv.n != 1)
+                        return false;
+                    c.is_ca = bv.p[0] != 0;
+                } else if btag == DER_INTEGER {
+                    if (bv.n <= 0 || bv.n > 4 || (bv.p[0] & 0x80) != 0)
+                        return false;
+                    i64 pl = 0;
+                    for (isize i = 0; i < bv.n; i += 1)
+                        pl = (pl << 8) | bv.p[i] as i64;
+                    c.path_len = pl;
+                    c.has_path_len = true;
+                }
+            }
+        } else if slice_eq_const(oid, &OID_SAN[0], sizeof(OID_SAN)) {
+            DerReader sr = der_sub(val);
+            DerSlice san_seq;
+            if (!der_expect(&sr, DER_SEQUENCE, &san_seq) || !sr.eof())
+                return false;
+            c.has_san = true;
+            c.san_ext = san_seq;
+        }
+    }
+    true
+}
+
+pub fn bool x509_parse(*u8 der, isize len, *X509Cert c) {
+    mem_set(c as *u8, 0, sizeof(X509Cert));
+    DerReader outer = der_reader(der, len);
+    DerSlice cert_seq;
+    if (!der_expect(&outer, DER_SEQUENCE, &cert_seq) || !outer.eof())
+        return false;
+
+    DerReader cr = der_sub(cert_seq);
+    DerSlice tbs_val;
+    if (!der_expect_raw(&cr, DER_SEQUENCE, &tbs_val, &c.tbs))
+        return false;
+    if (!parse_sig_alg(&cr, &c.sig_alg))
+        return false;
+    if (!der_read_bit_string(&cr, &c.sig) || !cr.eof())
+        return false;
+
+    DerReader tr = der_sub(tbs_val);
+    if (tr.eof())
+        return false;
+    if tr.p[tr.pos] == 0xa0 {
+        DerSlice vwrap, ver;
+        if (!der_expect(&tr, 0xa0, &vwrap))
+            return false;
+        DerReader vr = der_sub(vwrap);
+        if (!der_expect(&vr, DER_INTEGER, &ver) || !vr.eof() || ver.n != 1 || ver.p[0] > 2)
+            return false;
+    }
+
+    // serialNumber
+    DerSlice serial;
+    if (!der_expect(&tr, DER_INTEGER, &serial) || serial.n <= 0)
+        return false;
+
+    // tbs.signature must match outer signatureAlgorithm
+    u8 tbs_alg = X509_SIG_UNKNOWN;
+    if (!parse_sig_alg(&tr, &tbs_alg))
+        return false;
+    if (c.sig_alg != X509_SIG_UNKNOWN && tbs_alg != c.sig_alg)
+        return false;
+
+    // issuer
+    DerSlice issuer_val;
+    if (!der_expect_raw(&tr, DER_SEQUENCE, &issuer_val, &c.issuer))
+        return false;
+
+    // validity
+    DerSlice val_seq;
+    if (!der_expect(&tr, DER_SEQUENCE, &val_seq))
+        return false;
+    DerReader vr = der_sub(val_seq);
+    if (!parse_x509_time(&vr, &c.not_before) || !parse_x509_time(&vr, &c.not_after) || !vr.eof())
+        return false;
+
+    // subject
+    DerSlice subj_val;
+    if (!der_expect_raw(&tr, DER_SEQUENCE, &subj_val, &c.subject))
+        return false;
+    extract_cn(subj_val, &c.subject_cn);
+
+    // subjectPublicKeyInfo
+    if (!parse_spki(&tr, c))
+        return false;
+
+    // optional issuerUniqueID [1], subjectUniqueID [2], extensions [3]
+    while !tr.eof() {
+        u8 tag = 0;
+        DerSlice opt;
+        if (!der_read_tlv(&tr, &tag, &opt, null))
+            return false;
+        if tag == 0xa3 {
+            if (!parse_extensions(opt, c))
+                return false;
+        } else if tag != 0x81 && tag != 0x82 {
+            return false;
+        }
+    }
+    true
+}
+
+// --- Signature Verification (X.509 certificates and TLS handshakes) ---
+
+pub fn bool x509_verify_sig(*X509Cert issuer, u8 sig_alg, *u8 msg, isize msg_len, *u8 sig,
+        isize sig_len) {
+    [SHA512_SIZE]u8 digest;
+    if sig_alg == X509_SIG_RSA_SHA256 {
+        if (issuer.key_type != X509_KEY_RSA)
+            return false;
+        sha256(msg, msg_len, &digest[0]);
+        return rsa_pkcs1_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA256_SIZE);
+    }
+    if sig_alg == X509_SIG_RSA_SHA384 {
+        if (issuer.key_type != X509_KEY_RSA)
+            return false;
+        sha384(msg, msg_len, &digest[0]);
+        return rsa_pkcs1_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA384_SIZE);
+    }
+    if sig_alg == X509_SIG_RSA_SHA512 {
+        if (issuer.key_type != X509_KEY_RSA)
+            return false;
+        sha512(msg, msg_len, &digest[0]);
+        return rsa_pkcs1_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA512_SIZE);
+    }
+    if sig_alg == X509_SIG_RSA_PSS_SHA256 {
+        if (issuer.key_type != X509_KEY_RSA)
+            return false;
+        sha256(msg, msg_len, &digest[0]);
+        return rsa_pss_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA256_SIZE);
+    }
+    if sig_alg == X509_SIG_RSA_PSS_SHA384 {
+        if (issuer.key_type != X509_KEY_RSA)
+            return false;
+        sha384(msg, msg_len, &digest[0]);
+        return rsa_pss_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA384_SIZE);
+    }
+    if sig_alg == X509_SIG_ECDSA_SHA256 {
+        if (issuer.key_type != X509_KEY_EC_P256)
+            return false;
+        sha256(msg, msg_len, &digest[0]);
+        return ecdsa_p256_verify_der(issuer.ec_pub.p, &digest[0], SHA256_SIZE, sig, sig_len);
+    }
+    if sig_alg == X509_SIG_ECDSA_SHA384 {
+        if (issuer.key_type != X509_KEY_EC_P256)
+            return false;
+        sha384(msg, msg_len, &digest[0]);
+        return ecdsa_p256_verify_der(issuer.ec_pub.p, &digest[0], SHA384_SIZE, sig, sig_len);
+    }
+    false
+}
+
+pub fn bool x509_verify_cert_sig(*X509Cert cert, *X509Cert issuer) {
+    x509_verify_sig(issuer, cert.sig_alg, cert.tbs.p, cert.tbs.n, cert.sig.p, cert.sig.n)
+}
+
+pub fn bool x509_verify_tls_sig(*X509Cert leaf, u16 tls_scheme, *u8 msg, isize msg_len, *u8 sig,
+        isize sig_len) {
+    u8 alg = X509_SIG_UNKNOWN;
+    if (tls_scheme == TLS_SIG_RSA_PKCS1_SHA256)
+        alg = X509_SIG_RSA_SHA256;
+    else if (tls_scheme == TLS_SIG_RSA_PKCS1_SHA384)
+        alg = X509_SIG_RSA_SHA384;
+    else if (tls_scheme == TLS_SIG_RSA_PKCS1_SHA512)
+        alg = X509_SIG_RSA_SHA512;
+    else if (tls_scheme == TLS_SIG_RSA_PSS_RSAE_SHA256)
+        alg = X509_SIG_RSA_PSS_SHA256;
+    else if (tls_scheme == TLS_SIG_RSA_PSS_RSAE_SHA384)
+        alg = X509_SIG_RSA_PSS_SHA384;
+    else if (tls_scheme == TLS_SIG_ECDSA_SECP256R1_SHA256)
+        alg = X509_SIG_ECDSA_SHA256;
+    else if (tls_scheme == TLS_SIG_ECDSA_SECP384R1_SHA384)
+        alg = X509_SIG_ECDSA_SHA384;
+    else
+        return false;
+    x509_verify_sig(leaf, alg, msg, msg_len, sig, sig_len)
+}
+
+// --- RFC 6125 Hostname Verification ---
+
+fn u8 ascii_lower(u8 c) return if (c >= 'A' && c <= 'Z') c + ('a' - 'A') else c;
+
+fn bool ascii_eq_ci(*u8 a, isize an, *u8 b, isize bn) {
+    if (an != bn)
+        return false;
+    for (isize i = 0; i < an; i += 1)
+        if (ascii_lower(a[i]) != ascii_lower(b[i]))
+            return false;
+    true
+}
+
+// RFC 6125 DNS matching: case-insensitive ASCII, leftmost single-label wildcard only
+pub fn bool x509_dns_match(*u8 pat, isize plen, *u8 host, isize hlen) {
+    if (plen <= 0 || hlen <= 0)
+        return false;
+    for (isize i = 0; i < plen; i += 1)
+        if (pat[i] == 0)
+            return false;
+    for (isize i = 0; i < hlen; i += 1)
+        if (host[i] == 0)
+            return false;
+
+    if plen >= 3 && pat[0] == '*' && pat[1] == '.' {
+        // reject additional wildcards and require at least two labels after "*."
+        bool has_dot = false;
+        for (isize i = 2; i < plen; i += 1) {
+            if (pat[i] == '*')
+                return false;
+            if (pat[i] == '.' && i > 2 && i + 1 < plen)
+                has_dot = true;
+        }
+        if (!has_dot)
+            return false;
+        isize dot = -1;
+        for (isize i = 0; i < hlen; i += 1) {
+            if host[i] == '.' {
+                dot = i;
+                break;
+            }
+        }
+        if (dot <= 0)
+            return false;
+        return ascii_eq_ci(&pat[1], plen - 1, &host[dot], hlen - dot);
+    }
+
+    for (isize i = 0; i < plen; i += 1)
+        if (pat[i] == '*')
+            return false;
+    ascii_eq_ci(pat, plen, host, hlen)
+}
+
+pub fn bool x509_verify_hostname(*X509Cert c, Str host) {
+    if (host.n <= 0)
+        return false;
+    u32 ip = 0;
+    if parse_ipv4(host, &ip) {
+        if (!c.has_san)
+            return false;
+        [4]u8 ip_be;
+        store_be32(&ip_be[0], ip);
+        DerReader r = der_sub(c.san_ext);
+        while !r.eof() {
+            u8 tag = 0;
+            DerSlice v;
+            if (!der_read_tlv(&r, &tag, &v, null))
+                return false;
+            if (tag == 0x87 && v.n == 4 && slice_eq_const(v, &ip_be[0], 4))
+                return true;
+        }
+        return false;
+    }
+
+    bool saw_dns = false;
+    if c.has_san {
+        DerReader r = der_sub(c.san_ext);
+        while !r.eof() {
+            u8 tag = 0;
+            DerSlice v;
+            if (!der_read_tlv(&r, &tag, &v, null))
+                return false;
+            if tag == 0x82 {
+                saw_dns = true;
+                if (x509_dns_match(v.p, v.n, host.p, host.n))
+                    return true;
+            }
+        }
+        if (saw_dns)
+            return false;
+    }
+    if (c.subject_cn.n > 0)
+        return x509_dns_match(c.subject_cn.p, c.subject_cn.n, host.p, host.n);
+    false
+}
+
+// --- PEM Trust Store and Chain Verification ---
+
+struct X509Range {
+    isize off, len;
+}
+
+pub struct X509TrustStore {
+    Vec<u8> der_buf;
+    Vec<X509Range> certs;
+
+    fn isize count() return certs.len();
+
+    fn DerSlice cert_at(isize i) {
+        *X509Range r = certs.at(i);
+        DerSlice s = { .p = &der_buf.data()[r.off], .n = r.len };
+        s
+    }
+
+    fn bool add_der(*u8 der, isize len) {
+        if (len <= 0)
+            return false;
+        isize off = der_buf.len();
+        der_buf.reserve(off + len);
+        for (isize i = 0; i < len; i += 1)
+            der_buf.push(der[i]);
+        X509Range rng = { .off = off, .len = len };
+        certs.push(rng);
+        true
+    }
+
+    fn bool load_pem(*u8 pem, isize len) {
+        const *u8 BEGIN_MARK = "-----BEGIN CERTIFICATE-----";
+        const isize BEGIN_LEN = 27;
+        const *u8 END_MARK = "-----END CERTIFICATE-----";
+        const isize END_LEN = 25;
+
+        isize pos = 0, added = 0;
+        while pos + BEGIN_LEN <= len {
+            isize bpos = find_sub(pem, len, pos, BEGIN_MARK, BEGIN_LEN);
+            if (bpos < 0)
+                break;
+            isize body_start = bpos + BEGIN_LEN;
+            isize epos = find_sub(pem, len, body_start, END_MARK, END_LEN);
+            if (epos < 0)
+                break;
+            isize off = der_buf.len();
+            if b64_decode_append(&pem[body_start], epos - body_start, &der_buf) &&
+                    der_buf.len() > off {
+                X509Range rng = { .off = off, .len = der_buf.len() - off };
+                certs.push(rng);
+                added += 1;
+            } else {
+                der_buf.truncate(off);
+            }
+            pos = epos + END_LEN;
+        }
+        added > 0
+    }
+
+    fn bool load_file(*u8 path) {
+        i64 fd = open(path, O_RDONLY);
+        if (fd < 0)
+            return false;
+        Vec<u8> buf;
+        [16384]u8 chunk;
+        while true {
+            i64 r = read(fd, &chunk[0], sizeof(chunk) as i64);
+            if r > 0 {
+                isize n = r as isize;
+                buf.reserve(buf.len() + n);
+                for (isize i = 0; i < n; i += 1)
+                    buf.push(chunk[i]);
+            } else if r == 0 {
+                break;
+            } else if r != -EINTR {
+                close(fd);
+                return false;
+            }
+        }
+        close(fd);
+        if (buf.len() == 0)
+            return false;
+        load_pem(buf.data(), buf.len())
+    }
+
+    fn bool load_system() {
+        if (load_file("/etc/ssl/certs/ca-certificates.crt"))
+            return true;
+        if (load_file("/etc/pki/tls/certs/ca-bundle.crt"))
+            return true;
+        load_file("/etc/ssl/cert.pem")
+    }
+}
+
+fn isize find_sub(*u8 hay, isize hlen, isize from, *u8 needle, isize nlen) {
+    for (isize i = from; i + nlen <= hlen; i += 1) {
+        bool eq = true;
+        for (isize j = 0; j < nlen; j += 1) {
+            if hay[i + j] != needle[j] {
+                eq = false;
+                break;
+            }
+        }
+        if (eq)
+            return i;
+    }
+    -1
+}
+
+fn i32 b64_val(u8 c) {
+    if (c >= 'A' && c <= 'Z')
+        return (c - 'A') as i32;
+    if (c >= 'a' && c <= 'z')
+        return (c - 'a' + 26) as i32;
+    if (c >= '0' && c <= '9')
+        return (c - '0' + 52) as i32;
+    if (c == '+')
+        return 62;
+    if (c == '/')
+        return 63;
+    -1
+}
+
+fn bool b64_decode_append(*u8 src, isize len, *Vec<u8> out) {
+    [4]i32 q;
+    isize qn = 0;
+    bool saw_pad = false;
+    for (isize i = 0; i < len; i += 1) {
+        u8 c = src[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            continue;
+        if c == '=' {
+            saw_pad = true;
+            q[qn] = -2;
+            qn += 1;
+        } else {
+            if (saw_pad)
+                return false;
+            i32 v = b64_val(c);
+            if (v < 0)
+                return false;
+            q[qn] = v;
+            qn += 1;
+        }
+        if qn == 4 {
+            if (q[0] < 0 || q[1] < 0)
+                return false;
+            out.push(((q[0] << 2) | (q[1] >> 4)) as u8);
+            if q[2] >= 0 {
+                out.push((((q[1] & 0x0f) << 4) | (q[2] >> 2)) as u8);
+                if (q[3] >= 0)
+                    out.push((((q[2] & 0x03) << 6) | q[3]) as u8);
+            } else if q[3] != -2 {
+                return false;
+            }
+            qn = 0;
+        }
+    }
+    qn == 0
+}
+
+pub fn i64 x509_now() {
+    i64 sec = 0, nsec = 0;
+    if (clock_gettime(CLOCK_REALTIME, &sec, &nsec) != 0)
+        return 0;
+    sec
+}
+
+pub fn bool x509_verify_chain(*DerSlice peer_certs, isize n_peer, Str host, *X509TrustStore store,
+        i64 now, **u8 err_out) {
+    if n_peer <= 0 {
+        if (err_out != null)
+            *err_out = "empty certificate chain";
+        return false;
+    }
+
+    X509Cert cur;
+    if !x509_parse(peer_certs[0].p, peer_certs[0].n, &cur) {
+        if (err_out != null)
+            *err_out = "malformed leaf certificate";
+        return false;
+    }
+    if now < cur.not_before || now > cur.not_after {
+        if (err_out != null)
+            *err_out = "leaf certificate expired or not yet valid";
+        return false;
+    }
+    if host.n > 0 && !x509_verify_hostname(&cur, host) {
+        if (err_out != null)
+            *err_out = "certificate hostname mismatch";
+        return false;
+    }
+
+    Vec<u8> used;
+    used.reserve(n_peer);
+    for (isize i = 0; i < n_peer; i += 1)
+        used.push(if (i == 0) 1 else 0);
+
+    for (isize depth = 0; depth <= MAX_CHAIN_DEPTH; depth += 1) {
+        // 1. Check if cur is signed by a trusted CA in store
+        if store != null {
+            for (isize i = 0; i < store.count(); i += 1) {
+                DerSlice ca_der = store.cert_at(i);
+                X509Cert ca;
+                if (!x509_parse(ca_der.p, ca_der.n, &ca))
+                    continue;
+                if (!der_eq(cur.issuer, ca.subject))
+                    continue;
+                if (now < ca.not_before || now > ca.not_after)
+                    continue;
+                if (ca.has_basic_constraints && !ca.is_ca)
+                    continue;
+                if (ca.has_path_len && depth as i64 > ca.path_len)
+                    continue;
+                if (x509_verify_cert_sig(&cur, &ca))
+                    return true;
+            }
+        }
+
+        // 2. Otherwise find an intermediate CA in peer_certs
+        bool found = false;
+        for (isize i = 1; i < n_peer; i += 1) {
+            if (used.data()[i] != 0)
+                continue;
+            X509Cert inter;
+            if (!x509_parse(peer_certs[i].p, peer_certs[i].n, &inter))
+                continue;
+            if (!der_eq(cur.issuer, inter.subject))
+                continue;
+            if (now < inter.not_before || now > inter.not_after)
+                continue;
+            if (!inter.has_basic_constraints || !inter.is_ca)
+                continue;
+            if (inter.has_path_len && depth as i64 > inter.path_len)
+                continue;
+            if (!x509_verify_cert_sig(&cur, &inter))
+                continue;
+            used.data()[i] = 1;
+            cur = inter;
+            found = true;
+            break;
+        }
+        if !found {
+            if (err_out != null)
+                *err_out = "certificate chain verification failed";
+            return false;
+        }
+    }
+    if (err_out != null)
+        *err_out = "certificate chain too deep";
+    false
+}
