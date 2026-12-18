@@ -88,6 +88,11 @@ int main(int argc, char** argv) {
     __builtin_unreachable();
   printf("attrs %zu %zu %zu %zu %d %d\n", sizeof(struct PkPre), sizeof(struct PkSuf), sizeof(struct AlMem),
          _Alignof(struct AlMem), ((uintptr_t)&al_glob & 63) == 0, add1(41));
+  double dv = 1.5;
+  int gi = _Generic(dv, int: 1, double: 2, long double: 3, default: 4);
+  int gd = _Generic((long)0, int: 1, long: 5, long long: 6, default: 0);
+  int gdef = _Generic((char*)0, int: 1, default: 7);
+  printf("c11 %d %d %d %d %d\n", gi, gd, gdef, isnan(dv) ? 1 : 0, isinf(dv) ? 1 : 0);
   printf("ctor %d\n", ctor_sum);
   fputs("done\n", stdout);
   return fflush(stdout) ? EXIT_FAILURE : 0;

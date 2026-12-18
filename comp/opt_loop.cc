@@ -43,13 +43,14 @@ RIVR_NOINLINE bool Opt::extendedFrom(Inst* x, u32 b, bool sign, u32 depth) {
   }
 }
 
-RIVR_NOINLINE bool Opt::below(Inst* c, bool truth, Inst* v, u32 b, bool sign, bool dec) {
+RIVR_NOINLINE bool Opt::below(Inst* c, bool truth, Inst* v, u32 b, bool sign, bool dec, u32 depth) {
+  u32 nd = depth ? std::min(depth - 1, 2u) : 0;
   if (dec) {
     i64 minV = sign ? -(1ll << (b - 1)) : 0;
     if (truth) {
       bool okS = c->op == Op::LtS && (!c->imm || (sign ? (u32)c->imm >= b : (u32)c->imm > b));
       bool okU = c->op == Op::LtU && !sign && (!c->imm || (u32)c->imm >= b);
-      if ((okS || okU) && c->args[1] == v && extendedFrom(c->args[0], b, sign, 2))
+      if ((okS || okU) && c->args[1] == v && extendedFrom(c->args[0], b, sign, nd))
         return true;
       if (sign && c->op == Op::LeS && (!c->imm || (u32)c->imm >= b) && c->args[1] == v &&
           isC(c->args[0]) && c->args[0]->imm > minV && c->args[0]->imm < (1ll << (b - 1)))
@@ -60,7 +61,7 @@ RIVR_NOINLINE bool Opt::below(Inst* c, bool truth, Inst* v, u32 b, bool sign, bo
     } else {
       bool okS = c->op == Op::LeS && (!c->imm || (sign ? (u32)c->imm >= b : (u32)c->imm > b));
       bool okU = c->op == Op::LeU && !sign && (!c->imm || (u32)c->imm >= b);
-      if ((okS || okU) && c->args[0] == v && extendedFrom(c->args[1], b, sign, 2))
+      if ((okS || okU) && c->args[0] == v && extendedFrom(c->args[1], b, sign, nd))
         return true;
       if (sign && c->op == Op::LtS && (!c->imm || (u32)c->imm >= b) && c->args[0] == v &&
           isC(c->args[1]) && c->args[1]->imm > minV && c->args[1]->imm < (1ll << (b - 1)))
@@ -78,7 +79,7 @@ RIVR_NOINLINE bool Opt::below(Inst* c, bool truth, Inst* v, u32 b, bool sign, bo
   }
   if (truth) {
     bool ok = c->op == Op::LtS ? (!c->imm || sign || (u32)c->imm > b) : (c->op == Op::LtU && !sign);
-    if (ok && c->args[0] == v && extendedFrom(c->args[1], b, sign, 2))
+    if (ok && c->args[0] == v && extendedFrom(c->args[1], b, sign, nd))
       return true;
   }
   // An already extended counter can only overflow on increment at its maximum.
@@ -90,22 +91,22 @@ RIVR_NOINLINE bool Opt::below(Inst* c, bool truth, Inst* v, u32 b, bool sign, bo
   if (!sign && isK(v, 0) && c->args.n == 2 && (truth ? c->op == Op::Ne : c->op == Op::Eq)) {
     Inst* n = isK(c->args[1], 0) ? c->args[0] : isK(c->args[0], 0) ? c->args[1]
                                                                    : nullptr;
-    if (n && ((u32)c->imm == b || extendedFrom(n, b, false, 2)))
+    if (n && ((u32)c->imm == b || extendedFrom(n, b, false, nd)))
       return true;
   }
   return false;
 }
 
 // a branch on p < n (or p > lo when dec) with a b-bit bound dominates x
-RIVR_NOINLINE bool Opt::guardedBelow(Inst* x, Inst* p, u32 b, bool sign, bool dec) {
+RIVR_NOINLINE bool Opt::guardedBelow(Inst* x, Inst* p, u32 b, bool sign, bool dec, u32 depth) {
   for (i32 d = (i32)x->bb->id; d > 0 && idom[d] >= 0 && idom[d] != d; d = idom[d]) {
     Block* D = f->blocks[(u32)d];
     if (D->preds.n != 1)
       continue;
     Inst* t = D->preds[0]->term();
     if (t && t->op == Op::CondBr && t->tgt[0] != t->tgt[1] &&
-        ((t->tgt[0] == D && below(t->args[0], true, p, b, sign, dec)) ||
-         (t->tgt[1] == D && below(t->args[0], false, p, b, sign, dec))))
+        ((t->tgt[0] == D && below(t->args[0], true, p, b, sign, dec, depth)) ||
+         (t->tgt[1] == D && below(t->args[0], false, p, b, sign, dec, depth))))
       return true;
   }
   return false;
@@ -129,10 +130,10 @@ RIVR_NOINLINE static Inst* edgeTest(Block* blk, u32 k, bool& truth) {
   }
 }
 
-RIVR_NOINLINE bool Opt::edgeBelow(Block* blk, u32 k, Inst* v, u32 b, bool sign, bool dec) {
+RIVR_NOINLINE bool Opt::edgeBelow(Block* blk, u32 k, Inst* v, u32 b, bool sign, bool dec, u32 depth) {
   bool truth;
   Inst* c = edgeTest(blk, k, truth);
-  return c && below(c, truth, v, b, sign, dec);
+  return c && below(c, truth, v, b, sign, dec, depth);
 }
 
 // If p < limit guards p + 1, or p + 1 < limit guards the backedge,
@@ -193,12 +194,12 @@ RIVR_NOINLINE bool Opt::fitsIncrement(Inst* x, u32 b, bool sign, u32 depth) {
   } else if (!extendedFrom(p, b, sign, depth)) {
     return false;
   }
-  if (guardedBelow(x, p, b, sign, dec))
+  if (guardedBelow(x, p, b, sign, dec, depth))
     return true;
   if (p->op != Op::Phi || p->args.n != p->bb->preds.n)
     return false;
   for (u32 k = 0; k < p->args.n; k++)
-    if (!edgeBelow(p->bb, k, p->args[k], b, sign, dec))
+    if (!edgeBelow(p->bb, k, p->args[k], b, sign, dec, depth))
       return false;
   return true;
 }

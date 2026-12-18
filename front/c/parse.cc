@@ -356,8 +356,9 @@ struct CParser {
     if (!complete(t))
       cError(l, "the type %s is incomplete here", isFnType(t) ? "of a function" : tn(t));
   }
+  u32 unevalDepth = 0;
   void noLongDouble(Type* t, const Loc& l) {
-    if (t->plain() == tldouble)
+    if (!unevalDepth && t->plain() == tldouble)
       cError(l, "long double is not supported yet");
   }
 
@@ -1660,15 +1661,32 @@ struct CParser {
 
   Expr* select(Expr* c, Expr* a, Expr* b, const Loc& l) {
     c = isTrue(c);
+    bool known = c->k == EK::Int;
+    if (known && !c->ival)
+      unevalDepth++;
     a = rv(a);
+    if (known && !c->ival)
+      unevalDepth--;
+    if (known && c->ival)
+      unevalDepth++;
     b = rv(b);
+    if (known && c->ival)
+      unevalDepth--;
     Type *x = a->ty->plain(), *y = b->ty->plain(), *t;
     if ((x->isNum() || x->kind == Type::Bool) && (y->isNum() || y->kind == Type::Bool)) {
       a = promote(a);
       b = promote(b);
       t = common(a->ty, b->ty);
+      if (known && !c->ival)
+        unevalDepth++;
       a = cast(a, t);
+      if (known && !c->ival)
+        unevalDepth--;
+      if (known && c->ival)
+        unevalDepth++;
       b = cast(b, t);
+      if (known && c->ival)
+        unevalDepth--;
     } else if (x->kind == Type::Void || y->kind == Type::Void) {
       t = types.tvoid;
     } else if (x->kind == Type::Struct || y->kind == Type::Struct) {
@@ -1754,9 +1772,20 @@ struct CParser {
       Expr* n = nameOf(v, l);
       return seq(ss, select(n, n, conditional(), l));
     }
+    i64 cv = 0;
+    bool known = evalInt(c, cv);
+    if (known && !cv)
+      unevalDepth++;
     Expr* a = expr();
+    if (known && !cv)
+      unevalDepth--;
     expect(T_COLON);
-    return select(c, a, conditional(), l);
+    if (known && cv)
+      unevalDepth++;
+    Expr* b = conditional();
+    if (known && cv)
+      unevalDepth--;
+    return select(c, a, b, l);
   }
   Expr* binaries(int min) {
     Expr* a = castExpr();
@@ -1832,7 +1861,9 @@ struct CParser {
       t = typeName_();
       expect(T_RPAREN);
     } else {
+      unevalDepth++;
       Expr* e = unaryExpr();
+      unevalDepth--;
       if (isBits(e))
         cError(l, "sizeof of a bit-field");
       t = e->ty;
@@ -2191,6 +2222,50 @@ struct CParser {
     }
     case T_STR: return string();
     default: break;
+    }
+    if (key() == K__Generic) {
+      at++;
+      expect(T_LPAREN);
+      unevalDepth++;
+      Expr* ctrl = assignment();
+      unevalDepth--;
+      Type* ct = ctrl->ty->plain();
+      if (ct->kind == Type::Array)
+        ct = types.ptr(ct->elem);
+      else if (ct->kind == Type::Fn)
+        ct = types.ptr(ct);
+      Expr* match = nullptr;
+      Expr* def = nullptr;
+      while (accept(T_COMMA)) {
+        if (acceptKey(K_default)) {
+          expect(T_COLON);
+          bool dead = match != nullptr;
+          if (dead)
+            unevalDepth++;
+          Expr* e = assignment();
+          if (dead)
+            unevalDepth--;
+          if (def)
+            cError(l, "duplicate default in _Generic");
+          def = e;
+        } else {
+          Type* ty = typeName_()->plain();
+          expect(T_COLON);
+          bool hit = ty == ct;
+          if (!hit)
+            unevalDepth++;
+          Expr* e = assignment();
+          if (!hit)
+            unevalDepth--;
+          if (hit && !match)
+            match = e;
+        }
+      }
+      expect(T_RPAREN);
+      Expr* res = match ? match : def;
+      if (!res)
+        cError(l, "no matching type %s in _Generic", tn(ct));
+      return res;
     }
     if (key() == K___builtin_va_start || key() == K___builtin_va_end ||
         key() == K___builtin_va_copy || key() == K___builtin_va_arg) {
