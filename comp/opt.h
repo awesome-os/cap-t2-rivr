@@ -356,9 +356,9 @@ struct Opt : OptEpochs {
   };
   Vec<ExtStep> extPath;
   bool extendedFrom(Inst* x, u32 b, bool sign, u32 depth = 4);
-  bool below(Inst* c, bool truth, Inst* v, u32 b, bool sign);
-  bool guardedBelow(Inst* x, Inst* p, u32 b, bool sign);
-  bool edgeBelow(Block* blk, u32 k, Inst* v, u32 b, bool sign);
+  bool below(Inst* c, bool truth, Inst* v, u32 b, bool sign, bool dec = false);
+  bool guardedBelow(Inst* x, Inst* p, u32 b, bool sign, bool dec = false);
+  bool edgeBelow(Block* blk, u32 k, Inst* v, u32 b, bool sign, bool dec = false);
   bool fitsIncrement(Inst* x, u32 b, bool sign, u32 depth);
   void boundedIncrements();
 

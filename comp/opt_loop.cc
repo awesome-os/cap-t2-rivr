@@ -37,12 +37,45 @@ RIVR_NOINLINE bool Opt::extendedFrom(Inst* x, u32 b, bool sign, u32 depth) {
   case Op::SMax:
   case Op::UMin:
   case Op::UMax: return depth && extendedFrom(x->args[0], b, sign, depth - 1) && extendedFrom(x->args[1], b, sign, depth - 1);
-  case Op::Add: return depth && fitsIncrement(x, b, sign, depth - 1);
+  case Op::Add:
+  case Op::Sub: return depth && fitsIncrement(x, b, sign, depth - 1);
   default: return false;
   }
 }
 
-RIVR_NOINLINE bool Opt::below(Inst* c, bool truth, Inst* v, u32 b, bool sign) {
+RIVR_NOINLINE bool Opt::below(Inst* c, bool truth, Inst* v, u32 b, bool sign, bool dec) {
+  if (dec) {
+    i64 minV = sign ? -(1ll << (b - 1)) : 0;
+    if (truth) {
+      bool okS = c->op == Op::LtS && (!c->imm || (sign ? (u32)c->imm >= b : (u32)c->imm > b));
+      bool okU = c->op == Op::LtU && !sign && (!c->imm || (u32)c->imm >= b);
+      if ((okS || okU) && c->args[1] == v && extendedFrom(c->args[0], b, sign, 2))
+        return true;
+      if (sign && c->op == Op::LeS && (!c->imm || (u32)c->imm >= b) && c->args[1] == v &&
+          isC(c->args[0]) && c->args[0]->imm > minV && c->args[0]->imm < (1ll << (b - 1)))
+        return true;
+      if (!sign && c->op == Op::LeU && (!c->imm || (u32)c->imm >= b) && c->args[1] == v &&
+          isC(c->args[0]) && c->args[0]->imm > 0)
+        return true;
+    } else {
+      bool okS = c->op == Op::LeS && (!c->imm || (sign ? (u32)c->imm >= b : (u32)c->imm > b));
+      bool okU = c->op == Op::LeU && !sign && (!c->imm || (u32)c->imm >= b);
+      if ((okS || okU) && c->args[0] == v && extendedFrom(c->args[1], b, sign, 2))
+        return true;
+      if (sign && c->op == Op::LtS && (!c->imm || (u32)c->imm >= b) && c->args[0] == v &&
+          isC(c->args[1]) && c->args[1]->imm > minV && c->args[1]->imm < (1ll << (b - 1)))
+        return true;
+      if (!sign && c->op == Op::LtU && (!c->imm || (u32)c->imm >= b) && c->args[0] == v &&
+          isC(c->args[1]) && c->args[1]->imm > 0)
+        return true;
+    }
+    if ((truth ? c->op == Op::Ne : c->op == Op::Eq) && isK(c->args[1], minV)) {
+      Inst* x = c->args[0];
+      if (x == v || ((u32)c->imm == b && v->op == (sign ? Op::SExt : Op::ZExt) && (u32)v->imm == b && x == v->args[0]))
+        return true;
+    }
+    return false;
+  }
   if (truth) {
     bool ok = c->op == Op::LtS ? (!c->imm || sign || (u32)c->imm > b) : (c->op == Op::LtU && !sign);
     if (ok && c->args[0] == v && extendedFrom(c->args[1], b, sign, 2))
@@ -63,16 +96,16 @@ RIVR_NOINLINE bool Opt::below(Inst* c, bool truth, Inst* v, u32 b, bool sign) {
   return false;
 }
 
-// a branch on p < n with n a b-bit value dominates x
-RIVR_NOINLINE bool Opt::guardedBelow(Inst* x, Inst* p, u32 b, bool sign) {
+// a branch on p < n (or p > lo when dec) with a b-bit bound dominates x
+RIVR_NOINLINE bool Opt::guardedBelow(Inst* x, Inst* p, u32 b, bool sign, bool dec) {
   for (i32 d = (i32)x->bb->id; d > 0 && idom[d] >= 0 && idom[d] != d; d = idom[d]) {
     Block* D = f->blocks[(u32)d];
     if (D->preds.n != 1)
       continue;
     Inst* t = D->preds[0]->term();
     if (t && t->op == Op::CondBr && t->tgt[0] != t->tgt[1] &&
-        ((t->tgt[0] == D && below(t->args[0], true, p, b, sign)) ||
-         (t->tgt[1] == D && below(t->args[0], false, p, b, sign))))
+        ((t->tgt[0] == D && below(t->args[0], true, p, b, sign, dec)) ||
+         (t->tgt[1] == D && below(t->args[0], false, p, b, sign, dec))))
       return true;
   }
   return false;
@@ -96,10 +129,10 @@ RIVR_NOINLINE static Inst* edgeTest(Block* blk, u32 k, bool& truth) {
   }
 }
 
-RIVR_NOINLINE bool Opt::edgeBelow(Block* blk, u32 k, Inst* v, u32 b, bool sign) {
+RIVR_NOINLINE bool Opt::edgeBelow(Block* blk, u32 k, Inst* v, u32 b, bool sign, bool dec) {
   bool truth;
   Inst* c = edgeTest(blk, k, truth);
-  return c && below(c, truth, v, b, sign);
+  return c && below(c, truth, v, b, sign, dec);
 }
 
 // If p < limit guards p + 1, or p + 1 < limit guards the backedge,
@@ -146,7 +179,10 @@ RIVR_NOINLINE u32 Opt::inductionWidth(Inst* p) {
 // such an n (x itself, or its extension, by induction). Then p is below
 // the largest b-bit value, which x is at most.
 RIVR_NOINLINE bool Opt::fitsIncrement(Inst* x, u32 b, bool sign, u32 depth) {
-  if (x->op != Op::Add || x->ty != IT_W || !isK(x->args[1], 1))
+  bool inc = x->op == Op::Add && x->ty == IT_W && isK(x->args[1], 1);
+  bool dec = !inc && x->ty == IT_W &&
+             ((x->op == Op::Add && isK(x->args[1], -1)) || (x->op == Op::Sub && isK(x->args[1], 1)));
+  if (!inc && !dec)
     return false;
   Inst* p = x->args[0];
   auto own = [&](Inst* v) { return v == x || (v->op == (sign ? Op::SExt : Op::ZExt) && v->args[0] == x && v->imm == b); };
@@ -157,12 +193,12 @@ RIVR_NOINLINE bool Opt::fitsIncrement(Inst* x, u32 b, bool sign, u32 depth) {
   } else if (!extendedFrom(p, b, sign, depth)) {
     return false;
   }
-  if (guardedBelow(x, p, b, sign))
+  if (guardedBelow(x, p, b, sign, dec))
     return true;
   if (p->op != Op::Phi || p->args.n != p->bb->preds.n)
     return false;
   for (u32 k = 0; k < p->args.n; k++)
-    if (!edgeBelow(p->bb, k, p->args[k], b, sign))
+    if (!edgeBelow(p->bb, k, p->args[k], b, sign, dec))
       return false;
   return true;
 }
