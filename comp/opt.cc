@@ -6949,7 +6949,10 @@ void Opt::sinkFromLoops() {
     for (Block* p : h->preds)
       if (p->preds.n == 1 && p->succs.n == 1 && !dominates(h, p))
         preheader[p->id] = 1;
+  // (the common case of a use under the block found so far without a walk)
   auto lca = [&](Block* a, Block* b) {
+    if (dominates(a, b))
+      return a;
     while (a != b) {
       while (order[a->id] > order[b->id])
         a = f->blocks[(u32)idom[a->id]];
