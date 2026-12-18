@@ -37,6 +37,8 @@ double lateD(double a, double b, double c, double d, double e, double f, double 
 long long lateI(long long a, long long b, long long c, long long d, long long e, long long f, long long g, struct I2 s, long long z);
 long long mixed(struct C3 c, double x, struct I3 m, struct F2 f, int k);
 double tenD(double a, double b, double c, double d, double e, double f, double g, double h, double i, float j);
+float eighteenF(float a, float b, float c, float d, float e, float f, float g, float h, float i, float j,
+                float k, float l, float m, float n, float o, float p, float q, float r);
 long long callback(long long (*f)(long long), long long x);
 double callbackD2(struct D2 (*f)(struct D2, double), struct D2 d);
 long long (*pickFn(void))(long long, long long);
@@ -159,6 +161,8 @@ int check(void) {
   if (rsu.x != 1.0f || rsu.u.b[0] != 2.0f || rsu.u.b[1] != 3.0f) return 41;
   if (totalPtr != &total || fnTab[1](2 * k, 3) != 7 || libName[3] != 'r') return 42;
   if (steps(a, 5 * k) != 3101045 || steps(a, 0) != 10102000 || steps(a, 5) != 16303060) return 43;
+  if (eighteenF(1.0f * k, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f,
+                11.0f, 12.0f, 13.0f, 14.0f, 15.0f, 16.0f, 1.5f, 2.5f) != 1.0f + 90.0f + 150.0f + 2500.0f) return 44;
   return 0;
 }
 

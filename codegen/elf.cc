@@ -417,22 +417,30 @@ struct FileOffs {
 FileOffs fileOffs(const Obj& o) {
   FileOffs f;
   f.text = headRoom;
-  f.ro = alignUp(f.text + o.text.n, segAlign);
-  f.data = alignUp(f.ro + roBytes(o), segAlign);
+  u64 roAl = sectAlign(o, Global::RODATA, segAlign);
+  if (o.relro.n)
+    roAl = std::max(roAl, sectAlign(o, Global::RELRO, segAlign));
+  u64 rwAl = sectAlign(o, Global::DATA, segAlign);
+  if (!o.data.n && !o.tdata.n)
+    rwAl = std::max(rwAl, sectAlign(o, Global::BSS, segAlign));
+  f.ro = alignUp(f.text + o.text.n, roAl);
+  f.data = alignUp(f.ro + roBytes(o), rwAl);
   return f;
 }
 
 Layout layoutFile(const Obj& o, u64 base, u64 page) {
   FileOffs f = fileOffs(o);
   Layout L;
+  u64 relroAl = sectAlign(o, Global::RELRO);
+  u64 bssAl = sectAlign(o, Global::BSS);
   L.textVA = base + page + f.text;
   L.roVA = alignUp(L.textVA + o.text.n, page) + f.ro % page;
-  L.relroVA = L.roVA + alignUp(o.rodata.n, 16);
+  L.relroVA = L.roVA + alignUp(o.rodata.n, relroAl);
   L.dataVA = alignUp(L.roVA + roBytes(o), page) + f.data % page;
   u32 tlsAl = o.tlsAlign ? o.tlsAlign : 1;
   L.tdataVA = alignUp(L.dataVA + o.data.n, tlsAl > 16 ? tlsAl : 16);
   L.tbssVA = L.tdataVA + alignUp(o.tdata.n, tlsAl);
-  L.bssVA = o.tdata.n ? L.tdataVA + alignUp(o.tdata.n, 16) : L.dataVA + alignUp(o.data.n, 16);
+  L.bssVA = alignUp(o.tdata.n ? L.tdataVA + o.tdata.n : L.dataVA + o.data.n, bssAl);
   L.tlsMemsz = (o.tdata.n || o.tbss) ? (L.tbssVA - L.tdataVA) + o.tbss : 0;
   L.loadVA = L.roVA;
   return L;
@@ -1421,8 +1429,10 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
   u64 dynsymOff = alignUp(hashOff + hashSize, W), dynstrOff = dynsymOff + (u64)nsym * symEnt;
   u64 relOff = alignUp(dynstrOff + dynstr.n, W), jmpRelOff = relOff + (u64)nrel * relEnt;
   u64 hdrEnd = jmpRelOff + (u64)nplt * relEnt;
+  u64 relroAl = sectAlign(o, Global::RELRO);
+  u64 bssAl = sectAlign(o, Global::BSS);
   u64 dynSize = (u64)ndyn * 2 * W;
-  u64 relroSize = alignUp(o.relro.n, 16) + alignUp(dynSize, 16) + alignUp(gotPltSize, 16);
+  u64 relroSize = alignUp(alignUp(o.relro.n, 16) + alignUp(dynSize, 16) + alignUp(gotPltSize, 16), relroAl);
   u64 textOff = alignUp(hdrEnd, page);
   u64 pltOff = alignUp(textOff + o.text.n, 16);
   u64 execEnd = nplt ? pltOff + pltSize : textOff + o.text.n;
@@ -1438,7 +1448,7 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
   L.dataVA = base + dataOff;
   L.tdataVA = alignUp(L.dataVA + o.data.n, tlsAl > 16 ? tlsAl : 16);
   L.tbssVA = L.tdataVA + alignUp(o.tdata.n, tlsAl);
-  L.bssVA = o.tdata.n ? L.tdataVA + alignUp(o.tdata.n, 16) : L.dataVA + alignUp(o.data.n, 16);
+  L.bssVA = alignUp(o.tdata.n ? L.tdataVA + o.tdata.n : L.dataVA + o.data.n, bssAl);
   L.tlsMemsz = hasTls ? (L.tbssVA - L.tdataVA) + o.tbss : 0;
   u64 pltVA = base + pltOff, dynVA = base + dynOff, gotPltVA = base + gotPltOff;
 

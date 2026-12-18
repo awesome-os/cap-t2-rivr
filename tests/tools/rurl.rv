@@ -1203,6 +1203,7 @@ fn isize run_http(*Url url, *Config cfg) {
         *TlsConn tls = null;
         if is_tls {
             tls_conn.alpn_h2 = !cfg.http11;
+            tls_conn.insecure = cfg.insecure;
             if !tls_connect(sock, url.host.view(), &tls_conn) {
                 if (!cfg.quiet())
                     fprintf(stderr, "rurl: TLS handshake failed: %s\n",

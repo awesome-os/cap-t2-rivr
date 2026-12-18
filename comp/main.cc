@@ -289,9 +289,17 @@ int main(int argc, char** argv) {
       inputs.push("-");
     else if (a.size() > 5 && a.substr(0, 5) == "-std=") {
       std::string_view s = svSub(a, 5);
-      if (s != "c89" && s != "c90" && s != "iso9899:1990" && s != "gnu89" && s != "gnu90" &&
-          s != "c99" && s != "iso9899:1999" && s != "gnu99" && s != "c11" && s != "iso9899:2011" &&
-          s != "gnu11" && s != "c17" && s != "c18" && s != "gnu17" && s != "gnu18" && s != "c23" && s != "gnu23")
+      if (s == "c89" || s == "c90" || s == "iso9899:1990" || s == "gnu89" || s == "gnu90")
+        opt.cStd = 1989;
+      else if (s == "c99" || s == "iso9899:1999" || s == "gnu99")
+        opt.cStd = 1999;
+      else if (s == "c11" || s == "iso9899:2011" || s == "gnu11")
+        opt.cStd = 2011;
+      else if (s == "c17" || s == "c18" || s == "gnu17" || s == "gnu18")
+        opt.cStd = 2017;
+      else if (s == "c23" || s == "gnu23")
+        opt.cStd = 2023;
+      else
         fatal("unsupported C standard '%.*s'", (int)s.size(), s.data());
     } else if (a == "-fno-asynchronous-unwind-tables" || a == "-fno-signed-zeros" || a == "-fno-trapping-math")
       continue;
@@ -521,6 +529,9 @@ int main(int argc, char** argv) {
   opt.object = object;
   opt.shared = shared;
   opt.dynamic = dynElf && !shared;
+  for (const char* n : needed)
+    if (std::string_view(n).substr(0, 7) == "libc.so")
+      opt.libcExit = opt.dynamic;
   StrBuf irPath;
   if (cli.emitIr) {
     if (out)

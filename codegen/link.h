@@ -15,8 +15,19 @@ struct Layout {
   u64 iatVA = 0;  // PE: the import address table
 };
 
+// maximum alignment of any global in section sec (at least minAl)
+inline u64 sectAlign(const Obj& o, u8 sec, u64 minAl = 16) {
+  u64 al = minAl;
+  if (o.ir)
+    for (u32 g = 0; g < o.ir->globals.n; g++)
+      if (o.dataSec[g] == sec && o.ir->globals[g].align > al)
+        al = o.ir->globals[g].align;
+  return al;
+}
 // bytes of read-only data, the relocated ones included
-inline u64 roBytes(const Obj& o) { return o.relro.n ? alignUp(o.rodata.n, 16) + o.relro.n : o.rodata.n; }
+inline u64 roBytes(const Obj& o) {
+  return o.relro.n ? alignUp(o.rodata.n, sectAlign(o, Global::RELRO)) + o.relro.n : o.rodata.n;
+}
 inline bool hasTlsData(const Obj& o) {
   if (o.tdata.n || o.tbss)
     return true;

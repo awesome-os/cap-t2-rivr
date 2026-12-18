@@ -949,8 +949,11 @@ struct Sel : ISel {
 
   u32 abiArgBit(const ArgLoc& l) override { return argBit(argReg(l)); }
   u32 abiReg(Inst* a) override { return reg(a); }
-  void abiStoreArg(const ArgLoc& l, u32 val, u8, bool inarg) override {
-    MInst& s = putS(fp(val) ? FSD : SD, SP, val, l.off);
+  void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool inarg) override {
+    u16 op = fp(val) ? (u16)(ty == IT_F16 ? FSH : ty == IT_F32 ? FSW
+                                                               : FSD)
+                     : (u16)SD;
+    MInst& s = putS(op, SP, val, l.off);
     if (inarg)
       s.flags = MF_INARG;
   }
@@ -2178,7 +2181,10 @@ struct Sel : ISel {
       if (!l.stack)
         putMov(v(i), argReg(l));
       else {
-        MInst& m = putI(isFloatTy(i->ty) ? FLD : LD, v(i), SP, l.off);
+        u16 op = isFloatTy(i->ty) ? (u16)(i->ty == IT_F16 ? FLH : i->ty == IT_F32 ? FLW
+                                                                                  : FLD)
+                                  : (u16)LD;
+        MInst& m = putI(op, v(i), SP, l.off);
         m.flags = MF_INARG;
       }
       break;

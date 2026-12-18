@@ -777,11 +777,17 @@ struct CParser {
       d->members.n = keep;
       if (ssp.align > d->align) {
         d->align = ssp.align;
-        d->size = alignUp(d->size, d->align);
+        u64 sz = alignUp(d->size, d->align);
+        if (sz > MAX_OBJ_SIZE)
+          cError(d->loc, "%s '%s' is too large", d->what(), S(d->name));
+        d->size = sz;
       }
     }
     return t;
   }
+
+  static constexpr u64 MAX_OBJ_SIZE = 1ull << 30;
+  static constexpr u64 MAX_OBJ_BITS = MAX_OBJ_SIZE * 8;
 
   void layoutStruct(CStruct* d, bool structPacked) {
     u64 bit = 0, size = 0, packed = 0;
@@ -796,8 +802,11 @@ struct CParser {
       if (d->isUnion)
         bit = 0;
       if (x.isBit && !x.bits) {
-        if (!d->isUnion)
+        if (!d->isUnion) {
           bit = alignUp(bit, t->size() * 8);
+          if (bit > MAX_OBJ_BITS)
+            cError(d->loc, "%s '%s' is too large", d->what(), S(d->name));
+        }
         if ((bit + 7) / 8 > size)
           size = (bit + 7) / 8;
         continue;
@@ -806,6 +815,8 @@ struct CParser {
         u64 unit = t->size() * 8;
         if (!pk && bit / unit != (bit + x.bits - 1) / unit)
           bit = alignUp(bit, unit);
+        if (bit > MAX_OBJ_BITS || x.bits > MAX_OBJ_BITS - bit)
+          cError(d->loc, "%s '%s' is too large", d->what(), S(d->name));
         x.bit = (u32)bit;
         if (d->isUnion) {
           Field f;
@@ -826,15 +837,19 @@ struct CParser {
         if ((bit + 7) / 8 > packed)
           packed = (bit + 7) / 8;
       } else {
-        bit = alignUp(alignUp(bit, 8) / 8, al) * 8;
-        x.off = bit / 8;
+        u64 byteOff = alignUp(alignUp(bit, 8) / 8, al);
+        u64 msz = t->size();
+        if (byteOff > MAX_OBJ_SIZE || msz > MAX_OBJ_SIZE - byteOff)
+          cError(d->loc, "%s '%s' is too large", d->what(), S(d->name));
+        bit = byteOff * 8;
+        x.off = byteOff;
         x.field = (i32)fs.n;
         Field f;
         f.name = x.name;
         f.ty = t;
         f.off = x.off;
         fs.push(f);
-        bit += t->size() * 8;
+        bit += msz * 8;
         if (!d->isUnion)
           packed = bit / 8;
       }
@@ -844,7 +859,10 @@ struct CParser {
         size = (bit + 7) / 8;
     }
     d->fields = A.slice(fs);
-    d->size = alignUp(size, d->align);
+    u64 finalSize = alignUp(size, d->align);
+    if (finalSize > MAX_OBJ_SIZE)
+      cError(d->loc, "%s '%s' is too large", d->what(), S(d->name));
+    d->size = finalSize;
   }
 
   // 6.7.2.1; bit-fields as the System V ABIs place them: in the next bits,
@@ -873,6 +891,8 @@ struct CParser {
         u64 unit = t->size() * 8;
         if (!pk && bit / unit != (bit + x.bits - 1) / unit)
           bit = alignUp(bit, unit);
+        if (bit > MAX_OBJ_BITS || x.bits > MAX_OBJ_BITS - bit)
+          cError(d->loc, "%s '%s' is too large", d->what(), S(d->name));
         x.bit = (u32)bit;
         if (d->isUnion) {
           Field f;
@@ -893,15 +913,19 @@ struct CParser {
         if ((bit + 7) / 8 > packed)
           packed = (bit + 7) / 8;
       } else {
-        bit = alignUp(alignUp(bit, 8) / 8, al) * 8;
-        x.off = bit / 8;
+        u64 byteOff = alignUp(alignUp(bit, 8) / 8, al);
+        u64 msz = t->size();
+        if (byteOff > MAX_OBJ_SIZE || msz > MAX_OBJ_SIZE - byteOff)
+          cError(d->loc, "%s '%s' is too large", d->what(), S(d->name));
+        bit = byteOff * 8;
+        x.off = byteOff;
         x.field = (i32)fs.n;
         Field f;
         f.name = x.name;
         f.ty = t;
         f.off = x.off;
         fs.push(f);
-        bit += t->size() * 8;
+        bit += msz * 8;
         if (!d->isUnion)
           packed = bit / 8;
       }
@@ -945,8 +969,11 @@ struct CParser {
           if (!isInt(x.ty) || w < 0 || w > (x.ty->kind == Type::Bool ? 1 : (i64)x.ty->bits) || (!w && x.name))
             cError(dc.loc, "not a valid bit-field");
           if (!w) {
-            if (!d->isUnion)
+            if (!d->isUnion) {
               bit = alignUp(bit, x.ty->size() * 8);
+              if (bit > MAX_OBJ_BITS)
+                cError(d->loc, "%s '%s' is too large", d->what(), S(d->name));
+            }
             if ((bit + 7) / 8 > size)
               size = (bit + 7) / 8;
             x.isBit = true;
@@ -972,7 +999,10 @@ struct CParser {
       expect(T_SEMI);
     }
     d->fields = A.slice(fs);
-    d->size = alignUp(size, d->align);
+    u64 finalSize = alignUp(size, d->align);
+    if (finalSize > MAX_OBJ_SIZE)
+      cError(d->loc, "%s '%s' is too large", d->what(), S(d->name));
+    d->size = finalSize;
     d->state = 2;
   }
 
@@ -1059,6 +1089,9 @@ struct CParser {
       needComplete(t, l);
       if (vlaLen || isVla(t))
         return vlaArray(t, vlaLen ? vlaLen : num(n, tuintptr(), l));
+      u64 es = t->size();
+      if (n > MAX_OBJ_SIZE || (es && n > MAX_OBJ_SIZE / es))
+        cError(l, "array too large");
       return types.array(t, n);
     }
     if (accept(T_LPAREN)) {
@@ -2092,7 +2125,8 @@ struct CParser {
   // 6.5.2.5: an object of the enclosing block; within a struct, so arrays
   // are assigned like one
   Expr* compound(Type* t, const Loc& l) {
-    Expr* init = initializer(t, l);
+    Vec<Stmt*> ss;
+    Expr* init = initializer(t, l, &ss);
     if (!fn) {
       Var* g = global(strtab.internf(".compound.%u", statics++), t, l);
       addGlobal(g, constant(init));
@@ -2118,7 +2152,6 @@ struct CParser {
     Vec<Expr*> one;
     one.push(init);
     lit->args = A.slice(one);
-    Vec<Stmt*> ss;
     Stmt* s = mkS(SK::Assign, l);
     s->lhs = nameOf(v, l);
     s->e = lit;
@@ -3268,6 +3301,38 @@ struct CParser {
   }
   // the last designator named a part of a part
   bool nested = false;
+  Vec<Stmt*> initPre;
+  void hoistInit(Init* i) {
+    if (!i)
+      return;
+    if (i->e) {
+      Expr* val = fold(i->e);
+      bool simple = !fn || val->k == EK::Int || val->k == EK::Float || val->k == EK::Bool || val->k == EK::Null ||
+                    val->k == EK::Str;
+      if (!simple) {
+        Var* tmp = newVar(strtab.intern(""), val->ty->plain(), val->loc);
+        initPre.push(let(tmp, val, val->loc));
+        val = nameOf(tmp, val->loc);
+      }
+      i->e = val;
+      return;
+    }
+    for (Init* s : i->sub)
+      hoistInit(s);
+  }
+  void mergeInit(Init* dst, const Init* src) {
+    if (src->e) {
+      dst->sub.clear();
+      dst->e = src->e;
+      dst->which = src->which;
+      return;
+    }
+    if (src->which >= 0)
+      setUnion(dst, (u32)src->which);
+    for (u32 k = 0; k < src->sub.n; k++)
+      if (src->sub[k])
+        mergeInit(subInit(dst, k), src->sub[k]);
+  }
   // .a[3].b = value; the index after the first is where the list goes on
   u32 designator(Type* t, Init* i) {
     u32 n = 0, to;
@@ -3303,16 +3368,30 @@ struct CParser {
       }
     }
     Type* st = subType(t, n);
-    u32 from = at;
     bool deep = k() == T_DOT || k() == T_LBRACK;
-    for (u32 j = n; j <= to; j++) {
-      at = from;
-      if (k() == T_DOT || k() == T_LBRACK) {
-        designator(st, subInit(i, j));
+    if (deep) {
+      if (to == n) {
+        designator(st, subInit(i, n));
       } else {
-        expect(T_ASSIGN);
-        Init* x = subInit(i, j);
-        initOf(st, x);
+        Init* tmp = A.make<Init>();
+        designator(st, tmp);
+        hoistInit(tmp);
+        for (u32 j = n; j <= to; j++)
+          mergeInit(subInit(i, j), tmp);
+      }
+    } else {
+      expect(T_ASSIGN);
+      Init* first = subInit(i, n);
+      initOf(st, first);
+      if (to > n) {
+        hoistInit(first);
+        for (u32 j = n + 1; j <= to; j++) {
+          Init* x = subInit(i, j);
+          x->sub.clear();
+          x->e = nullptr;
+          x->which = -1;
+          mergeInit(x, first);
+        }
       }
     }
     nested = deep;
@@ -3370,9 +3449,10 @@ struct CParser {
     return e;
   }
   // reads an initializer; completes an array's length
-  Expr* initializer(Type*& t, const Loc& l) {
+  Expr* initializer(Type*& t, const Loc& l, Vec<Stmt*>* pre = nullptr) {
     if (!(t->kind == Type::Array && !t->len))
       needComplete(t, l);
+    u32 preMark = initPre.n;
     Init* i = A.make<Init>();
     if (t->kind == Type::Array && k() != T_LBRACE && k() != T_STR)
       cError(loc(), "an array's initializer needs braces");
@@ -3383,7 +3463,21 @@ struct CParser {
       t = types.array(t->elem, i->sub.n);
     }
     Expr* e = literal(t, i, l);
-    return e ? e : zero(t, l);
+    if (!e)
+      e = zero(t, l);
+    if (initPre.n > preMark) {
+      if (pre) {
+        for (u32 k = preMark; k < initPre.n; k++)
+          pre->push(initPre[k]);
+      } else {
+        Vec<Stmt*> ss;
+        for (u32 k = preMark; k < initPre.n; k++)
+          ss.push(initPre[k]);
+        e = seq(ss, e);
+      }
+      initPre.n = preMark;
+    }
+    return e;
   }
 
   // --- declarations (6.7) ---
@@ -3776,7 +3870,7 @@ struct CParser {
     e->var = v;
     Expr* init = nullptr;
     if (accept(T_ASSIGN)) {
-      init = initializer(d.ty, d.loc);
+      init = initializer(d.ty, d.loc, &out);
       v->ty = e->ty = d.ty;
     }
     needComplete(d.ty, d.loc);
@@ -4998,10 +5092,10 @@ struct CParser {
 
   // --- files ---
   void file(const char* path, std::string_view defs, const Vec<const char*>& dirs,
-            const Vec<const char*>& includes) {
+            const Vec<const char*>& includes, bool c23) {
     toks.clear();
     at = 0;
-    cPreprocess(path, defs, dirs, includes, toks);
+    cPreprocess(path, defs, dirs, includes, toks, c23);
     u32 mark = enter();
     while (at < toks.n)
       if (!accept(T_SEMI))
@@ -5049,10 +5143,10 @@ struct CParser {
 
 void cCompile(const Vec<const char*>& paths, const Target& T, const Vec<const char*>& dirs,
               const Vec<const char*>& defines, const Vec<const char*>& includes, bool object, Module& m,
-              bool allowUndef) {
+              bool allowUndef, u32 cStd) {
   CParser p(T, m, object, allowUndef);
   StrBuf d;
-  cPredefine(T, d);
+  cPredefine(T, d, cStd);
   for (std::string_view x : defines) {
     if (x.size() > 1 && x[0] == '-') {
       d.put("- ").put(x.substr(1)).put('\n');
@@ -5062,6 +5156,6 @@ void cCompile(const Vec<const char*>& paths, const Target& T, const Vec<const ch
     d.put(x.substr(0, eq)).put(' ').put(eq == std::string_view::npos ? std::string_view("1") : x.substr(eq + 1)).put('\n');
   }
   for (const char* path : paths)
-    p.file(path, d.sv(), dirs, includes);
+    p.file(path, d.sv(), dirs, includes, cStd >= 2023);
   p.finishAll();
 }

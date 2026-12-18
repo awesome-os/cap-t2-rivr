@@ -2,6 +2,7 @@
 /* structs, unions, arrays, initializers, bit-fields, static storage */
 #include "rt.h"
 #include <stddef.h>
+#include <stdint.h>
 
 struct Point {
   int x, y;
@@ -72,6 +73,12 @@ int later = 9;
 int tentative;
 int tentative;
 
+static int range_calls;
+static int next_val(void) { return 10 + ++range_calls; }
+_Alignas(64) char align64_bss[64];
+_Alignas(64) int align64_data[4] = {1, 2, 3, 4};
+_Alignas(64) const char align64_ro[64] = "ok";
+
 int main(void) {
   for (int i = 0; i < (int)(sizeof table / sizeof *table); i++)
     I(table[i]);
@@ -97,5 +104,9 @@ int main(void) {
   I(offsetof(struct Node, at[1].y) - offsetof(struct Node, at)); I(RED); I(BLUE); I(NEG); I(sizeof(enum Color));
   int* ap = (int[]){3, 4, 5};
   I(ap[2]); I(&matrix[1] - &matrix[0]); I(&matrix[1][2] - matrix[0]); I((char*)&p.y - (char*)&p); NL;
+  int ra[4] = {[0 ... 3] = next_val()};
+  int rb[4] = {[0 ... 3] = next_val(), [0] = 99};
+  I(range_calls); I(ra[0]); I(ra[3]); I(rb[0]); I(rb[3]);
+  I(((uintptr_t)align64_bss & 63) == 0); I(((uintptr_t)align64_data & 63) == 0); I(((uintptr_t)align64_ro & 63) == 0); NL;
   return 0;
 }

@@ -171,6 +171,7 @@ enum Abbrev : u32 {
   AB_FPARAM,
   AB_UNION,
   AB_GCONST,
+  AB_CU_RANGES,
 };
 
 void abbrev(Vec<u8>& out, bool be) {
@@ -185,6 +186,14 @@ void abbrev(Vec<u8>& out, bool be) {
   attr(DW_AT_comp_dir, DW_FORM_string);
   attr(DW_AT_low_pc, DW_FORM_addr);
   attr(DW_AT_high_pc, DW_FORM_data4);
+  attr(DW_AT_stmt_list, DW_FORM_sec_offset);
+  end();
+  start(AB_CU_RANGES, DW_TAG_compile_unit, true);
+  attr(DW_AT_producer, DW_FORM_string);
+  attr(DW_AT_language, DW_FORM_data2);
+  attr(DW_AT_name, DW_FORM_string);
+  attr(DW_AT_comp_dir, DW_FORM_string);
+  attr(DW_AT_ranges, DW_FORM_sec_offset);
   attr(DW_AT_stmt_list, DW_FORM_sec_offset);
   end();
   for (u32 typed = 0; typed < 2; typed++) {
@@ -366,6 +375,7 @@ struct FuncInfo {
   const Vec<u32>& tref;
   const Vec<u32>& abstractRef;
   W& rw;
+  bool split;
   Vec<Vec<Pair<u32, u32>>> ranges;  // by site: text covered, descendants included
   Vec<Vec<u32>> kids;               // by site (0 the function): inner sites
   Vec<Vec<u32>> varRanges;          // by dbgVar: valid indices in f.vars
@@ -407,14 +417,14 @@ struct FuncInfo {
       for (u8 b : e)
         w.u8_(b);
     } else if (any) {
-      // DWARF 4 location list, addresses relative to the CU base (or function base in custom sections)
+      // DWARF 4 location list, addresses relative to the CU base (or function base when code is split)
       Vec<u8>& loc = lw.b;
       w.secOff(loc.n, DS_LOC);
-      if (f.section) {
+      if (split) {
         lw.addr(~0ull);
         lw.text(f.off);
       }
-      u32 baseOff = f.section ? f.off : 0;
+      u32 baseOff = split ? f.off : 0;
       for (u32 ri : varRanges[vi]) {
         VarRange& r = f.vars[ri];
         lw.addr(r.start - baseOff);
@@ -439,11 +449,11 @@ struct FuncInfo {
       w.uleb(AB_INLINED);
       w.u32_(abstractRef[is.callee]);
       w.secOff(rw.b.n, DS_RANGES);
-      if (f.section) {
+      if (split) {
         rw.addr(~0ull);
         rw.text(f.off);
       }
-      u32 baseOff = f.section ? f.off : 0;
+      u32 baseOff = split ? f.off : 0;
       for (auto& r : ranges[k]) {
         rw.addr(r.first - baseOff);
         rw.addr(r.second - baseOff);
@@ -491,19 +501,41 @@ void info(DebugSection& in, DebugSection& lc, DebugSection& rg, Ctx& c) {
   W w{in.data, c.be, c.asz, &in.fixes, &c.L, &c.o}, lw{loc, c.be, c.asz, &lc.fixes, &c.L, &c.o};
   W rw{rg.data, c.be, c.asz, &rg.fixes, &c.L, &c.o};
   const IRModule& M = *o.ir;
+  bool split = false;
+  for (const ObjFunc& f : o.funcs)
+    split |= f.emitted && f.section;
   u32 len = w.lengthStart();
   w.u16_(4);
   w.secOff(0, DS_ABBREV);
   w.u8_(w.asz);
-  w.uleb(AB_CU);
+  w.uleb(split ? AB_CU_RANGES : AB_CU);
   w.str("rivr");
   w.u16_(DW_LANG_C99);
   w.str(srcFiles.n ? srcFiles.back().name : "");
   char* cwd = getcwd(nullptr, 0);
   w.str(cwd ? cwd : ".");
   free(cwd);
-  w.text(0);
-  w.u32_(o.text.n);
+  if (split) {
+    w.secOff(rw.b.n, DS_RANGES);
+    if (o.startSize) {
+      rw.addr(~0ull);
+      rw.text(o.startOff);
+      rw.addr(0);
+      rw.addr(o.startSize);
+    }
+    for (const ObjFunc& f : o.funcs)
+      if (f.emitted && f.size) {
+        rw.addr(~0ull);
+        rw.text(f.off);
+        rw.addr(0);
+        rw.addr(f.size);
+      }
+    rw.addr(0);
+    rw.addr(0);
+  } else {
+    w.text(0);
+    w.u32_(o.text.n);
+  }
   w.secOff(0, DS_LINE);
 
   // types first; references are patched afterwards, as a struct may point
@@ -640,7 +672,7 @@ void info(DebugSection& in, DebugSection& lc, DebugSection& rg, Ctx& c) {
     w.u32_(f.size);
     w.uleb(1);
     w.u8_(DW_OP_call_frame_cfa);
-    FuncInfo fn{w, lw, c, M, irf, f, tref, abstractRef, rw, {}, {}, {}, {}};
+    FuncInfo fn{w, lw, c, M, irf, f, tref, abstractRef, rw, split, {}, {}, {}, {}};
     fn.run();
     w.u8_(0);
   }

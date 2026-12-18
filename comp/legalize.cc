@@ -85,7 +85,7 @@ struct Legalizer {
   RIVR_NOINLINE Inst* amount(Inst* v) { return w(Op::And, word(v), kw(2 * H - 1)); }
 
   RIVR_NOINLINE u32 helper(const char* a, const char* b = "", const char* c = "") {
-    char buf[32];
+    char buf[40];
     snprintf(buf, sizeof(buf), "%s%s%s", a, b, c);
     for (u32 n = 0; n < M.funcs.n; n++)
       if (S(M.funcs[n]->name) == std::string_view(buf))
@@ -681,6 +681,42 @@ struct Legalizer {
         return nullptr;
       }
       call(helper(i->sign ? "__fix" : "__fixuns", fm, sfx), &src, 1, WT, i, nullptr);
+      return nullptr;
+    }
+    case Op::AtomicRmw: {
+      if (H != 32)
+        fatal("internal: cannot legalize %u-bit '%s'", 2 * H, opName(i->op));
+      const char* fn = i->imm == 0x00   ? "__atomic_fetch_add_8"
+                       : i->imm == 0x40 ? "__atomic_fetch_or_8"
+                       : i->imm == 0x50 ? "__atomic_fetch_and_8"
+                       : i->imm == 0xa0 ? "__atomic_fetch_xor_8"
+                                        : "__atomic_exchange_8";
+      Inst* args[3] = {i->args[0], i->args[1], kw(5)};
+      call(helper(fn), args, 3, WT, i, nullptr);
+      return nullptr;
+    }
+    case Op::AtomicCmpXchg: {
+      if (H != 32)
+        fatal("internal: cannot legalize %u-bit '%s'", 2 * H, opName(i->op));
+      Inst* s = mk(Op::Slot, IT_W);
+      s->imm = f->slots.n;
+      f->slots.push(Slot{8, 8});
+      Pair exp = P(i->args[1]);
+      Inst* s2 = w(Op::Add, s, kw(4));
+      Inst* t1 = mk(Op::Store, IT_VOID, s, M.bigEndian ? exp.hi : exp.lo);
+      Inst* t2 = mk(Op::Store, IT_VOID, s2, M.bigEndian ? exp.lo : exp.hi);
+      t1->size = t2->size = 4;
+      Inst* args[5] = {i->args[0], s, i->args[2], kw(5), kw(5)};
+      call(helper("__atomic_compare_exchange_8"), args, 5, IT_W, i, nullptr);
+      Inst* l1 = h(Op::Load, s);
+      Inst* l2 = h(Op::Load, s2);
+      l1->size = l2->size = 4;
+      if (M.level)
+        mk(Op::SlotEnd, IT_VOID)->imm = s->imm;
+      if (M.bigEndian)
+        setPair(i, l2, l1);
+      else
+        setPair(i, l1, l2);
       return nullptr;
     }
     default: fatal("internal: cannot legalize %u-bit '%s'", 2 * H, opName(i->op));

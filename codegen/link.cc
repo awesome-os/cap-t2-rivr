@@ -6,14 +6,16 @@
 
 Layout layoutAt(const Obj& o, u64 textVA, u64 page) {
   Layout L;
+  u64 relroAl = sectAlign(o, Global::RELRO);
+  u64 bssAl = sectAlign(o, Global::BSS, SECT_ALIGN);
   L.textVA = textVA;
   L.roVA = textVA + alignUp(o.text.n, page);
-  L.relroVA = L.roVA + alignUp(o.rodata.n, 16);
+  L.relroVA = L.roVA + alignUp(o.rodata.n, relroAl);
   L.dataVA = L.roVA + alignUp(roBytes(o), page);
   u32 tlsAl = o.tlsAlign ? o.tlsAlign : 1;
   L.tdataVA = alignUp(L.dataVA + o.data.n, tlsAl > 16 ? tlsAl : 16);
   L.tbssVA = L.tdataVA + alignUp(o.tdata.n, tlsAl);
-  L.bssVA = o.tdata.n ? L.tdataVA + alignUp(o.tdata.n, SECT_ALIGN) : L.dataVA + alignUp(o.data.n, SECT_ALIGN);
+  L.bssVA = alignUp(o.tdata.n ? L.tdataVA + o.tdata.n : L.dataVA + o.data.n, bssAl);
   L.tlsMemsz = (o.tdata.n || o.tbss) ? (L.tbssVA - L.tdataVA) + o.tbss : 0;
   L.loadVA = L.roVA;
   return L;

@@ -117,6 +117,79 @@ fn i64 __moddi3(i64 a, i64 b) {
 }
 )RIVR";
 
+// 64-bit libatomic helpers for 32-bit targets without native 64-bit atomics
+const char* prelude32Atomic = R"RIVR(
+u32 __rv_atomic_lock = 0;
+
+fn __rv_atomic_acquire() {
+    while (atomic_xchg(&__rv_atomic_lock, 1 as u32) != 0) {}
+}
+
+fn __rv_atomic_release() {
+    atomic_xchg(&__rv_atomic_lock, 0 as u32);
+}
+
+fn u64 __atomic_fetch_add_8(*u64 ptr, u64 val, i32 _model) {
+    __rv_atomic_acquire();
+    u64 old = *ptr;
+    *ptr = old + val;
+    __rv_atomic_release();
+    return old;
+}
+
+fn u64 __atomic_fetch_sub_8(*u64 ptr, u64 val, i32 _model) {
+    __rv_atomic_acquire();
+    u64 old = *ptr;
+    *ptr = old - val;
+    __rv_atomic_release();
+    return old;
+}
+
+fn u64 __atomic_fetch_and_8(*u64 ptr, u64 val, i32 _model) {
+    __rv_atomic_acquire();
+    u64 old = *ptr;
+    *ptr = old & val;
+    __rv_atomic_release();
+    return old;
+}
+
+fn u64 __atomic_fetch_or_8(*u64 ptr, u64 val, i32 _model) {
+    __rv_atomic_acquire();
+    u64 old = *ptr;
+    *ptr = old | val;
+    __rv_atomic_release();
+    return old;
+}
+
+fn u64 __atomic_fetch_xor_8(*u64 ptr, u64 val, i32 _model) {
+    __rv_atomic_acquire();
+    u64 old = *ptr;
+    *ptr = old ^ val;
+    __rv_atomic_release();
+    return old;
+}
+
+fn u64 __atomic_exchange_8(*u64 ptr, u64 val, i32 _model) {
+    __rv_atomic_acquire();
+    u64 old = *ptr;
+    *ptr = val;
+    __rv_atomic_release();
+    return old;
+}
+
+fn bool __atomic_compare_exchange_8(*u64 ptr, *u64 exp, u64 des, i32 _sm, i32 _fm) {
+    __rv_atomic_acquire();
+    u64 cur = *ptr;
+    bool ok = cur == *exp;
+    if (ok)
+        *ptr = des;
+    else
+        *exp = cur;
+    __rv_atomic_release();
+    return ok;
+}
+)RIVR";
+
 // int/float conversions, for targets with floating point
 const char* prelude32Float = R"RIVR(
 // both halves convert exactly, the sum rounds once

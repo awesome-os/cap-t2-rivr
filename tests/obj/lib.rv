@@ -234,6 +234,12 @@ pub fn f64 tenD(f64 a, f64 b, f64 c, f64 d, f64 e, f64 f, f64 g, f64 h, f64 i, f
     a + h * 10.0 + i * 100.0 + j as f64 * 1000.0
 }
 
+// f32 parameters past all float and integer argument registers (stack on rv64)
+pub fn f32 eighteenF(f32 a, f32 b, f32 c, f32 d, f32 e, f32 f, f32 g, f32 h, f32 i, f32 j, f32 k,
+        f32 l, f32 m, f32 n, f32 o, f32 p, f32 q, f32 r) {
+    a + i * 10.0 + q * 100.0 + r * 1000.0
+}
+
 // function values from and to C: C callbacks (ELFv2: r12 and the TOC
 // pointer r2 around the call), a rivr function C calls through
 pub fn i64 callback(fn i64(i64) f, i64 x) {

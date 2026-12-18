@@ -1192,6 +1192,9 @@ void ISel::findLoops() {
     return;
   Vec<u8> st;
   st.resize(nb);
+  Vec<u32> seen;
+  seen.resize(nb);
+  u32 stamp = 0;
   Vec<u32> stk, cur, work;
   stk.push(0);
   cur.push(0);
@@ -1206,8 +1209,11 @@ void ISel::findLoops() {
         stk.push(v);
         cur.push(0);
       } else if (st[v] == 1) {
+        ++stamp;
+        seen[v] = stamp;
         inLoop[v] = 1;
-        if (u != v && !inLoop[u]) {
+        if (u != v) {
+          seen[u] = stamp;
           inLoop[u] = 1;
           work.push(u);
         }
@@ -1215,7 +1221,8 @@ void ISel::findLoops() {
           u32 w = work.back();
           work.pop();
           for (Block* p : f.blocks[w]->preds)
-            if (p->id != v && (p->id != 0 || v == 0) && !inLoop[p->id]) {
+            if (seen[p->id] != stamp && (p->id != 0 || v == 0)) {
+              seen[p->id] = stamp;
               inLoop[p->id] = 1;
               work.push(p->id);
             }

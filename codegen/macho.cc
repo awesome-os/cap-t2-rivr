@@ -631,16 +631,27 @@ RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 b
     cmdsSize += idSz;
   }
 
+  auto alignPow2 = [](u64 al) -> u32 {
+    u32 p = 0;
+    while ((1ull << p) < al)
+      p++;
+    return p;
+  };
+  u64 roAl = sectAlign(o, Global::RODATA);
+  u64 relroAl = sectAlign(o, Global::RELRO);
+  u64 dataAl = sectAlign(o, Global::DATA);
+  u64 dataSecAl = std::max(relroAl, dataAl);
+  u64 bssAl = sectAlign(o, Global::BSS);
   u64 textOff = alignUp(32 + cmdsSize + 72 + DS_COUNT * 80, 0x1000);
-  u64 roOff = alignUp(textOff + o.text.n, 16);
+  u64 roOff = alignUp(textOff + o.text.n, roAl);
   u64 textSegSize = alignUp(roOff + o.rodata.n, page);
 
   Layout L;
   L.textVA = base + textOff;
   L.roVA = base + roOff;
   L.relroVA = base + textSegSize;
-  L.dataVA = L.relroVA + (o.relro.n ? alignUp(o.relro.n, 16) : 0);
-  L.bssVA = L.dataVA + alignUp(o.data.n, 16);
+  L.dataVA = L.relroVA + (o.relro.n ? alignUp(o.relro.n, dataAl) : 0);
+  L.bssVA = alignUp(L.dataVA + o.data.n, bssAl);
   L.loadVA = L.roVA;
   link(o, T, L);
 
@@ -771,15 +782,15 @@ RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 b
   Vec<MachSec> tSecs;
   tSecs.push(MachSec{"__text", "__TEXT", L.textVA, o.text.n, (u32)textOff, 4, 0, 0, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS});
   if (hasRo)
-    tSecs.push(MachSec{"__const", "__TEXT", L.roVA, o.rodata.n, (u32)roOff, 4, 0, 0, S_REGULAR});
+    tSecs.push(MachSec{"__const", "__TEXT", L.roVA, o.rodata.n, (u32)roOff, alignPow2(roAl), 0, 0, S_REGULAR});
   putSegment(img, "__TEXT", base, textSegSize, 0, textSegSize, 5, 5, tSecs);
 
   if (hasData) {
     Vec<MachSec> dSecs;
     if (dataBuf.n)
-      dSecs.push(MachSec{"__data", "__DATA", L.relroVA, dataBuf.n, (u32)dataFileOff, 4, 0, 0, S_REGULAR});
+      dSecs.push(MachSec{"__data", "__DATA", L.relroVA, dataBuf.n, (u32)dataFileOff, alignPow2(dataSecAl), 0, 0, S_REGULAR});
     if (o.bss)
-      dSecs.push(MachSec{"__bss", "__DATA", L.bssVA, o.bss, 0, 4, 0, 0, S_ZEROFILL});
+      dSecs.push(MachSec{"__bss", "__DATA", L.bssVA, o.bss, 0, alignPow2(bssAl), 0, 0, S_ZEROFILL});
     putSegment(img, "__DATA", L.relroVA, dataVmSize, dataFileOff, dataFileSize, 3, 3, dSecs);
   }
   if (hasDwarf)
@@ -877,11 +888,23 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   bool hasData = o.relro.n || o.data.n;
   bool hasBss = o.bss != 0;
 
+  auto alignPow2 = [](u64 al) -> u32 {
+    u32 p = 0;
+    while ((1ull << p) < al)
+      p++;
+    return p;
+  };
+  u64 roAl = sectAlign(o, Global::RODATA);
+  u64 relroAl = sectAlign(o, Global::RELRO);
+  u64 dataAl = sectAlign(o, Global::DATA);
+  u64 dataSecAl = std::max(relroAl, dataAl);
+  u64 bssAl = sectAlign(o, Global::BSS);
+
   // Assemble merged __DATA,__data (relro + data)
   Vec<u8> dataBuf;
   u64 dataOffInSeg = 0;
   if (hasData) {
-    dataOffInSeg = o.relro.n ? alignUp(o.relro.n, 16) : 0;
+    dataOffInSeg = o.relro.n ? alignUp(o.relro.n, dataAl) : 0;
     mergeMachoData(o, dataBuf, dataOffInSeg);
   }
 
@@ -894,9 +917,9 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
 
   // Virtual addresses in the single unnamed MH_OBJECT segment
   u64 textVA = 0;
-  u64 roVA = alignUp(o.text.n, 16);
-  u64 dataVA = alignUp(roVA + o.rodata.n, 16);
-  u64 bssVA = alignUp(dataVA + dataBuf.n, 16);
+  u64 roVA = alignUp(o.text.n, roAl);
+  u64 dataVA = alignUp(roVA + o.rodata.n, dataSecAl);
+  u64 bssVA = alignUp(dataVA + dataBuf.n, bssAl);
 
   Vec<DebugSection> dsecs;
   if (debug) {
@@ -1056,7 +1079,7 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   // Load commands: LC_SEGMENT_64 + LC_BUILD_VERSION + LC_SYMTAB + LC_DYSYMTAB
   u32 segCmdSz = 72 + nsects * 80;
   u32 cmdsSize = segCmdSz + 24 + 24 + 80;
-  u32 fileBase = (u32)alignUp(32 + cmdsSize, 16);
+  u32 fileBase = (u32)alignUp(32 + cmdsSize, std::max(roAl, dataSecAl));
   u32 textOff = fileBase;
   u32 roOff = (u32)(fileBase + roVA);
   u32 dataOff = (u32)(fileBase + dataVA);
@@ -1099,11 +1122,11 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   secs.push(MachSec{"__text", "__TEXT", textVA, o.text.n, textOff, 4, textRelOff, textRels.n,
                     S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS});
   if (hasRo)
-    secs.push(MachSec{"__const", "__TEXT", roVA, o.rodata.n, roOff, 4, 0, 0, S_REGULAR});
+    secs.push(MachSec{"__const", "__TEXT", roVA, o.rodata.n, roOff, alignPow2(roAl), 0, 0, S_REGULAR});
   if (hasData)
-    secs.push(MachSec{"__data", "__DATA", dataVA, dataBuf.n, dataOff, 4, dataRelOff, dataRels.n, S_REGULAR});
+    secs.push(MachSec{"__data", "__DATA", dataVA, dataBuf.n, dataOff, alignPow2(dataSecAl), dataRelOff, dataRels.n, S_REGULAR});
   if (hasBss)
-    secs.push(MachSec{"__bss", "__DATA", bssVA, o.bss, 0, 4, 0, 0, S_ZEROFILL});
+    secs.push(MachSec{"__bss", "__DATA", bssVA, o.bss, 0, alignPow2(bssAl), 0, 0, S_ZEROFILL});
   for (u32 k = 0; k < dsecs.n; k++)
     if (dsecs[k].data.n)
       secs.push(MachSec{dwarfSectNames[k], "__DWARF", dbgVA[k], dsecs[k].data.n, dbgOff[k], 0, dbgRelOff[k], dbgRels[k].n, S_ATTR_DEBUG});

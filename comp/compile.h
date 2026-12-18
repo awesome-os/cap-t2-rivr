@@ -20,12 +20,14 @@ struct CompileOptions {
   bool noLoopVec = false;  // -fno-tree-vectorize
   bool noSlp = false;      // -fno-tree-slp-vectorize
   bool forceC = false;     // -x c
+  u32 cStd = 2011;         // -std=STD (1989/1999/2011/2017/2023)
   i8 strictAlias = -1;     // -f[no-]strict-aliasing; -1: from -O2 on
   bool debug = false;
   bool startStub = true;  // _start for executables, the JIT calls main itself
   bool object = false;    // relocatable object: all functions, main optional
   bool shared = false;    // shared object: as an object, exported data reached through words of its address
   bool dynamic = false;   // dynamic executable (-pie or -l): undefined externs resolved via PLT/GOT
+  bool libcExit = false;  // linked with -lc: call libc exit() after main so stdio flushes
   bool dumpIr = false, dumpMir = false, dumpAsm = false;
   const char* emitIr = nullptr;   // --emit-ir: write binary SSA IR after lowering and stop
   bool verifyIr = false;          // --verify-ir: check SSA IR invariants between passes

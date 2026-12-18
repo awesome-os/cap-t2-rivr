@@ -513,6 +513,7 @@ struct PP {
   Sym sIf, sIfdef, sIfndef, sElif, sElse, sEndif;
   Sym sInclude, sIncludeNext, sImport, sDefine, sUndef, sPragma, sOnce, sError, sWarning, sLine, sIdent;
   bool unsignedChar = false;
+  bool c23 = false;
 
   explicit PP(const Vec<const char*>& d) : dirs(d) {
     for (const Punct& x : puncts)
@@ -980,6 +981,7 @@ struct PP {
     Loc loc;
     u32 depth = 0;
     bool unsignedChar = false;
+    bool c23 = false;
     struct Depth {
       Cond& c;
       Depth(Cond& x) : c(x) {
@@ -989,7 +991,7 @@ struct PP {
       ~Depth() { c.depth--; }
     };
     u16 k() { return at < t.n ? t[at].k : (u16)T_EOF; }
-    Val prim() {
+    Val prim(bool eval) {
       Depth _d(*this);
       Val r;
       if (at >= t.n)
@@ -997,24 +999,27 @@ struct PP {
       const CTok& x = t[at++];
       switch (x.k) {
       case T_LPAREN:
-        r = tern();
+        r = tern(eval);
         if (k() != T_RPAREN)
           cError(x.loc, "expected ')' in #if");
         at++;
         return r;
       case T_MINUS:
-        r = prim();
+        r = prim(eval);
         r.v = 0 - r.v;
         return r;
-      case T_PLUS: return prim();
+      case T_PLUS: return prim(eval);
       case T_TILDE:
-        r = prim();
+        r = prim(eval);
         r.v = ~r.v;
         return r;
       case T_BANG:
-        r.v = !prim().v;
+        r.v = !prim(eval).v;
         return r;
-      case T_IDENT: return r;  // not a macro: 0
+      case T_IDENT:
+        if (c23 && std::string_view(S(x.s)) == "true")
+          r.v = 1;
+        return r;  // not a macro: 0 (C23: true is 1, false is 0)
       case C_NUM: {
         const char* s = S(x.s);
         bool bin = s[0] == '0' && (s[1] == 'b' || s[1] == 'B');
@@ -1044,19 +1049,23 @@ struct PP {
       default: cError(x.loc, "'%s' is not valid in #if", S(x.s));
       }
     }
-    Val bin(int min) {
-      Val a = prim();
+    Val bin(int min, bool eval) {
+      Val a = prim(eval);
       for (;;) {
         u16 op = k();
         int p = op >= T_COUNT ? 0 : cPrec(op);
         if (!p || p < min)
           return a;
+        Loc opLoc = t[at].loc;
         at++;
-        Val b = bin(p + 1);
+        bool rhsEval = eval && (op == T_ANDAND ? a.v != 0 : op == T_OROR ? a.v == 0
+                                                                         : true);
+        Val b = bin(p + 1, rhsEval);
         bool u = a.uns || b.uns;
         i64 x = (i64)a.v, y = (i64)b.v;
         if ((op == T_SLASH || op == T_PERCENT) && !y) {
-          // in a part not evaluated it is no error
+          if (eval)
+            cError(opLoc, "division by zero in #if");
           a.v = 0;
           continue;
         }
@@ -1090,17 +1099,17 @@ struct PP {
           a.uns = u && p != cPrec(T_EQ) && p != cPrec(T_LT) && op != T_ANDAND && op != T_OROR;
       }
     }
-    Val tern() {
+    Val tern(bool eval) {
       Depth _d(*this);
-      Val c = bin(1);
+      Val c = bin(1, eval);
       if (k() != C_QUEST)
         return c;
       at++;
-      Val a = tern();
+      Val a = tern(eval && c.v != 0);
       if (k() != T_COLON)
         cError(loc, "expected ':' in #if");
       at++;
-      Val b = tern();
+      Val b = tern(eval && c.v == 0);
       a.uns = b.uns = a.uns || b.uns;
       return c.v ? a : b;
     }
@@ -1148,8 +1157,8 @@ struct PP {
       w.push(mkTok(at, C_NUM, yes ? "1" : "0"));
     }
     expandAll(w, e);
-    Cond c{e, 0, l, 0, unsignedChar};
-    Val r = c.tern();
+    Cond c{e, 0, l, 0, unsignedChar, c23};
+    Val r = c.tern(true);
     if (c.at < e.n)
       cError(e[c.at].loc, "'%s' is not valid in #if", S(e[c.at].s));
     return r.v != 0;
@@ -1395,8 +1404,9 @@ u32 cEscape(const char*& p) {
 }
 
 void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>& dirs,
-                 const Vec<const char*>& includes, Vec<CTok>& out) {
+                 const Vec<const char*>& includes, Vec<CTok>& out, bool c23) {
   PP pp(dirs);
+  pp.c23 = c23;
   Lexer lx(defs.data(), (u32)defs.size(), 0, pp.punctSym);
   Vec<CTok> line;
   CTok t;
@@ -1427,7 +1437,7 @@ void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>
     out.push(t);
 }
 
-void cPredefine(const Target& T, StrBuf& out) {
+void cPredefine(const Target& T, StrBuf& out, u32 cStd) {
   auto def = [&](const char* n, const char* v = "1") { out.put(n).put(' ').put(v).put('\n'); };
   std::string_view n = T.name;
   auto isTarget = [&](std::string_view p) {
@@ -1439,7 +1449,7 @@ void cPredefine(const Target& T, StrBuf& out) {
     def(s);
   if (!hasAtomics)
     def("__STDC_NO_ATOMICS__");
-  def("__STDC_VERSION__", "201112L");
+  def("__STDC_VERSION__", cStd >= 2023 ? "202311L" : "201112L");
   def("__CHAR_BIT__", "8");
   if (T.pe) {
     def("_WIN32");

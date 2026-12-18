@@ -755,9 +755,11 @@ RIVR_NOINLINE static void loadPreludes(Module& m, Target& T, u64 features, bool&
   // targets of narrower words get the runtime helpers for 64-bit integers
   StrBuf rt, probe;
   if (W < 64) {
-    extern const char *prelude32, *prelude32Float;
+    extern const char *prelude32, *prelude32Atomic, *prelude32Float;
     preludeDiv64(rt, recip);
     rt.put(prelude32);
+    if (W == 32)
+      rt.put(prelude32Atomic);
     if (T.fpu)
       rt.put(prelude32Float);
   }
@@ -1550,6 +1552,83 @@ RIVR_NOINLINE static void inferPureConst(IRModule& M, const Vec<u8>& done) {
       tarjan(tarjan, fi);
 }
 
+// when linking a dynamic executable against libc (-lc), wrap main so its
+// return value goes to libc's exit() and stdio buffers flush on exit
+RIVR_NOINLINE static void wrapMainLibcExit(IRModule& M) {
+  IRFunc* orig = M.funcs[M.mainIdx];
+  IRFunc* exitFn = nullptr;
+  for (IRFunc* f : M.funcs)
+    if (std::string_view(S(f->name)) == "exit" && !f->blocks.n) {
+      exitFn = f;
+      break;
+    }
+  if (!exitFn) {
+    exitFn = M.A.make<IRFunc>();
+    exitFn->name = strtab.intern("exit");
+    exitFn->index = M.funcs.n;
+    exitFn->nparams = 1;
+    exitFn->paramTy.push(IT_W);
+    Vec<AbiArg> ps;
+    ps.add().ty = IT_W;
+    AbiArg r;
+    r.ty = IT_VOID;
+    AbiSig sig;
+    abiSignature(M, ps, r, sig);
+    for (ArgLoc x : sig.locs)
+      exitFn->abi.locs.push(x);
+    for (ArgLoc x : sig.rets)
+      exitFn->abi.rets.push(x);
+    for (u32 x : sig.locFirst)
+      exitFn->abi.locFirst.push(x);
+    exitFn->abi.argStack = sig.argStack;
+    exitFn->abi.pop = sig.pop;
+    M.funcs.push(exitFn);
+  }
+  IRFunc* w = M.A.make<IRFunc>();
+  w->name = strtab.intern("__rivr_start_main");
+  w->index = M.funcs.n;
+  w->nparams = orig->nparams;
+  for (u8 t : orig->paramTy)
+    w->paramTy.push(t);
+  for (ArgLoc x : orig->abi.locs)
+    w->abi.locs.push(x);
+  for (u32 x : orig->abi.locFirst)
+    w->abi.locFirst.push(x);
+  w->abi.argStack = orig->abi.argStack;
+  w->abi.pop = orig->abi.pop;
+  Block* b = w->newBlock();
+  auto emit = [&](Op op, u8 ty, Inst* a = nullptr) {
+    Inst* i = w->newInst(op, ty, b, noLoc, a);
+    b->insts.push(i);
+    return i;
+  };
+  Vec<Inst*> args;
+  for (u32 k = 0; k < w->nparams; k++) {
+    Inst* a = emit(Op::Arg, w->paramTy[k]);
+    a->imm = k;
+    args.push(a);
+  }
+  Inst* callMain = emit(Op::Call, orig->retTy);
+  callMain->imm = orig->index;
+  for (Inst* a : args)
+    addArg(callMain, a);
+  Inst* code = nullptr;
+  if (orig->retTy != IT_VOID) {
+    code = callMain;
+    if (orig->retTy == IT_I64 && M.wordBits < 64)
+      code = emit(Op::Trunc64, IT_W, callMain);
+  } else {
+    code = emit(Op::Const, IT_W);
+    code->imm = 0;
+  }
+  Inst* callExit = emit(Op::Call, IT_VOID);
+  callExit->imm = exitFn->index;
+  addArg(callExit, code);
+  emit(Op::Ret, IT_VOID);
+  M.funcs.push(w);
+  M.mainIdx = w->index;
+}
+
 void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& opt, IRModule& M, Obj& o) {
   // the syntax tree is freed by the exit, with --free-at-exit on return
   Module& m = *new Module;
@@ -1612,7 +1691,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
       const char* host = hostTarget();
       if (host && std::string_view(host) == T.name)
         dirs.push("/usr/include");
-      cCompile(cFiles, T, dirs, opt.defines, opt.includes, lib, m, opt.dynamic);
+      cCompile(cFiles, T, dirs, opt.defines, opt.includes, lib, m, opt.dynamic, opt.cStd);
       exitOnErrors();
     }
 
@@ -1635,6 +1714,8 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
       return;
     }
   }
+  if (opt.libcExit && opt.startStub && M.hasMain && !T.pe && !T.macho)
+    wrapMainLibcExit(M);
   if ((opt.shared || opt.dynamic) && !T.pe)
     o.got = indirectExported(M, opt.shared, opt.shared && T.mipsDynamic);
   verifyIR(M, opt, "lower");

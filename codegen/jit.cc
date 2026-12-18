@@ -153,9 +153,10 @@ void JitImage::load(Obj& o, ObjTarget& T, bool debug) {
   if (hasTlsData(o))
     fatal("TLS is not supported in JIT (%s)", T.name);
   u64 page = std::max<u64>((u64)sysconf(_SC_PAGESIZE), T.pageSize);
+  u64 bssAl = sectAlign(o, Global::BSS, SECT_ALIGN);
   u64 roSize = alignUp(roBytes(o), page);
   u64 textSize = alignUp(o.text.n, page);
-  u64 rwSize = alignUp(alignUp(o.data.n, 16) + o.bss, page);
+  u64 rwSize = alignUp(alignUp(o.data.n, bssAl) + o.bss, page);
 #if defined(__APPLE__) && defined(__aarch64__)
   // Apple Silicon enforces W^X via MAP_JIT (text) + separate normal mapping (ro/rw data)
   size = textSize ? textSize : page;
@@ -170,11 +171,12 @@ void JitImage::load(Obj& o, ObjTarget& T, bool debug) {
       fatal("cannot map %llu bytes for JIT data", (unsigned long long)dataSize);
     dataBase = (u8*)dp;
   }
+  u64 relroAl = sectAlign(o, Global::RELRO);
   L.textVA = (u64)(uintptr_t)base;
   L.roVA = dataBase ? (u64)(uintptr_t)dataBase : L.textVA + size;
-  L.relroVA = L.roVA + alignUp(o.rodata.n, 16);
+  L.relroVA = L.roVA + alignUp(o.rodata.n, relroAl);
   L.dataVA = L.roVA + roSize;
-  L.bssVA = L.dataVA + alignUp(o.data.n, 16);
+  L.bssVA = alignUp(L.dataVA + o.data.n, bssAl);
   L.loadVA = L.roVA;
   link(o, T, L);
   if (debug || o.ehSyms >= 0)
