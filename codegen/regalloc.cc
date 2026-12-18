@@ -29,6 +29,18 @@ namespace {
 
 const u32 NONE = UINT32_MAX;
 
+template <class Less>
+static inline u32 lowerBoundIdx(u32 lo, u32 hi, Less&& less) {
+  while (lo < hi) {
+    u32 mid = lo + ((hi - lo) >> 1);
+    if (less(mid))
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
 struct Range {
   u32 s, e;
 };
@@ -140,14 +152,7 @@ struct Ranges {
   u32 end() const { return data()[n - 1].e; }
   [[gnu::noinline]] bool covers(u32 p) const {
     const Range* rp = data();
-    u32 lo = 0, hi = n;
-    while (lo < hi) {
-      u32 mid = (lo + hi) / 2;
-      if (rp[mid].e < p)
-        lo = mid + 1;
-      else
-        hi = mid;
-    }
+    u32 lo = lowerBoundIdx(0, n, [&](u32 m) { return rp[m].e < p; });
     return lo < n && rp[lo].s <= p;
   }
   bool coversFrom(u32 p, u32& cur) const {
@@ -169,27 +174,10 @@ struct Ranges {
     if (!n || !o.n || rp[n - 1].e < op[0].s || op[o.n - 1].e < rp[0].s)
       return NONE;
     u32 i = 0, j = 0;
-    if (o.n > 8 && op[0].e < rp[0].s) {
-      u32 lo = 0, hi = o.n;
-      while (lo < hi) {
-        u32 mid = (lo + hi) / 2;
-        if (op[mid].e < rp[0].s)
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
-      j = lo;
-    } else if (n > 8 && rp[0].e < op[0].s) {
-      u32 lo = 0, hi = n;
-      while (lo < hi) {
-        u32 mid = (lo + hi) / 2;
-        if (rp[mid].e < op[0].s)
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
-      i = lo;
-    }
+    if (o.n > 8 && op[0].e < rp[0].s)
+      j = lowerBoundIdx(0, o.n, [&](u32 m) { return op[m].e < rp[0].s; });
+    else if (n > 8 && rp[0].e < op[0].s)
+      i = lowerBoundIdx(0, n, [&](u32 m) { return rp[m].e < op[0].s; });
     while (i < n && j < o.n) {
       const Range &a = rp[i], &b = op[j];
       if (a.e < b.s)
@@ -223,20 +211,11 @@ struct Ranges {
     const Range *rp = data(), *op = o.data();
     u32 s0 = rp[0].s, on = o.n;
     if (cur < on && op[cur].e < s0) {
-      if (on - cur > 8) {
-        u32 lo = cur, hi = on;
-        while (lo < hi) {
-          u32 mid = (lo + hi) >> 1;
-          if (op[mid].e < s0)
-            lo = mid + 1;
-          else
-            hi = mid;
-        }
-        cur = lo;
-      } else {
+      if (on - cur > 8)
+        cur = lowerBoundIdx(cur, on, [&](u32 m) { return op[m].e < s0; });
+      else
         while (cur < on && op[cur].e < s0)
           cur++;
-      }
     }
     if (cur >= on || rp[n - 1].e < op[cur].s || op[cur].s >= limit)
       return NONE;
@@ -280,7 +259,6 @@ struct Split {
 
 struct RegallocScratch {
   Vec<u32> uses, us, ds;
-  Vec<MInst> out;
   Vec<u8> over;
   Split sp;
 };
@@ -881,7 +859,6 @@ static RIVR_NOINLINE void trimRegallocScratch() {
       TRIM_VEC(rsc.uses),
       TRIM_VEC(rsc.us),
       TRIM_VEC(rsc.ds),
-      TRIM_VEC(rsc.out),
       TRIM_VEC(rsc.over),
       TRIM_VEC(rsc.sp.home),
       TRIM_VEC(rsc.sp.temp),
@@ -997,15 +974,18 @@ struct Allocator {
     return q;
   }
   RIVR_NOINLINE u32 blockOf(u32 p) const {
-    u32 lo = 0, hi = nb;
-    while (lo + 1 < hi) {
-      u32 mid = (lo + hi) / 2;
-      if (2 * sc.first[mid] <= p)
-        lo = mid;
-      else
-        hi = mid;
-    }
-    return lo;
+    return lowerBoundIdx(1, nb, [&](u32 m) { return 2 * sc.first[m] <= p; }) - 1;
+  }
+  i32 hintReg(u32 p, const RegSet& ordSet) const {
+    i32 r = isVreg(p) ? sc.assign[p - VREG0] : (i32)p;
+    return r >= 0 && ordSet.has((u32)r) ? r : -1;
+  }
+  double hintWeight(u32 x, i32 r, const RegSet& ordSet) const {
+    double w = 0;
+    for (u32 g = sc.hintAt[x]; g < sc.hintAt[x + 1]; g++)
+      if (sc.hints[g] != VREG0 + x && hintReg(sc.hints[g], ordSet) == r)
+        w += sc.hintW[g];
+    return w;
   }
   bool local(const Ranges& r) const { return blockOf(r.start()) == blockOf(r.end()); }
   [[gnu::noinline]] void spillTo(u32 x) {
@@ -1496,14 +1476,7 @@ i32 Allocator::pickSpillOrCallSplit(u32 x, u8 c, u32 pos, u32 end, bool avoid, c
   if (budget > 0 && (pick < 0 || weight[x] != HUGE_VAL)) {
     if (f.level > 0 && !sp.temp[x] && callSites.n && callHit &&
         (sc.remat[x] || c != RC_VEC || T.vecSpills())) {
-      u32 lo = 0, hi = callSites.n;
-      while (lo < hi) {
-        u32 mid = (lo + hi) / 2;
-        if (callSites[mid].pd < pos)
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
+      u32 lo = lowerBoundIdx(0, callSites.n, [&](u32 m) { return callSites[m].pd < pos; });
       double callFreq = 0;
       u32 nCrossed = 0;
       for (u32 k = lo; k < callSites.n && callSites[k].pd <= end; k++)
@@ -1536,23 +1509,18 @@ i32 Allocator::pickSpillOrCallSplit(u32 x, u8 c, u32 pos, u32 end, bool avoid, c
             csBest = (i32)r;
         }
         // prefer copy partners so loop phis and return values coalesce
-        auto tryHintNC = [&](u32 p) {
-          i32 r = isVreg(p) ? assign[p - VREG0] : inOrd[c].has(p) ? (i32)p
-                                                                  : -1;
-          if (r >= 0 && inOrd[c].has((u32)r) && freeNoCall.has(r))
+        for (u32 h = hintAt[x]; h < hintAt[x + 1] && csPick < 0; h++) {
+          i32 r = hintReg(hints[h], inOrd[c]);
+          if (r >= 0 && freeNoCall.has((u32)r))
             csPick = r;
-        };
-        for (u32 h = hintAt[x]; h < hintAt[x + 1] && csPick < 0; h++)
-          tryHintNC(hints[h]);
+        }
         for (u32 h = hintAt[x]; h < hintAt[x + 1] && csPick < 0; h++) {
           u32 p = hints[h];
           if (isVreg(p) && assign[p - VREG0] < 0) {
             u32 q = p - VREG0;
             for (u32 g = hintAt[q]; g < hintAt[q + 1] && csPick < 0; g++) {
-              u32 p2 = hints[g];
-              i32 r = isVreg(p2) ? assign[p2 - VREG0] : inOrd[c].has(p2) ? (i32)p2
-                                                                         : -1;
-              if (r >= 0 && inOrd[c].has((u32)r) && freeNoCall.has(r) && allowed(q, (u32)r) &&
+              i32 r = hintReg(hints[g], inOrd[c]);
+              if (r >= 0 && freeNoCall.has((u32)r) && allowed(q, (u32)r) &&
                   (!fixedNoCall[r].n || live[q].intersect(fixedNoCall[r]) == NONE))
                 csPick = r;
             }
@@ -1644,7 +1612,6 @@ void Allocator::linearScan() {
   Vec<u32>& liveEnd = sc.liveEnd;
   Vec<u32>& hintAt = sc.hintAt;
   Vec<u32>& hints = sc.hints;
-  Vec<double>& hintW = sc.hintW;
   liveCur.resize(nv);
   liveEnd.resize(nv);
   for (u32 x = 0; x < nv; x++)
@@ -1826,15 +1793,18 @@ void Allocator::linearScan() {
           }
           return false;
         };
-        if (hitFixed(r)) {
+        auto hitAny = [&](auto&& fn) {
+          if (fn(r))
+            return true;
+          for (u32 a : ri.alias[r])
+            if (fn(a))
+              return true;
+          return false;
+        };
+        if (hitAny(hitFixed)) {
           knownBlocked.set(r);
           return false;
         }
-        for (u32 a : ri.alias[r])
-          if (hitFixed(a)) {
-            knownBlocked.set(r);
-            return false;
-          }
         auto hitInact = [&](u32 reg) {
           if (end < inactMinNextLo[reg])
             return false;
@@ -1843,15 +1813,10 @@ void Allocator::linearScan() {
               return true;
           return false;
         };
-        if (hitInact(r)) {
+        if (hitAny(hitInact)) {
           knownBlocked.set(r);
           return false;
         }
-        for (u32 a : ri.alias[r])
-          if (hitInact(a)) {
-            knownBlocked.set(r);
-            return false;
-          }
         return true;
       };
       // a register free for the whole interval, the highest-frequency copy
@@ -1860,19 +1825,10 @@ void Allocator::linearScan() {
       if (hintAt[x] < hintAt[x + 1]) {
         double best = 0;
         for (u32 h = hintAt[x]; h < hintAt[x + 1]; h++) {
-          u32 p = hints[h];
-          i32 r = isVreg(p) ? assign[p - VREG0] : inOrd[c].has(p) ? (i32)p
-                                                                  : -1;
-          if (r < 0 || !inOrd[c].has((u32)r) || !allowed(x, (u32)r) || !checkFree((u32)r))
+          i32 r = hintReg(hints[h], inOrd[c]);
+          if (r < 0 || !allowed(x, (u32)r) || !checkFree((u32)r))
             continue;
-          double w = 0;
-          for (u32 g = hintAt[x]; g < hintAt[x + 1]; g++) {
-            u32 q = hints[g];
-            i32 rq = isVreg(q) ? assign[q - VREG0] : inOrd[c].has(q) ? (i32)q
-                                                                     : -1;
-            if (rq == r)
-              w += hintW[g];
-          }
+          double w = hintWeight(x, r, inOrd[c]);
           if (w > best) {
             best = w;
             pick = r;
@@ -1885,10 +1841,8 @@ void Allocator::linearScan() {
         if (isVreg(p) && assign[p - VREG0] < 0) {
           u32 q = p - VREG0;
           for (u32 g = hintAt[q]; g < hintAt[q + 1] && pick < 0; g++) {
-            u32 p2 = hints[g];
-            i32 r = isVreg(p2) ? assign[p2 - VREG0] : inOrd[c].has(p2) ? (i32)p2
-                                                                       : -1;
-            if (r >= 0 && inOrd[c].has((u32)r) && allowed(x, (u32)r) && checkFree((u32)r) &&
+            i32 r = hintReg(hints[g], inOrd[c]);
+            if (r >= 0 && allowed(x, (u32)r) && checkFree((u32)r) &&
                 allowed(q, (u32)r) && (!fixed[r].n || live[q].intersect(fixed[r]) == NONE) &&
                 (!calls.n || !allocCallerSaved.has((u32)r) || live[q].intersect(calls) == NONE))
               pick = r;
@@ -2067,22 +2021,12 @@ void Allocator::linearScan() {
         const Ranges& ix = live[x];
         if (calls.n && (callClobSet.has(r) || vecCall(c, r)) && ix.intersect(calls) != NONE)
           return false;
-        if (fixed[r].n && ix.intersect(fixed[r]) != NONE)
-          return false;
-        for (u32 a : ri.alias[r])
-          if (fixed[a].n && ix.intersect(fixed[a]) != NONE)
-            return false;
         u32 pos = ix.start(), end = liveEnd[x];
         auto conflicts = [&](u32 q) -> bool {
+          if (fixed[q].n && ix.intersect(fixed[q]) != NONE)
+            return true;
           const Vec<RegSpan>& v = byReg[q];
-          u32 lo = 0, hi = v.n;
-          while (lo < hi) {
-            u32 mid = (lo + hi) >> 1;
-            if (v[mid].maxE < pos)
-              lo = mid + 1;
-            else
-              hi = mid;
-          }
+          u32 lo = lowerBoundIdx(0, v.n, [&](u32 m) { return v[m].maxE < pos; });
           for (u32 j = lo; j < v.n; j++) {
             if (v[j].s > end)
               break;
@@ -2106,39 +2050,19 @@ void Allocator::linearScan() {
             continue;
           u8 c = f.vclass[x];
           u32 cur = (u32)assign[x];
-          double curW = 0;
-          for (u32 g = hintAt[x]; g < hintAt[x + 1]; g++) {
-            u32 q = hints[g];
-            if (q == VREG0 + x)
-              continue;
-            i32 rq = isVreg(q) ? assign[q - VREG0] : inOrd[c].has(q) ? (i32)q
-                                                                     : -1;
-            if (rq == (i32)cur)
-              curW += hintW[g];
-          }
+          double bestW = hintWeight(x, (i32)cur, inOrd[c]);
           RegSet tried;
           tried.set(cur);
           i32 bestR = -1;
-          double bestW = curW;
           for (u32 h = hintAt[x]; h < hintAt[x + 1]; h++) {
             u32 p = hints[h];
             if (p == VREG0 + x)
               continue;
-            i32 r = isVreg(p) ? assign[p - VREG0] : inOrd[c].has(p) ? (i32)p
-                                                                    : -1;
+            i32 r = hintReg(p, inOrd[c]);
             if (r < 0 || tried.has((u32)r))
               continue;
             tried.set((u32)r);
-            double w = 0;
-            for (u32 g = hintAt[x]; g < hintAt[x + 1]; g++) {
-              u32 q = hints[g];
-              if (q == VREG0 + x)
-                continue;
-              i32 rq = isVreg(q) ? assign[q - VREG0] : inOrd[c].has(q) ? (i32)q
-                                                                       : -1;
-              if (rq == r)
-                w += hintW[g];
-            }
+            double w = hintWeight(x, r, inOrd[c]);
             if (w > bestW && regFree(x, c, (u32)r)) {
               bestW = w;
               bestR = r;
@@ -2161,14 +2085,7 @@ void Allocator::linearScan() {
                 break;
               }
             Vec<RegSpan>& newv = byReg[bestR];
-            u32 lo = 0, hi = newv.n;
-            while (lo < hi) {
-              u32 mid = (lo + hi) >> 1;
-              if (newv[mid].s < xs)
-                lo = mid + 1;
-              else
-                hi = mid;
-            }
+            u32 lo = lowerBoundIdx(0, newv.n, [&](u32 m) { return newv[m].s < xs; });
             u32 xe = liveEnd[x];
             u32 m = lo ? newv[lo - 1].maxE : 0;
             if (xe > m)
@@ -2520,19 +2437,6 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
   // Coalesce pure copy-relay vregs (only defined/used by copies, e.g. loop-latch
   // PHIs) into a non-interfering spilled copy-partner's home slot so the relay
   // does not reload from and store back to the same slot on every iteration.
-  auto rangesHit = [](const Ranges& a, const Ranges& b) -> bool {
-    const Range* ap = a.data();
-    const Range* bp = b.data();
-    u32 i = 0, j = 0;
-    while (i < a.n && j < b.n)
-      if (ap[i].e < bp[j].s)
-        i++;
-      else if (bp[j].e < ap[i].s)
-        j++;
-      else
-        return true;
-    return false;
-  };
   Vec<u8> pureCopy;
   pureCopy.assign(nv, 1);
   Vec<i32> relayPartner;
@@ -2587,7 +2491,7 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
       continue;
     bool hit = false;
     for (u32 z : slotUsers[(u32)s])
-      if (rangesHit(live[y], live[z])) {
+      if (live[y].intersect(live[z]) != NONE) {
         hit = true;
         break;
       }
@@ -3708,7 +3612,6 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
   if (!hasSpills && !f.level)
     return;
   Holds h(f, T);
-  Vec<MInst>& out = rsc.out;
   Vec<u8>& over = rsc.over;
   if (hasSpills)
     over.resize(f.slots.n);
@@ -3817,87 +3720,45 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       if (hasSpills)
         h.reset();
     }
-    if (!hasSpills) {
-      bool dropped = false;
-      u32 w = 0, ni = mb.insts.n;
-      for (u32 idx = 0; idx < ni; idx++) {
-        MInst m = mb.insts[idx];
-        if (m.op == OP_ASM) {
-          ct.reset();
-          mb.insts[w++] = m;
-          continue;
-        }
-        u32 cd, cs;
-        if (!(m.flags & MF_DBG) && !m.pred && T.isCopy(m, cd, cs) && cd < NPHYS && cs < NPHYS &&
-            T.ri.cls[cd] == T.ri.cls[cs]) {
-          if (!m.cfi && !(m.flags & (MF_VOL | MF_SIDE)) && ct.isSameCopy(cd, cs, m)) {
-            dropped = true;
-            continue;
-          }
-          ct.chainCopy(m, cd, cs);
-          ct.killCopy(cd);
-          if (!ct.aliases(cd, cs))
-            ct.setCopy(cd, cs, m);
-          mb.insts[w++] = m;
-          continue;
-        }
-        if (!(m.flags & MF_DBG) && ct.activeN) {
-          bool clobber = false;
-          uses.clear();
-          defs.clear();
-          instOperands(T, f, m, uses, defs, clobber);
-          ct.propUses(m, defs, clobber);
-          if (clobber)
-            ct.clobberCallCopy();
-          for (u32 d : defs)
-            if (d < NPHYS)
-              ct.killCopy(d);
-        }
-        mb.insts[w++] = m;
-      }
-      if (dropped)
-        mb.insts.n = w;
-      if (sideJump(T, mb.insts) == mb.insts.n)
-        saveExit(bi);
-      sweepDead(f, T, first, ct, over, uses, defs, mb.insts, false);
-      continue;
-    }
-    out.clear();
-    out.reserve(mb.insts.n);
-    for (MInst m : mb.insts) {
+    u32 w = 0, ni = mb.insts.n;
+    for (u32 idx = 0; idx < ni; idx++) {
+      MInst m = mb.insts[idx];
       if (m.op == OP_ASM) {
-        h.reset();
+        if (hasSpills)
+          h.reset();
         ct.reset();
-        out.push(m);
+        mb.insts[w++] = m;
         continue;
       }
-      i32 s = slotOf(f, m, first);
-      i32 r = s >= 0 ? spillStoreReg(T, m) : -1;
-      if (s >= 0 && isSpillLoad(T, m)) {
-        if (h.slot[m.r[0]] == s)
+      i32 s = hasSpills ? slotOf(f, m, first) : -1;
+      if (hasSpills && s >= 0) {
+        i32 r = spillStoreReg(T, m);
+        if (isSpillLoad(T, m)) {
+          if (h.slot[m.r[0]] == s)
+            continue;
+          // forwarded from another register that holds the slot
+          MInst c = m;
+          for (u32 x = 0; x < NPHYS; x++)
+            if (h.slot[x] == s && T.reloadCopy(m.r[0], x, c))
+              break;
+          h.forget(m.r[0]);
+          h.slot[m.r[0]] = s;
+          ct.killCopy(m.r[0]);
+          u32 cd, cs;
+          if (!c.pred && T.isCopy(c, cd, cs) && cd < NPHYS && cs < NPHYS &&
+              T.ri.cls[cd] == T.ri.cls[cs] && !ct.aliases(cd, cs))
+            ct.setCopy(cd, cs, c);
+          mb.insts[w++] = c;
           continue;
-        // forwarded from another register that holds the slot
-        MInst c = m;
-        for (u32 x = 0; x < NPHYS; x++)
-          if (h.slot[x] == s && T.reloadCopy(m.r[0], x, c))
-            break;
-        h.forget(m.r[0]);
-        h.slot[m.r[0]] = s;
-        ct.killCopy(m.r[0]);
-        u32 cd, cs;
-        if (!c.pred && T.isCopy(c, cd, cs) && cd < NPHYS && cs < NPHYS &&
-            T.ri.cls[cd] == T.ri.cls[cs] && !ct.aliases(cd, cs))
-          ct.setCopy(cd, cs, c);
-        out.push(c);
-        continue;
-      }
-      if (r >= 0) {
-        if (h.slot[(u32)r] == s)
+        }
+        if (r >= 0) {
+          if (h.slot[(u32)r] == s)
+            continue;
+          h.written(s);
+          h.slot[(u32)r] = s;
+          mb.insts[w++] = m;
           continue;
-        h.written(s);
-        h.slot[(u32)r] = s;
-        out.push(m);
-        continue;
+        }
       }
       u32 cd, cs;
       if (!(m.flags & MF_DBG) && !m.pred && T.isCopy(m, cd, cs) && cd < NPHYS && cs < NPHYS &&
@@ -3905,21 +3766,23 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         if (!m.cfi && !(m.flags & (MF_VOL | MF_SIDE)) && ct.isSameCopy(cd, cs, m))
           continue;
         ct.chainCopy(m, cd, cs);
-        i32 srcSlot = h.slot[cs];
-        h.after(m, s);
-        if (srcSlot >= 0 &&
-            (T.ri.cls[cd] == RC_INT ? !m.aux && !m.imm
-                                    : (T.fullCopy(m) || (T.ri.cls[cd] == RC_FP && !m.aux && !m.imm && f.slots[(u32)srcSlot].size <= 8))) &&
-            !ct.aliases(cd, cs))
-          h.slot[cd] = srcSlot;
+        if (hasSpills) {
+          i32 srcSlot = h.slot[cs];
+          h.after(m, s);
+          if (srcSlot >= 0 &&
+              (T.ri.cls[cd] == RC_INT ? !m.aux && !m.imm
+                                      : (T.fullCopy(m) || (T.ri.cls[cd] == RC_FP && !m.aux && !m.imm && f.slots[(u32)srcSlot].size <= 8))) &&
+              !ct.aliases(cd, cs))
+            h.slot[cd] = srcSlot;
+        }
         ct.killCopy(cd);
         if (!ct.aliases(cd, cs))
           ct.setCopy(cd, cs, m);
-        out.push(m);
+        mb.insts[w++] = m;
         continue;
       }
-      if (!(m.flags & MF_DBG)) {
-        if (s >= 0) {
+      if (!(m.flags & MF_DBG) && (hasSpills || ct.activeN)) {
+        if (hasSpills && s >= 0) {
           SchedInfo si;
           T.schedInfo(m, si);
           if (!si.load || si.store)
@@ -3931,25 +3794,25 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         instOperands(T, f, m, uses, defs, clobber);
         ct.propUses(m, defs, clobber);
         if (clobber) {
-          h.clobberCall();
+          if (hasSpills)
+            h.clobberCall();
           if (ct.activeN)
             ct.clobberCallCopy();
         }
         for (u32 d : defs)
           if (d < NPHYS) {
-            h.forget(d);
+            if (hasSpills)
+              h.forget(d);
             if (ct.activeN)
               ct.killCopy(d);
           }
       }
-      out.push(m);
+      mb.insts[w++] = m;
     }
-    if (sideJump(T, out) == out.n)
+    mb.insts.n = w;
+    if (sideJump(T, mb.insts) == mb.insts.n)
       saveExit(bi);
-    sweepDead(f, T, first, ct, over, uses, defs, out, true);
-    mb.insts.clear();
-    for (u32 k = 0; k < out.n; k++)
-      mb.insts.push(out[k]);
+    sweepDead(f, T, first, ct, over, uses, defs, mb.insts, hasSpills);
   }
 }
 

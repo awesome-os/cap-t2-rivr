@@ -896,6 +896,13 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
     impSym.push(symPre("__imp_", pre, fn, popped[k], 0, 0, 0, SYM_EXTERNAL));
   }
   Vec<u32> undefs;  // by name: 1 + symbol index (for undecorated external symbols)
+  auto internUndef = [&](::Sym name, u16 type) {
+    if (undefs.n <= name)
+      undefs.resize(name + 1);
+    if (!undefs[name])
+      undefs[name] = symPre(pre, "", S(name), -1, 0, 0, type, SYM_EXTERNAL) + 1;
+    return undefs[name] - 1;
+  };
   auto ensureUndef = [&](u8 skind, u32 sym) {
     if (skind == RS_FUNC) {
       if (o.funcs[sym].emitted || funcSym[sym] != ~0u)
@@ -903,26 +910,10 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
       i32 atVal = !w64 && o.ir && sym < o.ir->funcs.n && !o.ir->funcs[sym]->cConv
                       ? (i32)(o.ir->funcs[sym]->abi.argStack - (o.ir->funcs[sym]->sret ? w : 0))
                       : -1;
-      if (atVal >= 0) {
-        funcSym[sym] = symPre(pre, "", S(o.funcs[sym].name), atVal, 0, 0, SYM_FUNCTION, SYM_EXTERNAL);
-        return;
-      }
-      ::Sym name = o.funcs[sym].name;
-      if (undefs.n <= name)
-        undefs.resize(name + 1);
-      if (!undefs[name])
-        undefs[name] = symPre(pre, "", S(name), -1, 0, 0, SYM_FUNCTION, SYM_EXTERNAL) + 1;
-      funcSym[sym] = undefs[name] - 1;
-    } else if (skind == RS_DATA) {
-      if (o.dataSec[sym] != Global::NONE || extDataSym[sym] != ~0u)
-        return;
-      ::Sym name = o.dataName[sym];
-      if (undefs.n <= name)
-        undefs.resize(name + 1);
-      if (!undefs[name])
-        undefs[name] = symPre(pre, "", S(name), -1, 0, 0, 0, SYM_EXTERNAL) + 1;
-      extDataSym[sym] = undefs[name] - 1;
-    }
+      funcSym[sym] = atVal >= 0 ? symPre(pre, "", S(o.funcs[sym].name), atVal, 0, 0, SYM_FUNCTION, SYM_EXTERNAL)
+                                : internUndef(o.funcs[sym].name, SYM_FUNCTION);
+    } else if (skind == RS_DATA && o.dataSec[sym] == Global::NONE && extDataSym[sym] == ~0u)
+      extDataSym[sym] = internUndef(o.dataName[sym], 0);
   };
   for (const Reloc& r : o.relocs)
     ensureUndef(r.skind, r.sym);

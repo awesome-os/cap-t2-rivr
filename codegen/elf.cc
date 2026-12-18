@@ -326,56 +326,55 @@ struct ElfFile {
   }
 };
 
-// data objects and functions; built-in data and local functions are not exported
-void addSymbols(ElfFile& e, const Obj& o, u16 textIdx, const u16* secIdx, u64 textVA, const Layout& L, Vec<u32>& funcSym,
-                Vec<u32>& dataSym, const Vec<u16>* fSecOv = nullptr, const Vec<u32>* fOffOv = nullptr,
-                const Vec<u16>* dSecOv = nullptr, const Vec<u64>* dOffOv = nullptr) {
+// data objects and functions: locals first, then globals (built-in data and local functions are not exported)
+void addSymbols(ElfFile& e, const Obj& o, u16 textIdx, const u16* secIdx, u64 textVA, const Layout& L, u8 startBind,
+                Vec<u32>* funcSym = nullptr, Vec<u32>* dataSym = nullptr, u8 funcOther = STV_DEFAULT,
+                const Vec<u16>* fSecOv = nullptr, const Vec<u32>* fOffOv = nullptr,
+                const Vec<u16>* dSecOv = nullptr, const Vec<u64>* dOffOv = nullptr, u32 startOffOv = ~0u) {
   if (e.T.codeMap)
     e.local(e.T.codeMap, STT_NOTYPE, textIdx, textVA, 0);
   for (u32 off : o.literalWords) {
     e.local("$d", STT_NOTYPE, textIdx, textVA + off, 0);
     e.local(e.T.codeMap, STT_NOTYPE, textIdx, textVA + off + 4, 0);
   }
-  dataSym.assign(o.dataOff.n, 0);
-  for (u32 g = 0; g < o.dataOff.n; g++)
-    if (!o.dataExport[g] && o.dataSec[g] != Global::NONE) {
-      u16 si = (dSecOv && (*dSecOv)[g]) ? (*dSecOv)[g] : secIdx[o.dataSec[g]];
-      u64 va = (dSecOv && (*dSecOv)[g]) ? (*dOffOv)[g] : dataAddr(o, L, g);
-      u8 st = (g < o.dataTls.n && o.dataTls[g]) ? STT_TLS : STT_OBJECT;
-      dataSym[g] = e.localC(S(o.dataName[g]), st, si, va, o.dataSize[g]);
-    }
-  funcSym.resize(o.funcs.n);
-  for (u32 i = 0; i < o.funcs.n; i++)
-    if (o.funcs[i].emitted && o.funcs[i].local) {
-      u16 si = (fSecOv && (*fSecOv)[i]) ? (*fSecOv)[i] : textIdx;
-      u64 va = fOffOv ? (*fOffOv)[i] : textVA + o.funcs[i].off;
-      funcSym[i] = e.localC(S(o.funcs[i].name), STT_FUNC, si, va, o.funcs[i].size, o.funcs[i].other);
-    }
+  if (dataSym)
+    dataSym->assign(o.dataOff.n, 0);
+  if (funcSym)
+    funcSym->resize(o.funcs.n);
+  for (bool global : {false, true}) {
+    if (global && o.startSize)
+      e.globalC(e.T.startSym, startBind, STT_FUNC, textIdx,
+                textVA + (startOffOv != ~0u ? startOffOv : o.startOff), o.startSize);
+    for (u32 g = 0; g < o.dataOff.n; g++)
+      if ((bool)o.dataExport[g] == global && o.dataSec[g] != Global::NONE) {
+        u16 si = (dSecOv && (*dSecOv)[g]) ? (*dSecOv)[g] : secIdx[o.dataSec[g]];
+        u64 va = (dSecOv && (*dSecOv)[g]) ? (*dOffOv)[g] : dataAddr(o, L, g);
+        u8 st = (g < o.dataTls.n && o.dataTls[g]) ? STT_TLS : STT_OBJECT;
+        u32 idx = global ? e.globalIndex(e.globalC(S(o.dataName[g]), STB_GLOBAL, st, si, va, o.dataSize[g]))
+                         : e.localC(S(o.dataName[g]), st, si, va, o.dataSize[g]);
+        if (dataSym)
+          (*dataSym)[g] = idx;
+      }
+    for (u32 i = 0; i < o.funcs.n; i++)
+      if (o.funcs[i].emitted && (bool)o.funcs[i].local != global) {
+        u16 si = (fSecOv && (*fSecOv)[i]) ? (*fSecOv)[i] : textIdx;
+        u64 va = fOffOv ? (*fOffOv)[i] : textVA + o.funcs[i].off;
+        u32 idx = global ? e.globalIndex(e.globalC(S(o.funcs[i].name), STB_GLOBAL, STT_FUNC, si, va,
+                                                   o.funcs[i].size, (u8)(funcOther | o.funcs[i].other)))
+                         : e.localC(S(o.funcs[i].name), STT_FUNC, si, va, o.funcs[i].size, o.funcs[i].other);
+        if (funcSym)
+          (*funcSym)[i] = idx;
+      }
+  }
 }
 
-void addGlobals(ElfFile& e, const Obj& o, u16 textIdx, const u16* secIdx, u64 textVA, const Layout& L, u8 startBind,
-                Vec<u32>& funcSym, Vec<u32>* dataSym, u8 funcOther = STV_DEFAULT,
-                const Vec<u16>* fSecOv = nullptr, const Vec<u32>* fOffOv = nullptr,
-                const Vec<u16>* dSecOv = nullptr, const Vec<u64>* dOffOv = nullptr,
-                u32 startOffOv = ~0u) {
-  if (o.startSize)
-    e.globalC(e.T.startSym, startBind, STT_FUNC, textIdx, textVA + (startOffOv != ~0u ? startOffOv : o.startOff), o.startSize);
-  for (u32 g = 0; g < o.dataOff.n; g++)
-    if (o.dataExport[g] && o.dataSec[g] != Global::NONE) {
-      u16 si = (dSecOv && (*dSecOv)[g]) ? (*dSecOv)[g] : secIdx[o.dataSec[g]];
-      u64 va = (dSecOv && (*dSecOv)[g]) ? (*dOffOv)[g] : dataAddr(o, L, g);
-      u8 st = (g < o.dataTls.n && o.dataTls[g]) ? STT_TLS : STT_OBJECT;
-      u32 s = e.globalC(S(o.dataName[g]), STB_GLOBAL, st, si, va, o.dataSize[g]);
-      if (dataSym)
-        (*dataSym)[g] = e.globalIndex(s);
-    }
-  for (u32 i = 0; i < o.funcs.n; i++)
-    if (o.funcs[i].emitted && !o.funcs[i].local) {
-      u16 si = (fSecOv && (*fSecOv)[i]) ? (*fSecOv)[i] : textIdx;
-      u64 va = fOffOv ? (*fOffOv)[i] : textVA + o.funcs[i].off;
-      funcSym[i] = e.globalIndex(e.globalC(S(o.funcs[i].name), STB_GLOBAL, STT_FUNC, si, va,
-                                           o.funcs[i].size, (u8)(funcOther | o.funcs[i].other)));
-    }
+template <class Make>
+static u32 internUndef(Vec<u32>& byName, ::Sym name, Make&& make) {
+  if (byName.n <= name)
+    byName.resize(name + 1);
+  if (!byName[name])
+    byName[name] = make();
+  return byName[name];
 }
 
 // one RELA entry: offset, symbol and type, addend; a REL entry instead
@@ -471,10 +470,7 @@ void buildElf(Vec<u8>& out, Obj& o, ObjTarget& T, const Layout& L, bool debug) {
   u16 textIdx = e.addCoreSections(o, L, 64, secIdx, 0, textOff, roOff, dataOff);
   for (DebugSection& d : dbg)
     e.section(d.name, SHT_PROGBITS, 0, 0, d.data.n, 1, &d.data);
-  Vec<u32> funcSym;
-  Vec<u32> dataSym;
-  addSymbols(e, o, textIdx, secIdx, L.textVA, L, funcSym, dataSym);
-  addGlobals(e, o, textIdx, secIdx, L.textVA, L, STB_GLOBAL, funcSym, nullptr);
+  addSymbols(e, o, textIdx, secIdx, L.textVA, L, STB_GLOBAL);
 
   Vec<Seg> segs;
   segs.push(Seg{PT_LOAD, PF_R | PF_X, textOff, L.textVA, o.text.n});
@@ -513,48 +509,12 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
   Vec<u8> strs;
   strs.push(0);
   // Deduplicated BTF string table (prevents repeating file/section names per LineRow).
-  struct StrEnt {
-    u32 hash, off;
-  };
-  Vec<StrEnt> strTab;
-  u32 strCount = 0;
+  Vec<u32> strOff;
   auto addStr = [&](const char* s) -> u32 {
     if (!*s)
       return 0;
-    u32 h = 2166136261u;
-    for (const char* p = s; *p; p++)
-      h = (h ^ (u8)*p) * 16777619u;
-    if (strTab.n) {
-      u32 mask = strTab.n - 1;
-      for (u32 slot = h & mask; strTab[slot].off; slot = (slot + 1) & mask)
-        if (strTab[slot].hash == h && strcmp((const char*)&strs[strTab[slot].off], s) == 0)
-          return strTab[slot].off;
-    }
-    u32 off = strs.n;
-    for (const char* p = s; *p; p++)
-      strs.push((u8)*p);
-    strs.push(0);
-    if (!strTab.n || strCount * 2 >= strTab.n) {
-      u32 cap = strTab.n ? strTab.n * 2 : 64;
-      Vec<StrEnt> nt;
-      nt.assign(cap, StrEnt{0, 0});
-      u32 mask = cap - 1;
-      for (const StrEnt& e : strTab)
-        if (e.off) {
-          u32 sl = e.hash & mask;
-          while (nt[sl].off)
-            sl = (sl + 1) & mask;
-          nt[sl] = e;
-        }
-      strTab = std::move(nt);
-    }
-    u32 mask = strTab.n - 1;
-    u32 sl = h & mask;
-    while (strTab[sl].off)
-      sl = (sl + 1) & mask;
-    strTab[sl] = StrEnt{h, off};
-    strCount++;
-    return off;
+    ::Sym id = strtab.intern(std::string_view(s));
+    return internUndef(strOff, id, [&]() { return putZStr(strs, s); });
   };
   auto btfType = [&](u32 nameOff, u32 kind, u32 vlen, u32 sizeOrType) {
     types.u32_(nameOff);
@@ -672,14 +632,9 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
     Vec<Vec<LRec>> buckets;
     buckets.resize(1 + customCodeSyms.n);
     for (const LineRow& l : o.lines) {
-      u32 lo = 0, hi = spans.n;
-      while (lo < hi) {
-        u32 mid = lo + (hi - lo) / 2;
-        if (spans[mid].end <= l.off)
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
+      u32 lo = (u32)(std::lower_bound(spans.p, spans.p + spans.n, l.off,
+                                      [](const BSpan& s, u32 off) { return s.end <= off; }) -
+                     spans.p);
       if (lo < spans.n && l.off >= spans[lo].off && l.off < spans[lo].end) {
         u32 fi = spans[lo].fi;
         const char* fn = (l.file < srcFiles.n) ? srcFiles[l.file].name : "";
@@ -964,15 +919,10 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   auto routeData = [&](u8 sect, u64 off, i64& outOff) -> i32 {
     if (!dSpans.n)
       return -1;
-    u32 lo = 0, hi = dSpans.n;
-    while (lo < hi) {
-      u32 mid = lo + (hi - lo) / 2;
-      const DSpan& s = dSpans[mid];
-      if (s.sect < sect || (s.sect == sect && s.end <= off))
-        lo = mid + 1;
-      else
-        hi = mid;
-    }
+    u32 lo = (u32)(std::lower_bound(dSpans.p, dSpans.p + dSpans.n, off, [&](const DSpan& s, u64 v) {
+                     return s.sect < sect || (s.sect == sect && s.end <= v);
+                   }) -
+                   dSpans.p);
     if (lo < dSpans.n && dSpans[lo].sect == sect && off >= dSpans[lo].off && off < dSpans[lo].end) {
       outOff = (i64)(dSpans[lo].outOff + (off - dSpans[lo].off));
       return dSpans[lo].cIdx;
@@ -1005,14 +955,9 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     cDelta = 0;
     if (!filterText)
       return;
-    u32 lo = 0, hi = fSpans.n;
-    while (lo < hi) {
-      u32 mid = lo + (hi - lo) / 2;
-      if (fSpans[mid].end <= off)
-        lo = mid + 1;
-      else
-        hi = mid;
-    }
+    u32 lo = (u32)(std::lower_bound(fSpans.p, fSpans.p + fSpans.n, off,
+                                    [](const FSpan& s, u32 v) { return s.end <= v; }) -
+                   fSpans.p);
     if (lo < fSpans.n && off >= fSpans[lo].off && off < fSpans[lo].end) {
       cIdx = fSpans[lo].cIdx;
       cDelta = (i64)fOffOv[fSpans[lo].fi] - (i64)fSpans[lo].off;
@@ -1059,10 +1004,8 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
         }
     }
   }
-  Vec<u32> funcSym;
-  Vec<u32> dataSym;
-  addSymbols(e, o, textIdx, secIdx, 0, L0, funcSym, dataSym, &fSecOv, &fOffOv, &dSecOv, &dOffOv);
-  addGlobals(e, o, textIdx, secIdx, 0, L0, STB_WEAK, funcSym, &dataSym, STV_DEFAULT, &fSecOv, &fOffOv, &dSecOv, &dOffOv,
+  Vec<u32> funcSym, dataSym;
+  addSymbols(e, o, textIdx, secIdx, 0, L0, STB_WEAK, &funcSym, &dataSym, STV_DEFAULT, &fSecOv, &fOffOv, &dSecOv, &dOffOv,
              filterText ? 0u : ~0u);
   // functions and data the code uses that another object defines, one
   // symbol for the declarations of a name
@@ -1072,13 +1015,10 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     if (fn ? o.funcs[sym].emitted || funcSym[sym] : skind != RS_DATA || o.dataSec[sym] != Global::NONE || dataSym[sym])
       return;
     ::Sym name = fn ? o.funcs[sym].name : o.dataName[sym];
-    if (undefs.n <= name)
-      undefs.resize(name + 1);
-    if (!undefs[name]) {
+    (fn ? funcSym : dataSym)[sym] = internUndef(undefs, name, [&]() {
       u8 st = (!fn && sym < o.dataTls.n && o.dataTls[sym]) ? STT_TLS : STT_NOTYPE;
-      undefs[name] = e.globalIndex(e.globalC(S(name), STB_GLOBAL, st, 0, 0, 0));
-    }
-    (fn ? funcSym : dataSym)[sym] = undefs[name];
+      return e.globalIndex(e.globalC(S(name), STB_GLOBAL, st, 0, 0, 0));
+    });
   };
   for (const Reloc& r : o.relocs)
     undefined(r.skind, r.sym);
@@ -1355,14 +1295,11 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
   auto markUndefFunc = [&](u8 skind, u32 sym) {
     if ((skind != RS_FUNC && skind != RS_FDESC) || o.funcs[sym].emitted || funcPlt[sym] >= 0)
       return;
-    ::Sym nm = o.funcs[sym].name;
-    if (undefFnByName.n <= nm)
-      undefFnByName.resize(nm + 1);
-    if (!undefFnByName[nm]) {
-      undefFnByName[nm] = pltFuncs.n + 1;
-      pltFuncs.push(sym);
-    }
-    funcPlt[sym] = (i32)(undefFnByName[nm] - 1);
+    funcPlt[sym] = (i32)(internUndef(undefFnByName, o.funcs[sym].name, [&]() {
+                           pltFuncs.push(sym);
+                           return pltFuncs.n;
+                         }) -
+                         1);
   };
   for (const Reloc& r : o.relocs)
     markUndefFunc(r.skind, r.sym);
@@ -1385,13 +1322,10 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
     if (r.skind != RS_DATA || o.dataSec[r.sym] != Global::NONE || undefDataDyn[r.sym])
       continue;
     ::Sym nm = o.dataName[r.sym];
-    if (undefDataByName.n <= nm)
-      undefDataByName.resize(nm + 1);
-    if (!undefDataByName[nm]) {
+    undefDataDyn[r.sym] = internUndef(undefDataByName, nm, [&]() {
       dsyms.push(DynSym{false, true, r.sym, e.addCName(dynstr, S(nm))});
-      undefDataByName[nm] = dsyms.n + nlocal - 1;
-    }
-    undefDataDyn[r.sym] = undefDataByName[nm];
+      return dsyms.n + nlocal - 1;
+    });
   }
 
   for (const Reloc& r : o.relocs) {
@@ -1698,10 +1632,7 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
       e.owned[OWN_JMPREL].n != (u64)nplt * relEnt || e.owned[OWN_PLT].n != pltSize || e.owned[OWN_GOTPLT].n != gotPltSize)
     fatal("internal: dynamic ELF tables");
 
-  Vec<u32> funcSym;
-  Vec<u32> dataSym;
-  addSymbols(e, o, textIdx, secIdx, L.textVA, L, funcSym, dataSym);
-  addGlobals(e, o, textIdx, secIdx, L.textVA, L, STB_GLOBAL, funcSym, nullptr, defFuncOther);
+  addSymbols(e, o, textIdx, secIdx, L.textVA, L, STB_GLOBAL, nullptr, nullptr, defFuncOther);
   for (u32 f : pltFuncs)
     e.globalC(S(o.funcs[f].name), STB_GLOBAL, STT_FUNC, 0, 0, 0);
   Vec<Seg> segs;

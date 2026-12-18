@@ -222,65 +222,41 @@ struct Sched {
                                                    : 0;
         u32 extra = width && n.bytes ? (n.bytes - 1) / width : 0;
         n.lat = c.lat + extra + (n.load && n.cls != OC_LOAD && n.cls != OC_FLOAD ? C.of(OC_LOAD).lat : 0);
-        auto pushUse = [&](u32 r, bool a) {
+        auto pushReg = [&](u32 r, u8 fl, u32 lat) {
           regs.push(r);
-          flag.push((u8)a);
-          rlat.push(0);
+          flag.push(fl);
+          rlat.push(lat);
+        };
+        auto pushAliases = [&](u32 r, u32 lat) {
           if (r < NPHYS)
-            for (u32 al : T.ri.alias[r]) {
-              regs.push(al);
-              flag.push((u8)0);
-              rlat.push(0);
-            }
+            for (u32 al : T.ri.alias[r])
+              pushReg(al, 0, lat);
+        };
+        auto pushWithAliases = [&](u32 r, bool a, u32 lat) {
+          pushReg(r, (u8)a, lat);
+          pushAliases(r, lat);
         };
         for (u32 r : uses) {
           bool a = false;
           for (u32 x : addr)
             a |= x == r;
-          pushUse(r, a);
+          pushWithAliases(r, a, 0);
         }
         for (u32 r : si.uses)
-          pushUse(r, false);
+          pushWithAliases(r, false, 0);
         // defining a sub-register partially preserves any aliased super-register
         for (u32 r : defs)
-          if (r < NPHYS)
-            for (u32 al : T.ri.alias[r]) {
-              regs.push(al);
-              flag.push((u8)0);
-              rlat.push(0);
-            }
+          pushAliases(r, 0);
         for (u32 r : si.defs)
-          if (r < NPHYS)
-            for (u32 al : T.ri.alias[r]) {
-              regs.push(al);
-              flag.push((u8)0);
-              rlat.push(0);
-            }
+          pushAliases(r, 0);
         n.nu = regs.n - n.r0;
         u32 d0 = regs.n;
         for (u32 k = 0; k < defs.n; k++) {
           u32 l = k < si.defCls.n && si.defCls[k] != OC_NONE ? C.of(si.defCls[k]).lat : n.lat;
-          regs.push(defs[k]);
-          flag.push((u8)0);
-          rlat.push(l);
-          if (defs[k] < NPHYS)
-            for (u32 al : T.ri.alias[defs[k]]) {
-              regs.push(al);
-              flag.push((u8)0);
-              rlat.push(l);
-            }
+          pushWithAliases(defs[k], false, l);
         }
-        for (u32 r : si.defs) {
-          regs.push(r);
-          flag.push((u8)0);
-          rlat.push(n.lat);
-          if (r < NPHYS)
-            for (u32 al : T.ri.alias[r]) {
-              regs.push(al);
-              flag.push((u8)0);
-              rlat.push(n.lat);
-            }
-        }
+        for (u32 r : si.defs)
+          pushWithAliases(r, false, n.lat);
         n.nd = regs.n - d0;
         auto track = [&](u32 r) {
           if (r >= RES0) {

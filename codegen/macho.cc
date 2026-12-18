@@ -241,6 +241,43 @@ RIVR_NOINLINE void putNList(Vec<u8>& b, const NList& s) {
   put64(b, s.value);
 }
 
+static void buildMachoNLists(const Obj& o, ObjTarget& T, const Layout& L, u8 textSect, u8 roSect, u8 dataSect,
+                             u8 bssSect, bool synthAnon, Vec<u8>& strtab, Vec<NList>& locals, Vec<NList>& extdefs,
+                             Vec<u32>* funcSym = nullptr, Vec<u32>* dataSym = nullptr) {
+  strtab.push((u8)0);
+  if (funcSym)
+    funcSym->assign(o.funcs.n, ~0u);
+  if (dataSym)
+    dataSym->assign(o.dataSec.n, ~0u);
+  auto emit = [&](u32 nm, u8 sc, u64 addr, bool ext, Vec<u32>* map, u32 idx) {
+    u32 tag = ext ? (0x40000000u | extdefs.n) : locals.n;
+    (ext ? extdefs : locals).push(NList{nm, (u8)(ext ? (N_SECT | N_EXT) : N_SECT), sc, 0, addr});
+    if (map)
+      (*map)[idx] = tag;
+  };
+  for (u32 i = 0; i < o.funcs.n; i++)
+    if (o.funcs[i].emitted)
+      emit(putSymName(strtab, T, S(o.funcs[i].name)), textSect, L.textVA + o.funcs[i].off, !o.funcs[i].local, funcSym, i);
+  for (u32 i = 0; i < o.dataSec.n; i++) {
+    u8 sec = o.dataSec[i];
+    if (sec == Global::NONE || (!synthAnon && !o.dataName[i]))
+      continue;
+    u8 sc = sec == Global::RODATA ? roSect : sec == Global::BSS ? bssSect
+                                                                : dataSect;
+    if (!sc)
+      continue;
+    u32 nm;
+    if (o.dataName[i])
+      nm = putSymName(strtab, T, S(o.dataName[i]));
+    else {
+      char buf[32];
+      snprintf(buf, sizeof buf, "L_g%u", i);
+      nm = putZStr(strtab, buf);
+    }
+    emit(nm, sc, sectAddr(L, sec) + o.dataOff[i], o.dataExport[i] && o.dataName[i], dataSym, i);
+  }
+}
+
 RIVR_NOINLINE void putSymTable(Vec<u8>& img, u32 symOff, const Vec<NList>& locals, const Vec<NList>& extdefs,
                                const Vec<u8>& strtab, const Vec<NList>* undefs = nullptr) {
   padTo(img, symOff);
@@ -720,38 +757,10 @@ RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 b
 
   // Build symbol table (locals first, then extdefs)
   Vec<u8> strtab;
-  strtab.push((u8)0);
   Vec<NList> locals, extdefs;
-  u8 textSect = 1;
-  u8 roSect = hasRo ? 2 : 0;
   u8 dataSect = (o.relro.n || o.data.n) ? (u8)(textNsects + 1) : 0;
-  u8 bssSect = o.bss ? (u8)(textNsects + (dataSect ? 2 : 1)) : 0;
-  auto sectOf = [&](u8 s) -> u8 {
-    return s == Global::RODATA ? roSect : s == Global::BSS ? bssSect
-                                                           : dataSect;
-  };
-  for (u32 i = 0; i < o.funcs.n; i++) {
-    const ObjFunc& f = o.funcs[i];
-    if (!f.emitted)
-      continue;
-    u32 nm = putSymName(strtab, T, S(f.name));
-    if (!f.local)
-      extdefs.push(NList{nm, (u8)(N_SECT | N_EXT), textSect, 0, L.textVA + f.off});
-    else
-      locals.push(NList{nm, (u8)N_SECT, textSect, 0, L.textVA + f.off});
-  }
-  for (u32 i = 0; i < o.dataSec.n; i++) {
-    if (!o.dataName[i] || o.dataSec[i] == Global::NONE)
-      continue;
-    u8 sc = sectOf(o.dataSec[i]);
-    if (!sc)
-      continue;
-    u32 nm = putSymName(strtab, T, S(o.dataName[i]));
-    if (o.dataExport[i])
-      extdefs.push(NList{nm, (u8)(N_SECT | N_EXT), sc, 0, sectAddr(L, o.dataSec[i]) + o.dataOff[i]});
-    else
-      locals.push(NList{nm, (u8)N_SECT, sc, 0, sectAddr(L, o.dataSec[i]) + o.dataOff[i]});
-  }
+  buildMachoNLists(o, T, L, 1, hasRo ? 2 : 0, dataSect, o.bss ? (u8)(textNsects + (dataSect ? 2 : 1)) : 0,
+                   false, strtab, locals, extdefs);
   while (strtab.n % 8)
     strtab.push((u8)0);
 
@@ -921,15 +930,15 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   u64 dataVA = alignUp(roVA + o.rodata.n, dataSecAl);
   u64 bssVA = alignUp(dataVA + dataBuf.n, bssAl);
 
+  Layout L;
+  L.textVA = textVA;
+  L.roVA = roVA;
+  L.relroVA = dataVA;
+  L.dataVA = dataVA + dataOffInSeg;
+  L.bssVA = bssVA;
+  L.loadVA = roVA;
   Vec<DebugSection> dsecs;
   if (debug) {
-    Layout L;
-    L.textVA = textVA;
-    L.roVA = roVA;
-    L.relroVA = dataVA;
-    L.dataVA = dataVA + dataOffInSeg;
-    L.bssVA = bssVA;
-    L.loadVA = roVA;
     buildDwarf(o, T, L, dsecs);
     for (u32 k = 0; k < dsecs.n; k++)
       if (dsecs[k].data.n)
@@ -938,51 +947,9 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
 
   // Build symbol table: locals, extdefs, then undefs (so LC_DYSYMTAB ranges are exact)
   Vec<u8> strtab;
-  strtab.push((u8)0);
   Vec<NList> locals, extdefs, undefs;
   Vec<u32> funcSym, dataSym;  // temporary: (kind << 30) | idx (0 local, 1 extdef, 2 undef); ~0u unset
-  funcSym.assign(o.funcs.n, ~0u);
-  dataSym.assign(o.dataSec.n, ~0u);
-
-  for (u32 i = 0; i < o.funcs.n; i++) {
-    const ObjFunc& f = o.funcs[i];
-    if (!f.emitted)
-      continue;
-    u32 nm = putSymName(strtab, T, S(f.name));
-    if (!f.local) {
-      funcSym[i] = 0x40000000u | extdefs.n;
-      extdefs.push(NList{nm, (u8)(N_SECT | N_EXT), textSect, 0, textVA + f.off});
-    } else {
-      funcSym[i] = locals.n;
-      locals.push(NList{nm, (u8)N_SECT, textSect, 0, textVA + f.off});
-    }
-  }
-  for (u32 i = 0; i < o.dataSec.n; i++) {
-    u8 sec = o.dataSec[i];
-    if (sec == Global::NONE)
-      continue;
-    u8 msect = sec == Global::RODATA ? roSect : sec == Global::BSS ? bssSect
-                                                                   : dataSect;
-    u64 addr = sec == Global::RODATA  ? roVA + o.dataOff[i]
-               : sec == Global::RELRO ? dataVA + o.dataOff[i]
-               : sec == Global::DATA  ? dataVA + dataOffInSeg + o.dataOff[i]
-                                      : bssVA + o.dataOff[i];
-    if (o.dataExport[i] && o.dataName[i]) {
-      dataSym[i] = 0x40000000u | extdefs.n;
-      extdefs.push(NList{putSymName(strtab, T, S(o.dataName[i])), (u8)(N_SECT | N_EXT), msect, 0, addr});
-    } else {
-      u32 nm;
-      if (o.dataName[i]) {
-        nm = putSymName(strtab, T, S(o.dataName[i]));
-      } else {
-        char buf[32];
-        snprintf(buf, sizeof buf, "L_g%u", i);
-        nm = putZStr(strtab, buf);
-      }
-      dataSym[i] = locals.n;
-      locals.push(NList{nm, (u8)N_SECT, msect, 0, addr});
-    }
-  }
+  buildMachoNLists(o, T, L, textSect, roSect, dataSect, bssSect, true, strtab, locals, extdefs, &funcSym, &dataSym);
   Vec<u32> undefByName;  // Sym -> 1 + index in undefs
   auto ensureUndef = [&](u8 skind, u32 sym) {
     bool fn = skind == RS_FUNC;
