@@ -198,28 +198,46 @@ static bool hasAddress(Inst* x) {
   if (x->op == Op::Const || x->op == Op::Load || x->op == Op::Arg || isCall(x->op) || x->op == Op::Func)
     return false;
   const u32 BUDGET = 256;
-  static Vec<Inst*> work, seen;
-  work.clear();
-  seen.clear();
-  work.push(x);
-  while (work.n) {
-    Inst* v = work.back();
-    work.pop();
+  const u32 HT_SIZE = 512;
+  static Inst* ht[HT_SIZE];
+  static u16 used[BUDGET];
+  static Inst* work[BUDGET];
+  u32 nused = 0, nwork = 0;
+  auto clear = [&]() {
+    for (u32 i = 0; i < nused; i++)
+      ht[used[i]] = nullptr;
+  };
+  auto visit = [&](Inst* v) -> int {
     if (v->op == Op::Slot || v->op == Op::Global)
-      return true;
+      return 1;
     if (v->op == Op::Const || v->op == Op::Load || v->op == Op::Arg || isCall(v->op) || v->op == Op::Func)
-      continue;
-    bool dup = false;
-    for (Inst* s2 : seen)
-      dup |= s2 == v;
-    if (dup)
-      continue;
-    if (seen.n >= BUDGET)
-      return true;
-    seen.push(v);
-    for (Inst* a : v->args)
-      work.push(a);
+      return 0;
+    u32 h = (u32)(((uintptr_t)v >> 4) * 2654435761u) & (HT_SIZE - 1);
+    while (ht[h]) {
+      if (ht[h] == v)
+        return 0;
+      h = (h + 1) & (HT_SIZE - 1);
+    }
+    if (nused >= BUDGET)
+      return 1;
+    ht[h] = v;
+    used[nused++] = (u16)h;
+    work[nwork++] = v;
+    return 0;
+  };
+  if (visit(x)) {
+    clear();
+    return true;
   }
+  while (nwork) {
+    Inst* v = work[--nwork];
+    for (Inst* a : v->args)
+      if (visit(a)) {
+        clear();
+        return true;
+      }
+  }
+  clear();
   return false;
 }
 

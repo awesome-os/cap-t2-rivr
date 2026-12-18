@@ -404,6 +404,7 @@ struct Opt : OptEpochs {
     Repair repair;       // reused across dfaClone calls
     u32 reachGen = 0;
     u32 insts = 0;
+    u32 steps = 0;
     Block* target = nullptr;
     Inst* state = nullptr;  // from a case edge: the switch's value, case
     i64 stateV = 0;

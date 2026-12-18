@@ -5615,6 +5615,9 @@ void Opt::dfaSet(DfaPath& d, Inst* x, i64 v) {
 
 // the path continues into b from 'from'; true once the switch X is decided
 RIVR_NOINLINE bool Opt::dfaSearch(DfaPath& d, Block* from, Block* b, Block* X) {
+  const u32 DFA_STEPS = 256;
+  if (++d.steps > DFA_STEPS)
+    return false;
   if (d.self && d.canReachX[b->id] != d.reachGen)
     return false;
   if (d.on[b->id] || d.blocks.n >= DFA_PATH)
@@ -5633,6 +5636,7 @@ RIVR_NOINLINE bool Opt::dfaSearch(DfaPath& d, Block* from, Block* b, Block* X) {
   u32 setMark = d.setVals.n;
   u32 added = 0;
   bool ok = true, gone = false;
+  Inst* t = b->term();
   for (Inst* i : b->insts) {
     if (i->dead || i->op == Op::DbgValue)
       continue;
@@ -5648,7 +5652,7 @@ RIVR_NOINLINE bool Opt::dfaSearch(DfaPath& d, Block* from, Block* b, Block* X) {
         gone = d.stateGone = true;
       continue;
     }
-    if (i == b->term() || isC(i))
+    if (i == t || isC(i))
       continue;
     if (i->ty == IT_W && !(i->args.n && isFloatTy(i->args[0]->ty))) {
       if (binary(i->op) && dfaKnown(d, i->args[0], a) && dfaKnown(d, i->args[1], c) &&
@@ -5668,7 +5672,6 @@ RIVR_NOINLINE bool Opt::dfaSearch(DfaPath& d, Block* from, Block* b, Block* X) {
     added++;
   }
   d.insts += added;
-  Inst* t = b->term();
   i64 c;
   if (ok && d.insts <= DFA_INSTS && t) {
     if (b == X) {
@@ -5925,6 +5928,7 @@ bool Opt::dfaThread() {
         d.state = t->args[0];
         d.stateV = t->args[k]->imm;
         d.self = true;
+        d.steps = 0;
         bool found = dfaSearch(d, X, T, X);
         clearOn();
         if (found && grown + d.insts <= budget) {
@@ -5945,6 +5949,7 @@ bool Opt::dfaThread() {
           if (P == B || !pt || (pt->op == Op::CondBr && pt->tgt[0] == pt->tgt[1]) || pt->op == Op::Switch)
             continue;
           d.on[P->id] = 1;
+          d.steps = 0;
           bool found = dfaSearch(d, P, B, X);
           d.on[P->id] = 0;
           clearOn();
