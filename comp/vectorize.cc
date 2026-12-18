@@ -1216,7 +1216,13 @@ struct Vectorizer : VecBase {
         return __builtin_ctzll((u64)c->imm);
     return -1;
   }
-  bool extIsLane(Inst* x) { return x->imm >= 8 * S || fits(range(x->args[0]), (u32)x->imm, x->op == Op::SExt); }
+  // (the absolute difference of values that fit the bits fits them)
+  bool extIsLane(Inst* x) {
+    Inst *p, *q;
+    u32 w = (u32)x->imm;
+    return w >= 8 * S || fits(range(x->args[0]), w, x->op == Op::SExt) ||
+           (x->op == Op::ZExt && absDiff(x->args[0], p, q) && fits(range(p), w, false) && fits(range(q), w, false));
+  }
 
   RIVR_NOINLINE bool access(Inst* m) {
     bool st = m->op == Op::Store;
