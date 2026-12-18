@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,11 @@ extern char** environ;
 static int compares;
 
 #undef __attribute__
+struct __attribute__((packed)) PkPre { char a; int b; short c; };
+struct PkSuf { char a; int b; short c; } __attribute__((packed));
+struct AlMem { char a; int b __attribute__((aligned(16))); } __attribute__((aligned(32)));
+static int al_glob __attribute__((aligned(64))) = 7;
+static inline __attribute__((always_inline)) int add1(int x) { return x + 1; }
 static int ctor_sum = 0;
 __attribute__((constructor)) static void init_a(void) { ctor_sum += 10; }
 static void init_b(void) __attribute__((constructor));
@@ -76,6 +82,8 @@ int main(int argc, char** argv) {
   printf("%d %d %d\n", v > 0, errno == ERANGE, *end == 0);
   printf("%d %d\n", environ != NULL, getpid() > 1);
   fprintf(stderr, "%s", "");
+  printf("attrs %zu %zu %zu %zu %d %d\n", sizeof(struct PkPre), sizeof(struct PkSuf), sizeof(struct AlMem),
+         _Alignof(struct AlMem), ((uintptr_t)&al_glob & 63) == 0, add1(41));
   printf("ctor %d\n", ctor_sum);
   fputs("done\n", stdout);
   return fflush(stdout) ? EXIT_FAILURE : 0;

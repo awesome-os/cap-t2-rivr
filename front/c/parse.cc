@@ -67,6 +67,7 @@ struct Member_ {
   i32 field = -1;  // in StructDecl::fields, -1 for a bit-field
   u32 bit = 0;     // its first bit from the start of the struct, in memory order
   u32 bits = 0;
+  u32 align = 0;  // explicit member alignment (_Alignas / __attribute__((aligned)))
 };
 struct CStruct : StructDecl {
   Vec<Member_> members;
@@ -113,8 +114,9 @@ struct Declor {
 };
 struct Spec {
   Type* ty = nullptr;
-  bool cnst = false, inl = false, ctor = false, dtor = false;
-  u32 align = 0;  // _Alignas
+  bool cnst = false, inl = false, ctor = false, dtor = false, packed = false;
+  u32 align = 0;  // _Alignas / __attribute__((aligned))
+  Sym section = 0;
   u8 store = K_NONE;
 };
 
@@ -394,32 +396,83 @@ struct CParser {
     return e && e->k == Ent::Typedef;
   }
 
-  // attributes that only advise are skipped, those changing layout or
-  // linkage are errors
+  // attributes that only advise are skipped; layout/linkage ones are parsed
+  // or rejected when unsupported
   void attributes(Spec* sp = nullptr) {
     while (key() == K___attribute__) {
-      u32 from = ++at;
-      skipParens();
-      for (u32 i = from; i < at; i++) {
-        if (toks[i].k != T_IDENT)
+      at++;
+      if (!accept(T_LPAREN))
+        continue;
+      if (!accept(T_LPAREN)) {
+        // malformed single paren: skip to matching ')'
+        u32 d = 1;
+        while (d && k() != T_EOF) {
+          d += k() == T_LPAREN;
+          d -= k() == T_RPAREN;
+          at++;
+        }
+        continue;
+      }
+      while (k() != T_RPAREN && k() != T_EOF) {
+        if (accept(T_COMMA))
           continue;
-        std::string_view s = S(toks[i].s);
-        if (s.size() > 4 && s.substr(0, 2) == "__")
+        if (k() != T_IDENT) {
+          if (k() == T_LPAREN)
+            skipParens();
+          else
+            at++;
+          continue;
+        }
+        Loc al = loc();
+        std::string_view s = S(toks[at++].s);
+        if (s.size() > 4 && s.substr(0, 2) == "__" && s.substr(s.size() - 2) == "__")
           s = s.substr(2, s.size() - 4);
         if (s == "constructor") {
+          if (k() == T_LPAREN)
+            skipParens();
           if (sp)
             sp->ctor = true;
-          continue;
-        }
-        if (s == "destructor") {
+        } else if (s == "destructor") {
+          if (k() == T_LPAREN)
+            skipParens();
           if (sp)
             sp->dtor = true;
-          continue;
+        } else if (s == "always_inline") {
+          if (sp)
+            sp->inl = true;
+        } else if (s == "packed") {
+          if (sp)
+            sp->packed = true;
+        } else if (s == "aligned") {
+          u32 n = 16;  // default max fundamental alignment
+          if (accept(T_LPAREN)) {
+            i64 v = constInt("an alignment");
+            expect(T_RPAREN);
+            if (v <= 0 || (v & (v - 1)) || v > (1ll << 28))
+              cError(al, "not a valid alignment");
+            n = (u32)v;
+          }
+          if (sp && n > sp->align)
+            sp->align = n;
+        } else if (s == "section") {
+          if (accept(T_LPAREN)) {
+            if (k() != T_STR)
+              cError(loc(), "expected a section name string");
+            Sym sec = toks[at++].s;
+            expect(T_RPAREN);
+            if (sp)
+              sp->section = sec;
+          }
+        } else {
+          for (const char* bad : {"weak", "alias", "vector_size", "mode", "cleanup", "ms_abi", "regparm", "fastcall", "stdcall"})
+            if (s == bad)
+              cError(al, "the attribute '%s' is not supported yet", bad);
+          if (k() == T_LPAREN)
+            skipParens();
         }
-        for (const char* bad : {"packed", "aligned", "weak", "alias", "section", "vector_size", "mode", "cleanup", "ms_abi", "regparm", "fastcall", "stdcall"})
-          if (s == bad)
-            cError(toks[i].loc, "the attribute '%s' is not supported yet", bad);
       }
+      accept(T_RPAREN);
+      accept(T_RPAREN);
     }
   }
 
@@ -575,7 +628,8 @@ struct CParser {
   Type* structType() {
     u8 what = key();
     at++;
-    attributes();
+    Spec ssp;
+    attributes(&ssp);
     Loc l = loc();
     Sym tag = k() == T_IDENT && !key() ? toks[at++].s : 0;
     bool def = k() == T_LBRACE;
@@ -605,10 +659,74 @@ struct CParser {
     if (def) {
       if (t->sd->state)
         cError(l, "redefinition of '%s'", S(tag));
-      members((CStruct*)t->sd);
-      attributes();
+      CStruct* d = (CStruct*)t->sd;
+      members(d, ssp.packed);
+      bool wasPacked = ssp.packed;
+      attributes(&ssp);
+      if (ssp.packed && !wasPacked)
+        layoutStruct(d, true);
+      if (ssp.align > d->align) {
+        d->align = ssp.align;
+        d->size = alignUp(d->size, d->align);
+      }
     }
     return t;
+  }
+
+  void layoutStruct(CStruct* d, bool structPacked) {
+    u64 bit = 0, size = 0, packed = 0;
+    Vec<Field> fs;
+    d->align = 1;
+    for (Member_& x : d->members) {
+      Type* t = x.ty;
+      u32 al = structPacked ? 1u : t->align();
+      if (x.align > al)
+        al = x.align;
+      if (d->isUnion)
+        bit = 0;
+      if (x.bits) {
+        u64 unit = t->size() * 8;
+        if (!structPacked && bit / unit != (bit + x.bits - 1) / unit)
+          bit = alignUp(bit, unit);
+        x.bit = (u32)bit;
+        if (d->isUnion) {
+          Field f;
+          f.ty = unitType(t);
+          x.field = (i32)fs.n;
+          fs.push(f);
+        }
+        u64 lo = d->isUnion ? (bit + x.bits + 7) / 8 : bit / 8 > packed ? bit / 8
+                                                                        : packed;
+        bit += x.bits;
+        for (u64 b = lo; b < (bit + 7) / 8; b++) {
+          Field f;
+          f.name = strtab.intern("");
+          f.ty = types.tu8;
+          f.off = b;
+          fs.push(f);
+        }
+        if ((bit + 7) / 8 > packed)
+          packed = (bit + 7) / 8;
+      } else {
+        bit = alignUp(alignUp(bit, 8) / 8, al) * 8;
+        x.off = bit / 8;
+        x.field = (i32)fs.n;
+        Field f;
+        f.name = x.name;
+        f.ty = t;
+        f.off = x.off;
+        fs.push(f);
+        bit += t->size() * 8;
+        if (!d->isUnion)
+          packed = bit / 8;
+      }
+      if (x.name || !x.bits)
+        d->align = d->align > al ? d->align : al;
+      if ((bit + 7) / 8 > size)
+        size = (bit + 7) / 8;
+    }
+    d->fields = A.slice(fs);
+    d->size = alignUp(size, d->align);
   }
 
   // 6.7.2.1; bit-fields as the System V ABIs place them: in the next bits,
@@ -619,20 +737,23 @@ struct CParser {
                             : n == 4   ? types.tu32
                                        : types.tu64;
   }
-  void members(CStruct* d) {
+  void members(CStruct* d, bool structPacked) {
     d->state = 1;
     expect(T_LBRACE);
     u64 bit = 0, size = 0;
     Vec<Field> fs;
     u64 packed = 0;  // bytes of bit-fields already among the fields
-    auto place = [&](Member_& x) {
+    auto place = [&](Member_& x, bool mPacked) {
       Type* t = x.ty;
-      u32 al = t->align();
+      bool pk = structPacked || mPacked;
+      u32 al = pk ? 1u : t->align();
+      if (x.align > al)
+        al = x.align;
       if (d->isUnion)
         bit = 0;
       if (x.bits) {
         u64 unit = t->size() * 8;
-        if (bit / unit != (bit + x.bits - 1) / unit)
+        if (!pk && bit / unit != (bit + x.bits - 1) / unit)
           bit = alignUp(bit, unit);
         x.bit = (u32)bit;
         if (d->isUnion) {
@@ -684,13 +805,12 @@ struct CParser {
       specifiers(sp);
       if (sp.store)
         cError(loc(), "a member has no storage class");
-      if (sp.align > sp.ty->align())
-        cError(loc(), "_Alignas of members is not supported yet");
       if (accept(T_SEMI)) {
         if (sp.ty->kind == Type::Struct && std::string_view(S(sp.ty->sd->name)) == "anonymous") {
           Member_ x;
           x.ty = sp.ty;
-          place(x);
+          x.align = sp.align;
+          place(x, sp.packed);
         }
         continue;
       }
@@ -721,8 +841,10 @@ struct CParser {
         for (Member_& o : d->members)
           if (x.name && o.name == x.name)
             cError(dc.loc, "duplicate member '%s'", S(x.name));
-        place(x);
-        attributes();
+        Spec msp = sp;
+        attributes(&msp);
+        x.align = msp.align;
+        place(x, msp.packed);
       } while (accept(T_COMMA));
       expect(T_SEMI);
     }
@@ -2771,12 +2893,13 @@ struct CParser {
   }
   void variable(Declor& d, const Spec& sp, Vec<Stmt*>* out) {
     Sym link = asmName(d.name);
-    attributes();
+    Spec lsp = sp;
+    attributes(&lsp);
     noLongDouble(d.ty, d.loc);
     if (d.ty->kind == Type::Void)
       cError(d.loc, "'%s' is void", S(d.name));
-    if (out && sp.store != K_extern) {
-      localVar(d, sp, *out);
+    if (out && lsp.store != K_extern) {
+      localVar(d, lsp, *out);
       return;
     }
     bool stat = sp.store == K_static;
@@ -2811,8 +2934,10 @@ struct CParser {
     // the type as declared here, with the length known from before
     Ent* e = bind(d.name, Ent::Var_, d.ty->kind == Type::Array && !d.ty->len ? v->ty : d.ty, d.loc);
     e->var = v;
-    if (sp.align > v->align)
-      v->align = sp.align;
+    if (lsp.align > v->align)
+      v->align = lsp.align;
+    if (lsp.section)
+      v->section = lsp.section;
     if (sp.store != K_extern || init)
       x->tentative = true;
     if (init) {

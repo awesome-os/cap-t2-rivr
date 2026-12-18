@@ -179,16 +179,23 @@ struct ElfFile {
         secs[idx].off = off;
       }
     };
+    u64 secAl[4] = {16, 16, 16, 16};
+    if (o.ir)
+      for (u32 g = 0; g < o.dataSec.n && g < o.ir->globals.n; g++) {
+        u8 s = o.dataSec[g];
+        if (s < 4 && o.ir->globals[g].align > secAl[s])
+          secAl[s] = o.ir->globals[g].align;
+      }
     u16 textIdx = section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, L.textVA, o.text.n, textAlign, &o.text);
     fix(textIdx, textOff);
     if (o.rodata.n) {
-      secIdx[Global::RODATA] = section(".rodata", SHT_PROGBITS, SHF_ALLOC, L.roVA, o.rodata.n, 16, &o.rodata);
+      secIdx[Global::RODATA] = section(".rodata", SHT_PROGBITS, SHF_ALLOC, L.roVA, o.rodata.n, secAl[Global::RODATA], &o.rodata);
       fix(secIdx[Global::RODATA], roOff);
     }
     auto addRelro = [&]() {
       if (o.relro.n) {
         secIdx[Global::RELRO] = section(".data.rel.ro", SHT_PROGBITS, SHF_ALLOC | (mode ? SHF_WRITE : 0), L.relroVA,
-                                        o.relro.n, 16, &o.relro);
+                                        o.relro.n, secAl[Global::RELRO], &o.relro);
         fix(secIdx[Global::RELRO], roOff + (L.relroVA - L.roVA));
       }
     };
@@ -197,11 +204,11 @@ struct ElfFile {
     if (mode == 2 && dynIdx)
       *dynIdx = section(".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, dynVA, dynSize, is64 ? 8 : 4, dynData);
     if (o.data.n) {
-      secIdx[Global::DATA] = section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, L.dataVA, o.data.n, 16, &o.data);
+      secIdx[Global::DATA] = section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, L.dataVA, o.data.n, secAl[Global::DATA], &o.data);
       fix(secIdx[Global::DATA], dataOff);
     }
     if (o.bss) {
-      secIdx[Global::BSS] = section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, L.bssVA, o.bss, 16, nullptr);
+      secIdx[Global::BSS] = section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, L.bssVA, o.bss, secAl[Global::BSS], nullptr);
       fix(secIdx[Global::BSS], dataOff + (L.bssVA - L.dataVA));
     }
     if (mode == 1)
