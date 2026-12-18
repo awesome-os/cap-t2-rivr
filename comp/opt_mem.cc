@@ -935,7 +935,9 @@ void Opt::earlyCallTargets() {
       u32 p = c;
       for (; p > 0; p--) {
         Inst* i = b->insts[p - 1];
-        if (i->op == Op::Phi)
+        // arguments and call results stay where they are read (a pure op of
+        // the slice may become a call)
+        if (i->op == Op::Phi || i->op == Op::Arg || i->op == Op::CallRes)
           break;
         if (in[i->id] == n && isPure(i)) {
           for (Inst* a : i->args)
