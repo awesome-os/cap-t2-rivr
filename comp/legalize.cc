@@ -449,6 +449,13 @@ struct Legalizer {
     // the high half's, plus the low half's when the high half is 0
     case Op::Clz: {
       Pair x = P(a);
+      if (i->imm > 0 && (u64)i->imm <= H) {
+        Inst* lc = h(Op::Clz, x.lo);
+        lc->imm = i->imm;
+        lc->sign = i->sign;
+        setPair(i, lc, kh(0));
+        return nullptr;
+      }
       Inst *hc = h(Op::Clz, x.hi), *lc = h(Op::Clz, x.lo);
       hc->imm = lc->imm = H;
       setPair(i, h(Op::Add, hc, h(Op::And, toH(w(Op::Neg, w(Op::Eq, x.hi, kh(0))), true), lc)), kh(0));
@@ -456,6 +463,13 @@ struct Legalizer {
     }
     case Op::Ctz: {
       Pair x = P(a);
+      if (i->imm > 0 && (u64)i->imm <= H) {
+        Inst* lc = h(Op::Ctz, x.lo);
+        lc->imm = i->imm;
+        lc->sign = i->sign;
+        setPair(i, lc, kh(0));
+        return nullptr;
+      }
       Inst *lc = h(Op::Ctz, x.lo), *hc = h(Op::Ctz, x.hi);
       lc->imm = hc->imm = H;
       setPair(i, h(Op::Add, lc, h(Op::And, toH(w(Op::Neg, w(Op::Eq, x.lo, kh(0))), true), hc)), kh(0));
@@ -463,6 +477,12 @@ struct Legalizer {
     }
     case Op::Popcnt: {
       Pair x = P(a);
+      if (i->imm > 0 && (u64)i->imm <= H) {
+        Inst* lc = h(Op::Popcnt, x.lo);
+        lc->imm = i->imm;
+        setPair(i, lc, kh(0));
+        return nullptr;
+      }
       Inst *lc = h(Op::Popcnt, x.lo), *hc = h(Op::Popcnt, x.hi);
       lc->imm = hc->imm = H;
       setPair(i, h(Op::Add, lc, hc), kh(0));
@@ -470,6 +490,12 @@ struct Legalizer {
     }
     case Op::Bswap: {
       Pair x = P(a);
+      if (i->imm > 0 && (u64)i->imm <= H) {
+        Inst* lo = h(Op::Bswap, x.lo);
+        lo->imm = i->imm;
+        setPair(i, lo, kh(0));
+        return nullptr;
+      }
       Inst *lo = h(Op::Bswap, x.hi), *hi = h(Op::Bswap, x.lo);
       lo->imm = hi->imm = H;
       setPair(i, lo, hi);
@@ -477,6 +503,12 @@ struct Legalizer {
     }
     case Op::BitRev: {
       Pair x = P(a);
+      if (i->imm > 0 && (u64)i->imm <= H) {
+        Inst* lo = h(Op::BitRev, x.lo);
+        lo->imm = i->imm;
+        setPair(i, lo, kh(0));
+        return nullptr;
+      }
       Inst *lo = h(Op::BitRev, x.hi), *hi = h(Op::BitRev, x.lo);
       lo->imm = hi->imm = H;
       setPair(i, lo, hi);

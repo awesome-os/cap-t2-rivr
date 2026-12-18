@@ -226,6 +226,8 @@ struct Abi {
       if (a.size > 16 || g + ni > 6 || fr + nf > 8) {
         p.pieces.clear();
         imageWords(a, p);
+        if (a.align > 8)
+          st = (u32)alignUp(st, a.align);
         for (u32 k = 0; k < p.pieces.n; k++)
           stackSlot(8, false);
         return;
@@ -245,6 +247,8 @@ struct Abi {
         }
         fr = 8;
         imageWords(a, p);
+        if (a.align >= 16)
+          st = (u32)alignUp(st, 16);
         for (u32 k = 0; k < p.pieces.n; k++)
           stackSlot(8, false);
         return;
@@ -254,12 +258,16 @@ struct Abi {
         return;
       }
       imageWords(a, p);
+      if (a.align >= 16)
+        g = (g + 1) & ~1u;
       if (g + p.pieces.n <= 8) {
         for (u32 k = 0; k < p.pieces.n; k++)
           place(false);
         return;
       }
       g = 8;
+      if (a.align >= 16)
+        st = (u32)alignUp(st, 16);
       for (u32 k = 0; k < p.pieces.n; k++)
         stackSlot(8, false);
       return;

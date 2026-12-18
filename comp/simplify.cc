@@ -127,7 +127,7 @@ bool simplifyBinary(Op op, Inst* a, Inst* b, u32 wordBits, Simplified& s, u32 im
   }
   // float identities do not hold for NaN and signed zeros; vector ops do not
   // fold to scalar constants
-  if (a->ty != IT_W && a->ty != IT_I64)
+  if (a->ty != IT_W && a->ty != IT_I64 && a->ty != IT_I32)
     return false;
   u32 W = intBits(a->ty, wordBits);
   Inst* v = nullptr;

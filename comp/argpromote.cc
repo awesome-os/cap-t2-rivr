@@ -89,7 +89,7 @@ struct Promoter {
     return true;
   }
 
-  bool run(u32 firstNew) {
+  bool run() {
     u32 nf = M.funcs.n;
     // functions whose address is taken: as values in code or data
     Vec<u8> taken;
@@ -123,9 +123,9 @@ struct Promoter {
     dirty.assign(nf, 0);
     bool any = false;
     for (IRFunc* g : M.funcs) {
-      if (g->exported || taken[g->index] || g->sret || g->variadic || !calls[g->index].n)
+      if (g->exported || (M.hasMain && g->index == M.mainIdx) || taken[g->index] || g->sret || g->variadic || !calls[g->index].n)
         continue;
-      bool trimmed = g->index >= firstNew && trimArgs(g, calls[g->index]);
+      bool trimmed = trimArgs(g, calls[g->index]);
       if (promote(g, calls[g->index]) || trimmed) {
         any = true;
         dirty[g->index] = 1;
@@ -144,8 +144,8 @@ struct Promoter {
     Inst* c;
     IRFunc* f;
   };
-  // Specialization can leave holes in the parameter list. Reclassify
-  // the surviving IR pieces together, including any moved off the stack.
+  // Specialization or unused parameters can leave holes in the parameter list.
+  // Reclassify the surviving IR pieces together, including any moved off the stack.
   bool trimArgs(IRFunc* g, const Vec<Site>& cs) {
     if (!g->blocks.n || !g->nparams || g->abi.pop)
       return false;
@@ -391,6 +391,7 @@ struct Promoter {
 }  // namespace
 
 void promoteArgs(IRModule& m, u32 firstNew) {
+  (void)firstNew;
   Promoter p(m);
-  p.run(firstNew);
+  p.run();
 }
