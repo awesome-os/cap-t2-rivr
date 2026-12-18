@@ -142,8 +142,9 @@ void Opt::sroa() {
           if (!hasSt || partialLo || maxEnd >= hi)
             continue;
           i64 span = maxEnd - lo;
-          u32 nsz = span <= 1 ? 1 : span <= 2 ? 2
-                                              : 4;
+          u32 nsz = 1;
+          while (nsz < span)
+            nsz *= 2;
           if (nsz < u->size) {
             u->size = (u8)nsz;
             u->sign = false;

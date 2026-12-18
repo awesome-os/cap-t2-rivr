@@ -1,0 +1,37 @@
+// sroa narrowed a load to the bytes stores cover in a padded struct: a span
+// of five to seven bytes became four and lost the last field (fuzz 3200208)
+volatile u64 vseed = 3200208;
+u64 gsum;
+
+struct P0 {
+    i16 m0;
+    u16 m1;
+    i16 m2;
+    fn u64 mix() return 31 + (m2 as u64);
+}
+
+fn P0 mk(u64 x) {
+    P0 r;
+    r.m2 = (x >> 21) as i16;
+    r
+}
+
+struct P1 {
+    P0 m2;
+}
+
+P1 gs;
+
+fn init() {
+    gs.m2 = mk((vseed ^ 3) * 7 + 8);
+}
+
+fn sum() {
+    gsum = gsum * 31 + gs.m2.mix();
+}
+
+fn main() {
+    init();
+    sum();
+    printf("%u\n", gsum);
+}
