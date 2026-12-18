@@ -59,10 +59,14 @@ enum {
   DW_FORM_ref4 = 0x13,
   DW_FORM_exprloc = 0x18,
   DW_OP_addr = 0x03,
+  DW_OP_const2u = 0x0a,
+  DW_OP_const4u = 0x0c,
+  DW_OP_const8u = 0x0e,
   DW_OP_consts = 0x11,
   DW_OP_regx = 0x90,
   DW_OP_fbreg = 0x91,
   DW_OP_piece = 0x93,
+  DW_OP_form_tls_address = 0x9b,
   DW_OP_call_frame_cfa = 0x9c,
   DW_OP_implicit_value = 0x9e,
   DW_OP_stack_value = 0x9f,
@@ -580,9 +584,17 @@ void info(DebugSection& in, DebugSection& lc, DebugSection& rg, Ctx& c) {
     w.uleb(g.loc.file + 1);
     w.uleb(g.loc.line);
     w.u32_(tref[g.type]);
-    w.uleb(1 + w.asz);
-    w.u8_(DW_OP_addr);
-    w.global(g.global);
+    if (g.global < o.dataTls.n && o.dataTls[g.global]) {
+      w.uleb(2 + w.asz);
+      w.u8_(w.asz == 8 ? DW_OP_const8u : w.asz == 4 ? DW_OP_const4u
+                                                    : DW_OP_const2u);
+      w.addr(dataAddr(o, c.L, g.global) - c.L.tdataVA);
+      w.u8_(DW_OP_form_tls_address);
+    } else {
+      w.uleb(1 + w.asz);
+      w.u8_(DW_OP_addr);
+      w.global(g.global);
+    }
   }
 
   // the functions inlined into emitted code, inlined subroutines refer to them

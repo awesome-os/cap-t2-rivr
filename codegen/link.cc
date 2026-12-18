@@ -11,7 +11,7 @@ Layout layoutAt(const Obj& o, u64 textVA, u64 page) {
   L.relroVA = L.roVA + alignUp(o.rodata.n, 16);
   L.dataVA = L.roVA + alignUp(roBytes(o), page);
   u32 tlsAl = o.tlsAlign ? o.tlsAlign : 1;
-  L.tdataVA = L.dataVA + alignUp(o.data.n, tlsAl > 16 ? tlsAl : 16);
+  L.tdataVA = alignUp(L.dataVA + o.data.n, tlsAl > 16 ? tlsAl : 16);
   L.tbssVA = L.tdataVA + alignUp(o.tdata.n, tlsAl);
   L.bssVA = o.tdata.n ? L.tdataVA + alignUp(o.tdata.n, SECT_ALIGN) : L.dataVA + alignUp(o.data.n, SECT_ALIGN);
   L.tlsMemsz = (o.tdata.n || o.tbss) ? (L.tbssVA - L.tdataVA) + o.tbss : 0;

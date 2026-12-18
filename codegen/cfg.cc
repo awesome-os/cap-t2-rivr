@@ -808,6 +808,11 @@ u32 savePoint(const MFunc& f, const Vec<i32>& idom, const Vec<u8>& need, const V
 
 void frameNeed(MFunc& f, Target& T, const RegSet& regs, Vec<u8>& need, bool stopOnEntry) {
   need.assign(f.blocks.n, 0);
+  if (f.hasAlloca && need.n) {
+    need[0] = 1;
+    if (stopOnEntry)
+      return;
+  }
   static Vec<u32> uses, defs;
   auto has = [&](u32 r) { return T.ri.hasAny(regs, r); };
   for (u32 b = 0; b < f.blocks.n; b++) {

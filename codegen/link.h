@@ -17,6 +17,14 @@ struct Layout {
 
 // bytes of read-only data, the relocated ones included
 inline u64 roBytes(const Obj& o) { return o.relro.n ? alignUp(o.rodata.n, 16) + o.relro.n : o.rodata.n; }
+inline bool hasTlsData(const Obj& o) {
+  if (o.tdata.n || o.tbss)
+    return true;
+  for (u8 t : o.dataTls)
+    if (t)
+      return true;
+  return false;
+}
 Layout layoutAt(const Obj& o, u64 textVA, u64 page);
 Layout harvardLayout(const Obj& o, u64 textVA, u64 dataVA, u32 align);
 inline u64 layoutAddr(const Obj& o, const Layout& L, u32 sym) {

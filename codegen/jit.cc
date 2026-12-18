@@ -150,6 +150,8 @@ static void bindImports(const Obj& o, u8* iat) {
 void JitImage::load(Obj& o, ObjTarget& T, bool debug) {
   if (base)
     fatal("internal: JitImage already loaded");
+  if (hasTlsData(o))
+    fatal("TLS is not supported in JIT (%s)", T.name);
   u64 page = std::max<u64>((u64)sysconf(_SC_PAGESIZE), T.pageSize);
   u64 roSize = alignUp(roBytes(o), page);
   u64 textSize = alignUp(o.text.n, page);

@@ -191,7 +191,7 @@ struct Sched {
         Node& n = nodes.add();
         n.pos = p;
         n.cls = si.cls;
-        n.barrier = si.cls == OC_NONE || si.cls == OC_BRANCH || clob || m.cfi || m.pred || (m.flags & MF_HERE);
+        n.barrier = si.cls == OC_NONE || si.cls == OC_BRANCH || clob || m.cfi || m.pred || (m.flags & (MF_HERE | MF_SIDE));
         n.load = si.load;
         n.store = si.store;
         n.vol = m.flags & MF_VOL;

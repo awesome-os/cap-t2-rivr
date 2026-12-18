@@ -1447,7 +1447,7 @@ void foldCmpZero(Target& t, MFunc& f, u32 flagsRes, CmpFold& cf) {
         MInst& p = mb.insts[j];
         if (kill[j] || (p.flags & MF_DBG))
           continue;
-        if (cf.isBarrier(p.op))
+        if (p.op == OP_ASM || cf.isBarrier(p.op))
           break;
         si = SchedInfo{};
         t.schedInfo(p, si);

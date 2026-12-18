@@ -577,6 +577,8 @@ const char* baseName(const char* path) {
 
 // Shared builder for MH_EXECUTE (isExec = true) and MH_DYLIB (isExec = false)
 RIVR_NOINLINE bool writeMachoImage(const char* path, Obj& o, ObjTarget& T, u64 base, bool isExec, const char* soname, bool debug) {
+  if (hasTlsData(o))
+    fatal("TLS is not supported on Mach-O (%s)", T.name);
   const bool x64 = T.elfMachine == 62;
   const u64 page = T.pageSize;  // 0x4000 (arm64) or 0x1000 (x86-64)
   const char* ident = baseName(path);
@@ -868,6 +870,8 @@ bool writeMachoShared(const char* path, Obj& o, ObjTarget& T, const char* soname
 }
 
 bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
+  if (hasTlsData(o))
+    fatal("TLS is not supported on Mach-O (%s)", T.name);
   const bool x64 = T.elfMachine == 62;
   bool hasRo = o.rodata.n != 0;
   bool hasData = o.relro.n || o.data.n;

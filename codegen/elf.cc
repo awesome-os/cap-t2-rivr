@@ -430,7 +430,7 @@ Layout layoutFile(const Obj& o, u64 base, u64 page) {
   L.relroVA = L.roVA + alignUp(o.rodata.n, 16);
   L.dataVA = alignUp(L.roVA + roBytes(o), page) + f.data % page;
   u32 tlsAl = o.tlsAlign ? o.tlsAlign : 1;
-  L.tdataVA = L.dataVA + alignUp(o.data.n, tlsAl > 16 ? tlsAl : 16);
+  L.tdataVA = alignUp(L.dataVA + o.data.n, tlsAl > 16 ? tlsAl : 16);
   L.tbssVA = L.tdataVA + alignUp(o.tdata.n, tlsAl);
   L.bssVA = o.tdata.n ? L.tdataVA + alignUp(o.tdata.n, 16) : L.dataVA + alignUp(o.data.n, 16);
   L.tlsMemsz = (o.tdata.n || o.tbss) ? (L.tbssVA - L.tdataVA) + o.tbss : 0;
@@ -761,7 +761,10 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     }
   for (u32 g = 0; g < o.dataOff.n; g++)
     if (o.dataSec[g] != Global::NONE && g < o.dataSection.n && o.dataSection[g]) {
-      bool wr = o.dataSec[g] == Global::DATA || o.dataSec[g] == Global::BSS;
+      bool wr = o.dataSec[g] == Global::DATA || o.dataSec[g] == Global::BSS ||
+                o.dataSec[g] == Global::TDATA || o.dataSec[g] == Global::TBSS;
+      bool tls = o.dataSec[g] == Global::TDATA || o.dataSec[g] == Global::TBSS;
+      u8 fl = (u8)((wr ? 1 : 0) | (tls ? 2 : 0));
       i32 found = -1;
       for (u32 k = 0; k < cDataSyms.n; k++)
         if (cDataSyms[k] == o.dataSection[g]) {
@@ -770,9 +773,9 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
         }
       if (found < 0) {
         cDataSyms.push(o.dataSection[g]);
-        cDataWrite.push(wr ? 1 : 0);
-      } else if (wr) {
-        cDataWrite[(u32)found] = 1;
+        cDataWrite.push(fl);
+      } else {
+        cDataWrite[(u32)found] |= fl;
       }
     }
 
@@ -854,6 +857,7 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
       const Vec<u8>* src = o.dataSec[g] == Global::RODATA  ? &o.rodata
                            : o.dataSec[g] == Global::DATA  ? &o.data
                            : o.dataSec[g] == Global::RELRO ? &o.relro
+                           : o.dataSec[g] == Global::TDATA ? &o.tdata
                                                            : nullptr;
       u32 at = buf.n;
       buf.resize(at + (u32)sz);
@@ -862,10 +866,11 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
       else if (sz)
         memset(&buf[at], 0, (size_t)sz);
     }
-    u64 fl = SHF_ALLOC | (cDataWrite[c] ? SHF_WRITE : 0);
+    u64 fl = SHF_ALLOC | ((cDataWrite[c] & 1) ? SHF_WRITE : 0) | ((cDataWrite[c] & 2) ? SHF_TLS : 0);
     bool zero = true;
     for (u32 g = 0; g < o.dataOff.n; g++)
-      zero &= o.dataSec[g] == Global::BSS || o.dataSec[g] == Global::NONE || o.dataSection[g] != cDataSyms[c];
+      zero &= o.dataSec[g] == Global::BSS || o.dataSec[g] == Global::TBSS ||
+              o.dataSec[g] == Global::NONE || o.dataSection[g] != cDataSyms[c];
     std::string_view sn = S(cDataSyms[c]);
     u32 sht = zero ? SHT_NOBITS : SHT_PROGBITS;
     if (!zero && (sn == ".init_array" || sn.substr(0, 12) == ".init_array."))
@@ -1284,7 +1289,7 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
   // relSegSym: the local section symbol first (dynamic symbol 1)
   u32 nlocal = 1 + T.relSegSym, segName = T.relSegSym ? putZStr(dynstr, "__text_seg") : 0;
   // MIPS: the data last, in the order of their global GOT entries
-  bool mips = opt.shared && T.mipsDynamic;
+  bool mips = (opt.shared || opt.pie) && T.mipsDynamic;
   Vec<u32> dataDyn;
   dataDyn.resize(o.dataOff.n);
   auto funcSyms = [&]() {
@@ -1350,6 +1355,14 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
     undefDataDyn[r.sym] = undefDataByName[nm];
   }
 
+  for (const Reloc& r : o.relocs) {
+    if (r.skind == RS_DATA && o.dataSec[r.sym] == Global::NONE)
+      fatal("target '%s': direct code reference to undefined external data '%s' is not supported in dynamic ELF",
+            T.name, S(o.dataName[r.sym]));
+    if (opt.shared && r.skind == RS_DATA && r.sym < o.dataTls.n && o.dataTls[r.sym])
+      fatal("target '%s': thread-local storage is not supported in shared objects (-shared)", T.name);
+  }
+
   // the MIPS GOT: its reserved words, then a word per exported datum
   u64 gotOff = 0, gotEnd = 0;
   if (mips) {
@@ -1397,8 +1410,10 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
              (nplt ? 3 : 0) + (dtFlags ? 1 : 0) + (dtFlags1 ? 1 : 0) + (mips ? 6 : 0);
 
   // headers and tables, the code + .plt, read-only data, relro data ending at a page
+  bool hasTls = o.tdata.n || o.tbss;
+  u32 tlsAl = o.tlsAlign ? o.tlsAlign : 1;
   u32 ehsize = T.is64 ? 64 : 52, phsize = T.is64 ? 56 : 32;
-  u32 nph = (hasPhdr ? 1 : 0) + (hasInterp ? 1 : 0) + 6 + (o.rodata.n ? 1 : 0);
+  u32 nph = (hasPhdr ? 1 : 0) + (hasInterp ? 1 : 0) + 6 + (o.rodata.n ? 1 : 0) + (hasTls ? 1 : 0);
   u64 afterPhdr = ehsize + (u64)nph * phsize;
   u64 interpOff = afterPhdr;
   u64 hashOff = alignUp(hasInterp ? interpOff + interpData.n : afterPhdr, 8);
@@ -1421,7 +1436,10 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
   L.roVA = L.loadVA = base + roOff;
   L.relroVA = base + relroOff;
   L.dataVA = base + dataOff;
-  L.bssVA = L.dataVA + alignUp(o.data.n, 16);
+  L.tdataVA = alignUp(L.dataVA + o.data.n, tlsAl > 16 ? tlsAl : 16);
+  L.tbssVA = L.tdataVA + alignUp(o.tdata.n, tlsAl);
+  L.bssVA = o.tdata.n ? L.tdataVA + alignUp(o.tdata.n, 16) : L.dataVA + alignUp(o.data.n, 16);
+  L.tlsMemsz = hasTls ? (L.tbssVA - L.tdataVA) + o.tbss : 0;
   u64 pltVA = base + pltOff, dynVA = base + dynOff, gotPltVA = base + gotPltOff;
 
   for (u32 i = 0; i < o.funcs.n; i++)
@@ -1433,9 +1451,11 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
     Vec<u8> text0;
     appendBytes(text0, o.text);
     Layout Lm = L;
-    for (u64* va : {&Lm.textVA, &Lm.roVA, &Lm.relroVA, &Lm.dataVA, &Lm.bssVA, &Lm.loadVA})
+    for (u64* va : {&Lm.textVA, &Lm.roVA, &Lm.relroVA, &Lm.dataVA, &Lm.bssVA, &Lm.loadVA, &Lm.tdataVA, &Lm.tbssVA})
       *va += page;
+    Vec<DataReloc> savedDR = std::move(o.dataRelocs);
     link(o, T, Lm);
+    o.dataRelocs = std::move(savedDR);
     Vec<u8> moved = std::move(o.text);
     o.text = std::move(text0);
     link(o, T, L);
@@ -1507,14 +1527,17 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
   u8 defFuncOther = opt.shared ? STV_PROTECTED : STV_DEFAULT;
   for (u32 k = 0; k < dsyms.n; k++) {
     const DynSym& d = dsyms[k];
+    bool tls = !d.func && d.idx < o.dataTls.n && o.dataTls[d.idx];
     if (d.undef)
-      e.symbol(sy, ElfSym{d.name, (u8)(STB_GLOBAL << 4 | (d.func ? STT_FUNC : STT_OBJECT)), 0, 0, 0});
+      e.symbol(sy, ElfSym{d.name, (u8)(STB_GLOBAL << 4 | (d.func ? STT_FUNC : tls ? STT_TLS
+                                                                                  : STT_OBJECT)),
+                          0, 0, 0});
     else if (d.func)
       e.symbol(sy, ElfSym{d.name, STB_GLOBAL << 4 | STT_FUNC, textIdx, funcAddr(o, L, d.idx), o.funcs[d.idx].size,
                           (u8)(defFuncOther | o.funcs[d.idx].other)});
     else
-      e.symbol(sy, ElfSym{d.name, STB_GLOBAL << 4 | STT_OBJECT, secIdx[o.dataSec[d.idx]], dataAddr(o, L, d.idx),
-                          o.dataSize[d.idx]});
+      e.symbol(sy, ElfSym{d.name, (u8)(STB_GLOBAL << 4 | (tls ? STT_TLS : STT_OBJECT)), secIdx[o.dataSec[d.idx]],
+                          tls ? dataAddr(o, L, d.idx) - L.tdataVA : dataAddr(o, L, d.idx), o.dataSize[d.idx]});
     if (!d.undef) {
       u32 b = elfHash((const char*)&dynstr[d.name]) % nbucket;
       chain[k + nlocal] = bucket[b];
@@ -1561,7 +1584,8 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
       bool isSym = isSymbolic(r);
       if (isSym != (bool)sym || inGot(r) || (!isDyn && !isSym))
         continue;
-      u8* p = &(r.sect == Global::RELRO ? o.relro : o.data)[(u32)r.off];
+      u8* p = &(r.sect == Global::RELRO ? o.relro : r.sect == Global::TDATA ? o.tdata
+                                                                            : o.data)[(u32)r.off];
       i64 a = isSym ? r.addend : (i64)getN(p, W, T.bigEndian) - (T.relSegSym ? (i64)L.textVA : 0);
       if (isSym)
         setN(p, rel ? (u64)a : 0, W, T.bigEndian);
@@ -1648,10 +1672,14 @@ void buildElfDynamic(Vec<u8>& out, Obj& o, ObjTarget& T, const ElfDynOpts& opt, 
   segs.push(Seg{PT_LOAD, PF_R | PF_X, textOff, L.textVA, execEnd - textOff});
   if (o.rodata.n)
     segs.push(Seg{PT_LOAD, PF_R, roOff, L.roVA, o.rodata.n});
-  u64 fileEnd = o.data.n ? dataOff + o.data.n : gotPltSize ? gotPltOff + gotPltSize
-                                                           : dynOff + dynSize;
+  u64 fileEnd = o.tdata.n    ? (L.tdataVA - base) + o.tdata.n
+                : o.data.n   ? dataOff + o.data.n
+                : gotPltSize ? gotPltOff + gotPltSize
+                             : dynOff + dynSize;
   segs.push(Seg{PT_LOAD, PF_R | PF_W, relroOff, L.relroVA, fileEnd - relroOff, L.bssVA + o.bss - L.relroVA});
   segs.push(Seg{PT_DYNAMIC, PF_R | PF_W, dynOff, dynVA, dynSize});
+  if (hasTls)
+    segs.push(Seg{PT_TLS, PF_R, o.tdata.n ? L.tdataVA - base : 0, L.tdataVA, o.tdata.n, L.tlsMemsz, ~0ull, tlsAl});
   segs.push(Seg{PT_GNU_RELRO, PF_R, relroOff, L.relroVA, relroSize});
   segs.push(Seg{PT_GNU_STACK, PF_R | PF_W, 0, 0, 0});
   if (segs.n != nph)

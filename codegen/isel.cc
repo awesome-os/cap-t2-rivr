@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "codegen/isel.h"
+#include "comp/abi.h"
 
 ISel::ISel(IRModule& m, IRFunc& fn, MFunc& out) : M(m), f(fn), mf(out) { folded.resize(fn.nextId); }
 ISel::~ISel() = default;
@@ -1467,7 +1468,10 @@ bool ISel::keeps(Inst* w, Inst* l) {
   case Op::Call:
   case Op::CallInd:
   case Op::Syscall:
-  case Op::Asm: {
+  case Op::Asm:
+  case Op::AtomicRmw:
+  case Op::AtomicCmpXchg:
+  case Op::VaStart: {
     Inst* o = addrObject(l->args[0]);
     return readOnlyObject(M, o) || (o && o->op == Op::Slot && privateObj(o));
   }
@@ -1519,6 +1523,9 @@ RIVR_NOINLINE bool ISel::unchanged(Inst* l, u32 e) {
     case Op::CallInd:
     case Op::Syscall:
     case Op::Asm:
+    case Op::AtomicRmw:
+    case Op::AtomicCmpXchg:
+    case Op::VaStart:
       getObj();
       if (!calm)
         return false;
@@ -2202,12 +2209,43 @@ void ISel::run() {
   mf.hasAlloca = f.hasAlloca;
   if (mf.hasAlloca)
     for (Block* b : f.blocks)
-      for (Inst* i : b->insts)
-        if (!i->dead && (i->op == Op::Call || i->op == Op::CallInd)) {
-          u32 st = callSig(i).argStack;
-          if (st > mf.outArgs)
-            mf.outArgs = st;
+      for (Inst* i : b->insts) {
+        if (i->dead)
+          continue;
+        u32 st = 0;
+        if (i->op == Op::Call || i->op == Op::CallInd) {
+          st = callSig(i).argStack;
+        } else if (i->op == Op::Syscall && tgt && tgt->pe) {
+          Vec<AbiArg> ps;
+          for (Inst* a : i->args) {
+            AbiArg& p = ps.add();
+            p.ty = a->ty;
+            p.size = a->ty == IT_F32 ? 4 : a->ty == IT_F64 ? 8
+                                                           : M.wordBits / 8;
+          }
+          AbiArg r;
+          r.ty = IT_W;
+          r.size = M.wordBits / 8;
+          AbiSig s;
+          abiSignature(M, ps, r, s);
+          st = tgt->is64 && s.argStack < 32 ? 32 : s.argStack;
+        } else if (i->op == Op::MemCopy || i->op == Op::MemSet) {
+          Vec<AbiArg> ps;
+          for (u32 k = 0; k < 3; k++) {
+            AbiArg& p = ps.add();
+            p.ty = IT_W;
+            p.size = M.wordBits / 8;
+          }
+          AbiArg r;
+          r.ty = IT_W;
+          r.size = M.wordBits / 8;
+          AbiSig s;
+          abiSignature(M, ps, r, s);
+          st = s.argStack;
         }
+        if (st > mf.outArgs)
+          mf.outArgs = st;
+      }
   // jump tables follow the code
   tables.resize(f.blocks.n);
   u32 nb = f.blocks.n;

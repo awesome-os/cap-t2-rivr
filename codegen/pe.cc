@@ -81,6 +81,7 @@ const u64 DLL_BASE = 0x10000000, DLL_BASE64 = 0x180000000;
 // unwind operations, the bytes a prologue's code offset reaches
 enum : u8 { UWOP_ALLOC_LARGE = 1,
             UWOP_ALLOC_SMALL = 2,
+            UWOP_SET_FPREG = 3,
             UWOP_SAVE_NONVOL = 4,
             UWOP_SAVE_NONVOL_FAR = 5,
             UWOP_SAVE_XMM128 = 8,
@@ -242,19 +243,26 @@ struct Unwind {
   struct Part {
     u32 begin, end;
     i64 cfa;
+    u8 fpReg;
     u32 s, ns, c, nc;
   };
   u32 textRva, rva;
   Vec<Range> ranges;
   Vec<u8> infos;
   Vec<Saved> saves, kept, all;
-  Vec<i64> marks;  // remembered states: the CFA and count of each one's saves in kept
+  Vec<i64> marks;  // remembered states: the CFA, frame register and count of each one's saves in kept
   Vec<Code> codes;
   Vec<Part> parts;
   Vec<u32> own;     // the infos of the function at hand, one after the other
   Vec<u32> chains;  // where infos name the range they chain to
   i64 cfa = 8;
+  u8 fpReg = 0;
   bool open = false;
+
+  static u8 x64Reg(u16 dwarf) {
+    static const u8 gp[] = {0, 2, 1, 3, 6, 7, 5, 4};
+    return dwarf < countof(gp) ? gp[dwarf] : (u8)dwarf;
+  }
 
   // a scaled 16-bit operand, or the far form's 32 bits
   RIVR_NOINLINE void code(u32 off, u8 op, u8 info, i64 v, u32 scale) {
@@ -274,9 +282,8 @@ struct Unwind {
   // DWARF's rax rdx rcx rbx rsi rdi rbp rsp and xmm0 at 17 as the machine's
   // numbers; the slot's offset from rsp of a frame with the CFA at frame
   void save(const Saved& s, u32 off, i64 frame) {
-    static const u8 gp[] = {0, 2, 1, 3, 6, 7, 5, 4};
     if (s.reg < 16)
-      code(off, UWOP_SAVE_NONVOL, s.reg < countof(gp) ? gp[s.reg] : (u8)s.reg, frame + s.val, 8);
+      code(off, UWOP_SAVE_NONVOL, x64Reg(s.reg), frame + s.val, 8);
     else if (s.reg >= 17 && s.reg < 33)
       code(off, UWOP_SAVE_XMM128, (u8)(s.reg - 17), frame + s.val, 16);
   }
@@ -286,13 +293,15 @@ struct Unwind {
     parts.back().ns++;
   }
   RIVR_NOINLINE void start(u32 at) {
-    if (cfa == 8 && !saves.n)
+    if (cfa == 8 && !saves.n && !fpReg)
       return;
     open = true;
-    parts.push(Part{at, at, cfa, all.n, 0, codes.n, 0});
+    parts.push(Part{at, at, cfa, fpReg, all.n, 0, codes.n, 0});
     alloc(cfa - 8);
     for (const Saved& s : saves)
       add(s, 0);
+    if (fpReg)
+      codes.push(Code{0, UWOP_SET_FPREG, 0, 0, 0});
   }
   RIVR_NOINLINE void close(u32 end) {
     if (!open)
@@ -312,12 +321,12 @@ struct Unwind {
     start(at);
   }
   // an unwind info of the codes from c on, last first; chained to range to
-  RIVR_NOINLINE u32 info(u32 c, const Range* to) {
+  RIVR_NOINLINE u32 info(u32 c, u8 fp, const Range* to) {
     u32 at = infos.n;
     put8(infos, to ? 1 | 4 << 3 : 1);  // version 1, UNW_FLAG_CHAININFO
     put8(infos, codes.n > c ? (u8)codes.back().off : 0);
     put8(infos, 0);
-    put8(infos, 0);  // no frame register
+    put8(infos, fp);  // frame register (low 4 bits), scaled offset 0 (high 4 bits)
     for (u32 k = codes.n; k-- > c;) {
       const Code& x = codes[k];
       put8(infos, (u8)x.off);
@@ -360,7 +369,7 @@ struct Unwind {
     for (u32 j = 0; j < parts.n; j++) {
       const Part p = parts[j], &first = parts[0];
       u32 c = p.c, n = codes.n;
-      bool chain = j && p.cfa >= first.cfa;
+      bool chain = j && !first.fpReg && !p.fpReg && p.cfa >= first.cfa;
       for (u32 k = 0; k < first.ns; k++)
         chain = chain && has(p, all[first.s + k]);
       if (chain) {
@@ -376,7 +385,7 @@ struct Unwind {
         c = n;
       }
       Range r{textRva + p.begin, textRva + p.end, 0};
-      r.info = info(c, chain ? &ranges[ranges.n - j] : nullptr);
+      r.info = info(c, p.fpReg, chain ? &ranges[ranges.n - j] : nullptr);
       ranges.push(r);
       codes.resize(n);
     }
@@ -386,6 +395,7 @@ struct Unwind {
   }
   RIVR_NOINLINE void function(u32 off, u32 size, const Vec<CfiEvent>& cfi) {
     cfa = 8;
+    fpReg = 0;
     open = false;
     saves.clear();
     kept.clear();
@@ -396,6 +406,19 @@ struct Unwind {
         cfa = e.val;
         turn(e.off);
         break;
+      case CFI_CFAREG: {
+        u8 nr = (e.reg < 16 && e.reg != 7) ? x64Reg(e.reg) : 0;
+        cfa = e.val;
+        if (nr && !fpReg && open && (e.off == parts.back().begin || (parts.n == 1 && e.off - parts[0].begin <= PROLOG_MAX))) {
+          fpReg = nr;
+          parts.back().fpReg = nr;
+          codes.push(Code{e.off - parts.back().begin, UWOP_SET_FPREG, 0, 0, 0});
+        } else {
+          fpReg = nr;
+          turn(e.off);
+        }
+        break;
+      }
       case CFI_SAVE: {
         Saved s{e.reg, e.val};
         u32 k = 0;
@@ -423,12 +446,15 @@ struct Unwind {
         break;
       case CFI_REMEMBER:
         marks.push(cfa);
+        marks.push(fpReg);
         marks.push(saves.n);
         for (const Saved& s : saves)
           kept.push(s);
         break;
       case CFI_RESTATE: {
         u32 n = (u32)marks.back();
+        marks.pop();
+        fpReg = (u8)marks.back();
         marks.pop();
         cfa = marks.back();
         marks.pop();
@@ -751,6 +777,8 @@ RIVR_NOINLINE void addPeCoreSections(Vec<Sect>& secs, const Obj& o, const Layout
 // pass, with the C name as the linker's alternative (/ALTERNATENAME).
 // @feat.00 says that no exception handler is in the code (/SAFESEH)
 bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
+  if (hasTlsData(o))
+    fatal("TLS is not supported on PE/COFF (%s)", T.name);
   bool w64 = T.is64;
   u32 w = w64 ? 8 : 4;
   const char* pre = w64 ? "" : "_";
@@ -993,6 +1021,8 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
 
 // an executable or a DLL (shared) at base; fixed: not to be moved
 static bool writeImage(const char* path, Obj& o, ObjTarget& T, u64 base, bool debug, bool fixed, bool shared) {
+  if (hasTlsData(o))
+    fatal("TLS is not supported on PE (%s)", T.name);
   u64 page = T.pageSize;
   bool w64 = T.is64;
   u32 w = w64 ? 8 : 4, optHeader = OPT_HEADER + (w64 ? OPT_WIDE : 0);

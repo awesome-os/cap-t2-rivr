@@ -3918,7 +3918,7 @@ static RIVR_NOINLINE void sinkPostCallCopies(MFunc& f, Target& T) {
 // entry/fast-path uses stay in caller-saved registers.
 static RIVR_NOINLINE void shrinkWrapSplit(MFunc& f, Target& T) {
   u32 nb = f.blocks.n, nv = f.nvregs - VREG0;
-  if (nb < 2 || !nv)
+  if (nb < 2 || !nv || f.hasAlloca)
     return;
   Vec<u8> need;
   frameNeed(f, T, T.ri.calleeSaved, need, true);
