@@ -2786,9 +2786,9 @@ RIVR_NOINLINE Inst* Opt::insertAt(Block* b, u32 at, Op op, u8 ty, const Loc& loc
   return f->emitAt(b, at, op, ty, loc, a, c, d);
 }
 
-// Lower small constant-size external memcpy/memset/memmove calls into inline
-// loads and stores before SROA and inlining (so local byte-pun buffers like
-// memcpy(&d, &u, 8) promote into registers and small helpers inline cleanly).
+// Lower small constant-size external mem* and str* calls into inline loads,
+// stores and comparisons before SROA and inlining (so local byte-pun buffers
+// like memcpy(&d, &u, 8) promote into registers and small helpers inline).
 RIVR_NOINLINE void Opt::inlineMemCalls() {
   if (M.level < 2)
     return;
@@ -2801,53 +2801,90 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
   ::Sym sMemset = strtab.intern("memset");
   ::Sym sMemmove = strtab.intern("memmove");
   ::Sym sMemcmp = strtab.intern("memcmp");
+  ::Sym sStrlen = strtab.intern("strlen");
+  ::Sym sStrcpy = strtab.intern("strcpy");
+  ::Sym sStpcpy = strtab.intern("stpcpy");
+  ::Sym sStrncpy = strtab.intern("strncpy");
+  ::Sym sStrcmp = strtab.intern("strcmp");
+  ::Sym sStrncmp = strtab.intern("strncmp");
+  ::Sym sStrchr = strtab.intern("strchr");
+
+  auto roString = [&](Inst* p, const u8*& data, u64& len) -> bool {
+    i64 off = 0;
+    if (p->op == Op::Add && isC(p->args[1])) {
+      off = p->args[1]->imm;
+      p = p->args[0];
+    }
+    if (p->op != Op::Global || off < 0 || (u32)p->imm >= M.globals.n)
+      return false;
+    const Global& g = M.globals[(u32)p->imm];
+    if (g.sect != Global::RODATA || g.undef || g.refs.n || (u64)off >= g.data.n)
+      return false;
+    for (u64 k = (u64)off; k < g.data.n; k++) {
+      if (g.data[k] == 0) {
+        data = g.data.p + off;
+        len = k - (u64)off;
+        return true;
+      }
+    }
+    return false;
+  };
+  auto knownReadable = [&](Inst* p, u64 need) -> bool {
+    i64 off = 0;
+    if (p->op == Op::Add && isC(p->args[1])) {
+      off = p->args[1]->imm;
+      p = p->args[0];
+    }
+    if (off < 0)
+      return false;
+    u64 sz = 0;
+    if (p->op == Op::Slot && (u32)p->imm < f->slots.n)
+      sz = f->slots[(u32)p->imm].size;
+    else if (p->op == Op::Global && (u32)p->imm < M.globals.n && !M.globals[(u32)p->imm].undef)
+      sz = M.globals[(u32)p->imm].size;
+    return (u64)off <= sz && need <= sz - (u64)off;
+  };
+  auto onlyEqZero = [](Inst* x, auto& self) -> bool {
+    for (Inst* u : x->users) {
+      if (u->dead || u->op == Op::DbgValue)
+        continue;
+      if ((u->op == Op::Eq || u->op == Op::Ne) && (isK(u->args[0], 0) || isK(u->args[1], 0)))
+        continue;
+      if ((u->op == Op::CondBr || u->op == Op::Select) && u->args[0] == x)
+        continue;
+      if ((u->op == Op::SExt || u->op == Op::ZExt) && u->imm >= 8 && self(u, self))
+        continue;
+      return false;
+    }
+    return true;
+  };
+
   for (Block* b : f->blocks) {
     for (u32 j = 0; j < b->insts.n; j++) {
       Inst* i = b->insts[j];
-      if (i->dead || i->op != Op::Call || i->args.n != 3 || (u32)i->imm >= M.funcs.n)
+      if (i->dead || i->op != Op::Call || i->ty != IT_W || (u32)i->imm >= M.funcs.n)
         continue;
       IRFunc* callee = M.funcs[(u32)i->imm];
       if (callee->blocks.n)
         continue;
       ::Sym nm = callee->name;
-      bool isCopy = nm == sMemcpy, isSet = nm == sMemset, isMove = nm == sMemmove, isCmp = nm == sMemcmp;
-      if (!isCopy && !isSet && !isMove && !isCmp)
+      bool isCopy = nm == sMemcpy && i->args.n == 3;
+      bool isSet = nm == sMemset && i->args.n == 3;
+      bool isMove = nm == sMemmove && i->args.n == 3;
+      bool isCmp = nm == sMemcmp && i->args.n == 3;
+      bool isStrlen = nm == sStrlen && i->args.n == 1;
+      bool isStrcpy = (nm == sStrcpy || nm == sStpcpy) && i->args.n == 2;
+      bool isStrncpy = nm == sStrncpy && i->args.n == 3;
+      bool isStrcmp = (nm == sStrcmp && i->args.n == 2) || (nm == sStrncmp && i->args.n == 3);
+      bool isStrchr = nm == sStrchr && i->args.n == 2;
+      if (!isCopy && !isSet && !isMove && !isCmp && !isStrlen && !isStrcpy && !isStrncpy && !isStrcmp && !isStrchr)
         continue;
-      Inst *dst = i->args[0], *src = i->args[1], *len = i->args[2];
-      if (dst->ty != IT_W || src->ty != IT_W || len->ty != IT_W || !isC(len))
+      bool allW = true;
+      for (Inst* a : i->args)
+        allW &= a->ty == IT_W;
+      if (!allW)
         continue;
-      u64 n = (u64)len->imm;
-      if (n == 0) {
-        if (isCmp) {
-          Inst* z = insertAt(b, j, Op::Const, IT_W, i->loc);
-          z->imm = 0;
-          j++;
-          replace(i, z);
-        } else {
-          replace(i, dst);
-        }
-        continue;
-      }
-      if (isCmp) {
-        if (n > maxMove)
-          continue;
-        // Only lower memcmp when every real user tests equality/inequality with 0.
-        bool onlyEq0 = true;
-        for (Inst* u : i->users) {
-          if (u->dead || u->op == Op::DbgValue)
-            continue;
-          if ((u->op == Op::Eq || u->op == Op::Ne) && (isK(u->args[0], 0) || isK(u->args[1], 0)))
-            continue;
-          if ((u->op == Op::CondBr || u->op == Op::Select) && u->args[0] == i)
-            continue;
-          onlyEq0 = false;
-          break;
-        }
-        if (!onlyEq0)
-          continue;
-      }
-      if ((isCopy && n > maxCopy) || (isMove && n > maxMove) || (isSet && (n > maxSet || !isC(src))))
-        continue;
+
       u32 at = j;
       auto ptrAt = [&](Inst* base, u64 off) -> Inst* {
         if (!off)
@@ -2856,67 +2893,18 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         k->imm = canonW((i64)off, M.wordBits);
         return insertAt(b, at++, Op::Add, IT_W, i->loc, base, k);
       };
-      if (isCmp) {
-        Inst* diff = nullptr;
-        Inst *la0 = nullptr, *lb0 = nullptr;
-        u32 nc = 0;
-        for (u64 off = 0; off < n;) {
-          u32 c = maxChunk;
-          while (c > n - off)
-            c >>= 1;
-          Inst* la = insertAt(b, at++, Op::Load, IT_W, i->loc, ptrAt(dst, off));
-          la->size = (u8)c;
-          la->aux = 1;
-          la->tc = TC_ANY;
-          Inst* lb = insertAt(b, at++, Op::Load, IT_W, i->loc, ptrAt(src, off));
-          lb->size = (u8)c;
-          lb->aux = 1;
-          lb->tc = TC_ANY;
-          if (!nc) {
-            la0 = la;
-            lb0 = lb;
-          } else {
-            if (nc == 1)
-              diff = insertAt(b, at++, Op::Xor, IT_W, i->loc, la0, lb0);
-            Inst* x = insertAt(b, at++, Op::Xor, IT_W, i->loc, la, lb);
-            diff = insertAt(b, at++, Op::Or, IT_W, i->loc, diff, x);
-          }
-          nc++;
-          off += c;
-        }
-        Inst* res;
-        if (nc == 1) {
-          res = insertAt(b, at++, Op::Ne, IT_W, i->loc, la0, lb0);
-        } else {
-          Inst* z = insertAt(b, at++, Op::Const, IT_W, i->loc);
-          z->imm = 0;
-          res = insertAt(b, at++, Op::Ne, IT_W, i->loc, diff, z);
-        }
-        j = at;
-        replace(i, res);
-        continue;
-      }
-      if (isSet) {
-        u64 pat = (u8)src->imm * 0x0101010101010101ull;
-        for (u64 off = 0; off < n;) {
-          u32 c = maxChunk;
-          while (c > n - off)
-            c >>= 1;
-          Inst* v = insertAt(b, at++, Op::Const, IT_W, i->loc);
-          v->imm = canonW((i64)(pat & lowMask(c * 8)), M.wordBits);
-          Inst* st = insertAt(b, at++, Op::Store, IT_VOID, i->loc, ptrAt(dst, off), v);
-          st->size = (u8)c;
-          st->aux = 1;
-          st->tc = TC_ANY;
-          off += c;
-        }
-      } else {
+      auto emitConst = [&](i64 val) -> Inst* {
+        Inst* c = insertAt(b, at++, Op::Const, IT_W, i->loc);
+        c->imm = canonW(val, M.wordBits);
+        return c;
+      };
+      auto emitCopy = [&](Inst* dst, Inst* src, u64 n) {
         // Load all chunks before storing so memmove is overlap-safe.
         Inst* vals[16];
         u32 sz[16];
         u64 offs[16];
         u32 nc = 0;
-        for (u64 off = 0; off < n;) {
+        for (u64 off = 0; off < n && nc < countof(vals);) {
           u32 c = maxChunk;
           while (c > n - off)
             c >>= 1;
@@ -2936,7 +2924,200 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
           st->aux = 1;
           st->tc = TC_ANY;
         }
+      };
+      auto emitSet = [&](Inst* dst, u8 byte, u64 n) {
+        u64 pat = (u64)byte * 0x0101010101010101ull;
+        for (u64 off = 0; off < n;) {
+          u32 c = maxChunk;
+          while (c > n - off)
+            c >>= 1;
+          Inst* v = emitConst((i64)(pat & lowMask(c * 8)));
+          Inst* st = insertAt(b, at++, Op::Store, IT_VOID, i->loc, ptrAt(dst, off), v);
+          st->size = (u8)c;
+          st->aux = 1;
+          st->tc = TC_ANY;
+          off += c;
+        }
+      };
+      auto emitCmpEq = [&](Inst* a, Inst* bPtr, u64 n) -> Inst* {
+        Inst* diff = nullptr;
+        Inst *la0 = nullptr, *lb0 = nullptr;
+        u32 nc = 0;
+        for (u64 off = 0; off < n;) {
+          u32 c = maxChunk;
+          while (c > n - off)
+            c >>= 1;
+          Inst* la = insertAt(b, at++, Op::Load, IT_W, i->loc, ptrAt(a, off));
+          la->size = (u8)c;
+          la->aux = 1;
+          la->tc = TC_ANY;
+          Inst* lb = insertAt(b, at++, Op::Load, IT_W, i->loc, ptrAt(bPtr, off));
+          lb->size = (u8)c;
+          lb->aux = 1;
+          lb->tc = TC_ANY;
+          if (!nc) {
+            la0 = la;
+            lb0 = lb;
+          } else {
+            if (nc == 1)
+              diff = insertAt(b, at++, Op::Xor, IT_W, i->loc, la0, lb0);
+            Inst* x = insertAt(b, at++, Op::Xor, IT_W, i->loc, la, lb);
+            diff = insertAt(b, at++, Op::Or, IT_W, i->loc, diff, x);
+          }
+          nc++;
+          off += c;
+        }
+        return nc == 1 ? insertAt(b, at++, Op::Ne, IT_W, i->loc, la0, lb0)
+                       : insertAt(b, at++, Op::Ne, IT_W, i->loc, diff, emitConst(0));
+      };
+
+      if (isStrlen) {
+        const u8* data;
+        u64 len;
+        if (!roString(i->args[0], data, len))
+          continue;
+        Inst* r = emitConst((i64)len);
+        j = at;
+        replace(i, r);
+        continue;
       }
+      if (isStrchr) {
+        const u8* data;
+        u64 len;
+        if (!isC(i->args[1]) || !roString(i->args[0], data, len))
+          continue;
+        u8 ch = (u8)i->args[1]->imm;
+        u64 found = len + 1;
+        for (u64 k = 0; k <= len; k++) {
+          if (data[k] == ch) {
+            found = k;
+            break;
+          }
+        }
+        Inst* r = found <= len ? ptrAt(i->args[0], found) : emitConst(0);
+        j = at;
+        replace(i, r);
+        continue;
+      }
+      if (isStrcpy) {
+        const u8* data;
+        u64 len;
+        if (!roString(i->args[1], data, len) || len + 1 > maxCopy)
+          continue;
+        if (len == 0)
+          emitSet(i->args[0], 0, 1);
+        else
+          emitCopy(i->args[0], i->args[1], len + 1);
+        Inst* r = nm == sStpcpy ? ptrAt(i->args[0], len) : i->args[0];
+        j = at;
+        replace(i, r);
+        continue;
+      }
+      if (isStrncpy) {
+        const u8* data;
+        u64 slen;
+        if (!isC(i->args[2]) || !roString(i->args[1], data, slen))
+          continue;
+        u64 n = (u64)i->args[2]->imm;
+        if (n > maxCopy)
+          continue;
+        u64 copyN = slen < n ? slen : n;
+        if (copyN)
+          emitCopy(i->args[0], i->args[1], copyN);
+        if (n > copyN)
+          emitSet(ptrAt(i->args[0], copyN), 0, n - copyN);
+        j = at;
+        replace(i, i->args[0]);
+        continue;
+      }
+      if (isStrcmp) {
+        bool hasN = i->args.n == 3;
+        u64 lim = ~0ull;
+        if (hasN) {
+          if (!isC(i->args[2]))
+            continue;
+          lim = (u64)i->args[2]->imm;
+          if (lim == 0) {
+            Inst* z = emitConst(0);
+            j = at;
+            replace(i, z);
+            continue;
+          }
+        }
+        const u8 *da = nullptr, *db = nullptr;
+        u64 la = 0, lb = 0;
+        bool ra = roString(i->args[0], da, la);
+        bool rb = roString(i->args[1], db, lb);
+        if (ra && rb) {
+          i64 diff = 0;
+          u64 n = (la < lb ? la : lb) + 1;
+          if (n > lim)
+            n = lim;
+          for (u64 k = 0; k < n; k++) {
+            if (da[k] != db[k]) {
+              diff = (i64)da[k] - (i64)db[k];
+              break;
+            }
+          }
+          Inst* r = emitConst(diff);
+          j = at;
+          replace(i, r);
+          continue;
+        }
+        if (!ra && !rb)
+          continue;
+        Inst* ptr = ra ? i->args[1] : i->args[0];
+        Inst* lit = ra ? i->args[0] : i->args[1];
+        u64 slen = ra ? la : lb;
+        if (slen == 0) {
+          Inst* ld = insertAt(b, at++, Op::Load, IT_W, i->loc, ptr);
+          ld->size = 1;
+          ld->sign = false;
+          ld->tc = TC_ANY;
+          Inst* r = ra ? insertAt(b, at++, Op::Sub, IT_W, i->loc, emitConst(0), ld) : ld;
+          j = at;
+          replace(i, r);
+          continue;
+        }
+        u64 cmpN = slen + 1;
+        if (cmpN > lim)
+          cmpN = lim;
+        if (cmpN > maxMove || !onlyEqZero(i, onlyEqZero) || !knownReadable(ptr, cmpN))
+          continue;
+        Inst* res = emitCmpEq(ptr, lit, cmpN);
+        j = at;
+        replace(i, res);
+        continue;
+      }
+
+      Inst *dst = i->args[0], *src = i->args[1], *len = i->args[2];
+      if (!isC(len))
+        continue;
+      u64 n = (u64)len->imm;
+      if (n == 0) {
+        if (isCmp) {
+          Inst* z = emitConst(0);
+          j = at;
+          replace(i, z);
+        } else {
+          replace(i, dst);
+        }
+        continue;
+      }
+      if (isCmp) {
+        if (n > maxMove || !onlyEqZero(i, onlyEqZero))
+          continue;
+        Inst* res = emitCmpEq(dst, src, n);
+        j = at;
+        replace(i, res);
+        continue;
+      }
+      if ((isCopy && n > maxCopy) || (isMove && n > maxMove) || (isSet && (n > maxSet || !isC(src))))
+        continue;
+      if (isSet)
+        emitSet(dst, (u8)src->imm, n);
+      else
+        emitCopy(dst, src, n);
       j = at;
       replace(i, dst);
     }

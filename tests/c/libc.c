@@ -115,6 +115,33 @@ int main(int argc, char** argv) {
   printf("c23 %d %d %d %lu %d %d %u %u %u %u %u %d %d %u %u\n", (int)ov1, (int)ov2, (int)ov3, ur, ws[0], ws[1], old1,
          old2, old3, old4, old5, (int)cas1, (int)cas2, exp2, atomic_load(&au));
   printf("ctor %d\n", ctor_sum);
+  {
+    extern char* stpcpy(char*, const char*);
+    char sb[32];
+    memset(sb, 'X', sizeof sb);
+    char* p1 = strcpy(sb, "hello world");
+    int c1 = strcmp(sb, "hello world") == 0;
+    int c2 = strcmp(sb, "hello worlX") != 0;
+    int c3 = strncmp(sb, "hello", 5) == 0;
+    int c4 = strncmp(sb, "xxxxx", 0) == 0;
+    char* p2 = stpcpy(sb, "abc");
+    int c5 = (p2 == sb + 3) && strcmp(sb, "abc") == 0;
+    strcpy(sb, "");
+    int c6 = strcmp(sb, "") == 0 && strcmp("", sb) == 0;
+    sb[0] = (char)0xff;
+    sb[1] = 0;
+    int c7 = strcmp(sb, "") > 0 && strcmp("", sb) < 0;
+    memset(sb, 'Z', 10);
+    strncpy(sb, "hi", 6);
+    int c8 = sb[0] == 'h' && sb[1] == 'i' && sb[2] == 0 && sb[5] == 0 && sb[6] == 'Z';
+    strncpy(sb, "abcdef", 3);
+    int c9 = sb[0] == 'a' && sb[1] == 'b' && sb[2] == 'c' && sb[3] == 0;
+    const char* s = "hello";
+    printf("str %zu %zu %zu %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", strlen("hello"), strlen(""),
+           strlen(s + 2), p1 == sb, c1, c2, c3, c4, c5, c6, c7, c8, c9, (int)(strchr(s, 'l') - s),
+           (int)(strchr(s, '\0') - s), strchr(s, 'z') == NULL,
+           (strcmp("abc", "abd") < 0) + (strcmp("abd", "abc") > 0) * 2 + (strcmp("abc", "abc") == 0) * 4);
+  }
   fputs("done\n", stdout);
   return fflush(stdout) ? EXIT_FAILURE : 0;
 }
