@@ -5367,6 +5367,8 @@ void Opt::thread() {
       for (Inst* i : b->insts)
         threadBudget += !i->dead && i->op != Op::DbgValue;
     threadBudget = 16 + threadBudget / 8;
+    if (threadBudget > 256)
+      threadBudget = 256;
   }
   bool domDirty = true;
   auto needDom = [&]() {
@@ -5855,7 +5857,8 @@ bool Opt::dfaThread() {
   for (Block* b : f->blocks)
     for (Inst* i : b->insts)
       ops += !i->dead && i->op != Op::Phi && i->op != Op::DbgValue && !isC(i);
-  const u32 budget = ops * 2 < 2048u ? ops * 2 : 2048u;
+  const u32 cap = ops > 1024u ? 256u : 512u;
+  const u32 budget = ops * 2 < cap ? ops * 2 : cap;
   const u32 DFA_TOTAL_STEPS = 16384;
   u32 totalSteps = 0;
   DfaPath d(*this);
