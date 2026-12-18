@@ -153,6 +153,7 @@ enum Op : u16 {
   VSUB16,
   VMIN16,
   VMAX16,
+  ABS,  // Dreg = ABS Dreg, saturating (IR Abs aux 1)
   // both halves by imm (1 to 15): to the left, right with zeros, right with the sign
   VSHL16,
   VSHRL16,

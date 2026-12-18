@@ -72,6 +72,7 @@ static constexpr char names[] =
     "vsub16\0"
     "vmin16\0"
     "vmax16\0"
+    "abs\0"
     "vshl16\0"
     "vshrl16\0"
     "vshra16\0"
@@ -128,6 +129,8 @@ BFIN::BFIN() {
   // leading zeros (SIGNBITS), 2x16-bit DSP SIMD in R0-R7. No hardware divider
   // or FPU.
   features = FT_MUL | FT_SELECT | FT_CLOOP | FT_VEC | FT_CLZ;
+  // ABS saturates at 0x80000000 (Programming Reference 15-3)
+  satAbs = true;
   cloop = CL_NOCALL | CL_DEC | CL_LATCH;
   // correct code for every silicon revision of the anomaly lists
   baseExts = "wa245,wa371,wa426,wa506";
@@ -1123,6 +1126,9 @@ struct BfinEmit : Emitter {
       break;
     case VMAX16:
       e32(0xC406, (u16)(((m.r[0] & 7) << 9) | ((m.r[1] & 7) << 3) | (m.r[2] & 7)));
+      break;
+    case ABS:
+      e32(0xC407, (u16)(0x8000 | ((m.r[0] & 7) << 9) | ((m.r[1] & 7) << 3)));
       break;
     case VMIN16:
       e32(0xC406, (u16)(0x4000 | ((m.r[0] & 7) << 9) | ((m.r[1] & 7) << 3) | (m.r[2] & 7)));

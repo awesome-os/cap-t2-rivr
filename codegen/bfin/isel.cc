@@ -629,6 +629,10 @@ struct Sel : ISel {
       break;
     // ABS (V) saturates: the wrapping one is the greater of x and 0 - x
     case ::Op::Abs: {
+      if (!isVecTy(i->ty)) {
+        putI(ABS, v(i), toR(a));
+        break;
+      }
       u32 x = toR(a), z = newV(), n = newV();
       putU(LI, z, 0);
       putR(VSUB16, n, z, x);

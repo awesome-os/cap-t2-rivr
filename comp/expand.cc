@@ -1070,7 +1070,7 @@ struct Expander {
       return w(Op::And, w(Op::Or, s, w(Op::Neg, ov)), m);
     }
     case Op::Abs: {
-      if (i->ty != IT_W || has(FT_ABS))
+      if (i->ty != IT_W || has(FT_ABS) || (i->aux && M.satAbs))
         return nullptr;
       if (has(FT_SELECT)) {
         Inst *c = w(Op::LtS, a, k(0)), *n = w(Op::Neg, a);

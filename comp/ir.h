@@ -38,7 +38,7 @@ enum class Op : u8 {
   Clmul,    // low imm bits of carry-less product of low imm bits of args[0] and args[1], zero extended
   ClmulH,   // high imm bits of carry-less product of low imm bits of args[0] and args[1], zero extended
   UAddSat,  // unsigned saturating add of the low imm bits (8, 16, 32 or word), zero extended
-  Abs,      // |args[0]|, wrapping at word/lane width
+  Abs,      // |args[0]|, wrapping at word/lane width; aux 1: args[0] is never the minimum
   SMin,
   SMax,
   UMin,
@@ -872,6 +872,7 @@ struct IRModule {
   u8 froundModes = 0x1f;       // FT_FROUND: the FRoundMode bits the target has
   bool halfFromDouble = true;  // FT_F16CVT: f64 to f16 in one rounding (else __truncdfhf2)
   bool excess = false;         // Target::excessFloat: a cast to the same float type is an FConv
+  bool satAbs = false;         // Target::satAbs: Abs aux 1 without expansion
   AddrModes addr;              // the target's address modes
   u8 cc = 0;                   // CallConv of the target
   u64 features = 0;            // Feature bits of the target

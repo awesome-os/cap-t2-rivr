@@ -2103,6 +2103,9 @@ bool Opt::simplifyInst(Inst* i) {
       }
       if (a->op == Op::Neg && a->ty == IT_W)
         return mutate1(i, Op::Abs, a->args[0]);
+      // (a saturating absolute value is exact then)
+      if (!i->aux && bounds(a).s < M.wordBits)
+        i->aux = 1;
     }
     // an extension of a value already extended at most as wide
     if ((i->op == Op::SExt || i->op == Op::ZExt) && a->op == i->op && a->imm <= i->imm) {

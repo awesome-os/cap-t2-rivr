@@ -614,6 +614,14 @@ struct Cpu {
         R[dst0] = ((uint32_t)hi << 16) | lo;
         return;
       }
+      // Dreg = ABS Dreg (aopcde 7, aop 2), saturating (manual 15-3)
+      if (aopcde == 7 && aop == 2 && !s && !x) {
+        uint32_t v = R[src0];
+        if ((int32_t)v < 0)
+          v = v == 0x80000000u ? 0x7FFFFFFFu : 0 - v;
+        R[dst0] = v;
+        return;
+      }
       if (aopcde == 6 && aop < 3 && !s && !x) {
         // MAX (V), MIN (V), ABS (V) (saturating)
         auto f = [&](int16_t a, int16_t b) -> uint16_t {

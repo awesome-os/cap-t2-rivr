@@ -888,6 +888,7 @@ RIVR_NOINLINE static void configureIRModule(IRModule& M, Target& T, const Compil
   M.froundModes = T.froundModes;
   M.halfFromDouble = T.halfFromDouble;
   M.excess = T.excessFloat;
+  M.satAbs = T.satAbs;
   M.addr = T.addr;
   M.addr.intRegs = M.addr.fpRegs = 0;
   u8 x87 = 0;
