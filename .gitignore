@@ -1,4 +1,11 @@
 build/
+dist/
+objs/
 tmp/
+.awesome-oci/
+.buildchain/
+node_modules/
 qemu_*.core
 /*.o
+*.d
+*.log

@@ -1,0 +1,16 @@
+{
+  "name": "@awesome-os/cap-t2-rivr",
+  "version": "0.0.0-t4b3d8075.1d88f6a7.e4f59ecf.0",
+  "type": "module",
+  "description": "Awesome-OS T2 rivr Native Compiler, SSA Optimizing Code Generator & JIT Capability (C++17)",
+  "exports": {
+    ".": "./cap/index.mts",
+    "./capability": "./cap/capability.mts"
+  },
+  "scripts": {
+    "test": "node --test tests/t2-rivr.test.mts",
+    "build:native": "node scripts/build-native.mts",
+    "build:prebuilt": "node scripts/build-prebuilt.mts --pack"
+  },
+  "license": "GPL-2.0-only"
+}

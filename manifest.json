@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.awesome-os.cap-t2-rivr",
+  "name": "Awesome-OS T2 rivr Native Compiler Capability",
+  "version": "0.0.0-t4b3d8075.1d88f6a7.e4f59ecf.0",
+  "license": "GPL-2.0-only",
+  "author": "awesome-os",
+  "description": "Self-contained dependency-free C++17 native compiler, SSA optimizing code generator, C11/rivr frontends, ELF/Mach-O/PE linker, DWARF emitter, and in-process JIT spanning 16 backend families and 30+ targets (forked from rxrbln/rivr).",
+  "kinds": [
+    "compiler",
+    "toolchain",
+    "native"
+  ],
+  "isolation": "native-abi",
+  "provides": [
+    "rivr.backends",
+    "rivr.targets",
+    "rivr.profiles",
+    "rivr.makeArgs",
+    "rivr.compileArgs",
+    "rivr.compile",
+    "rivr.jit",
+    "rivr.format",
+    "rivr.hostTarget"
+  ],
+  "requires": [],
+  "entryPoints": {
+    "main": "cap/index.mts",
+    "capability": "cap/capability.mts"
+  },
+  "prebuilt": "prebuilt/manifest",
+  "triplet": {
+    "abi": "4b3d8075",
+    "signature": "1d88f6a7",
+    "impl": "e4f59ecf"
+  }
+}

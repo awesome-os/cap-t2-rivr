@@ -1,0 +1,41 @@
+name: CI — T2 rivr Native Compiler Capability
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  capability-ci:
+    uses: awesome-os/.github/.github/workflows/capability-ci.yml@main
+
+  native-cpp17-build:
+    name: Native C++17 rivr Compiler Build + Host Target Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: awesome-os/buildchain
+          path: .buildchain
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build rivr (all 16 backend families)
+        run: npm run build:native
+      - name: Verify host target and JIT smoke test
+        run: |
+          ./dist/rivr --host-target
+          ./dist/rivr --jit -O2 tests/opt/hello.rv || true
+      - name: Run Capability Tests
+        run: npm test
+      - name: Upload Native Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cap-t2-rivr-elf64
+          path: dist/

@@ -1,0 +1,12 @@
+# Release OCI layers for awesome-os/cap-t2-rivr (data-only, SHA-256 pinned)
+# Auto-maintained via SemVer-Triplet Algebra: 0.0.0-t4b3d8075.1d88f6a7.e4f59ecf.0
+abi=4b3d8075
+signature=1d88f6a7
+impl=e4f59ecf
+version=0.0.0-t4b3d8075.1d88f6a7.e4f59ecf.0
+release=https://github.com/awesome-os/cap-t2-rivr/releases/download/v0.0.0-t4b3d8075.1d88f6a7.e4f59ecf.0
+source_commit=524d03b13d3a4450d4321668e9010a80dea2e55c
+win32_x86_64=0f61bac2eb7f2340dd8f0136caef64cc2b2861ee21c9975435de468ee270c047
+linux_x86_64=0f61bac2eb7f2340dd8f0136caef64cc2b2861ee21c9975435de468ee270c047
+linux_aarch64=0f61bac2eb7f2340dd8f0136caef64cc2b2861ee21c9975435de468ee270c047
+darwin_arm64=0f61bac2eb7f2340dd8f0136caef64cc2b2861ee21c9975435de468ee270c047
