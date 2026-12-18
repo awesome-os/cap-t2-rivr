@@ -125,12 +125,22 @@ RIVR_NOINLINE u32 instCost(const IRModule& M, Inst* i) {
   }
 }
 
+static bool coldTrap(Block* b) {
+  Inst* t = b->term();
+  return t && t->op == Op::Ret && t->imm == RET_NEVER;
+}
+
 u32 cost(const IRModule& M, IRFunc* f) {
   u32 c = 0;
-  for (Block* b : f->blocks)
+  for (Block* b : f->blocks) {
+    if (!M.size && coldTrap(b)) {
+      c++;
+      continue;
+    }
     for (Inst* i : b->insts)
       if (!i->dead)
         c += instCost(M, i);
+  }
   return c;
 }
 
@@ -197,6 +207,10 @@ struct Inliner {
     u32 c = 0;
     for (u32 wi = 0; wi < ccWork.n; wi++) {
       Block* b = ccWork[wi];
+      if (!M.size && coldTrap(b)) {
+        c++;
+        continue;
+      }
       for (Inst* i : b->insts) {
         if (i->dead)
           continue;
@@ -623,10 +637,13 @@ struct Inliner {
   }
 
   static bool leaf(IRFunc* g) {
-    for (Block* b : g->blocks)
+    for (Block* b : g->blocks) {
+      if (coldTrap(b))
+        continue;
       for (Inst* i : b->insts)
         if (!i->dead && (i->op == Op::Call || i->op == Op::CallInd))
           return false;
+    }
     return true;
   }
 
