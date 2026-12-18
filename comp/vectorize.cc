@@ -544,7 +544,9 @@ struct Vectorizer : VecBase {
   // the vector type of x's lanes: the loop's, integers of mixed loops in
   // integer lanes of its width
   u8 vty(Inst* x) const { return mixed && !isFloatTy(x->ty) ? laneType(S) : lane; }
-  u32 vbytes() const { return !mixed && isVecFloat(lane) && U.fpBytes ? (u32)U.fpBytes : U.bytes; }
+  u32 subBytes = 0;
+  u32 vbytes() const { return subBytes ? subBytes : !mixed && isVecFloat(lane) && U.fpBytes ? (u32)U.fpBytes
+                                                                                            : U.bytes; }
   static bool anyCmp(Op o) { return isCmp(o) || isFCmp(o); }
   // float lanes of a unit with dot products only (VC_DOT): float sums of
   // lane products or lanes, each vector's VDot added to a scalar
@@ -1275,11 +1277,24 @@ struct Vectorizer : VecBase {
   bool lanesFit(u32 bytes) { return vbytes() == 0 || vbytes() >= 2 * bytes; }
   // the lane ops of the body under lane type lane
   RIVR_NOINLINE bool opsFit() {
+    subBytes = 0;
     if (!U.caps[lane - IT_V8])
       return false;
     if (!redsFit() || !groupsFit() || (dotOnly() && !reds.n))
       return false;
     sadTerms();
+    // wide fixed-width SAD units (AVX2 32B, AVX-512 64B): use 16B/32B sub-width
+    // for small bounded byte-SAD loops (e.g. 16x16 block motion search)
+    if (U.bytes > 16 && !U.align && S == 1 && !groups.n && reds.n) {
+      bool allAccw = true, hasStore = false;
+      for (const Red& r : reds)
+        allAccw &= r.accTy != 0;
+      for (const Mem& m : mem)
+        hasStore |= m.op->op == Op::Store;
+      i64 t;
+      if (allAccw && !hasStore && tripBound(t) && t >= 16 && t < (i64)U.bytes)
+        subBytes = t >= 32 && U.bytes > 32 ? 32u : 16u;
+    }
     // counter lanes: a vector of i0 + j stepped by adds (fixed width), or VIota
     if (ivLane && (isVecFloat(lane) || !(caps() & VC_ADD) || (!U.bytes && !(caps() & VC_IOTA))))
       return false;

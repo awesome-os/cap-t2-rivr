@@ -3393,7 +3393,14 @@ struct Sel : ISel {
         m.aux = x128();
         return t;
       };
-      cur = vfold128(add, cur, false);
+      u64 rbytes = i->args.n > 1 && isC(i->args[1]) ? (u64)i->args[1]->imm * laneBytes(a->ty) : 0;
+      if (rbytes == 32 && evex()) {
+        u32 s1 = newV(RC_VEC);
+        v128add(add, s1, cur, vextract(VEXTRACTI128, cur, 1, X_EVEX | X_V256));
+        cur = s1;
+      } else if (rbytes != 16) {
+        cur = vfold128(add, cur, false);
+      }
       u32 s = newV(RC_VEC);
       v128add(add, s, cur, shuf(cur, 0x0E));
       cur = s;
@@ -3556,8 +3563,20 @@ struct Sel : ISel {
     // VAccW: psadbw sums each 8 bytes (or their absolute differences) into a quadword
     case ::Op::VAccW: {
       u32 s = newV(RC_VEC);
-      vbin(PSADBW, s, reg(b), i->args.n > 2 ? reg(i->args[2]) : vconst(VZERO));
-      vbin(PADDQ, v(i), reg(a), s);
+      u64 sb = b->op == ::Op::VLoad && isC(b->args[1]) ? (u64)b->args[1]->imm : 0;
+      bool s128 = sb == 16 && M.vec.bytes > 16;
+      bool s256 = sb == 32 && evex();
+      u32 rb = reg(b), rc = i->args.n > 2 ? reg(i->args[2]) : vconst(VZERO);
+      if (s128) {
+        vshuf2(PSADBW, s, rb, rc, 0, x128());
+        v128add(PADDQ, v(i), reg(a), s);
+      } else if (s256) {
+        vshuf2(PSADBW, s, rb, rc, 0, X_EVEX | X_V256);
+        vshuf2(PADDQ, v(i), reg(a), s, 0, vaux() | X_V256);
+      } else {
+        vbin(PSADBW, s, rb, rc);
+        vbin(PADDQ, v(i), reg(a), s);
+      }
       break;
     }
     case ::Op::VDotB: {
