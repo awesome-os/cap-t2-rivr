@@ -1804,6 +1804,71 @@ void X86::afterAlloc(MFunc& f) {
         m.imm = c;
       }
     }
+    // Fold two-address copy + add/sub-imm/inc/dec/shl-1 into one 3-address lea
+    // when flags are dead after the second instruction.
+    u32 out = 0;
+    for (u32 k = 0; k < mb.insts.n; k++) {
+      MInst& m = mb.insts[k];
+      if (k + 1 < mb.insts.n && m.op == P_MV && !m.flags && m.nd == 1 && m.nu == 1 && m.r[0] != m.r[1] &&
+          m.r[0] < 16 && m.r[1] < 16 && m.aux <= 1) {
+        MInst& nx = mb.insts[k + 1];
+        u32 d = m.r[0], s = m.r[1];
+        if (!live[k + 1] && !nx.flags && !nx.sym && nx.nd == 1 && nx.r[0] == d && nx.r[1] == d &&
+            nx.aux <= 1 && (!m.aux || nx.aux == 1)) {
+          MInst lea = {};
+          lea.op = LEA;
+          lea.nd = 1;
+          lea.r[0] = d;
+          lea.aux = nx.aux;
+          lea.line = nx.line;
+          lea.file = nx.file;
+          lea.site = nx.site;
+          bool ok = false;
+          if (nx.op == ADDI && fits32(nx.imm)) {
+            lea.nu = 1;
+            lea.r[1] = s;
+            lea.imm = nx.imm;
+            ok = true;
+          } else if (nx.op == SUBI && nx.imm != INT32_MIN && fits32(-nx.imm)) {
+            lea.nu = 1;
+            lea.r[1] = s;
+            lea.imm = -nx.imm;
+            ok = true;
+          } else if (nx.op == INC || nx.op == DEC) {
+            lea.nu = 1;
+            lea.r[1] = s;
+            lea.imm = nx.op == INC ? 1 : -1;
+            ok = true;
+          } else if (nx.op == ADD && nx.nu == 2 && nx.r[2] != d && nx.r[2] < 16 && !(s == RSP && nx.r[2] == RSP)) {
+            u32 b0 = s, x0 = nx.r[2];
+            if (x0 == RSP)
+              std::swap(b0, x0);
+            lea.nu = 2;
+            lea.r[1] = b0;
+            lea.r[2] = x0;
+            lea.base = 1;
+            lea.index = 2;
+            ok = true;
+          } else if (nx.op == SHLI && nx.imm == 1 && s != RSP) {
+            lea.nu = 2;
+            lea.r[1] = s;
+            lea.r[2] = s;
+            lea.base = 1;
+            lea.index = 2;
+            ok = true;
+          }
+          if (ok) {
+            mb.insts[out++] = lea;
+            k++;
+            continue;
+          }
+        }
+      }
+      if (out != k)
+        mb.insts[out] = m;
+      out++;
+    }
+    mb.insts.resize(out);
   }
   solveFlags();
   optCompare(f, in);
