@@ -894,6 +894,7 @@ struct Opt : OptEpochs {
   bool countedLoops();
   Block* newBlock(Block* a);
   void tidy();
+  void collapsePhiCycles();
   void fixpoint(bool late = false);
   void combineConstStores(Block* b);
   u32 flushConst(Block* b, Vec<Inst*>& run, Vec<i16>& bytes, u32 j);

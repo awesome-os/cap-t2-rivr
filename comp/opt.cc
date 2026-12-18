@@ -7555,6 +7555,76 @@ Block* Opt::newBlock(Block* a) {
   return B;
 }
 
+// Collapse strongly connected components of Phi nodes whose only external
+// operand is a single value v (optimistic Wegman-Zadeck lattice on Phis).
+RIVR_NOINLINE void Opt::collapsePhiCycles() {
+  Vec<Inst*> phis;
+  for (Block* b : f->blocks)
+    for (Inst* i : b->insts) {
+      if (i->dead)
+        continue;
+      if (i->op != Op::Phi)
+        break;
+      phis.push(i);
+    }
+  u32 np = phis.n;
+  if (np < 2)
+    return;
+  Vec<i32> pid;
+  pid.assign(f->nextId, -1);
+  for (u32 k = 0; k < np; k++)
+    pid[phis[k]->id] = (i32)k;
+  Inst* const OVER = (Inst*)(uintptr_t)1;
+  Vec<Inst*> val;
+  val.assign(np, nullptr);
+  Vec<u32> wl;
+  Vec<u8> inWl;
+  wl.reserve(np);
+  inWl.assign(np, 1);
+  for (u32 k = 0; k < np; k++)
+    wl.push(k);
+  u32 head = 0;
+  while (head < wl.n) {
+    u32 k = wl[head++];
+    inWl[k] = 0;
+    Inst* p = phis[k];
+    Inst* v = nullptr;
+    for (Inst* a : p->args) {
+      Inst* av = (a->op == Op::Phi && a->id < pid.n && pid[a->id] >= 0) ? val[(u32)pid[a->id]] : a;
+      if (!av)
+        continue;
+      if (av == OVER) {
+        v = OVER;
+        break;
+      }
+      if (!v)
+        v = av;
+      else if (v != av) {
+        v = OVER;
+        break;
+      }
+    }
+    if (v != val[k]) {
+      val[k] = v;
+      for (Inst* u : p->users)
+        if (!u->dead && u->op == Op::Phi && u->id < pid.n && pid[u->id] >= 0) {
+          u32 uk = (u32)pid[u->id];
+          if (!inWl[uk]) {
+            inWl[uk] = 1;
+            wl.push(uk);
+          }
+        }
+    }
+  }
+  for (u32 k = 0; k < np; k++) {
+    Inst* v = val[k];
+    if (v && v != OVER && !phis[k]->dead) {
+      replace(phis[k], v);
+      kill(phis[k]);
+    }
+  }
+}
+
 RIVR_NOINLINE void Opt::tidy() {
   if (M.level < 2) {
     changed = false;
@@ -7577,6 +7647,7 @@ RIVR_NOINLINE void Opt::tidy() {
       }
     };
     changed = false;
+    collapsePhiCycles();
     simplify();
     cse();
     clean();

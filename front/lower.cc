@@ -28,7 +28,7 @@ struct Lower {
     Block* head;
     Block* exit;
     Stmt* loop;
-    u32 defers, scoped, tempDtors;
+    u32 defers, scoped, scopedVars, tempDtors;
   };
   Vec<LoopCtx> loops;
   // deferred statements of the enclosing blocks, innermost last
@@ -1430,7 +1430,17 @@ struct Lower {
   // stack slot coloring): variables with their block, temporaries with
   // their statement (C11 6.2.4)
   Vec<u32> scoped;
+  Vec<u32> scopedVars;
   Vec<u8> isVar;  // by slot
+  void endVars(u32 from) {
+    if (!cur || cur->term())
+      return;
+    for (u32 j = from; j < scopedVars.n; j++) {
+      u32 id = scopedVars[j];
+      u8 ty = varTy[id];
+      writeVar(id, cur, isFloatTy(ty) ? fcnst(0, ty) : icnst(0, ty));
+    }
+  }
   RIVR_NOINLINE void endSlots(u32 from, bool temps = false) {
     u32 k = from;
     for (u32 j = from; j < scoped.n; j++) {
@@ -1981,7 +1991,7 @@ struct Lower {
     }
     case SK::Block: {
       Inst* v = nullptr;
-      u32 smark = scoped.n, mark = defers.n;
+      u32 smark = scoped.n, vmark = scopedVars.n, mark = defers.n;
       for (u32 k = 0; k < s->body.n; k++)
         if (k + 1 == s->body.n && s->tail && (!dst || s->body[k]->ty))
           v = evalStmt(s->body[k], dst, dstTy, dstAl);
@@ -1991,6 +2001,8 @@ struct Lower {
       defers.resize(mark);
       endSlots(smark, false);
       scoped.resize(smark);
+      endVars(vmark);
+      scopedVars.resize(vmark);
       return v;
     }
     case SK::If: {
@@ -2264,7 +2276,7 @@ struct Lower {
           br(join);
         }
       } else {
-        loops.push(LoopCtx{nullptr, join, nullptr, defers.n, scoped.n, tempDtors.n});
+        loops.push(LoopCtx{nullptr, join, nullptr, defers.n, scoped.n, scopedVars.n, tempDtors.n});
         stmt(s->cases[k].body);
         br(join);
         loops.pop();
@@ -2284,13 +2296,16 @@ struct Lower {
   }
 
   RIVR_NOINLINE void stmt(Stmt* s) {
-    u32 mark = scoped.n;
+    u32 mark = scoped.n, vmark = scopedVars.n;
     if (s->k != SK::Block)
       curLoc = s->loc;
     stmtOf(s);
     endSlots(mark, s->k != SK::Block);
-    if (s->k == SK::Block)
+    if (s->k == SK::Block) {
       scoped.resize(mark);
+      endVars(vmark);
+      scopedVars.resize(vmark);
+    }
   }
   RIVR_NOINLINE void stmtOf(Stmt* s) {
     switch (s->k) {
@@ -2341,6 +2356,7 @@ struct Lower {
         Inst* val = s->e ? rval(s->e) : v->ty->isFloat() ? fcnst(0, ity(v->ty))
                                                          : icnst(0, ity(v->ty));
         writeVar(v->id, cur, val);
+        scopedVars.push(v->id);
         dbgValue(v->id, val);
       }
       runTempDtors(tm);
@@ -2454,7 +2470,7 @@ struct Lower {
         Block *body = newBlock(false), *test = newBlock(false), *exit = newBlock(false);
         br(body);
         cur = body;
-        loops.push(LoopCtx{test, exit, s, defers.n, scoped.n, tempDtors.n});
+        loops.push(LoopCtx{test, exit, s, defers.n, scoped.n, scopedVars.n, tempDtors.n});
         stmt(s->then_);
         br(test);
         loops.pop();
@@ -2474,7 +2490,7 @@ struct Lower {
       cur = head;
       branch(s->e, body, exit);
       seal(body);
-      loops.push(LoopCtx{step, exit, s, defers.n, scoped.n, tempDtors.n});
+      loops.push(LoopCtx{step, exit, s, defers.n, scoped.n, scopedVars.n, tempDtors.n});
       cur = body;
       stmt(s->then_);
       br(step);
@@ -2498,7 +2514,7 @@ struct Lower {
       Block* exit = newBlock(false);
       for (u32 k = 0; k < s->body.n; k++) {
         Block* next = k + 1 < s->body.n ? newBlock(false) : exit;
-        loops.push(LoopCtx{next, exit, s, defers.n, scoped.n, tempDtors.n});
+        loops.push(LoopCtx{next, exit, s, defers.n, scoped.n, scopedVars.n, tempDtors.n});
         stmt(s->body[k]);
         br(next);
         loops.pop();
@@ -2588,6 +2604,7 @@ struct Lower {
       emitTempDtors(lc.tempDtors);
       runDefers(lc.defers);
       endSlots(lc.scoped);
+      endVars(lc.scopedVars);
       br(s->k == SK::Break ? lc.exit : lc.head);
       deadBlock();
       break;
@@ -2782,6 +2799,7 @@ struct Lower {
       }
     slotOf.clear();
     scoped.clear();
+    scopedVars.clear();
     isVar.clear();
     slotOf.resize(nvars);
     loops.clear();

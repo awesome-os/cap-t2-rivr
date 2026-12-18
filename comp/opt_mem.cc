@@ -401,7 +401,15 @@ void Opt::promote() {
     acc[s].n = 0;
   for (Block* b : f->blocks)
     for (Inst* i : b->insts) {
-      if (i->dead || i->op != Op::Slot)
+      if (i->dead)
+        continue;
+      if (i->op == Op::SlotEnd) {
+        u32 s = (u32)i->imm;
+        if (s < ns)
+          acc[s].push(i);
+        continue;
+      }
+      if (i->op != Op::Slot)
         continue;
       u32 s = (u32)i->imm;
       for (Inst* u : i->users) {
@@ -425,7 +433,7 @@ void Opt::promote() {
     }
   bool any = false;
   for (u32 s = 0; s < ns; s++)
-    if (!bad[s] && acc[s].n) {
+    if (!bad[s] && kind[s] && acc[s].n) {
       any = true;
       break;
     }
@@ -442,7 +450,7 @@ void Opt::promote() {
   Repair r(*this);
   bool promoted = false;
   for (u32 s = 0; s < ns; s++) {
-    if (bad[s] || !acc[s].n)
+    if (bad[s] || !kind[s] || !acc[s].n)
       continue;
     u8 ty = (u8)(kind[s] - 1);
     r.reset(ty);
@@ -471,8 +479,12 @@ void Opt::promote() {
     }
     for (Block* b : blks)
       for (Inst* i : b->insts)
-        if (i->id < mark.n && mark[i->id] == mgen && i->op == Op::Store)
-          r.define(b, i->args[1]);
+        if (i->id < mark.n && mark[i->id] == mgen) {
+          if (i->op == Op::Store)
+            r.define(b, i->args[1]);
+          else if (i->op == Op::SlotEnd)
+            r.define(b, zero);
+        }
     Vec<i32> vars;
     if (M.debug)
       for (u32 v = 0; v < f->dbgVars.n; v++)
@@ -485,8 +497,14 @@ void Opt::promote() {
       for (u32 k = 0; k < b->insts.n; k++) {
         Inst* i = b->insts[k];
         // a phi the repair inserts here shifts the instructions
-        if (i->dead || i->id >= mark.n || mark[i->id] != mgen || (i->op != Op::Load && i->op != Op::Store))
+        if (i->dead || i->id >= mark.n || mark[i->id] != mgen ||
+            (i->op != Op::Load && i->op != Op::Store && i->op != Op::SlotEnd))
           continue;
+        if (i->op == Op::SlotEnd) {
+          cur = zero;
+          kill(i);
+          continue;
+        }
         if (i->op == Op::Store) {
           cur = i->args[1];
           for (i32 v : vars) {

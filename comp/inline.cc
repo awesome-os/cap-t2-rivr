@@ -1329,6 +1329,28 @@ struct Inliner {
               calls.push(i);
               atEntry.push(b == f->blocks[0]);
             }
+        // Process smallest callees first in large callers so tiny helpers
+        // inline before larger callees consume growthCap.
+        if (calls.n > 1 && costs[fi] >= GROWTH / 2) {
+          Vec<u32> ord;
+          ord.resize(calls.n);
+          for (u32 k = 0; k < calls.n; k++)
+            ord[k] = k;
+          msort(ord, [&](u32 a, u32 b) {
+            u32 ca = costs[(u32)calls[a]->imm], cb = costs[(u32)calls[b]->imm];
+            return ca != cb ? ca < cb : a < b;
+          });
+          Vec<Inst*> sc;
+          Vec<u8> se;
+          sc.resize(calls.n);
+          se.resize(calls.n);
+          for (u32 k = 0; k < calls.n; k++) {
+            sc[k] = calls[ord[k]];
+            se[k] = atEntry[ord[k]];
+          }
+          calls = std::move(sc);
+          atEntry = std::move(se);
+        }
         bool cyclicValid = false, inlined = false, inlinedInd = false, cleanup = false, devirtDone = false;
         for (u32 ci = 0; ci < calls.n || (inlinedInd && !devirtDone && M.level >= 2);) {
           if (ci == calls.n) {

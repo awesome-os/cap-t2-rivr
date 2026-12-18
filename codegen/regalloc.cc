@@ -1141,9 +1141,12 @@ void Allocator::buildLiveRanges() {
   Vec<double>& weight = sc.weight;
   Vec<double>& useFreq = sc.useFreq;
   Vec<double>& defFreq = sc.defFreq;
+  Vec<double> wLen, peakFreq;
   weight.assign(nv, 0);
   useFreq.assign(nv, 0);
   defFreq.assign(nv, 0);
+  wLen.assign(nv, 0);
+  peakFreq.assign(nv, 0);
   Vec<CopyHint>& copies = sc.copies;  // vreg, partner (vreg or physical), block frequency
   copies.clear();
   Vec<u32>& ndefs = sc.ndefs;
@@ -1236,9 +1239,16 @@ void Allocator::buildLiveRanges() {
             addresses.push(AddrCand{x, b, m});
           if (openEnd[x] != NONE) {
             live[x].push(Range{pv, openEnd[x]});
+            wLen[x] += freq * (double)(openEnd[x] - pv + 1);
+            if (freq > peakFreq[x])
+              peakFreq[x] = freq;
             openEnd[x] = NONE;
-          } else
+          } else {
             live[x].push(Range{pv, pd});
+            wLen[x] += freq * (double)(pd - pv + 1);
+            if (freq > peakFreq[x])
+              peakFreq[x] = freq;
+          }
         } else if (allocSet.has(d)) {
           bool open = fixOpen.has(d);
           u32 fe = open ? fixEnd[d] : pd;
@@ -1282,6 +1292,9 @@ void Allocator::buildLiveRanges() {
     for (u32 x : opened)
       if (openEnd[x] != NONE) {
         live[x].push(Range{bs, openEnd[x]});
+        wLen[x] += freq * (double)(openEnd[x] - bs + 1);
+        if (freq > peakFreq[x])
+          peakFreq[x] = freq;
         openEnd[x] = NONE;
       }
     // physical registers are never live across blocks
@@ -1343,11 +1356,15 @@ void Allocator::buildLiveRanges() {
       weight[x] = HUGE_VAL;
       continue;
     }
-    u32 size = 0;
-    const Range* rp = ix.data();
-    for (u32 k = 0; k < ix.n; k++)
-      size += rp[k].e - rp[k].s + 1;
-    weight[x] /= size / 2.0 + bias;
+    double effSize = peakFreq[x] > 0 ? wLen[x] / peakFreq[x] : 0.0;
+    if (effSize <= 0.0) {
+      u32 size = 0;
+      const Range* rp = ix.data();
+      for (u32 k = 0; k < ix.n; k++)
+        size += rp[k].e - rp[k].s + 1;
+      effSize = (double)size;
+    }
+    weight[x] /= effSize / 2.0 + bias;
     // no interval of the class starts inside: spilling it frees a register
     // for nobody (Chaitin 1982: infinite cost), evict others instead
     const u32* p = starts[f.vclass[x]].p;
@@ -2493,6 +2510,86 @@ void Allocator::rewriteLoopSpills(Vec<u8>& split) {
       slot[x] = sp.home[x];
     else if (split[x] && !remat[x])
       slot[x] = (i32)allocSpillSlot(f, T, f.vclass[x]);
+  // Coalesce pure copy-relay vregs (only defined/used by copies, e.g. loop-latch
+  // PHIs) into a non-interfering spilled copy-partner's home slot so the relay
+  // does not reload from and store back to the same slot on every iteration.
+  auto rangesHit = [](const Ranges& a, const Ranges& b) -> bool {
+    const Range* ap = a.data();
+    const Range* bp = b.data();
+    u32 i = 0, j = 0;
+    while (i < a.n && j < b.n)
+      if (ap[i].e < bp[j].s)
+        i++;
+      else if (bp[j].e < ap[i].s)
+        j++;
+      else
+        return true;
+    return false;
+  };
+  Vec<u8> pureCopy;
+  pureCopy.assign(nv, 1);
+  Vec<i32> relayPartner;
+  relayPartner.assign(nv, -1);
+  Vec<double> relayWeight;
+  relayWeight.assign(nv, 0.0);
+  for (u32 x = 0; x < nv; x++)
+    if (split[x] || remat[x] || sp.temp[x] || sp.home[x] >= 0 || !live[x].n)
+      pureCopy[x] = 0;
+  for (u32 b = 0; b < f.blocks.n; b++) {
+    double bf = sc.bfreq[b];
+    for (const MInst& m : f.blocks[b].insts) {
+      if (m.flags & MF_DBG)
+        continue;
+      u32 cd, cs;
+      if (T.isCopy(m, cd, cs) && cd != cs && ri.classOf(f, cd) == ri.classOf(f, cs)) {
+        auto note = [&](u32 a, u32 p) {
+          if (!isVreg(a) || !isVreg(p))
+            return;
+          u32 ya = a - VREG0, xp = p - VREG0;
+          if (ya >= nv || xp >= nv || !pureCopy[ya])
+            return;
+          if (split[xp] && !remat[xp] && !at[xp].n && !ltDone[xp].n && slot[xp] >= 0) {
+            if (relayPartner[ya] == (i32)xp)
+              relayWeight[ya] += bf;
+            else if (bf > relayWeight[ya]) {
+              relayPartner[ya] = (i32)xp;
+              relayWeight[ya] = bf;
+            }
+          }
+        };
+        note(cd, cs);
+        note(cs, cd);
+        continue;
+      }
+      for (u32 j = 0; j < (u32)m.nd + m.nu; j++)
+        if (isVreg(m.r[j]) && m.r[j] - VREG0 < nv)
+          pureCopy[m.r[j] - VREG0] = 0;
+    }
+  }
+  Vec<Vec<u32>> slotUsers;
+  slotUsers.resize(f.slots.n);
+  for (u32 x = 0; x < nv; x++)
+    if (split[x] && !remat[x] && slot[x] >= 0 && (u32)slot[x] < slotUsers.n)
+      slotUsers[(u32)slot[x]].push(x);
+  for (u32 y = 0; y < nv; y++) {
+    if (!pureCopy[y] || relayPartner[y] < 0)
+      continue;
+    u32 x = (u32)relayPartner[y];
+    i32 s = slot[x];
+    if (s < 0 || (u32)s >= slotUsers.n)
+      continue;
+    bool hit = false;
+    for (u32 z : slotUsers[(u32)s])
+      if (rangesHit(live[y], live[z])) {
+        hit = true;
+        break;
+      }
+    if (hit)
+      continue;
+    split[y] = 1;
+    slot[y] = s;
+    slotUsers[(u32)s].push(y);
+  }
   spillEverywhere(f, T, sp, split, remat, rdefIdx, rematDefs, slot, L, at, ltSplits);
 }
 
@@ -3372,6 +3469,24 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
   };
   for (u32 k : order)
     join(find(cp[k].second), find(cp[k].first));
+  // For functions with many spill slots, greedily color remaining
+  // non-interfering spill slots of matching size/align to keep the stack frame
+  // compact (disp8 encodings and lower L1i/L1d footprint).
+  if (ns > 16) {
+    Vec<u32> reps;
+    for (u32 x = 0; x < ns; x++) {
+      if (find(x) != x || !known[x])
+        continue;
+      bool merged = false;
+      for (u32 r : reps)
+        if (join(r, x)) {
+          merged = true;
+          break;
+        }
+      if (!merged)
+        reps.push(x);
+    }
+  }
   for (MBlock& mb : f.blocks)
     for (MInst& m : mb.insts) {
       if (m.flags & MF_DBG) {
