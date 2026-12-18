@@ -5390,24 +5390,33 @@ struct EarlyExit : VecBase {
     return false;
   }
 
+  // integer lanes: sums, logic, compares and extensions; float lanes: compares
+  // and the logic of their masks
   RIVR_NOINLINE bool laneOp(Inst* x) {
     u32 c = caps();
+    bool fl = isVecFloat(lane);
     switch (x->op) {
     case Op::Add:
     case Op::Sub:
-    case Op::Neg: return x->ty == IT_W && (c & VC_ADD);
+    case Op::Neg: return !fl && x->ty == IT_W && (c & VC_ADD);
     case Op::And:
     case Op::Or:
     case Op::Xor:
     case Op::Not: return x->ty == IT_W && (c & VC_LOGIC);
     case Op::Eq:
-    case Op::Ne: return cmpFits(x) && (c & VC_CMP) && (c & VC_LOGIC);
+    case Op::Ne: return !fl && cmpFits(x) && (c & VC_CMP) && (c & VC_LOGIC);
     case Op::LtS:
     case Op::LeS:
     case Op::LtU:
-    case Op::LeU: return cmpFits(x) && (c & VC_LT) && (c & VC_LOGIC);
+    case Op::LeU: return !fl && cmpFits(x) && (c & VC_LT) && (c & VC_LOGIC);
+    case Op::FEq:
+    case Op::FNe:
+    case Op::FLt:
+    case Op::FLe:
+      return fl && x->args[0]->ty == laneTy(lane) && x->args[1]->ty == laneTy(lane) && (c & VC_CMP) && (c & VC_LT) &&
+             (c & VC_LOGIC);
     case Op::SExt:
-    case Op::ZExt: return x->imm >= 8 * S;
+    case Op::ZExt: return !fl && x->imm >= 8 * S;
     default: return false;
     }
   }
@@ -5483,12 +5492,14 @@ struct EarlyExit : VecBase {
           continue;
         if (x->vol)
           return false;
-        if (x->ty != IT_W || x->size > M.wordBits / 8 || (S && x->size != S))
+        // integers, or f32 and f64 elements compared in float lanes
+        bool flt = x->ty == IT_F32 || x->ty == IT_F64;
+        if ((x->ty != IT_W && !flt) || (!flt && x->size > M.wordBits / 8) || (S && (x->size != S || isVecFloat(lane) != flt)))
           return false;
         S = x->size;
-        lane = S == 1 ? (u8)IT_V8 : S == 2 ? (u8)IT_V16
-                                : S == 4   ? (u8)IT_V32
-                                           : (u8)IT_V64;
+        lane = Vectorizer::laneType(S);
+        if (flt)
+          lane = S == 4 ? (u8)IT_VF32 : (u8)IT_VF64;
         if ((U.bytes && U.bytes < 2 * S) || !(caps() & VC_CMP))
           return false;
         Mem a{x, nullptr, 0};
@@ -5541,7 +5552,7 @@ struct EarlyExit : VecBase {
           bool logic = x->op == Op::And || x->op == Op::Or || x->op == Op::Xor;
           if (masks && !(logic && masks == x->args.n) && x->op != Op::SExt && x->op != Op::ZExt)
             return false;
-          mask[x->id] = isCmp(x->op) || masks;
+          mask[x->id] = isCmp(x->op) || isFCmp(x->op) || masks;
         }
         for (Inst* u : x->users) {
           if (u->op == Op::DbgValue || !inLoop(u))
@@ -6180,6 +6191,12 @@ struct EarlyExit : VecBase {
             }
             if (isCmp(x->op)) {
               vmap[x->id] = emitIntCmpMask(VB, P, x, false);
+              continue;
+            }
+            // a != b (true unordered) as not a == b (ordered)
+            if (isFCmp(x->op)) {
+              Inst* m = mkV(VB, x->op == Op::FNe ? Op::FEq : x->op, vec(x->args[0]), vec(x->args[1]));
+              vmap[x->id] = x->op == Op::FNe ? notMask(VB, m) : m;
               continue;
             }
             vmap[x->id] = mkV(VB, x->op, vec(x->args[0]), x->args.n > 1 ? vec(x->args[1]) : nullptr);
