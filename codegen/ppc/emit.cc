@@ -267,6 +267,8 @@ static constexpr char names[] =
     "addme\0"
     "xori\0"
     "dcbt\0"
+    "atomic.rmw\0"
+    "atomic.cas\0"
     "mr\0"
     "la\0"
     "b\0"
@@ -360,6 +362,20 @@ void PPC::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobber
       uses.push(R3 + k);
     defs.push(R3);
     clobber = true;
+  } else if (m.op == ATOMIC_RMW) {
+    if (m.imm != 0xf0) {
+      uses.push(R3);
+      uses.push(R3 + 1);
+      defs.push(R3);
+      defs.push(R3 + 2);
+      defs.push(R3 + 3);
+    }
+  } else if (m.op == ATOMIC_CAS) {
+    uses.push(R3);
+    uses.push(R3 + 1);
+    uses.push(R3 + 2);
+    defs.push(R3);
+    defs.push(R3 + 3);
   }
 }
 
@@ -1553,6 +1569,42 @@ struct PpcEmitter : Emitter {
         b32(xform(R3, R3, 0, 104));
       }
       break;
+    case ATOMIC_RMW: {
+      b32(0x7C0004AC);  // sync
+      if (m.imm == 0xf0)
+        break;
+      bool d64 = m.aux == 8;
+      u32 r4 = R3 + 1, r5 = R3 + 2, r6 = R3 + 3;
+      b32(xform(r5, 0, R3, d64 ? 84 : 20));  // ldarx/lwarx r5, 0, r3
+      if (m.imm == 0x00)
+        b32(xform(r6, r5, r4, 266));  // add r6, r5, r4
+      else if (m.imm == 0x40)
+        b32(xform(r5, r6, r4, 444));  // or r6, r5, r4
+      else if (m.imm == 0x50)
+        b32(xform(r5, r6, r4, 28));  // and r6, r5, r4
+      else if (m.imm == 0xa0)
+        b32(xform(r5, r6, r4, 316));  // xor r6, r5, r4
+      else
+        b32(xform(r4, r6, r4, 444));               // mr r6, r4
+      b32(xform(r6, 0, R3, d64 ? 214 : 150) | 1);  // stdcx./stwcx. r6, 0, r3
+      bc(CR_EQ, -12);                              // bne- -12
+      b32(0x4C00012C);                             // isync
+      b32(xform(r5, R3, r5, 444));                 // mr r3, r5
+      break;
+    }
+    case ATOMIC_CAS: {
+      bool d64 = m.aux == 8;
+      u32 r4 = R3 + 1, r5 = R3 + 2, r6 = R3 + 3;
+      b32(0x7C0004AC);                                   // sync
+      b32(xform(r6, 0, R3, d64 ? 84 : 20));              // ldarx/lwarx r6, 0, r3
+      b32(xform(0, r6, r4, 0) | (d64 ? 1u << 21 : 0u));  // cmpd/cmpw r6, r4
+      bc(CR_EQ, 12);                                     // bne +12 (.done)
+      b32(xform(r5, 0, R3, d64 ? 214 : 150) | 1);        // stdcx./stwcx. r5, 0, r3
+      bc(CR_EQ, -16);                                    // bne- -16 (.loop)
+      b32(0x4C00012C);                                   // isync
+      b32(xform(r6, R3, r6, 444));                       // mr r3, r6
+      break;
+    }
     // ELFv2: the callee may set up its TOC from r12 and change r2 (in objects/PIC)
     case P_CALLR:
       if (w32) {

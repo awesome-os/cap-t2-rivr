@@ -327,6 +327,9 @@ static constexpr char names[] =
     "rep movsw\0"
     "rep stosb\0"
     "rep stosw\0"
+    "atomic.rmw\0"
+    "atomic.cas\0"
+    "mfence\0"
     "mov\0"
     "la\0"
     "jmp\0"
@@ -478,7 +481,7 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows) {
       P_ENTRY, P_TAIL, P_CALL, P_CALLR, WINCALL, SYSCALL, INT80,
       SHL, SHR, SAR, ROL, ROR, BLENDVPS, BLENDVPD, PBLENDVB,
       CQO, IDIV, DIV, MULW, IMULW, REPMOVSB, REPMOVSW, REPSTOSB,
-      REPSTOSW, XCMP, PUSH, POP, P_RET};
+      REPSTOSW, ATOMIC_RMW, ATOMIC_CAS, XCMP, PUSH, POP, P_RET};
   impOpBits = x64ImpOps.w;
 }
 
@@ -594,6 +597,18 @@ void X86::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobber
     up[un++] = RCX;
     dp[dn++] = RDI;
     dp[dn++] = RCX;
+    break;
+  case ATOMIC_RMW:
+    up[un++] = RDI;
+    up[un++] = RCX;
+    dp[dn++] = RAX;
+    dp[dn++] = RDX;
+    break;
+  case ATOMIC_CAS:
+    up[un++] = RDI;
+    up[un++] = RAX;
+    up[un++] = RCX;
+    dp[dn++] = RAX;
     break;
   // fnstsw ax
   case XCMP:
@@ -3295,6 +3310,94 @@ struct X64Emitter : Emitter {
         b8(0x48);
       b8(0xAB);
       break;
+    case MFENCE:
+      b8(0xF0);
+      b8(0x83);
+      b8(0x0C);
+      b8(0x24);
+      b8(0x00);
+      break;
+    case ATOMIC_CAS: {
+      u32 sz = m.aux;
+      b8(0xF0);
+      if (sz == 2)
+        b8(0x66);
+      if (sz == 8)
+        b8(0x48);
+      b8(0x0F);
+      b8(sz == 1 ? 0xB0 : 0xB1);
+      b8(0x0F);  // cmpxchg [rdi], rcx
+      if (sz == 1) {
+        b8(0x0F);
+        b8(0xB6);
+        b8(0xC0);
+      } else if (sz == 2) {
+        b8(0x0F);
+        b8(0xB7);
+        b8(0xC0);
+      }
+      break;
+    }
+    case ATOMIC_RMW: {
+      u32 sz = m.aux;
+      if (m.imm == 0x00 || m.imm == 0xe0) {
+        if (sz == 8)
+          b8(0x48);
+        b8(0x89);
+        b8(0xC8);  // mov r/eax, r/ecx
+        if (m.imm == 0x00)
+          b8(0xF0);
+        if (sz == 2)
+          b8(0x66);
+        if (sz == 8)
+          b8(0x48);
+        if (m.imm == 0x00) {
+          b8(0x0F);
+          b8(sz == 1 ? 0xC0 : 0xC1);
+        } else {
+          b8(sz == 1 ? 0x86 : 0x87);
+        }
+        b8(0x07);  // [rdi], r/eax
+      } else {
+        if (sz == 2)
+          b8(0x66);
+        if (sz == 8)
+          b8(0x48);
+        b8(sz == 1 ? 0x8A : 0x8B);
+        b8(0x07);  // mov r/eax, [rdi]
+        if (sz == 8)
+          b8(0x48);
+        b8(0x89);
+        b8(0xC2);  // mov r/edx, r/eax
+        u8 op = m.imm == 0x40 ? 0x09 : m.imm == 0x50 ? 0x21
+                                                     : 0x31;  // or / and / xor
+        if (sz == 8)
+          b8(0x48);
+        b8(op);
+        b8(0xCA);  // op r/edx, r/ecx
+        b8(0xF0);
+        if (sz == 2)
+          b8(0x66);
+        if (sz == 8)
+          b8(0x48);
+        b8(0x0F);
+        b8(sz == 1 ? 0xB0 : 0xB1);
+        b8(0x17);  // lock cmpxchg [rdi], r/edx
+        i8 rel = -(i8)(10 + (sz == 2) + 3 * (sz == 8));
+        b8(0x75);
+        b8((u8)rel);
+      }
+      if (sz == 1) {
+        b8(0x0F);
+        b8(0xB6);
+        b8(0xC0);
+      } else if (sz == 2) {
+        b8(0x0F);
+        b8(0xB7);
+        b8(0xC0);
+      }
+      break;
+    }
     case LEAB:
       rex(true, r0, 0);
       b8(0x8D);

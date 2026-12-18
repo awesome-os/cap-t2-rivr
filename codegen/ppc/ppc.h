@@ -291,7 +291,9 @@ enum Op : u16 {
   ADDC,
   ADDME,
   XORI,
-  DCBT,  // base [, index]: dcbt (aux 1: dcbtst) at base + index, or base alone
+  DCBT,        // base [, index]: dcbt (aux 1: dcbtst) at base + index, or base alone
+  ATOMIC_RMW,  // fixed R3=ptr, R4=val -> R3=old, clobbers R5,R6; aux=size(4|8), imm=subOp (0xf0=sync)
+  ATOMIC_CAS,  // fixed R3=ptr, R4=exp, R5=des -> R3=old, clobbers R6; aux=size(4|8)
   P_MV,
   P_LA,
   P_J,

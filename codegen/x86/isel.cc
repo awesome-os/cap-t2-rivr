@@ -3917,6 +3917,30 @@ struct Sel : ISel {
     case ::Op::Func: break;
     case ::Op::CallRes: retCopy(v(i), callSig(i->args[0]).rets[(u32)i->imm], i->ty); break;
     case ::Op::Sp: putMov(v(i), RSP); break;
+    case ::Op::AtomicRmw: {
+      if (i->imm == 0xf0) {
+        putP(MFENCE);
+        break;
+      }
+      u32 ptr = reg(a), val = reg(b);
+      putMov(RDI, ptr);
+      putMov(RCX, val);
+      MInst& m = putP(ATOMIC_RMW);
+      m.aux = i->size;
+      m.imm = i->imm;
+      putMov(v(i), RAX);
+      break;
+    }
+    case ::Op::AtomicCmpXchg: {
+      u32 ptr = reg(a), exp = reg(b), des = reg(i->args[2]);
+      putMov(RDI, ptr);
+      putMov(RAX, exp);
+      putMov(RCX, des);
+      MInst& m = putP(ATOMIC_CAS);
+      m.aux = i->size;
+      putMov(v(i), RAX);
+      break;
+    }
     case ::Op::VaStart: {
       u32 ap = reg(a), save = reg(b);
       u32 nInt = 0, nFp = 0;

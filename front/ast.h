@@ -138,6 +138,7 @@ enum Builtin : u8 { BI_NONE,
                     BI_ATOMIC_CMPXCHG,
                     BI_VASTART,
                     BI_UNREACHABLE,
+                    BI_ATOMIC_FENCE,
                     BI_COUNT };
 enum class EK : u8 { Int,
                      Float,

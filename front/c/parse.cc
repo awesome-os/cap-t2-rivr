@@ -533,8 +533,16 @@ struct CParser {
           sp.align = (u32)n;
         continue;
       }
-      case K__Thread_local:
       case K__Atomic:
+        if (k(1) == T_LPAREN) {
+          at += 2;
+          ty = typeName_();
+          expect(T_RPAREN);
+          at--;
+        }
+        vol = true;
+        continue;
+      case K__Thread_local:
       case K__Complex: cError(loc(), "'%s' is not supported yet", S(peek().s));
       case K_struct:
       case K_union:
@@ -885,7 +893,7 @@ struct CParser {
       for (;; at++)
         if (key() == K_const)
           cnst = true;
-        else if (key() == K_volatile)
+        else if (key() == K_volatile || key() == K__Atomic)
           t = types.volat(t);
         else if (key() != K_restrict)
           break;
@@ -914,7 +922,8 @@ struct CParser {
   Type* suffix(Type* t, Vec<Param_>* params, bool cnst, bool param = false) {
     Loc l = loc();
     if (accept(T_LBRACK)) {
-      while (key() == K_static || key() == K_const || key() == K_restrict || key() == K_volatile)
+      while (key() == K_static || key() == K_const || key() == K_restrict || key() == K_volatile ||
+             key() == K__Atomic)
         at++;
       u64 n = 0;
       if (param) {
@@ -987,7 +996,7 @@ struct CParser {
   // T name[n]: the outermost length of a parameter may be anything
   void paramDeclarator(Type* t, bool cnst, Declor& d) {
     u32 i = at;
-    while (k() == T_STAR || key() == K_const || key() == K_volatile || key() == K_restrict)
+    while (k() == T_STAR || key() == K_const || key() == K_volatile || key() == K_restrict || key() == K__Atomic)
       at++;
     bool arr = k() == T_LBRACK || (k() == T_IDENT && !key() && k(1) == T_LBRACK);
     at = i;
@@ -998,7 +1007,7 @@ struct CParser {
     for (;;)
       if (accept(T_STAR))
         t = ptrTo(t);
-      else if (key() == K_const || key() == K_volatile || key() == K_restrict)
+      else if (key() == K_const || key() == K_volatile || key() == K_restrict || key() == K__Atomic)
         at++;
       else
         break;
@@ -2514,6 +2523,184 @@ struct CParser {
       e->builtin = BI_UNREACHABLE;
       return e;
     }
+    if (s == "__atomic_thread_fence" || s == "__sync_synchronize" || s == "__atomic_signal_fence") {
+      at++;
+      expect(T_LPAREN);
+      i64 mo = 5;
+      if (s != "__sync_synchronize") {
+        Expr* me = assignment();
+        evalInt(me, mo);
+      }
+      expect(T_RPAREN);
+      if (s == "__atomic_signal_fence" || mo == 0) {
+        AsmStmt* a = A.make<AsmStmt>();
+        a->vol = true;
+        Vec<AsmClob> clobs;
+        clobs.push(AsmClob{strtab.intern("memory"), l});
+        a->clobs = A.slice(clobs);
+        Stmt* sm = mkS(SK::Asm, l);
+        sm->asm_ = a;
+        Vec<Stmt*> ss;
+        ss.push(sm);
+        Stmt* bl = mkS(SK::Block, l);
+        bl->body = A.slice(ss);
+        Expr* e = mk(EK::Block, types.tvoid, l);
+        e->st = bl;
+        return e;
+      }
+      Expr* e = mk(EK::Call, types.tvoid, l);
+      e->builtin = BI_ATOMIC_FENCE;
+      return e;
+    }
+    if (s == "__atomic_load_n" || s == "__atomic_store_n" || s == "__atomic_exchange_n" ||
+        s == "__atomic_compare_exchange_n" || s == "__atomic_fetch_add" || s == "__atomic_fetch_sub" ||
+        s == "__atomic_fetch_or" || s == "__atomic_fetch_and" || s == "__atomic_fetch_xor" ||
+        s == "__sync_fetch_and_add" || s == "__sync_fetch_and_sub" || s == "__sync_fetch_and_or" ||
+        s == "__sync_fetch_and_and" || s == "__sync_fetch_and_xor" || s == "__sync_val_compare_and_swap" ||
+        s == "__sync_bool_compare_and_swap") {
+      at++;
+      expect(T_LPAREN);
+      Expr* p = rv(assignment());
+      if (!isPtr(p->ty))
+        cError(p->loc, "expected pointer in atomic builtin");
+      Type* vt = p->ty->plain()->elem->plain();
+      auto mkFence = [&]() -> Stmt* {
+        Expr* fe = mk(EK::Call, types.tvoid, l);
+        fe->builtin = BI_ATOMIC_FENCE;
+        return exprStmt(fe);
+      };
+      if (s == "__atomic_load_n") {
+        expect(T_COMMA);
+        Expr* me = assignment();
+        i64 mo = 5;
+        evalInt(me, mo);
+        expect(T_RPAREN);
+        Expr* vp = retype(p, types.ptr(types.volat(vt)));
+        Expr* ld = deref(vp, l);
+        if (mo == 0)
+          return ld;
+        Vec<Stmt*> ss;
+        Var* res = newVar(0, vt, l);
+        ss.push(let(res, ld, l));
+        ss.push(mkFence());
+        return seq(ss, nameOf(res, l));
+      }
+      if (s == "__atomic_store_n") {
+        expect(T_COMMA);
+        Expr* val = convert(assignment(), vt, "argument");
+        expect(T_COMMA);
+        Expr* me = assignment();
+        i64 mo = 5;
+        evalInt(me, mo);
+        expect(T_RPAREN);
+        if (mo >= 5 && (vt->size() == 4 || vt->size() == 8 || (T.cc == CC_SYSV_X64 && vt->size() <= 8))) {
+          Vec<Expr*> aa;
+          aa.push(p);
+          aa.push(val);
+          Expr* e = mk(EK::Call, vt, l);
+          e->builtin = BI_ATOMIC_XCHG;
+          e->args = A.slice(aa);
+          return retypeVoid(e);
+        }
+        Vec<Stmt*> ss;
+        if (mo != 0)
+          ss.push(mkFence());
+        Expr* vp = retype(p, types.ptr(types.volat(vt)));
+        ss.push(exprStmt(assign(deref(vp, l), val, l)));
+        if (mo >= 5)
+          ss.push(mkFence());
+        Stmt* bl = mkS(SK::Block, l);
+        bl->body = A.slice(ss);
+        Expr* e = mk(EK::Block, types.tvoid, l);
+        e->st = bl;
+        return e;
+      }
+      if (s == "__atomic_compare_exchange_n") {
+        expect(T_COMMA);
+        Expr* ep = rv(assignment());
+        expect(T_COMMA);
+        Expr* des = convert(assignment(), vt, "argument");
+        expect(T_COMMA);
+        assignment();  // weak
+        expect(T_COMMA);
+        assignment();  // success_memorder
+        expect(T_COMMA);
+        assignment();  // failure_memorder
+        expect(T_RPAREN);
+        Vec<Stmt*> ss;
+        Var* pv = newVar(0, p->ty->plain(), l);
+        Var* ev = newVar(0, ep->ty->plain(), l);
+        ss.push(let(pv, p, l));
+        ss.push(let(ev, ep, l));
+        Var* exp = newVar(0, vt, l);
+        ss.push(let(exp, deref(nameOf(ev, l), l), l));
+        Vec<Expr*> aa;
+        aa.push(nameOf(pv, l));
+        aa.push(nameOf(exp, l));
+        aa.push(des);
+        Expr* cas = mk(EK::Call, vt, l);
+        cas->builtin = BI_ATOMIC_CMPXCHG;
+        cas->args = A.slice(aa);
+        Var* old = newVar(0, vt, l);
+        ss.push(let(old, cas, l));
+        Var* ok = newVar(0, types.tbool, l);
+        ss.push(let(ok, binary(T_EQ, nameOf(old, l), nameOf(exp, l), l), l));
+        Stmt* ifs = mkS(SK::If, l);
+        ifs->e = binary(T_NE, nameOf(old, l), nameOf(exp, l), l);
+        ifs->then_ = exprStmt(assign(deref(nameOf(ev, l), l), nameOf(old, l), l));
+        ss.push(ifs);
+        return seq(ss, nameOf(ok, l));
+      }
+      if (s == "__sync_val_compare_and_swap" || s == "__sync_bool_compare_and_swap") {
+        expect(T_COMMA);
+        Expr* exp = convert(assignment(), vt, "argument");
+        expect(T_COMMA);
+        Expr* des = convert(assignment(), vt, "argument");
+        expect(T_RPAREN);
+        Vec<Stmt*> ss;
+        Var* ev = newVar(0, vt, l);
+        ss.push(let(ev, exp, l));
+        Vec<Expr*> aa;
+        aa.push(p);
+        aa.push(nameOf(ev, l));
+        aa.push(des);
+        Expr* cas = mk(EK::Call, vt, l);
+        cas->builtin = BI_ATOMIC_CMPXCHG;
+        cas->args = A.slice(aa);
+        if (s == "__sync_bool_compare_and_swap")
+          return seq(ss, binary(T_EQ, cas, nameOf(ev, l), l));
+        return seq(ss, cas);
+      }
+      expect(T_COMMA);
+      Expr* val = assignment();
+      if (s.substr(0, 9) == "__atomic_") {
+        expect(T_COMMA);
+        assignment();  // memorder
+      }
+      expect(T_RPAREN);
+      bool isSub = s == "__atomic_fetch_sub" || s == "__sync_fetch_and_sub";
+      if (vt->kind == Type::Ptr && (isSub || s == "__atomic_fetch_add" || s == "__sync_fetch_and_add")) {
+        val = binary(T_STAR, convert(val, tintptr(), "argument"), num(vt->elem->size(), tintptr(), l), l);
+        if (isSub)
+          val = unary(T_MINUS, val, l);
+        val = cast(val, vt);
+      } else {
+        val = convert(val, vt, "argument");
+        if (isSub)
+          val = unary(T_MINUS, val, l);
+      }
+      Vec<Expr*> aa;
+      aa.push(p);
+      aa.push(val);
+      Expr* e = mk(EK::Call, vt, l);
+      e->builtin = (s == "__atomic_exchange_n")                                 ? BI_ATOMIC_XCHG
+                   : (s == "__atomic_fetch_or" || s == "__sync_fetch_and_or")   ? BI_ATOMIC_OR
+                   : (s == "__atomic_fetch_and" || s == "__sync_fetch_and_and") ? BI_ATOMIC_AND
+                   : (s == "__atomic_fetch_xor" || s == "__sync_fetch_and_xor") ? BI_ATOMIC_XOR
+                                                                                : BI_ATOMIC_ADD;
+      e->args = A.slice(aa);
+      return e;
+    }
     if (k(1) == T_LPAREN)
       cError(l, "a call of '%s', which is not declared", S(t.s));
     cError(l, "'%s' is not declared", S(t.s));
@@ -2564,11 +2751,59 @@ struct CParser {
   }
   Expr* string() {
     Loc l = loc();
+    u8 wide = 0;  // 0 narrow/u8, 1 L (wchar_t=i32), 2 u (u16), 3 U (u32)
+    for (u32 n = 0; k(n) == T_STR; n++) {
+      const char* p = S(peek(n).s);
+      if (p[0] == 'L')
+        wide = 1;
+      else if (p[0] == 'u' && p[1] != '8')
+        wide = 2;
+      else if (p[0] == 'U')
+        wide = 3;
+    }
+    if (wide) {
+      Type* et = wide == 1 ? types.ti32 : wide == 2 ? types.tu16
+                                                    : types.tu32;
+      Vec<Expr*> elems;
+      for (; k() == T_STR; at++) {
+        const char* p = S(peek().s);
+        while (*p++ != '"')
+          ;
+        while (*p != '"') {
+          u32 c;
+          if (*p == '\\') {
+            c = cEscape(p);
+          } else {
+            u8 b0 = (u8)*p++;
+            if (b0 < 0x80)
+              c = b0;
+            else if ((b0 & 0xe0) == 0xc0 && p[0])
+              c = ((u32)(b0 & 0x1f) << 6) | ((u8)*p++ & 0x3f);
+            else if ((b0 & 0xf0) == 0xe0 && p[0] && p[1]) {
+              c = ((u32)(b0 & 0x0f) << 12) | ((u32)((u8)p[0] & 0x3f) << 6) | ((u8)p[1] & 0x3f);
+              p += 2;
+            } else if ((b0 & 0xf8) == 0xf0 && p[0] && p[1] && p[2]) {
+              c = ((u32)(b0 & 0x07) << 18) | ((u32)((u8)p[0] & 0x3f) << 12) | ((u32)((u8)p[1] & 0x3f) << 6) |
+                  ((u8)p[2] & 0x3f);
+              p += 3;
+            } else
+              c = b0;
+          }
+          elems.push(num(c, et, l));
+        }
+      }
+      elems.push(num(0, et, l));
+      Type* arrTy = types.array(et, elems.n);
+      Expr* lit = mk(EK::ArrayLit, arrTy, l);
+      lit->args = A.slice(elems);
+      Var* g = global(strtab.internf(".wstr.%u", statics++), arrTy, l);
+      g->mut = false;
+      addGlobal(g, lit);
+      return nameOf(g, l);
+    }
     StrBuf b;
     for (; k() == T_STR; at++) {
       const char* p = S(peek().s);
-      if (*p != '"' && !(p[0] == 'u' && p[1] == '8'))
-        cError(loc(), "wide strings are not supported yet");
       while (*p++ != '"')
         ;
       while (*p != '"')

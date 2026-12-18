@@ -402,9 +402,15 @@ struct Lower {
     // the frame pointer where CFAs may be based on it, else 0
     if (e->builtin == BI_FRAME_POINTER)
       return M.framePtr ? emit(Op::Fp) : cnst(0);
+    if (e->builtin == BI_ATOMIC_FENCE) {
+      Inst* r = emit(Op::AtomicRmw);
+      r->ty = IT_VOID;
+      r->imm = 0xf0;
+      return nullptr;
+    }
     if (e->builtin >= BI_ATOMIC_ADD && e->builtin <= BI_ATOMIC_CMPXCHG) {
       Inst* ptr = rval(e->args[0]);
-      u8 sz = (u8)(e->ty->plain()->bits / 8);
+      u8 sz = (u8)e->ty->plain()->size();
       u8 rty = ity(e->ty->plain());
       if (e->builtin == BI_ATOMIC_CMPXCHG) {
         Inst* exp = rval(e->args[1]);

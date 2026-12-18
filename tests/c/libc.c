@@ -2,6 +2,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
+#include <stdatomic.h>
+#include <stdckdint.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +95,25 @@ int main(int argc, char** argv) {
   int gd = _Generic((long)0, int: 1, long: 5, long long: 6, default: 0);
   int gdef = _Generic((char*)0, int: 1, default: 7);
   printf("c11 %d %d %d %d %d\n", gi, gd, gdef, isnan(dv) ? 1 : 0, isinf(dv) ? 1 : 0);
+  int cr = 0;
+  unsigned long ur = 0;
+  bool ov1 = ckd_add(&cr, 2000000000, 2000000000);
+  bool ov2 = ckd_sub(&ur, 0, -5);
+  bool ov3 = ckd_mul(&ur, (unsigned long)1000000000UL, (unsigned long)1000000000UL);
+  const int* ws = L"Hi";
+  atomic_uint au = 10;
+  unsigned old1 = atomic_fetch_add(&au, 5);
+  unsigned old2 = atomic_fetch_sub(&au, 3);
+  unsigned old3 = atomic_fetch_or(&au, 0x10);
+  unsigned old4 = atomic_fetch_and(&au, 0x1f);
+  unsigned old5 = atomic_fetch_xor(&au, 1);
+  unsigned exp = 29;
+  bool cas1 = atomic_compare_exchange_strong(&au, &exp, 42);
+  unsigned exp2 = 99;
+  bool cas2 = atomic_compare_exchange_strong(&au, &exp2, 77);
+  atomic_thread_fence(memory_order_seq_cst);
+  printf("c23 %d %d %d %lu %d %d %u %u %u %u %u %d %d %u %u\n", (int)ov1, (int)ov2, (int)ov3, ur, ws[0], ws[1], old1,
+         old2, old3, old4, old5, (int)cas1, (int)cas2, exp2, atomic_load(&au));
   printf("ctor %d\n", ctor_sum);
   fputs("done\n", stdout);
   return fflush(stdout) ? EXIT_FAILURE : 0;

@@ -440,6 +440,9 @@ enum Op : u16 {
   REPMOVSW,
   REPSTOSB,
   REPSTOSW,
+  ATOMIC_RMW,  // fixed RDI=ptr, RCX=val -> RAX=old, clobbers RDX; aux=size(1|2|4|8), imm=subOp
+  ATOMIC_CAS,  // fixed RDI=ptr, RAX=exp, RCX=des -> RAX=old; aux=size(1|2|4|8)
+  MFENCE,      // lock orl $0, (%rsp)
   P_MV,
   P_LA,
   P_J,
