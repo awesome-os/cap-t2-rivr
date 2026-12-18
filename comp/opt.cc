@@ -8004,6 +8004,7 @@ RIVR_NOINLINE void Opt::fixpoint(bool late) {
     hoistCommon();
     sinkCommon();
     if (!late) {
+      inlineMemCalls();
       sroa();
       promote();
       deadSlots();

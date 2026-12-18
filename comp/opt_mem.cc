@@ -2700,17 +2700,106 @@ RIVR_NOINLINE Inst* Opt::insertAt(Block* b, u32 at, Op op, u8 ty, const Loc& loc
   return f->emitAt(b, at, op, ty, loc, a, c, d);
 }
 
-// an or-tree of shifted 1/2/4-byte loads from consecutive addresses is one wide
-// load, byte swapped when byte order is not the target's (multi-byte elements
-// require native order); it may be misaligned (aux 1), which expansion handles
+// Lower small constant-size external memcpy/memset/memmove calls into inline
+// loads and stores before SROA and inlining (so local byte-pun buffers like
+// memcpy(&d, &u, 8) promote into registers and small helpers inline cleanly).
+RIVR_NOINLINE void Opt::inlineMemCalls() {
+  if (M.level < 2)
+    return;
+  bool mis = (M.features & FT_MISALIGNED) != 0;
+  u32 maxChunk = mis ? M.wordBits / 8 : 1;
+  u32 maxCopy = mis ? 8 * maxChunk : 8;
+  u32 maxMove = mis ? 4 * maxChunk : 8;
+  ::Sym sMemcpy = strtab.intern("memcpy");
+  ::Sym sMemset = strtab.intern("memset");
+  ::Sym sMemmove = strtab.intern("memmove");
+  for (Block* b : f->blocks) {
+    for (u32 j = 0; j < b->insts.n; j++) {
+      Inst* i = b->insts[j];
+      if (i->dead || i->op != Op::Call || i->args.n != 3 || (u32)i->imm >= M.funcs.n)
+        continue;
+      IRFunc* callee = M.funcs[(u32)i->imm];
+      if (callee->blocks.n)
+        continue;
+      ::Sym nm = callee->name;
+      bool isCopy = nm == sMemcpy, isSet = nm == sMemset, isMove = nm == sMemmove;
+      if (!isCopy && !isSet && !isMove)
+        continue;
+      Inst *dst = i->args[0], *src = i->args[1], *len = i->args[2];
+      if (dst->ty != IT_W || src->ty != IT_W || len->ty != IT_W || !isC(len))
+        continue;
+      u64 n = (u64)len->imm;
+      if (n == 0) {
+        replace(i, dst);
+        continue;
+      }
+      if ((isCopy && n > maxCopy) || (isMove && n > maxMove) || (isSet && (n > maxCopy || !isC(src))))
+        continue;
+      u32 at = j;
+      auto ptrAt = [&](Inst* base, u64 off) -> Inst* {
+        if (!off)
+          return base;
+        Inst* k = insertAt(b, at++, Op::Const, IT_W, i->loc);
+        k->imm = canonW((i64)off, M.wordBits);
+        return insertAt(b, at++, Op::Add, IT_W, i->loc, base, k);
+      };
+      if (isSet) {
+        u64 pat = (u8)src->imm * 0x0101010101010101ull;
+        for (u64 off = 0; off < n;) {
+          u32 c = maxChunk;
+          while (c > n - off)
+            c >>= 1;
+          Inst* v = insertAt(b, at++, Op::Const, IT_W, i->loc);
+          v->imm = canonW((i64)(pat & lowMask(c * 8)), M.wordBits);
+          Inst* st = insertAt(b, at++, Op::Store, IT_VOID, i->loc, ptrAt(dst, off), v);
+          st->size = (u8)c;
+          st->aux = 1;
+          st->tc = TC_ANY;
+          off += c;
+        }
+      } else {
+        // Load all chunks before storing so memmove is overlap-safe.
+        Inst* vals[16];
+        u32 sz[16];
+        u64 offs[16];
+        u32 nc = 0;
+        for (u64 off = 0; off < n;) {
+          u32 c = maxChunk;
+          while (c > n - off)
+            c >>= 1;
+          Inst* ld = insertAt(b, at++, Op::Load, IT_W, i->loc, ptrAt(src, off));
+          ld->size = (u8)c;
+          ld->aux = 1;
+          ld->tc = TC_ANY;
+          vals[nc] = ld;
+          sz[nc] = c;
+          offs[nc] = off;
+          nc++;
+          off += c;
+        }
+        for (u32 k = 0; k < nc; k++) {
+          Inst* st = insertAt(b, at++, Op::Store, IT_VOID, i->loc, ptrAt(dst, offs[k]), vals[k]);
+          st->size = (u8)sz[k];
+          st->aux = 1;
+          st->tc = TC_ANY;
+        }
+      }
+      j = at;
+      replace(i, dst);
+    }
+  }
+}
+
+// an or/add-tree of shifted 1/2/4-byte loads from consecutive addresses is one
+// wide load, byte swapped when byte order is not the target's (multi-byte
+// elements require native order); it may be misaligned (aux 1), which expansion
+// handles. Disjoint bitfields (verified by elemOrder) have zero carries so Add
+// and Or are equivalent.
 RIVR_NOINLINE void Opt::combineLoads(Block* b) {
   Vec<Inst*>&leaves = scrInsts, &stack = scrInsts2;
-  for (u32 j = 0; j < b->insts.n; j++) {
+  for (u32 j = b->insts.n; j--;) {
     Inst* r = b->insts[j];
-    if (r->dead || r->op != Op::Or || r->ty != IT_W)
-      continue;
-    Inst* top = irSoleUser(r);
-    if (top && top->op == Op::Or && top->bb == b)
+    if (r->dead || (r->op != Op::Or && r->op != Op::Add) || r->ty != IT_W || !irRealUsers(r, 1))
       continue;
     leaves.clear();
     stack.clear();
@@ -2718,7 +2807,7 @@ RIVR_NOINLINE void Opt::combineLoads(Block* b) {
     while (stack.n && leaves.n <= WIDE_BYTES) {
       Inst* x = stack.back();
       stack.pop();
-      if (x->op == Op::Or && (x == r || (irSoleUser(x) && x->bb == b))) {
+      if ((x->op == Op::Or || x->op == Op::Add) && (x == r || (irSoleUser(x) && x->bb == b))) {
         stack.push(x->args[0]);
         stack.push(x->args[1]);
       } else
@@ -2777,13 +2866,14 @@ RIVR_NOINLINE void Opt::combineLoads(Block* b) {
     }
     if (clob)
       continue;
-    Inst* l = insertAt(b, j++, Op::Load, IT_W, r->loc);
+    u32 at = j;
+    Inst* l = insertAt(b, at++, Op::Load, IT_W, r->loc);
     l->size = (u8)(n * es);
     l->aux = 1;
     addArg(l, ld[first]->args[0]);
     Inst* v = l;
     if (es == 1 && (order == 2) != M.bigEndian) {
-      v = insertAt(b, j++, Op::Bswap, IT_W, r->loc);
+      v = insertAt(b, at++, Op::Bswap, IT_W, r->loc);
       v->imm = 8 * n;
       addArg(v, l);
     }

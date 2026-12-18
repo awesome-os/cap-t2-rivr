@@ -417,6 +417,7 @@ struct Opt : OptEpochs {
   void dfaClone(Block* P, DfaPath& d);
   Vec<u8> dfaMade;  // by block id: the copies this pass made
   bool dfaThread();
+  void inlineMemCalls();
   void sroa();
   void promote();
   void deadSlots();
