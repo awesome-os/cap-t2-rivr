@@ -105,6 +105,8 @@ static constexpr char names[] =
     "vmull\0"
     "vmlal\0"
     "vmlsl\0"
+    "vabal\0"
+    "vpadal.u\0"
     "vaddl\0"
     "vaddw\0"
     "vsubl\0"
@@ -270,6 +272,9 @@ bool ARM32::enableExt(std::string_view name) {
     vec.bytes = 16;
     vec.avg = true;
     vec.abd = 1 | 2 | 4;
+    // byte sums in halfwords (vpadal.u8, vabal.u8)
+    vec.accw = 2;
+    vec.sad = true;
     vec.regs = 8;
     vec.splatLocal = true;
     for (u32 k = 0; k < 3; k++)
@@ -462,6 +467,8 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
       {NMULL, scOp(OC_VMUL)},
       {NMLAL, scOp(OC_VMUL)},
       {NMLSL, scOp(OC_VMUL)},
+      {NABAL, scOp(OC_VALU)},
+      {NPADAL, scOp(OC_VALU)},
       {NFADD, scOp(OC_VFP)},
       {NFSUB, scOp(OC_VFP)},
       {NFMUL, scOp(OC_VFP)},
@@ -1484,6 +1491,8 @@ struct A32Emitter : Emitter {
         {NMULL, 0xF2800C00, EF_NWIDE},
         {NMLAL, 0xF2800800, EF_NWIDE},
         {NMLSL, 0xF2800A00, EF_NWIDE},
+        {NABAL, 0xF2800500, EF_NWIDE},
+        {NPADAL, 0xF3B00680, EF_NQ1_SZ},
         {NADDL, 0xF2800000, EF_NWIDE},
         {NADDW, 0xF2800100, EF_NWIDE},
         {NSUBL, 0xF2800200, EF_NWIDE},
@@ -1574,7 +1583,8 @@ struct A32Emitter : Emitter {
       case EF_NQ1: nq(base, d, Q0, a); break;
       case EF_NQ1_SZ: nq(base | (u32)m.imm << 18, d, Q0, a); break;
       case EF_NWIDE:
-        b32(base | ((u32)m.imm >> 2 & 1) << 24 | ((u32)m.imm & 3) << 20 | dd(qLow(d)) | dn(qLow(a)) | dm(qLow(b)));
+        b32(base | ((u32)m.imm >> 2 & 1) << 24 | ((u32)m.imm & 3) << 20 | dd(qLow(d)) | dn(qLow(a) + (m.imm >> 3 & 1)) |
+            dm(qLow(b) + (m.imm >> 3 & 1)));
         break;
       case EF_DPR: dpr(base, d, a, b, (u32)m.imm, cc, (m.aux & AUX_S) != 0); break;
       case EF_DPI: dpi(base, d, a, (u32)armImm((u32)m.imm), cc, (m.aux & AUX_S) != 0); break;

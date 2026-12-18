@@ -158,7 +158,9 @@ enum Op : u16 {
   NMLS,
   NMULL,
   NMLAL,
-  NMLSL,  // d, a, b [, d]: widening mul/mla/mls of low d halves; imm = size | unsigned << 2
+  NMLSL,   // d, a, b [, d]: widening mul/mla/mls of low d halves; imm = size | unsigned << 2
+  NABAL,   // d, a, b, d: d + |a - b| widened, of the low (imm bit 3: high) d halves
+  NPADAL,  // d, a, d: d + the sums of a's pairs of lanes, widened (imm = size; unsigned)
   NADDL,
   NADDW,
   NSUBL,

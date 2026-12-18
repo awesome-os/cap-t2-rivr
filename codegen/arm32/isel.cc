@@ -1236,6 +1236,20 @@ struct Sel : ISel {
       m.imm = _h0;
       break;
     }
+    // VAccW: halfwords plus pairs of bytes (vpadal.u8) or the absolute
+    // differences of the low and high halves' bytes (vabal.u8 twice)
+    case ::Op::VAccW: {
+      u32 d = v(i);
+      putMov(d, reg(a), false);
+      for (u32 h = 0; h < (i->args.n > 2 ? 2u : 1u); h++) {
+        MInst x = i->args.n > 2 ? mR(NABAL, d, reg(i->args[1]), reg(i->args[2])) : mR(NPADAL, d, reg(i->args[1]), d);
+        x.nu = i->args.n > 2 ? 3 : 2;
+        x.r[3] = d;
+        x.imm = i->args.n > 2 ? 4 | h << 3 : 0;
+        put(x);
+      }
+      break;
+    }
     // a float from the low half of its d register
     case ::Op::VSplat:
       putI(isVecFloat(t) ? NDUPS : NDUP, v(i), reg(a), vnarrow.n && vnarrow[i->id] ? lanes(t) - 1 : lanes(t));
