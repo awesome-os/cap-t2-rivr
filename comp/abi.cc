@@ -83,7 +83,7 @@ struct Abi {
   }
 
   u32 ngpr() const { return M.cc == CC_SYSV_X64 ? 6 : M.cc == CC_MS_X64 ? 4
-                                                    : M.cc == CC_BPF    ? 5
+                                                  : M.cc == CC_BPF      ? 5
                                                                         : 8; }
   u32 nfpr() const { return M.cc == CC_ELFV2 ? 13 : 8; }
   static u32 words(u32 size) { return (size + 7) / 8; }
@@ -1168,10 +1168,10 @@ struct Abi {
       p.pieces.push(piece(IT_W, l.size, l.kind == AK_INT, l.off));
     }
     vfp = 0;
-    return fits && ni <= maxi && nf <= (m68k ? 2u : i860      ? 4u
+    return fits && ni <= maxi && nf <= (m68k ? 2u : i860             ? 4u
                                                 : avr || bfin || bpf ? 0u
-                                                : i386        ? 1u
-                                                              : maxf) &&
+                                                : i386               ? 1u
+                                                                     : maxf) &&
            vfpOk;
   }
   void run(const Vec<AbiArg>& params, const AbiArg& ret) {
@@ -1315,7 +1315,7 @@ void i386Regparm(IRModule& M) {
         if (!i->dead && i->op == Op::Func && (u32)i->imm < M.funcs.n)
           esc[(u32)i->imm] = 1;
   for (IRFunc* f : M.funcs) {
-    if (f->exported || !f->blocks.n || (M.hasMain && f->index == M.mainIdx) || esc[f->index] || f->sret || (f->abi.pop && !M.pe) || !f->abi.locs.n)
+    if (f->exported || !f->blocks.n || (M.hasMain && f->index == M.mainIdx) || esc[f->index] || f->sret || f->variadic || (f->abi.pop && !M.pe) || !f->abi.locs.n)
       continue;
     CallSig& sig = f->abi;
     Vec<u32> sz;

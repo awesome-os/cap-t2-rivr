@@ -293,7 +293,8 @@ i64 loopStride(Inst* x, Block* H, const Vec<u8>& inLoop) {
     step = s->args[1]->imm;
     have = true;
   }
-  return have ? step * scale : 0;
+  i64 prod = 0;
+  return have && !__builtin_mul_overflow(step, scale, &prod) ? prod : 0;
 }
 
 RIVR_NOINLINE bool noSlotRef(Inst* x) {
@@ -302,7 +303,8 @@ RIVR_NOINLINE bool noSlotRef(Inst* x) {
   while (work.n) {
     Inst* v = work.back();
     work.pop();
-    if (v->op == Op::Slot || v->op == Op::Load || v->op == Op::VLoad || isCall(v->op) || v->op == Op::CallRes || v->op == Op::Asm || isMemOp(v->op))
+    if (v->op == Op::Slot || v->op == Op::Load || v->op == Op::VLoad || v->op == Op::CallRes ||
+        v->op == Op::Fp || isMemBarrier(v->op))
       return false;
     if (v->op == Op::Const || v->op == Op::Arg || v->op == Op::Global || v->op == Op::Func)
       continue;

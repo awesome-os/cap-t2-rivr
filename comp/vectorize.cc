@@ -6068,7 +6068,7 @@ struct SLP {
       Inst* m = B->insts[k];
       pos[m->id] = k;
       seg[m->id] = s;
-      if (!m->dead && (isCall(m->op) || m->op == Op::Syscall || m->op == Op::Asm || isMemOp(m->op))) {
+      if (!m->dead && (isMemBarrier(m->op) || m->op == Op::SlotEnd)) {
         s++;
         segStart.push(m);
       }
@@ -6097,7 +6097,7 @@ struct SLP {
         }
       if (ignored)
         continue;
-      if (isCall(m->op) || m->op == Op::Syscall || m->op == Op::Asm || isMemOp(m->op) || m->vol)
+      if (isMemBarrier(m->op) || m->op == Op::SlotEnd || m->vol)
         return true;
       bool isSt = m->op == Op::Store || m->op == Op::VStore;
       bool isLd = m->op == Op::Load || m->op == Op::VLoad;
@@ -7197,7 +7197,7 @@ struct SLP {
         Inst* m = pre->insts[k];
         if (m->dead || m->op == Op::DbgValue)
           continue;
-        if (isCall(m->op) || m->op == Op::Syscall || m->op == Op::Asm || isMemOp(m->op) || m->vol)
+        if (isMemBarrier(m->op) || m->op == Op::SlotEnd || m->vol)
           break;
         if (m->op == Op::VStore && m->size == 4 && m->args[1]->ty == IT_V32 && isC(m->args.back()) &&
             m->args.back()->imm == 4 && adjacentAt(a0, decomposeScaledAddr(m->args[0]), 0)) {
@@ -7293,7 +7293,7 @@ struct SLP {
         Inst* m = B->insts[p];
         if (m->dead || m->op == Op::DbgValue)
           continue;
-        if (isCall(m->op) || m->op == Op::Syscall || m->op == Op::Asm || isMemOp(m->op) || m->vol)
+        if (isMemBarrier(m->op) || m->op == Op::SlotEnd || m->vol)
           break;
         if (m->op == Op::VLoad && m->size == 4 && m->ty == IT_V32 && isC(m->args.back()) &&
             m->args.back()->imm == 4 && adjacentAt(a0, decomposeScaledAddr(m->args[0]), 0)) {

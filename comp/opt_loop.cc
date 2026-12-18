@@ -2425,7 +2425,7 @@ bool Opt::hoistInvariants(bool pureOnly) {
     if (i->dead || i->op == Op::DbgValue)
       return false;
     Op o = i->op;
-    if (isCall(o) || o == Op::Syscall || o == Op::Asm || isMemOp(o) || i->vol)
+    if (isMemBarrier(o) || i->vol)
       return true;
     if (o >= Op::DivS && o <= Op::RemU) {
       Inst* b = i->args[1];
@@ -2462,8 +2462,7 @@ bool Opt::hoistInvariants(bool pureOnly) {
           hasLoad = true;
         if (isConstCall(M, i))
           hasConstCall = true;
-        if (i->op == Op::Store || i->op == Op::VStore || isMemWrite(i->op) || isCall(i->op) || i->op == Op::Syscall ||
-            i->op == Op::Asm || i->vol || i->op == Op::SlotEnd)
+        if (i->op == Op::Store || i->op == Op::VStore || isMemBarrier(i->op) || i->vol || i->op == Op::SlotEnd)
           clobbers.push(i);
       }
     }
@@ -2489,7 +2488,7 @@ bool Opt::hoistInvariants(bool pureOnly) {
             return false;
           continue;
         }
-        if (isCall(cl->op) || cl->op == Op::Syscall || cl->op == Op::Asm || isMemOp(cl->op) || cl->vol) {
+        if (isMemBarrier(cl->op) || cl->vol) {
           if (!readOnlyObject(M, obj) && !(obj && obj->op == Op::Slot && slotPrivateAt((u32)obj->imm, cl->bb)))
             return false;
           continue;
@@ -4308,7 +4307,7 @@ RIVR_NOINLINE bool Opt::promoteLoop(Loop& L) {
       if (i->dead || i->op == Op::DbgValue)
         continue;
       ops += i->op != Op::Phi && !isC(i);
-      if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op) || i->op == Op::SlotEnd || i->vol)
+      if (isMemBarrier(i->op) || i->op == Op::SlotEnd || i->vol)
         return false;
       bool vec = i->op == Op::VLoad || i->op == Op::VStore;
       vectors |= vec;
@@ -4579,9 +4578,11 @@ bool Opt::sinkLoopStores() {
             continue;
           }
           bool mr = false, mw = false;
-          if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op) || i->vol) {
+          if (isMemBarrier(i->op) || i->vol) {
             if (!(base->op == Op::Slot && slotPrivateAt((u32)base->imm, b)))
               mr = mw = true;
+          } else if (i->op == Op::SlotEnd && base->op == Op::Slot && i->imm == base->imm) {
+            mr = mw = true;
           } else if (i->op == Op::Load || i->op == Op::VLoad) {
             mr = mayAlias(X, sz, i->args[0], irAccessBytes(i), b, tc, i->tc);
           } else if (i->op == Op::Store || i->op == Op::VStore) {
@@ -4618,7 +4619,7 @@ bool Opt::sinkLoopStores() {
           for (Inst* i : b->insts) {
             if (i->dead || i == s)
               continue;
-            if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op) || i->vol)
+            if (isMemBarrier(i->op) || i->op == Op::SlotEnd || i->vol)
               return false;
             if (i->op != Op::Store && i->op != Op::VStore)
               continue;
@@ -4831,7 +4832,7 @@ RIVR_NOINLINE bool Opt::replaceRefs(Loop& L, const u32* budget) {
     for (Inst* i : b->insts) {
       if (i->dead)
         continue;
-      if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op) || i->op == Op::VStore || i->op == Op::SlotEnd || i->vol)
+      if (isMemBarrier(i->op) || i->op == Op::VStore || i->op == Op::SlotEnd || i->vol)
         return false;
       if (i->op == Op::Store)
         st.push(i);

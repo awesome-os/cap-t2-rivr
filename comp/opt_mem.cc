@@ -1811,8 +1811,9 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
     }
     // calls write globals by name, but no slot whose address stays here;
     // volatile accesses order those of memory other hands may reach
-    if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op) || i->vol) {
-      if (isPureCall(M, i) && M.vec.bytes)
+    if (isMemBarrier(i->op) || i->vol) {
+      bool pureCall = isPureCall(M, i);
+      if (pureCall && M.vec.bytes)
         continue;
       if (bucketed ? !liveCount : !av.n)
         continue;
@@ -1826,7 +1827,7 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
               unlinkSlot((u32)s);
             s = nxt;
           }
-          if (!liveCount)
+          if (!liveCount || pureCall)
             continue;
         }
         if (!i->vol) {
@@ -1854,6 +1855,12 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
             }
           }
         }
+      } else if (pureCall) {
+        u32 w = 0;
+        for (u32 k = 0; k < av.n; k++)
+          if (av[k]->op != Op::VLoad && av[k]->op != Op::VStore)
+            av[w++] = av[k];
+        av.n = w;
       } else {
         u32 w = 0;
         for (u32 k = 0; k < av.n; k++) {
@@ -2040,7 +2047,7 @@ void Opt::ensureBlkMem() {
               sObj = ~1u;
           }
         }
-      } else if ((isCall(op) && !(isConstCall(M, i) && M.vec.bytes)) || op == Op::Syscall || op == Op::Asm || isMemOp(op)) {
+      } else if (isMemBarrier(op) && !(isConstCall(M, i) && M.vec.bytes)) {
         fl |= BM_CALL;
       } else if (op == Op::Ret) {
         fl |= BM_RET;
@@ -2145,7 +2152,7 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
       bool isLoad = op == Op::Load || op == Op::VLoad;
       bool isStore = op == Op::Store || op == Op::VStore;
       bool isMem = isLoad || isStore;
-      bool isCallOp = (isCall(op) && !(isConstCall(M, i) && M.vec.bytes)) || op == Op::Syscall || op == Op::Asm || isMemOp(op);
+      bool isCallOp = isMemBarrier(op) && !(isConstCall(M, i) && M.vec.bytes);
       if (!isMem && !isCallOp && op != Op::SlotEnd && !i->vol)
         continue;
       MemOp mo{};
@@ -2358,7 +2365,7 @@ bool Opt::loadPRE(bool haveAvail) {
       Inst* i = b->insts[k];
       if (i->dead)
         continue;
-      if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op) || i->vol ||
+      if (isMemBarrier(i->op) || i->op == Op::SlotEnd || i->vol ||
           i->op == Op::DivS || i->op == Op::DivU || i->op == Op::RemS || i->op == Op::RemU)
         break;
       if (i->op == Op::Store || i->op == Op::VStore) {
@@ -2599,7 +2606,7 @@ RIVR_NOINLINE bool Opt::overwritten(Inst* s, u32 pos, Vec<u32>& mark, u32 stamp,
       Inst* i = b->insts[j];
       if (i->dead || i->op == Op::DbgValue)
         continue;
-      if (++steps > BUDGET || isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op) || i->vol || i->op == Op::Ret)
+      if (++steps > BUDGET || isMemBarrier(i->op) || i->vol || i->op == Op::Ret)
         return -1;
       if (i != s && i->op == Op::Store && i->args[0] == X && i->size >= s->size)
         return 1;
@@ -2736,7 +2743,7 @@ void Opt::deadStores() {
         }
         continue;
       }
-      if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op)) {
+      if (isMemBarrier(i->op)) {
         dseOps.push(DseOp{i, 0, DseOp::Call, 0, 0});
         continue;
       }
@@ -2867,6 +2874,83 @@ RIVR_NOINLINE Inst* Opt::insertAt(Block* b, u32 at, Op op, u8 ty, const Loc& loc
   return f->emitAt(b, at, op, ty, loc, a, c, d);
 }
 
+// Promote constant-size entry-block Allocas into static Slots, and drop
+// no-op StackSave/StackRestore pairs once no dynamic Alloca remains.
+RIVR_NOINLINE void Opt::promoteAllocas() {
+  if (!f->hasAlloca || !f->blocks.n)
+    return;
+  Block* entry = f->blocks[0];
+  bool promoted = false;
+  if (!entry->preds.n) {
+    for (Inst* i : entry->insts) {
+      if (i->dead || i->op != Op::Alloca || !isC(i->args[0]))
+        continue;
+      i64 n = i->args[0]->imm;
+      if (n < 0 || n > 65536)
+        continue;
+      u32 id = f->slots.n;
+      f->slots.push(Slot{n ? (u32)n : 1u, 16u});
+      removeUser(i->args[0], i);
+      i->args.clear();
+      i->op = Op::Slot;
+      i->imm = id;
+      promoted = true;
+    }
+  }
+  bool hasAlloca = false, hasStack = false;
+  for (Block* b : f->blocks)
+    for (Inst* i : b->insts) {
+      if (i->dead)
+        continue;
+      hasAlloca |= i->op == Op::Alloca;
+      hasStack |= isStackOp(i->op);
+    }
+  if (!hasAlloca && hasStack) {
+    bool killed = false;
+    for (Block* b : f->blocks)
+      for (Inst* i : b->insts) {
+        if (i->dead || i->op != Op::StackSave)
+          continue;
+        bool onlyRestore = true;
+        for (Inst* u : i->users)
+          if (!u->dead && u->op != Op::StackRestore) {
+            onlyRestore = false;
+            break;
+          }
+        if (!onlyRestore)
+          continue;
+        for (u32 k = 0; k < i->users.n;) {
+          Inst* u = i->users[k];
+          if (u->dead) {
+            k++;
+            continue;
+          }
+          removeUser(i, u);
+          u->args.clear();
+          u->dead = true;
+        }
+        i->dead = true;
+        killed = true;
+      }
+    if (killed) {
+      promoted = true;
+      hasStack = false;
+      for (Block* b : f->blocks)
+        for (Inst* i : b->insts)
+          if (!i->dead && isStackOp(i->op))
+            hasStack = true;
+    }
+  }
+  if (!hasStack)
+    f->hasAlloca = false;
+  if (promoted) {
+    irEpoch++;
+    memEpoch++;
+    f->writerGen++;
+    changed = true;
+  }
+}
+
 // Lower small constant-size external mem* and str* calls into inline loads,
 // stores and comparisons before SROA and inlining (so local byte-pun buffers
 // like memcpy(&d, &u, 8) promote into registers and small helpers inline).
@@ -2935,7 +3019,7 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         continue;
       if (u->op == Op::Select && u->args[0] == x && u->args[1] != x && u->args[2] != x)
         continue;
-      if ((u->op == Op::SExt || u->op == Op::ZExt) && u->imm >= 8 && self(u, self))
+      if ((u->op == Op::SExt || u->op == Op::ZExt) && u->imm >= 32 && self(u, self))
         continue;
       return false;
     }
@@ -2974,7 +3058,9 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
           return base;
         Inst* k = insertAt(b, at++, Op::Const, IT_W, i->loc);
         k->imm = canonW((i64)off, M.wordBits);
-        return insertAt(b, at++, Op::Add, IT_W, i->loc, base, k);
+        Inst* p = insertAt(b, at++, Op::Add, IT_W, i->loc, base, k);
+        p->ptr = true;
+        return p;
       };
       auto emitConst = [&](i64 val) -> Inst* {
         Inst* c = insertAt(b, at++, Op::Const, IT_W, i->loc);
@@ -3006,6 +3092,23 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
           st->size = (u8)sz[k];
           st->aux = 1;
           st->tc = TC_ANY;
+        }
+      };
+      auto emitData = [&](Inst* dst, const u8* src, u64 copyN, u64 totalN) {
+        for (u64 off = 0; off < totalN;) {
+          u32 c = maxChunk;
+          while (c > totalN - off)
+            c >>= 1;
+          u64 v = 0;
+          for (u32 k = 0; k < c; k++) {
+            u64 idx = off + (M.bigEndian ? k : c - 1 - k);
+            v = (v << 8) | (idx < copyN ? (u64)src[idx] : 0ull);
+          }
+          Inst* st = insertAt(b, at++, Op::Store, IT_VOID, i->loc, ptrAt(dst, off), emitConst((i64)v));
+          st->size = (u8)c;
+          st->aux = 1;
+          st->tc = TC_ANY;
+          off += c;
         }
       };
       auto emitSet = [&](Inst* dst, u8 byte, u64 n) {
@@ -3087,10 +3190,7 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         u64 len;
         if (!roString(i->args[1], data, len) || len + 1 > maxCopy)
           continue;
-        if (len == 0)
-          emitSet(i->args[0], 0, 1);
-        else
-          emitCopy(i->args[0], i->args[1], len + 1);
+        emitData(i->args[0], data, len + 1, len + 1);
         Inst* r = nm == sStpcpy ? ptrAt(i->args[0], len) : i->args[0];
         j = at;
         replace(i, r);
@@ -3105,10 +3205,8 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         if (n > maxCopy)
           continue;
         u64 copyN = slen < n ? slen : n;
-        if (copyN)
-          emitCopy(i->args[0], i->args[1], copyN);
-        if (n > copyN)
-          emitSet(ptrAt(i->args[0], copyN), 0, n - copyN);
+        if (n)
+          emitData(i->args[0], data, copyN, n);
         j = at;
         replace(i, i->args[0]);
         continue;

@@ -123,7 +123,7 @@ struct Promoter {
     dirty.assign(nf, 0);
     bool any = false;
     for (IRFunc* g : M.funcs) {
-      if (g->exported || taken[g->index] || g->sret || !calls[g->index].n)
+      if (g->exported || taken[g->index] || g->sret || g->variadic || !calls[g->index].n)
         continue;
       bool trimmed = g->index >= firstNew && trimArgs(g, calls[g->index]);
       if (promote(g, calls[g->index]) || trimmed) {

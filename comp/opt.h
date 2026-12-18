@@ -418,6 +418,7 @@ struct Opt : OptEpochs {
   void dfaClone(Block* P, DfaPath& d);
   Vec<u8> dfaMade;  // by block id: the copies this pass made
   bool dfaThread();
+  void promoteAllocas();
   void inlineMemCalls();
   void sroa();
   void promote();
@@ -644,8 +645,7 @@ struct Opt : OptEpochs {
   Inst* insertAt(Block* b, u32 at, Op op, u8 ty, const Loc& loc,
                  Inst* a = nullptr, Inst* c = nullptr, Inst* d = nullptr);
   static bool clobbers(Inst* i) {
-    return i->op == Op::Store || i->op == Op::VStore || isMemWrite(i->op) || isCall(i->op) || i->op == Op::Syscall ||
-           i->op == Op::Asm || i->op == Op::Alloca || i->op == Op::StackSave || i->op == Op::StackRestore || i->vol;
+    return i->op == Op::Store || i->op == Op::VStore || isMemBarrier(i->op) || i->vol;
   }
   static constexpr u32 WIDE_BYTES = 8;  // of the widest word a combined access fills
   // element offsets d[k] (multiple of es) cover 0..n-1 once each, shifts are

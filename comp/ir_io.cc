@@ -9,7 +9,7 @@
 namespace {
 
 constexpr u8 RVIR_MAGIC[4] = {'R', 'V', 'I', 'R'};
-constexpr u32 RVIR_VERSION = 3;
+constexpr u32 RVIR_VERSION = 4;
 
 enum InstFlag : u8 {
   IF_SIGN = 1u << 0,
@@ -249,8 +249,9 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
   f->index = c.u32v(f->index);
   f->nparams = c.u32v(f->nparams);
   f->retTy = c.u8b(f->retTy);
-  u8 ffl = c.u8b((f->retVal ? 1 : 0) | (f->inlineHint ? 2 : 0) | (f->exported ? 4 : 0) |
-                 (f->cConv ? 8 : 0) | (f->sret ? 16 : 0) | (f->hasAlloca ? 32 : 0));
+  u32 ffl = c.u32v((f->retVal ? 1u : 0) | (f->inlineHint ? 2u : 0) | (f->exported ? 4u : 0) |
+                   (f->cConv ? 8u : 0) | (f->sret ? 16u : 0) | (f->hasAlloca ? 32u : 0) |
+                   (f->variadic ? 64u : 0) | (f->isConst ? 128u : 0) | (f->isPure ? 256u : 0));
   if (!c.write) {
     c.chk(f->index == fi && f->retTy <= IT_VF16);
     f->retVal = (ffl & 1) != 0;
@@ -259,11 +260,18 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
     f->cConv = (ffl & 8) != 0;
     f->sret = (ffl & 16) != 0;
     f->hasAlloca = (ffl & 32) != 0;
+    f->variadic = (ffl & 64) != 0;
+    f->isConst = (ffl & 128) != 0;
+    f->isPure = (ffl & 256) != 0;
   }
   f->dbgRet = (i32)c.svar(f->dbgRet);
   if (!c.write && hasDbg)
     c.chk(f->dbgRet >= -1 && (f->dbgRet < 0 || (u32)f->dbgRet < ndbgTypes));
   c.byteVec(f->paramTy, true);
+  c.byteVec(f->noCapture);
+  if (!c.write)
+    for (u8 nc : f->noCapture)
+      c.chk(nc <= 2);
   c.sig(f->abi);
   u32 nsl = c.cnt(f->slots.n, 2);
   if (!c.write)
@@ -271,6 +279,11 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
   for (u32 k = 0; k < nsl; k++) {
     f->slots[k].size = c.u32v(f->slots[k].size);
     f->slots[k].align = c.u32v(f->slots[k].align);
+  }
+  i64 vas = c.svar(f->vaSaveSlot == ~0u ? -1 : (i64)f->vaSaveSlot);
+  if (!c.write) {
+    c.chk(vas >= -1 && (vas < 0 || (u64)vas < f->slots.n));
+    f->vaSaveSlot = vas < 0 ? ~0u : (u32)vas;
   }
   if (hasDbg) {
     u32 nv = c.cnt(f->dbgVars.n, 9);
@@ -466,7 +479,7 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
   }
 }
 
-RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, const Vec<u8>* keep) {
+RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, u32 ptrBytes, bool hasDbg, bool keepDbg, const Vec<u8>* keep) {
   u32 nimp = c.cnt(M.imports.n);
   if (!c.write)
     M.imports.resize(nimp);
@@ -495,7 +508,7 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, c
     a.clobCC = (fl & 4) != 0;
   }
 
-  u32 nglob = c.cnt(M.globals.n, 7);
+  u32 nglob = c.cnt(M.globals.n, 8);
   if (!c.write)
     M.globals.resize(nglob);
   for (u32 k = 0; k < nglob; k++) {
@@ -504,6 +517,7 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, c
     g.section = c.sym(g.section);
     g.sect = c.u8b(g.sect);
     g.exported = c.flag(g.exported);
+    g.undef = c.flag(g.undef);
     g.tls = c.flag(g.tls);
     g.align = c.u32v(g.align);
     g.size = c.uvar(g.size);
@@ -517,9 +531,12 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, c
       r.func = c.flag(r.func);
       r.index = c.u32v(r.index);
       r.addend = c.svar(r.addend);
+      if (!c.write)
+        c.chk((u64)r.off + ptrBytes <= g.data.n);
     }
     if (!c.write)
-      c.chk(g.sect <= Global::NONE && g.align && !(g.align & (g.align - 1)));
+      c.chk(g.sect <= Global::NONE && g.align && !(g.align & (g.align - 1)) &&
+            (g.sect == Global::NONE || g.tls == (g.sect == Global::TDATA || g.sect == Global::TBSS)));
   }
   if (!c.write)
     c.chk(M.ehFrame >= -1 && (M.ehFrame < 0 || (u32)M.ehFrame < M.globals.n));
@@ -602,7 +619,7 @@ bool isIRFile(const char* path) {
 
 bool writeIR(const char* path, const IRModule& M, bool lib, const Vec<u8>* keep) {
   Codec c(true);
-  codecBody(c, const_cast<IRModule&>(M), M.debug, M.debug, keep);
+  codecBody(c, const_cast<IRModule&>(M), M.wordBits / 8, M.debug, M.debug, keep);
   Vec<u8> body = std::move(c.buf);
   c.buf.clear();
 
@@ -666,7 +683,7 @@ void readIR(const char* path, IRModule& M, const Target& T, bool lib, u64 featur
     srcFiles.push(SrcFile{S(nm), "", 0, false, false});
   }
 
-  codecBody(c, M, hasDbg, wantDbg && hasDbg, nullptr);
+  codecBody(c, M, h.wordBits / 8, hasDbg, wantDbg && hasDbg, nullptr);
   c.chk(c.pos == len);
   free(raw);
 }

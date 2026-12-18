@@ -904,6 +904,9 @@ RIVR_NOINLINE static void configureIRModule(IRModule& M, Target& T, const Compil
 RIVR_NOINLINE static void verifyIR(IRModule& M, const CompileOptions& opt, const char* stage, const Vec<u8>* only = nullptr) {
   if (!opt.verifyIr)
     return;
+  for (const Global& g : M.globals)
+    if (g.sect != Global::NONE && g.tls != (g.sect == Global::TDATA || g.sect == Global::TBSS))
+      fatal("verify-ir (%s): global '%s' tls/section mismatch", stage, S(g.name));
   for (IRFunc* f : M.funcs)
     if (f->blocks.n && (!only || f->index >= only->n || (*only)[f->index]))
       irVerify(M, f, stage);
@@ -1633,7 +1636,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
     promoteArgs(M, firstNew);
     verifyIR(M, opt, "inline", opt.dumpIr ? nullptr : &live);
   }
-  escapeAnalysis(M, !lib);
+  escapeAnalysis(M, !lib && !opt.dynamic);
   // without floating point, functions with float operations that nothing
   // reaches are left out (the runtime's printing), the others are errors
   reach(M, lib, true, live);

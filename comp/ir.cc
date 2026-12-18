@@ -367,7 +367,7 @@ bool addressEscapes(Inst* x, Vec<Inst*>* uses) {
 void escapeAnalysis(IRModule& m, bool program) {
   m.escapes.resize(m.globals.n);
   for (u32 g = 0; g < m.globals.n; g++)
-    m.escapes[g] = (!program && m.globals[g].exported) || m.globals[g].section;
+    m.escapes[g] = (!program && m.globals[g].exported) || m.globals[g].section || m.globals[g].undef;
   // an address in data escapes
   for (const Global& g : m.globals)
     for (const GlobalRef& r : g.refs)
@@ -2507,6 +2507,8 @@ void irVerify(const IRModule& m, IRFunc* f, const char* stage) {
       if (i->op == Op::Phi) {
         if (sawNonPhi)
           fail("phi after non-phi instruction", b, i);
+        if (i->ty == IT_VOID)
+          fail("void Phi", b, i);
         if (i->args.n != b->preds.n)
           fail("phi arg count does not match preds", b, i);
       } else
@@ -2517,8 +2519,29 @@ void irVerify(const IRModule& m, IRFunc* f, const char* stage) {
         fail("vector-typed Const", b, i);
       if ((i->op == Op::Slot || i->op == Op::SlotEnd) && (u64)i->imm >= f->slots.n)
         fail("slot index out of range", b, i);
-      if (i->op == Op::Global && (u64)i->imm >= m.globals.n)
-        fail("global index out of range", b, i);
+      if (i->op == Op::Global) {
+        if ((u64)i->imm >= m.globals.n)
+          fail("global index out of range", b, i);
+        const Global& g = m.globals[(u32)i->imm];
+        if (g.sect != Global::NONE && g.tls != (g.sect == Global::TDATA || g.sect == Global::TBSS))
+          fail("global tls/section mismatch", b, i);
+      }
+      if (i->op == Op::Alloca) {
+        if (i->args.n != 1 || i->ty != IT_W || !i->args[0] || i->args[0]->ty != IT_W)
+          fail("malformed Alloca", b, i);
+        if (!f->hasAlloca)
+          fail("Alloca without f->hasAlloca", b, i);
+      } else if (i->op == Op::StackSave) {
+        if (i->args.n != 0 || i->ty != IT_W)
+          fail("malformed StackSave", b, i);
+        if (!f->hasAlloca)
+          fail("StackSave without f->hasAlloca", b, i);
+      } else if (i->op == Op::StackRestore) {
+        if (i->args.n != 1 || i->ty != IT_VOID || !i->args[0] || i->args[0]->ty != IT_W)
+          fail("malformed StackRestore", b, i);
+        if (!f->hasAlloca)
+          fail("StackRestore without f->hasAlloca", b, i);
+      }
       if ((i->op == Op::Func || i->op == Op::Call) && (u64)i->imm >= m.funcs.n)
         fail("function index out of range", b, i);
       if (i->op == Op::CallInd && (u64)i->imm >= m.sigs.n)
@@ -2577,6 +2600,8 @@ void irVerify(const IRModule& m, IRFunc* f, const char* stage) {
           if (a->ty == IT_VOID)
             fail("operand has IT_VOID type", b, i);
           if (i->op == Op::Phi) {
+            if (a->ty != i->ty)
+              fail("phi operand type mismatch", b, i);
             if (!irDominates(idom, a->bb, b->preds[k]))
               fail("phi operand does not dominate predecessor", b, i);
           } else {

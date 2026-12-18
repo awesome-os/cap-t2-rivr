@@ -891,6 +891,8 @@ inline bool isCall(Op o) { return o == Op::Call || o == Op::CallInd; }
 inline bool isFCmp(Op o) { return o >= Op::FEq && o <= Op::FLe; }
 inline bool isMemWrite(Op o) { return o == Op::MemCopy || o == Op::MemSet || o == Op::AtomicRmw || o == Op::AtomicCmpXchg || o == Op::VaStart; }
 inline bool isMemOp(Op o) { return o == Op::MemCopy || o == Op::MemSet || o == Op::AtomicRmw || o == Op::AtomicCmpXchg || o == Op::VaStart; }
+inline bool isStackOp(Op o) { return o == Op::Alloca || o == Op::StackSave || o == Op::StackRestore; }
+inline bool isMemBarrier(Op o) { return isCall(o) || o == Op::Syscall || o == Op::Asm || isMemOp(o) || isStackOp(o); }
 inline bool wantMemOp(const IRModule& m, Op o, i64 constLen) {
   (void)o;
   if (!(m.features & FT_REP_MEM))
@@ -912,7 +914,7 @@ inline bool isPure(Op o) {
            b(Op::Br) | b(Op::CondBr) | b(Op::Ret) | b(Op::DbgValue) |
            b(Op::Switch) | b(Op::JumpTable) | b(Op::CountSet) | b(Op::CountBr) |
            b(Op::VLen) | b(Op::VStore) | b(Op::VLoaded) | b(Op::Prefetch) |
-           b(Op::BuildError) | b(Op::SlotEnd) | b(Op::Bsp) | b(Op::MemCopy) |
+           b(Op::BuildError) | b(Op::SlotEnd) | b(Op::Bsp) | b(Op::Fp) | b(Op::Pc) | b(Op::MemCopy) |
            b(Op::MemSet) | b(Op::Asm) | b(Op::AtomicRmw) | b(Op::AtomicCmpXchg) | b(Op::VaStart) |
            b(Op::Alloca) | b(Op::StackSave) | b(Op::StackRestore);
   };

@@ -131,7 +131,7 @@ RIVR_NOINLINE bool Opt::invert(Inst* c) {
 // false outside its data
 RIVR_NOINLINE bool Opt::rodata(u32 g, i64 off, u32 n, u64& v) {
   const Global& gl = M.globals[g];
-  if (gl.sect != Global::RODATA || off < 0 || (u64)off + n > gl.data.n || n > 8)
+  if (gl.sect != Global::RODATA || gl.undef || gl.refs.n || off < 0 || (u64)off + n > gl.data.n || n > 8)
     return false;
   v = 0;
   for (u32 k = 0; k < n; k++) {
@@ -6613,7 +6613,7 @@ bool Opt::narrowDivisions() {
 
 bool Opt::calls(Block* b) {
   for (Inst* i : b->insts)
-    if (!i->dead && (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op)))
+    if (!i->dead && isMemBarrier(i->op))
       return true;
   return false;
 }
@@ -8087,6 +8087,7 @@ RIVR_NOINLINE void Opt::fixpoint(bool late) {
     hoistCommon();
     sinkCommon();
     if (!late) {
+      promoteAllocas();
       inlineMemCalls();
       sroa();
       promote();
