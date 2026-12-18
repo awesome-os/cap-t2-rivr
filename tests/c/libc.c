@@ -11,6 +11,15 @@
 extern char** environ;
 static int compares;
 
+#undef __attribute__
+static int ctor_sum = 0;
+__attribute__((constructor)) static void init_a(void) { ctor_sum += 10; }
+static void init_b(void) __attribute__((constructor));
+static void init_b(void) { ctor_sum += 32; }
+__attribute__((destructor)) static void fini_a(void) {
+  printf("fini %d\n", ctor_sum);
+}
+
 static int byLength(const void* a, const void* b) {
   const char *x = *(char* const*)a, *y = *(char* const*)b;
   compares++;
@@ -67,6 +76,7 @@ int main(int argc, char** argv) {
   printf("%d %d %d\n", v > 0, errno == ERANGE, *end == 0);
   printf("%d %d\n", environ != NULL, getpid() > 1);
   fprintf(stderr, "%s", "");
+  printf("ctor %d\n", ctor_sum);
   fputs("done\n", stdout);
   return fflush(stdout) ? EXIT_FAILURE : 0;
 }

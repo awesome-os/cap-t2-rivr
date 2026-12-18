@@ -813,7 +813,13 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     bool zero = true;
     for (u32 g = 0; g < o.dataOff.n; g++)
       zero &= o.dataSec[g] == Global::BSS || o.dataSec[g] == Global::NONE || o.dataSection[g] != cDataSyms[c];
-    u16 si = e.section(S(cDataSyms[c]), zero ? SHT_NOBITS : SHT_PROGBITS, fl, 0, buf.n, secAl, zero ? nullptr : &buf);
+    std::string_view sn = S(cDataSyms[c]);
+    u32 sht = zero ? SHT_NOBITS : SHT_PROGBITS;
+    if (!zero && (sn == ".init_array" || sn.substr(0, 12) == ".init_array."))
+      sht = 14;  // SHT_INIT_ARRAY
+    else if (!zero && (sn == ".fini_array" || sn.substr(0, 12) == ".fini_array."))
+      sht = 15;  // SHT_FINI_ARRAY
+    u16 si = e.section(S(cDataSyms[c]), sht, fl, 0, buf.n, secAl, zero ? nullptr : &buf);
     cDataIdx.push(si);
     for (u32 g = 0; g < o.dataOff.n; g++)
       if (o.dataSec[g] != Global::NONE && g < o.dataSection.n && o.dataSection[g] == cDataSyms[c])
@@ -1046,7 +1052,8 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
       bool fn = r.skind != RS_DATA;
       bool customD = !fn && (dSecOv[r.sym] != 0 || o.dataSec[r.sym] == Global::NONE);
       u32 type = r.skind == RS_FDESC ? T.elfFptrWord : T.elfAbsWord;
-      u32 s = fn ? funcSym[r.sym] : customD ? dataSym[r.sym] : secSym[o.dataSec[r.sym]];
+      u32 s = fn ? funcSym[r.sym] : customD ? dataSym[r.sym]
+                                            : secSym[o.dataSec[r.sym]];
       i64 a = r.addend + (fn || customD ? 0 : (i64)o.dataOff[r.sym]);
       i64 siteOff = 0;
       i32 sc = routeData(sect, r.off, siteOff);

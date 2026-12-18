@@ -81,6 +81,7 @@ struct Ent {
   Type* ty = nullptr;
   bool cnst = false;
   u8 tag = 0;
+  u8 hooks = 0;  // bit 1 = constructor, bit 2 = destructor
   i64 val = 0;
   Var* var = nullptr;
   Func* fn = nullptr;
@@ -112,7 +113,7 @@ struct Declor {
 };
 struct Spec {
   Type* ty = nullptr;
-  bool cnst = false, inl = false;
+  bool cnst = false, inl = false, ctor = false, dtor = false;
   u32 align = 0;  // _Alignas
   u8 store = K_NONE;
 };
@@ -395,16 +396,28 @@ struct CParser {
 
   // attributes that only advise are skipped, those changing layout or
   // linkage are errors
-  void attributes() {
+  void attributes(Spec* sp = nullptr) {
     while (key() == K___attribute__) {
       u32 from = ++at;
       skipParens();
       for (u32 i = from; i < at; i++) {
+        if (toks[i].k != T_IDENT)
+          continue;
         std::string_view s = S(toks[i].s);
         if (s.size() > 4 && s.substr(0, 2) == "__")
           s = s.substr(2, s.size() - 4);
-        for (const char* bad : {"packed", "aligned", "weak", "alias", "section", "vector_size", "mode", "constructor", "destructor", "cleanup", "ms_abi", "regparm", "fastcall", "stdcall"})
-          if (toks[i].k == T_IDENT && s == bad)
+        if (s == "constructor") {
+          if (sp)
+            sp->ctor = true;
+          continue;
+        }
+        if (s == "destructor") {
+          if (sp)
+            sp->dtor = true;
+          continue;
+        }
+        for (const char* bad : {"packed", "aligned", "weak", "alias", "section", "vector_size", "mode", "cleanup", "ms_abi", "regparm", "fastcall", "stdcall"})
+          if (s == bad)
             cError(toks[i].loc, "the attribute '%s' is not supported yet", bad);
       }
     }
@@ -416,7 +429,7 @@ struct CParser {
     Type* ty = nullptr;
     Loc l = loc();
     for (;; at++) {
-      attributes();
+      attributes(&sp);
       switch (key()) {
       case K_typedef:
       case K_extern:
@@ -2583,7 +2596,9 @@ struct CParser {
     if (old && old->k == Ent::Func_)
       f = old->fn;
     Sym link = asmName(d.name);
-    attributes();
+    Spec lsp = sp;
+    attributes(&lsp);
+    u8 hooks = (old && old->k == Ent::Func_ ? old->hooks : 0) | (lsp.ctor ? 1 : 0) | (lsp.dtor ? 2 : 0);
     Extern* x = stat ? nullptr : ext(link);
     if (!f && x && x->fn) {
       f = x->fn;
@@ -2608,6 +2623,7 @@ struct CParser {
     }
     Ent* e = bind(d.name, Ent::Func_, noproto(ft) && old && old->k == Ent::Func_ ? old->ty : d.ty, d.loc);
     e->fn = f;
+    e->hooks = hooks;
     return f;
   }
   bool sameAbi(Type* a, Type* b) const {
@@ -2653,6 +2669,22 @@ struct CParser {
     f->checked = true;
     f->inlineHint = sp.inl;
     addFunc(f);
+    u8 hooks = get(names, d.name)->hooks;
+    if (hooks) {
+      auto addHook = [&](const char* sec) {
+        StrBuf nb;
+        nb.put("__rivr_").put(sec + 1).put('_').putU64(statics++);
+        Var* gv = global(nb.intern(), f->ty, d.loc);
+        gv->section = strtab.intern(sec);
+        Expr* fnRef = mk(EK::Addr, f->ty, d.loc);
+        fnRef->fn = f;
+        addGlobal(gv, fnRef);
+      };
+      if (hooks & 1)
+        addHook(".init_array");
+      if (hooks & 2)
+        addHook(".fini_array");
+    }
     fn = f;
     jumps = false;
     labels.clear();
@@ -2721,11 +2753,14 @@ struct CParser {
         attributes();
         bind(d.name, Ent::Typedef, d.ty, d.loc)->cnst = d.cnst;
       } else if (isFnType(d.ty)) {
+        Spec lsp = sp;
+        if (first && !out)
+          attributes(&lsp);
         if (first && !out && k() == T_LBRACE) {
-          define(d, sp);
+          define(d, lsp);
           return;
         }
-        declareFunc(d, sp);
+        declareFunc(d, lsp);
       } else {
         variable(d, sp, out);
       }
