@@ -922,6 +922,13 @@ struct Vectorizer : VecBase {
       }
       return mkRange(0, m);
     }
+    // the quotient of a value that fits by a positive constant
+    case Op::DivU: {
+      Range a = arg(0);
+      if (!a.ok || a.lo < 0 || !isC(x->args[1]) || x->args[1]->imm <= 0)
+        return Range();
+      return mkRange(a.lo / x->args[1]->imm, a.hi / x->args[1]->imm);
+    }
     case Op::Abs: {
       Range a = arg(0);
       if (!a.ok)
@@ -972,6 +979,27 @@ struct Vectorizer : VecBase {
     return s->op == Op::Add && laneValue(s) && !dotDead[s->id] && exact(s->args[0], false) && exact(s->args[1], false) ? s : nullptr;
   }
 
+  // an unsigned division by a constant in 16-bit lanes (MulHU, Granlund and
+  // Montgomery, PLDI 1994): m and s with (x * m) >> (16 + s) == x / d for every x
+  // the range holds, checked one by one (at most 2^16)
+  RIVR_NOINLINE bool divLanes(Inst* x, u32& m, u32& s) {
+    if (S != 2 || !U.mulhi16 || x->ty != IT_W || !isC(x->args[1]) || x->args[1]->imm <= 1 || !fits(range(x->args[0]), 16, false))
+      return false;
+    u64 d = (u64)x->args[1]->imm, xmax = (u64)range(x->args[0]).hi;
+    for (s = 0; s < 16; s++) {
+      u64 mm = ((1ull << (16 + s)) + d - 1) / d;
+      if (mm >> 16)
+        return false;
+      bool ok = true;
+      for (u64 v = 0; v <= xmax && ok; v++)
+        ok = (v * mm) >> (16 + s) == v / d;
+      if (ok) {
+        m = (u32)mm;
+        return true;
+      }
+    }
+    return false;
+  }
   // |a - b| of unsigned values that fit the lanes, though the difference does
   // not: Abs of the difference (sign extended), or a select of a - b where
   // b < a (b <= a) and of b - a otherwise, differences zero extended to the lanes
@@ -1050,6 +1078,10 @@ struct Vectorizer : VecBase {
         return true;
       return (c & VC_LT) && (c & VC_LOGIC);
     case Op::Mul: return !fl && x->ty == IT_W && (c & (mulShift(x) >= 0 ? VC_SHL : VC_MUL));
+    case Op::DivU: {
+      u32 m, s;
+      return !fl && divLanes(x, m, s) && (c & VC_SHRL);
+    }
     case Op::And:
     case Op::Or:
     case Op::Xor:
@@ -3310,6 +3342,12 @@ struct Vectorizer : VecBase {
         if (r->op == Op::ShrL && r->args[0] == v && isC(r->args[1]) && r->args[1]->imm == k)
           return make(b, Op::MulHU, t, v, splatK(splats[x->id], (1u << k) + 1));
       }
+    }
+    if (x->op == Op::DivU) {
+      u32 m, s;
+      divLanes(x, m, s);
+      Inst* h = make(b, Op::MulHU, t, a, splatK(splats[x->id], m));
+      return s ? make(b, Op::ShrL, t, h, k(b, s)) : h;
     }
     // A NaN converted to a signed 64-bit word has zero low bits on these units.
     if (x->op == Op::FToI && M.wordBits > 8 * S)

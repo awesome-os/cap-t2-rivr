@@ -1,0 +1,88 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: cpu ext
+// unsigned divisions by constants in 16-bit lanes (a high product and a
+// shift checked for every value the dividend's range holds): halves by 3,
+// 7, 10, 641 and 65535 over all 2^16 values, byte products by 255 as in
+// blending; the reference through an index array (no lanes)
+// ir-target: x86-64
+// asm: pmulhuw
+
+const isize N = 65536;
+
+[N]u16 a;
+[N]u16 q;
+[N]isize ix;
+[256]u8 x8;
+[256]u8 y8;
+[256]u8 z8;
+
+fn div3(*u16 d, *u16 s, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = s[i] / 3;
+}
+
+fn div7(*u16 d, *u16 s, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = s[i] / 7;
+}
+
+fn div10(*u16 d, *u16 s, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = s[i] / 10;
+}
+
+fn div641(*u16 d, *u16 s, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = s[i] / 641;
+}
+
+fn div65535(*u16 d, *u16 s, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = s[i] / 65535;
+}
+
+fn mix(*u8 d, *u8 s, *u8 t, isize n) {
+    for (isize i = 0; i < n; i += 1)
+        d[i] = ((s[i] as u32 * t[i] as u32) / 255) as u8;
+}
+
+fn isize check(u16 k) {
+    isize bad = 0;
+    for (isize j = 0; j < N; j += 1) {
+        isize i = ix[j];
+        bad += (q[i] != a[i] / k) as isize;
+    }
+    bad
+}
+
+fn isize main() {
+    for (isize i = 0; i < N; i += 1) {
+        a[i] = i as u16;
+        ix[i] = i;
+    }
+    isize bad = 0;
+    div3(&q[0], &a[0], N);
+    bad += check(3);
+    div7(&q[0], &a[0], N);
+    bad += check(7);
+    div10(&q[0], &a[0], N);
+    bad += check(10);
+    div641(&q[0], &a[0], N);
+    bad += check(641);
+    div65535(&q[0], &a[0], N);
+    bad += check(65535);
+    for (isize s = 0; s < 256; s += 1) {
+        for (isize i = 0; i < 256; i += 1) {
+            x8[i] = i as u8;
+            y8[i] = s as u8;
+        }
+        mix(&z8[0], &x8[0], &y8[0], 256);
+        for (isize j = 0; j < 256; j += 1) {
+            isize i = ix[j];
+            bad += (z8[i] as isize != i * s / 255) as isize;
+        }
+    }
+    bad
+}
