@@ -2340,14 +2340,18 @@ struct Sel : ISel {
         break;
       }
       if (isVecFloat(t)) {
-        putI(ZFADDV, v(i), reg(a), sz);
+        u16 op = i->imm == (i64)::Op::FMax ? ZFMAXV : ZFADDV;
+        if (i->imm == (i64)::Op::FMin)
+          op = ZFMINV;
+        putI(op, v(i), reg(a), sz);
         break;
       }
-      u32 t2 = newV(RC_VEC), z = reg(a);
-      MInst& r = putI(ZRED, t2, z, sz);
-      r.aux = i->imm == (i64)::Op::Add ? 0 : i->imm == (i64)::Op::Xor ? 1
-                                         : i->imm == (i64)::Op::Or    ? 2
-                                                                      : 3;
+      // uaddv, eorv, orv, andv, smaxv, sminv, umaxv, uminv
+      static const ::Op zops[] = {::Op::Add, ::Op::Xor, ::Op::Or, ::Op::And, ::Op::SMax, ::Op::SMin, ::Op::UMax, ::Op::UMin};
+      u32 t2 = newV(RC_VEC), z = reg(a), zi = 0;
+      while (zi + 1 < countof(zops) && zops[zi] != (::Op)i->imm)
+        zi++;
+      putI(ZRED, t2, z, sz).aux = zi;
       putI(FMOV_XF, v(i), t2, 1);
       break;
     }

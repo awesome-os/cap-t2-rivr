@@ -253,6 +253,8 @@ static constexpr char names[] =
     "cmphi.z\0"
     "red.z\0"
     "faddv.z\0"
+    "fmaxv.z\0"
+    "fminv.z\0"
     "index.z\0"
     "ldseg.v\0"
     "stseg.v\0"
@@ -666,6 +668,8 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {ZFMLA, scOp(OC_VFP, 2, 0)},
       {ZMLA, scOp(OC_VMUL, 2, 0)},
       {ZFADDV, scOp(OC_VFP, 2, 0)},
+      {ZFMAXV, scOp(OC_VFP, 2, 0)},
+      {ZFMINV, scOp(OC_VFP, 2, 0)},
       {CNTP, scOp(OC_ALU, 2, 0)},
       {PTRUE, scOp(OC_VALU, 0, 2)},
       {ZCMPEQ, scOp(OC_VALU, 2, 5)},
@@ -927,6 +931,7 @@ bool ARM::enableExt(std::string_view name) {
   vec.caps[4] = vec.caps[5] = VC_FLOAT | VC_FMA | VC_RED | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FTOI | VC_CVT | VC_HALF;
   vec.caps[6] = VC_FLOAT | VC_FMA | VC_RED | VC_LOGIC;
   vec.fround[0] = vec.fround[1] = 0x1f;
+  vec.redMax = true;  // fmaxv, fminv, smaxv, sminv, umaxv, uminv
   return true;
 }
 
@@ -1655,6 +1660,8 @@ struct A64Emitter : Emitter {
         {ZXAR, 0x04203400, EF_ZSH},
         {ZINDEX, 0x04214400, EF_RD_RN_SZ},
         {ZFADDV, 0x65002000, EF_RD_RN_SZ},
+        {ZFMAXV, 0x65062000, EF_RD_RN_SZ},
+        {ZFMINV, 0x65072000, EF_RD_RN_SZ},
         {ZADD, 0x04200000, EF_RD_RN_RM_SZ},
         {ZSUB, 0x04200400, EF_RD_RN_RM_SZ},
         {ZAND, 0x04203000, EF_RD_RN_RM},
@@ -1858,9 +1865,9 @@ struct A64Emitter : Emitter {
         break;
       }
       case EF_ZUNPK: {
-        static const u32 zred[] = {0x04012000, 0x04192000, 0x04182000, 0x041A2000};
+        static const u32 zred[] = {0x04012000, 0x04192000, 0x04182000, 0x041A2000, 0x04082000, 0x040A2000, 0x04092000, 0x040B2000};
         if (m.op == ZRED)
-          w = zred[m.aux & 3];
+          w = zred[m.aux & 7];
         else if (m.op == ZUNPK && m.aux)
           w ^= 0x00020000u;
         else if (m.op == ZUZP1)

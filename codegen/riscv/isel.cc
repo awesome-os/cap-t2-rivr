@@ -1904,12 +1904,21 @@ struct Sel : ISel {
       u16 op = and_ ? VREDAND_VS : i->imm == (i64)::Op::Or ? VREDOR_VS
                                : i->imm == (i64)::Op::Xor  ? VREDXOR_VS
                                                            : VREDSUM_VS;
-      u32 x = reg(a), id = ZERO, z = newV(RC_VEC), r = newV(RC_VEC);
+      // minima and maxima onto the vector's own element 0 (active in every step)
+      static const ::Op mm[] = {::Op::UMin, ::Op::SMin, ::Op::UMax, ::Op::SMax};
+      bool self = false;
+      for (u32 q = 0; q < countof(mm); q++)
+        if (i->imm == (i64)mm[q]) {
+          op = (u16)(VREDMINU_VS + q);
+          self = true;
+        }
+      u32 x = reg(a), id = ZERO, z = self ? x : newV(RC_VEC), r = newV(RC_VEC);
       if (and_) {
         id = newV();
         putI(ADDI, id, ZERO, -1);
       }
-      putI(VMV_S_X, z, id, 0);
+      if (!self)
+        putI(VMV_S_X, z, id, 0);
       putR(op, r, x, z);
       putI(VMV_X_S, v(i), r, 0);
       break;

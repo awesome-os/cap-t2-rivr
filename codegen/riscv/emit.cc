@@ -300,6 +300,10 @@ static constexpr char opNames[] =
     "vredand.vs\0"
     "vredor.vs\0"
     "vredxor.vs\0"
+    "vredminu.vs\0"
+    "vredmin.vs\0"
+    "vredmaxu.vs\0"
+    "vredmax.vs\0"
     "vwredsumu.vs\0"
     "vmv.s.x\0"
     "vmv.x.s\0"
@@ -640,6 +644,10 @@ const OpInfo info[] = {
     {F_V, 0x57, 2, 0x01},
     {F_V, 0x57, 2, 0x02},
     {F_V, 0x57, 2, 0x03},
+    {F_V, 0x57, 2, 0x04},
+    {F_V, 0x57, 2, 0x05},
+    {F_V, 0x57, 2, 0x06},
+    {F_V, 0x57, 2, 0x07},
     {F_V, 0x57, 0, 0x30},
     {F_VU, 0x57, 6, 0x10},
     {F_VM, 0x57, 2, 0x10, 0},
@@ -1055,6 +1063,10 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
       {VREDAND_VS, scOp(OC_VMUL)},
       {VREDOR_VS, scOp(OC_VMUL)},
       {VREDXOR_VS, scOp(OC_VMUL)},
+      {VREDMINU_VS, scOp(OC_VMUL)},
+      {VREDMIN_VS, scOp(OC_VMUL)},
+      {VREDMAXU_VS, scOp(OC_VMUL)},
+      {VREDMAX_VS, scOp(OC_VMUL)},
       {VWREDSUMU_VS, scOp(OC_VMUL)},
       {VFREDUSUM_VS, scOp(OC_VMUL)},
       {VFREDOSUM_VS, scOp(OC_VMUL)},
