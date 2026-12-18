@@ -1292,10 +1292,45 @@ struct Inliner {
               calls.push(i);
               atEntry.push(b == f->blocks[0]);
             }
-        bool cyclicValid = false, inlined = false, cleanup = false;
-        for (u32 ci = 0; ci < calls.n; ci++) {
+        bool cyclicValid = false, inlined = false, inlinedInd = false, cleanup = false, devirtDone = false;
+        for (u32 ci = 0; ci < calls.n || (inlinedInd && !devirtDone && M.level >= 2);) {
+          if (ci == calls.n) {
+            devirtDone = true;
+            Vec<Inst*> indCalls;
+            for (Block* b : f->blocks)
+              for (Inst* i : b->insts)
+                if (!i->dead && i->op == Op::CallInd)
+                  indCalls.push(i);
+            if (!indCalls.n)
+              break;
+            if (cleanup) {
+              irCleanup(f);
+              cleanup = false;
+            }
+            Opt opt(M, f);
+            opt.simplify();
+            u64 c0 = f->cfgEpoch;
+            opt.foldBranches();
+            if (f->cfgEpoch != c0) {
+              irCleanup(f);
+              opt.changed = false;
+              opt.simplify();
+            }
+            costs[fi] = cost(M, f);
+            for (Inst* ic : indCalls)
+              if (!ic->dead && ic->bb->reachable && ic->op == Op::Call && comp[(u32)ic->imm] != comp[fi] &&
+                  M.funcs[(u32)ic->imm]->inlineHint &&
+                  !(ic->bb->term() && ic->bb->term()->op == Op::Ret && ic->bb->term()->imm == RET_NEVER)) {
+                calls.push(ic);
+                atEntry.push(ic->bb == f->blocks[0]);
+                remSites[(u32)ic->imm]++;
+                cyclicValid = false;
+              }
+            continue;
+          }
           Inst* call = calls[ci];
           bool entry = atEntry[ci];
+          ci++;
           if (call->dead || !call->bb->reachable)
             continue;
           IRFunc* g = M.funcs[(u32)call->imm];
@@ -1362,6 +1397,13 @@ struct Inliner {
           u32 oldN = f->blocks.n;
           u8 bIn = cyclicValid ? inLoop[call->bb->id] : 0;
           u32 cc = instCost(M, call);
+          if (!inlinedInd)
+            for (Block* gb : g->blocks)
+              for (Inst* gi : gb->insts)
+                if (!gi->dead && gi->op == Op::CallInd) {
+                  inlinedInd = true;
+                  break;
+                }
           bool returned = inlineCall(f, call, g);
           // Even a root can retain dead CallRes pieces or an unreachable continuation.
           cleanup |= inlPieces.n != 0 || !returned;

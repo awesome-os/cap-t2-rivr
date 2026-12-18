@@ -1632,6 +1632,27 @@ void Allocator::linearScan() {
     f.slots.resize(slots0);
     active.clear();
     inactive.clear();
+    u32 inactHintCnt[RC_COUNT][NPHYS] = {};
+    RegSet inactHintSet[RC_COUNT];
+    u32 inactHintTotal[RC_COUNT] = {};
+    auto addInact = [&](const AllocScratch::Inact& it) {
+      inactive.push(it);
+      if (hintAt[it.y] < hintAt[it.y + 1]) {
+        if (!inactHintCnt[it.cls][it.reg]++)
+          inactHintSet[it.cls].set(it.reg);
+        inactHintTotal[it.cls]++;
+      }
+    };
+    auto dropInact = [&](u32 k) {
+      AllocScratch::Inact it = inactive[k];
+      if (hintAt[it.y] < hintAt[it.y + 1]) {
+        if (!--inactHintCnt[it.cls][it.reg])
+          inactHintSet[it.cls].clr(it.reg);
+        inactHintTotal[it.cls]--;
+      }
+      inactive[k] = inactive.back();
+      inactive.pop();
+    };
     for (u32 r = 0; r < NPHYS; r++) {
       lastUse[r] = 0;
       fixedCur[r] = 0;
@@ -1657,7 +1678,7 @@ void Allocator::linearScan() {
           active.pop();
         } else if (!live[y].coversFrom(pos, liveCur[y])) {
           leave(y, pos);
-          inactive.push(AllocScratch::Inact{y, liveEnd[y], live[y][liveCur[y]].s, (u8)assign[y], f.vclass[y]});
+          addInact(AllocScratch::Inact{y, liveEnd[y], live[y][liveCur[y]].s, (u8)assign[y], f.vclass[y]});
           active[k] = active.back();
           active.pop();
         } else
@@ -1668,14 +1689,12 @@ void Allocator::linearScan() {
         if (it.end < pos) {
           if (it.end > lastUse[it.reg])
             lastUse[it.reg] = it.end;
-          inactive[k] = inactive.back();
-          inactive.pop();
+          dropInact(k);
         } else if (it.nextLo <= pos) {
           u32 y = it.y;
           if (live[y].coversFrom(pos, liveCur[y])) {
             active.push(y);
-            inactive[k] = inactive.back();
-            inactive.pop();
+            dropInact(k);
           } else {
             it.nextLo = live[y][liveCur[y]].s;
             k++;
@@ -1796,13 +1815,8 @@ void Allocator::linearScan() {
             avoid = ix.intersectFrom(live[y], liveCur[y]) != NONE;
           }
         }
-        RegSet inact;
-        bool hasInact = false;
-        for (const AllocScratch::Inact& it : inactive)
-          if (it.cls == c && hintAt[it.y] < hintAt[it.y + 1]) {
-            inact.set(it.reg);
-            hasInact = true;
-          }
+        RegSet inact = inactHintSet[c];
+        bool hasInact = inactHintTotal[c] != 0;
         // classes of Target::spreadRegs: the least recently used of those that
         // need no save (no callee saved or scratch register not in use yet), so
         // scheduling and in-order units meet fewer anti and output dependences; copy
@@ -1903,10 +1917,13 @@ void Allocator::linearScan() {
       // order, so an earlier vreg (e.g. a pre-dispatch phi) cannot see the
       // register later assigned to a call-crossing copy partner. Recolor vregs to
       // a free copy-partner register when it strictly increases coalesced weight.
-      Vec<u32> byReg[NPHYS];
+      struct RegSpan {
+        u32 s, e, y;
+      };
+      Vec<RegSpan> byReg[NPHYS];
       for (u32 x : order)
         if (assign[x] >= 0)
-          byReg[assign[x]].push(x);
+          byReg[assign[x]].push(RegSpan{live[x].start(), liveEnd[x], x});
       auto regFree = [&](u32 x, u8 c, u32 r) -> bool {
         if (!inOrd[c].has(r) || !allowed(x, r))
           return false;
@@ -1922,9 +1939,13 @@ void Allocator::linearScan() {
             return false;
         u32 pos = ix.start(), end = liveEnd[x];
         auto conflicts = [&](u32 q) -> bool {
-          for (u32 y : byReg[q])
-            if (liveEnd[y] >= pos && live[y].start() <= end && ix.intersect(live[y]) != NONE)
+          const Vec<RegSpan>& v = byReg[q];
+          for (u32 j = 0; j < v.n; j++) {
+            if (v[j].s > end)
+              break;
+            if (v[j].e >= pos && ix.intersect(live[v[j].y]) != NONE)
               return true;
+          }
           return false;
         };
         if (conflicts(r))
@@ -1981,14 +2002,23 @@ void Allocator::linearScan() {
             }
           }
           if (bestR >= 0) {
-            Vec<u32>& oldv = byReg[cur];
+            Vec<RegSpan>& oldv = byReg[cur];
+            u32 xs = live[x].start();
             for (u32 j = 0; j < oldv.n; j++)
-              if (oldv[j] == x) {
-                oldv[j] = oldv.back();
-                oldv.pop();
+              if (oldv[j].y == x) {
+                oldv.erase(j);
                 break;
               }
-            byReg[bestR].push(x);
+            Vec<RegSpan>& newv = byReg[bestR];
+            u32 lo = 0, hi = newv.n;
+            while (lo < hi) {
+              u32 mid = (lo + hi) >> 1;
+              if (newv[mid].s < xs)
+                lo = mid + 1;
+              else
+                hi = mid;
+            }
+            newv.insert(lo, RegSpan{xs, liveEnd[x], x});
             assign[x] = bestR;
             used.set((u32)bestR);
             changed = true;

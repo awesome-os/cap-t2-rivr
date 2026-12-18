@@ -5670,6 +5670,10 @@ RIVR_NOINLINE bool Opt::dfaSearch(DfaPath& d, Block* from, Block* b, Block* X) {
       }
     }
     added++;
+    if (d.insts + added > DFA_INSTS) {
+      ok = false;
+      break;
+    }
   }
   d.insts += added;
   i64 c;
@@ -5851,7 +5855,9 @@ bool Opt::dfaThread() {
   for (Block* b : f->blocks)
     for (Inst* i : b->insts)
       ops += !i->dead && i->op != Op::Phi && i->op != Op::DbgValue && !isC(i);
-  const u32 budget = ops * 2;
+  const u32 budget = ops * 2 < 2048u ? ops * 2 : 2048u;
+  const u32 DFA_TOTAL_STEPS = 16384;
+  u32 totalSteps = 0;
   DfaPath d(*this);
   auto clearOn = [&]() {
     for (Block* blk : d.blocks)
@@ -5869,7 +5875,7 @@ bool Opt::dfaThread() {
     d.stateGone = false;
     d.self = false;
   };
-  for (bool again = true; again && grown < budget;) {
+  for (bool again = true; again && grown < budget && totalSteps < DFA_TOTAL_STEPS;) {
     again = false;
     for (u32 k = 0; k < f->blocks.n; k++)
       f->blocks[k]->id = k;
@@ -5881,11 +5887,12 @@ bool Opt::dfaThread() {
       d.val.resize(f->nextId);
     if (d.known.n < f->nextId)
       d.known.resize(f->nextId);
-    for (u32 si = 0; si < switches.n && !again; si++) {
+    for (u32 si = 0; si < switches.n && grown < budget && totalSteps < DFA_TOTAL_STEPS; si++) {
       Block* X = switches[si];
       Inst* t = X->term();
       if (!t || t->op != Op::Switch || t->args[0]->op != Op::Phi)
         continue;
+      bool siChanged = false;
       // the state's phis, and the constants on edges into them
       Vec<Inst*> web;
       web.push(t->args[0]);
@@ -5900,7 +5907,7 @@ bool Opt::dfaThread() {
           }
       bool haveReach = false;
       // a case edge whose path keeps the state: the case's own loop
-      for (u32 k = 1; k < t->args.n && !again; k++) {
+      for (u32 k = 1; k < t->args.n && !siChanged && totalSteps < DFA_TOTAL_STEPS; k++) {
         Block* T = X->succs[k];
         u32 edges = 0;
         for (Block* x : X->succs)
@@ -5930,18 +5937,19 @@ bool Opt::dfaThread() {
         d.self = true;
         d.steps = 0;
         bool found = dfaSearch(d, X, T, X);
+        totalSteps += d.steps;
         clearOn();
         if (found && grown + d.insts <= budget) {
           grown += d.insts;
           dfaClone(X, d);
-          again = any = changed = true;
+          siChanged = again = any = changed = true;
         }
         clearKnown();
       }
-      for (u32 w = 0; w < web.n && !again; w++) {
+      for (u32 w = 0; w < web.n && !siChanged && totalSteps < DFA_TOTAL_STEPS; w++) {
         Inst* phi = web[w];
         Block* B = phi->bb;
-        for (u32 k = 0; k < phi->args.n && !again; k++) {
+        for (u32 k = 0; k < phi->args.n && !siChanged && totalSteps < DFA_TOTAL_STEPS; k++) {
           if (!isC(phi->args[k]))
             continue;
           Block* P = B->preds[k];
@@ -5951,15 +5959,28 @@ bool Opt::dfaThread() {
           d.on[P->id] = 1;
           d.steps = 0;
           bool found = dfaSearch(d, P, B, X);
+          totalSteps += d.steps;
           d.on[P->id] = 0;
           clearOn();
           if (found && grown + d.insts <= budget) {
             grown += d.insts;
             dfaClone(P, d);
-            again = any = changed = true;
+            siChanged = again = any = changed = true;
           }
           clearKnown();
         }
+      }
+      if (siChanged) {
+        for (u32 k = 0; k < f->blocks.n; k++)
+          f->blocks[k]->id = k;
+        if (d.on.n < f->blocks.n)
+          d.on.resize(f->blocks.n);
+        if (d.canReachX.n < f->blocks.n)
+          d.canReachX.resize(f->blocks.n);
+        if (d.val.n < f->nextId)
+          d.val.resize(f->nextId);
+        if (d.known.n < f->nextId)
+          d.known.resize(f->nextId);
       }
     }
   }
