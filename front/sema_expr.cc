@@ -292,9 +292,7 @@ Type* Sema::binary(Expr* e, Type* ex) {
   if (op == T_ANDAND || op == T_OROR) {
     bool same = warnEnabled(W_TAUTOLOGICAL_COMPARE) && sameExpr(e->a, e->b);
     cond(e->a);
-    Vec<u8> before = saveMoved();
-    cond(e->b);
-    joinMoved(before);
+    branchMoves([&] { cond(e->b); });
     if (same && isPureExpr(e->a))
       warnAt(W_TAUTOLOGICAL_COMPARE, e->loc, "identical operands on both sides of '%s'", tokName(op));
     return types.tbool;
@@ -1656,23 +1654,15 @@ RIVR_NOINLINE Type* Sema::valueOf(Stmt* s, Type* ex) {
       warnAt(W_DUPLICATED_BRANCHES, s->loc, "identical 'if' and 'else' branches");
     // an untyped literal branch takes the type of the other one
     Expr *te = tailExpr(s->then_), *ee = tailExpr(s->else_);
+    bool elseFirst = te && isContextual(te) && !(ee && isContextual(ee));
+    Stmt *first = elseFirst ? s->else_ : s->then_, *second = elseFirst ? s->then_ : s->else_;
     Vec<u8> before = saveMoved();
-    Type *tt, *et;
-    if (te && isContextual(te) && !(ee && isContextual(ee))) {
-      et = valueOf(s->else_, ex);
-      Vec<u8> afterElse = saveMoved();
-      restoreMoved(before);
-      tt = valueOf(s->then_, et ? et : ex);
-      bool td = terminates(s->then_), ed = terminates(s->else_);
-      joinIfMoved(afterElse, ed, td);
-    } else {
-      tt = valueOf(s->then_, ex);
-      Vec<u8> afterThen = saveMoved();
-      restoreMoved(before);
-      et = valueOf(s->else_, tt ? tt : ex);
-      bool td = terminates(s->then_), ed = terminates(s->else_);
-      joinIfMoved(afterThen, td, ed);
-    }
+    Type* ft = valueOf(first, ex);
+    Vec<u8> afterFirst = saveMoved();
+    restoreMoved(before);
+    Type* st = valueOf(second, ft ? ft : ex);
+    joinIfMoved(afterFirst, terminates(first), terminates(second));
+    Type *tt = elseFirst ? st : ft, *et = elseFirst ? ft : st;
     t = tt ? tt : et;
     if (tt && et) {
       if (!convertible(et, tt) && convertible(tt, et))
@@ -1859,11 +1849,9 @@ RIVR_NOINLINE void Sema::checkMovesExpr(Expr* e) {
   case EK::Field: checkMovesExpr(e->a); break;
   case EK::Binary:
     checkMovesExpr(e->a);
-    if (e->op == T_ANDAND || e->op == T_OROR) {
-      Vec<u8> before = saveMoved();
-      checkMovesExpr(e->b);
-      joinMoved(before);
-    } else
+    if (e->op == T_ANDAND || e->op == T_OROR)
+      branchMoves([&] { checkMovesExpr(e->b); });
+    else
       checkMovesExpr(e->b);
     break;
   case EK::Index:
@@ -1997,33 +1985,9 @@ RIVR_NOINLINE void Sema::checkMovesStmt(Stmt* s) {
     break;
   case SK::Expr:
   case SK::Throw: checkMovesExpr(s->e); break;
-  case SK::If: {
-    Vec<u8> joined;
-    bool anyLive = false;
-    for (Stmt* cur = s;;) {
-      checkMovesExpr(cur->e);
-      Vec<u8> before = saveMoved();
-      checkMovesStmt(cur->then_);
-      if (!terminates(cur->then_))
-        joinMovedInto(joined, moved, anyLive);
-      restoreMoved(before);
-      if (!cur->else_) {
-        joinMovedInto(joined, moved, anyLive);
-        break;
-      }
-      if (cur->else_->k == SK::If) {
-        cur = cur->else_;
-        continue;
-      }
-      checkMovesStmt(cur->else_);
-      if (!terminates(cur->else_))
-        joinMovedInto(joined, moved, anyLive);
-      break;
-    }
-    if (anyLive)
-      restoreMoved(joined);
+  case SK::If:
+    walkIfMoves(s, [&](Stmt* cur) { checkMovesExpr(cur->e); }, [&](Stmt* b) { checkMovesStmt(b); });
     break;
-  }
   case SK::While: {
     Vec<u8> before = saveMoved();
     checkMovesExpr(s->e);
@@ -2050,25 +2014,10 @@ RIVR_NOINLINE void Sema::checkMovesStmt(Stmt* s) {
       joinMoved(ls.breakMoved);
     break;
   }
-  case SK::Switch: {
+  case SK::Switch:
     checkMovesExpr(s->e);
-    Vec<u8> before = saveMoved(), joined;
-    bool anyLive = false;
-    LoopState sw;
-    sw.defers = defers.n;
-    breakStack.push(&sw);
-    for (Case& c : s->cases) {
-      restoreMoved(before);
-      checkMovesStmt(c.body);
-      if (!terminates(c.body))
-        joinMovedInto(joined, moved, anyLive);
-    }
-    breakStack.pop();
-    if (sw.hasBreak)
-      joinMovedInto(joined, sw.breakMoved, anyLive);
-    finishSwitchMoved(before, joined, anyLive, s->exhaustive);
+    walkSwitchMoves(s, false, [&](Stmt* b) { checkMovesStmt(b); });
     break;
-  }
   case SK::Break:
   case SK::Continue: recordJumpMoves(s, findBreakTarget(s, false)); break;
   case SK::Block: {
@@ -2296,35 +2245,16 @@ RIVR_NOINLINE void Sema::stmt(Stmt* s) {
       warnAt(W_UNUSED_VALUE, s->e->loc, "expression result unused");
     }
     break;
-  case SK::If: {
-    Vec<u8> joined;
-    bool anyLive = false;
-    for (Stmt* cur = s;;) {
-      cond(cur->e);
-      if (cur->else_ && warnEnabled(W_DUPLICATED_BRANCHES) && sameStmt(cur->then_, cur->else_))
-        warnAt(W_DUPLICATED_BRANCHES, cur->loc, "identical 'if' and 'else' branches");
-      Vec<u8> before = saveMoved();
-      stmt(cur->then_);
-      if (!terminates(cur->then_))
-        joinMovedInto(joined, moved, anyLive);
-      restoreMoved(before);
-      if (!cur->else_) {
-        joinMovedInto(joined, moved, anyLive);
-        break;
-      }
-      if (cur->else_->k == SK::If) {
-        cur = cur->else_;
-        continue;
-      }
-      stmt(cur->else_);
-      if (!terminates(cur->else_))
-        joinMovedInto(joined, moved, anyLive);
-      break;
-    }
-    if (anyLive)
-      restoreMoved(joined);
+  case SK::If:
+    walkIfMoves(
+        s,
+        [&](Stmt* cur) {
+          cond(cur->e);
+          if (cur->else_ && warnEnabled(W_DUPLICATED_BRANCHES) && sameStmt(cur->then_, cur->else_))
+            warnAt(W_DUPLICATED_BRANCHES, cur->loc, "identical 'if' and 'else' branches");
+        },
+        [&](Stmt* b) { stmt(b); });
     break;
-  }
   case SK::While: {
     u32 outerVars = fn->vars.n;
     Vec<u8> before = saveMoved();
@@ -2772,23 +2702,7 @@ Type* Sema::switchStmt(Stmt* s, bool val, Type* ex) {
     }
   }
   if (!val) {
-    Vec<u8> before = saveMoved(), joined;
-    bool anyLive = false;
-    LoopState sw;
-    sw.defers = defers.n;
-    breaks++;
-    breakStack.push(&sw);
-    for (Case& c : s->cases) {
-      restoreMoved(before);
-      stmt(c.body);
-      if (!terminates(c.body))
-        joinMovedInto(joined, moved, anyLive);
-    }
-    breakStack.pop();
-    breaks--;
-    if (sw.hasBreak)
-      joinMovedInto(joined, sw.breakMoved, anyLive);
-    finishSwitchMoved(before, joined, anyLive, s->exhaustive);
+    walkSwitchMoves(s, true, [&](Stmt* b) { stmt(b); });
     return nullptr;
   }
   if (!s->exhaustive && !bad(t)) {

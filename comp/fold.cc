@@ -95,11 +95,11 @@ static u64 mulHi64(u64 a, u64 b) {
   return ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32);
 }
 
-// integers of n < 64 bits: unsigned operands below 2^n, signed ones in range,
+// integers of n <= 64 bits: unsigned operands below 2^n, signed ones in range,
 // shift counts modulo n; the result sign extended from n bits
 static bool foldN(Op op, i64 a, i64 b, u32 n, i64& r) {
-  u64 m = (1ull << n) - 1, ua = (u64)a & m, ub = (u64)b & m, v;
-  i64 sa = extConst(a, n, true), sb = extConst(b, n, true), min = -(i64)(1ull << (n - 1));
+  u64 m = n < 64 ? (1ull << n) - 1 : ~0ull, ua = (u64)a & m, ub = (u64)b & m, v;
+  i64 sa = extConst(a, n, true), sb = extConst(b, n, true), min = (i64)(~0ull << (n - 1));
   switch (op) {
   case Op::Add: v = ua + ub; break;
   case Op::Sub: v = ua - ub; break;
@@ -146,54 +146,6 @@ static bool foldN(Op op, i64 a, i64 b, u32 n, i64& r) {
   }
   r = extConst((i64)v, n, true);
   return true;
-}
-
-static bool fold64(Op op, i64 a, i64 b, i64& r) {
-  u64 ua = (u64)a, ub = (u64)b;
-  switch (op) {
-  case Op::Add: r = (i64)(ua + ub); return true;
-  case Op::Sub: r = (i64)(ua - ub); return true;
-  case Op::Mul: r = (i64)(ua * ub); return true;
-  case Op::MulHU: r = (i64)mulHi64(ua, ub); return true;
-  case Op::MulHS: r = (i64)(mulHi64(ua, ub) - (a < 0 ? ub : 0) - (b < 0 ? ua : 0)); return true;
-  case Op::DivS:
-    if (!b)
-      return false;
-    r = (a == INT64_MIN && b == -1) ? a : a / b;
-    return true;
-  case Op::RemS:
-    if (!b)
-      return false;
-    r = (a == INT64_MIN && b == -1) ? 0 : a % b;
-    return true;
-  case Op::DivU:
-    if (!b)
-      return false;
-    r = (i64)(ua / ub);
-    return true;
-  case Op::RemU:
-    if (!b)
-      return false;
-    r = (i64)(ua % ub);
-    return true;
-  case Op::And: r = a & b; return true;
-  case Op::Or: r = a | b; return true;
-  case Op::Xor: r = a ^ b; return true;
-  case Op::Shl: r = (i64)(ua << (b & 63)); return true;
-  case Op::ShrL: r = (i64)(ua >> (b & 63)); return true;
-  case Op::ShrA: r = a >> (b & 63); return true;
-  case Op::Eq: r = a == b; return true;
-  case Op::Ne: r = a != b; return true;
-  case Op::LtS: r = a < b; return true;
-  case Op::LeS: r = a <= b; return true;
-  case Op::LtU: r = ua < ub; return true;
-  case Op::LeU: r = ua <= ub; return true;
-  case Op::SMin: r = a < b ? a : b; return true;
-  case Op::SMax: r = a > b ? a : b; return true;
-  case Op::UMin: r = ua < ub ? a : b; return true;
-  case Op::UMax: r = ua > ub ? a : b; return true;
-  default: return false;
-  }
 }
 
 // at the precision of the operands, f32 arithmetic is done in float; f16
@@ -246,7 +198,7 @@ bool foldBinary(Op op, u8 ty, i64 a, i64 b, u32 wordBits, i64& r, u32 cmpBits) {
   bool cmp = op == Op::Eq || op == Op::Ne || op == Op::LtS || op == Op::LeS || op == Op::LtU || op == Op::LeU;
   bool div = op >= Op::DivS && op <= Op::RemU;
   u32 n = (cmp || div) && cmpBits == 32 ? 32 : intBits(ty, wordBits);
-  if (!(n < 64 ? foldN(op, a, b, n, r) : fold64(op, a, b, r)))
+  if (!foldN(op, a, b, n, r))
     return false;
   // an unsigned 32-bit division's result is zero extended
   if (div && cmpBits == 32 && (op == Op::DivU || op == Op::RemU))

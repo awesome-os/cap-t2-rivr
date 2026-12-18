@@ -469,55 +469,29 @@ struct Lexer {
           }
           break;
         case '<':
-          if (c1 == '<') {
-            if (i + 2 < n && s[i + 2] == '<') {
-              if (i + 3 < n && s[i + 3] == '=') {
-                t.k = T_ROTLEQ;
-                i += 4;
-              } else {
-                t.k = T_ROTL;
-                i += 3;
-              }
+        case '>': {
+          bool lt = c == '<';
+          if (c1 == c) {
+            if (i + 2 < n && s[i + 2] == c) {
+              bool eq = i + 3 < n && s[i + 3] == '=';
+              t.k = eq ? (lt ? T_ROTLEQ : T_ROTREQ) : (lt ? T_ROTL : T_ROTR);
+              i += eq ? 4 : 3;
             } else if (i + 2 < n && s[i + 2] == '=') {
-              t.k = T_SHLEQ;
+              t.k = lt ? T_SHLEQ : T_SHREQ;
               i += 3;
             } else {
-              t.k = T_SHL;
+              t.k = lt ? T_SHL : T_SHR;
               i += 2;
             }
           } else if (c1 == '=') {
-            t.k = T_LE;
+            t.k = lt ? T_LE : T_GE;
             i += 2;
           } else {
-            t.k = T_LT;
+            t.k = lt ? T_LT : T_GT;
             i++;
           }
           break;
-        case '>':
-          if (c1 == '>') {
-            if (i + 2 < n && s[i + 2] == '>') {
-              if (i + 3 < n && s[i + 3] == '=') {
-                t.k = T_ROTREQ;
-                i += 4;
-              } else {
-                t.k = T_ROTR;
-                i += 3;
-              }
-            } else if (i + 2 < n && s[i + 2] == '=') {
-              t.k = T_SHREQ;
-              i += 3;
-            } else {
-              t.k = T_SHR;
-              i += 2;
-            }
-          } else if (c1 == '=') {
-            t.k = T_GE;
-            i += 2;
-          } else {
-            t.k = T_GT;
-            i++;
-          }
-          break;
+        }
         default:
           if (c >= 32 && c < 127)
             errorAt(t.loc, "unexpected character '%c'", c);

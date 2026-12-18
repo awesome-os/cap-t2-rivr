@@ -33,12 +33,13 @@ char* readFile(const char* path, u32& len) {
   if (!f)
     fatal("cannot open '%s'", path);
   Vec<char> buf;
-  char tmp[65536];
-  size_t n;
-  while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) {
-    u32 o = buf.n;
-    buf.resize(o + (u32)n);
-    memcpy(buf.p + o, tmp, n);
+  for (;;) {
+    if (buf.cap - buf.n < 65536)
+      buf.reserve(buf.n + 65536);
+    size_t n = fread(buf.p + buf.n, 1, buf.cap - buf.n, f);
+    buf.n += (u32)n;
+    if (!n)
+      break;
   }
   bool err = ferror(f) != 0;
   if (!isStdin)
@@ -46,7 +47,11 @@ char* readFile(const char* path, u32& len) {
   if (err)
     fatal("cannot read '%s'", path);
   len = buf.n;
-  return dupStr(buf.p, buf.n);
+  buf.push(0);
+  char* s = buf.p;
+  buf.p = nullptr;
+  buf.n = buf.cap = 0;
+  return s;
 }
 
 // every source's tokens, parsed once all are read (the names of generics
@@ -855,20 +860,22 @@ RIVR_NOINLINE static void loadPreludes(Module& m, Target& T, u64 features, bool&
   bool softDiv = !(features & FT_DIV) && !ownFn("__udiv", sfx, "3");
   if (softMul || softWide || softDiv || W < 32)
     preludeSoft(rt, W, softMul, softWide, softDiv, recip);
+  auto addSrc = [&](const char* s) { parseSource(m, "<builtin>", s, (u32)std::string_view(s).size()); };
+  auto addBuf = [&](const StrBuf& b) { parseSource(m, "<builtin>", dupStr(b.c_str(), b.size()), b.size(), true); };
   if (rt.size())
-    parseSource(m, "<builtin>", dupStr(rt.c_str(), rt.size()), rt.size(), true);
+    addBuf(rt);
   // and those without square root or fused multiply-add the float helpers
   if (own)
-    parseSource(m, "<builtin>", ownSrc, (u32)std::string_view(ownSrc).size());
+    addSrc(ownSrc);
   bool softSqrt = !(features & FT_FSQRT) && !ownFn("__rv_sqrt", "", "");
   if (T.fpu && (softSqrt || !(features & FT_FMA) || !(features & FT_FROUND) || T.froundModes != 0x1f)) {
     StrBuf soft;
     preludeFloat(soft, softSqrt, !(features & FT_FMA), !(features & FT_FROUND) || T.froundModes != 0x1f);
-    parseSource(m, "<builtin>", dupStr(soft.c_str(), soft.size()), soft.size(), true);
+    addBuf(soft);
   }
   if (T.fpu && (!(features & (FT_F16 | FT_F16CVT)) || !T.halfFromDouble)) {
     extern const char* preludeHalf;
-    parseSource(m, "<builtin>", preludeHalf, (u32)std::string_view(preludeHalf).size());
+    addSrc(preludeHalf);
   }
   if (T.softFloat) {
     extern const char* preludeSoftFloat;
@@ -876,9 +883,9 @@ RIVR_NOINLINE static void loadPreludes(Module& m, Target& T, u64 features, bool&
       extern const char* preludeSoftFloat64;
       StrBuf sf;
       sf.put(preludeSoftFloat).put(preludeSoftFloat64);
-      parseSource(m, "<builtin>", dupStr(sf.c_str(), sf.size()), sf.size(), true);
+      addBuf(sf);
     } else {
-      parseSource(m, "<builtin>", preludeSoftFloat, (u32)std::string_view(preludeSoftFloat).size());
+      addSrc(preludeSoftFloat);
     }
   }
 }
@@ -1188,6 +1195,24 @@ static void checkPureConstFunc(const IRModule& M, IRFunc* f, const Vec<u32>* scc
   }
 }
 
+static void expandFunc(IRModule& M, IRFunc* f, u32 optLevel) {
+  expand(M, f);
+  tidyExpanded(M, f, optLevel);
+  if (optLevel)
+    shrinkConstants(M, f);
+  expandLoneSwaps(M, f);
+  formCarries(M, f);
+}
+
+static void initObj(IRModule& M, Target& T, const CompileOptions& opt, Obj& o) {
+  o.ir = &M;
+  for (Sym s : M.imports)
+    o.imports.push(s);
+  o.funcs.resize(M.funcs.n);
+  if (opt.startStub && M.hasMain)
+    T.emitStart(o, M.mainIdx, M.funcs[M.mainIdx]->retTy, M.funcs[M.mainIdx]->nparams != 0);
+}
+
 RIVR_NOINLINE static void compileFused(IRModule& M, Target& T, const CompileOptions& opt, Obj& o, bool lib, const Vec<u8>& done,
                                        Vec<u8>& live) {
   if (M.hasMain) {
@@ -1201,12 +1226,7 @@ RIVR_NOINLINE static void compileFused(IRModule& M, Target& T, const CompileOpti
               break;
             }
   }
-  o.ir = &M;
-  for (Sym s : M.imports)
-    o.imports.push(s);
-  o.funcs.resize(M.funcs.n);
-  if (opt.startStub && M.hasMain)
-    T.emitStart(o, M.mainIdx, M.funcs[M.mainIdx]->retTy, M.funcs[M.mainIdx]->nparams != 0);
+  initObj(M, T, opt, o);
   Vec<u32> fnWork, fnSize;
   fnSize.assign(M.funcs.n, 0);
   for (IRFunc* g : M.funcs)
@@ -1276,12 +1296,7 @@ RIVR_NOINLINE static void compileFused(IRModule& M, Target& T, const CompileOpti
       }
     }
     buildErrorsFunc(M, f, true);
-    expand(M, f);
-    tidyExpanded(M, f, opt.optLevel);
-    if (opt.optLevel)
-      shrinkConstants(M, f);
-    expandLoneSwaps(M, f);
-    formCarries(M, f);
+    expandFunc(M, f, opt.optLevel);
     if (opt.verifyIr)
       irVerify(M, f, "expand");
     for (Block* b : f->blocks)
@@ -1329,14 +1344,8 @@ RIVR_NOINLINE static void compileBatch(IRModule& M, Target& T, const CompileOpti
   reach(M, lib, false, M.reach);
   buildErrors(M, done);
   for (IRFunc* f : M.funcs)
-    if (done[f->index]) {
-      expand(M, f);
-      tidyExpanded(M, f, opt.optLevel);
-      if (opt.optLevel)
-        shrinkConstants(M, f);
-      expandLoneSwaps(M, f);
-      formCarries(M, f);
-    }
+    if (done[f->index])
+      expandFunc(M, f, opt.optLevel);
   verifyIR(M, opt, "expand", &done);
   if (opt.dumpIr)
     irPrint(M, stdout, &done);
@@ -1344,12 +1353,7 @@ RIVR_NOINLINE static void compileBatch(IRModule& M, Target& T, const CompileOpti
   if (M.cc == CC_I386 && opt.optLevel)
     i386Regparm(M);
 
-  o.ir = &M;
-  for (Sym s : M.imports)
-    o.imports.push(s);
-  o.funcs.resize(M.funcs.n);
-  if (opt.startStub && M.hasMain)
-    T.emitStart(o, M.mainIdx, M.funcs[M.mainIdx]->retTy, M.funcs[M.mainIdx]->nparams != 0);
+  initObj(M, T, opt, o);
   for (IRFunc* f : M.funcs)
     if (!live[f->index])
       releaseBody(f);
@@ -1485,18 +1489,12 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
       continue;
     if (g.tls && g.align > o.tlsAlign)
       o.tlsAlign = g.align;
-    if (g.sect == Global::BSS) {
-      o.bss = alignUp(o.bss, g.align);
-      o.dataOff[gi] = o.bss;
+    if (g.sect == Global::BSS || g.sect == Global::TBSS) {
+      u64& cur = g.sect == Global::BSS ? o.bss : o.tbss;
+      cur = alignUp(cur, g.align);
+      o.dataOff[gi] = cur;
       o.dataSize[gi] = g.size;
-      o.bss += g.size;
-      continue;
-    }
-    if (g.sect == Global::TBSS) {
-      o.tbss = alignUp(o.tbss, g.align);
-      o.dataOff[gi] = o.tbss;
-      o.dataSize[gi] = g.size;
-      o.tbss += g.size;
+      cur += g.size;
       continue;
     }
     Vec<u8>& sec = g.sect == Global::RODATA ? o.rodata : g.sect == Global::RELRO ? o.relro

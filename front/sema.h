@@ -51,6 +51,7 @@ struct Sema {
 
   Sym symBuiltin[BI_COUNT];
   Vec<u8> builtinBySym;
+  SymSet symSet;
   Sema(Module& mod);
 
   static bool bad(Type* t) { return t->isErr(); }
@@ -310,6 +311,61 @@ struct Sema {
   void checkMovesLval(Expr* l);
   void checkMovesStmt(Stmt* s);
   void runDeferMoves(u32 to);
+  template <class F>
+  void branchMoves(F&& f) {
+    Vec<u8> before = saveMoved();
+    f();
+    joinMoved(before);
+  }
+  template <class C, class B>
+  void walkIfMoves(Stmt* s, C&& onCond, B&& onBranch) {
+    Vec<u8> joined;
+    bool anyLive = false;
+    for (Stmt* cur = s;;) {
+      onCond(cur);
+      Vec<u8> before = saveMoved();
+      onBranch(cur->then_);
+      if (!terminates(cur->then_))
+        joinMovedInto(joined, moved, anyLive);
+      restoreMoved(before);
+      if (!cur->else_) {
+        joinMovedInto(joined, moved, anyLive);
+        break;
+      }
+      if (cur->else_->k == SK::If) {
+        cur = cur->else_;
+        continue;
+      }
+      onBranch(cur->else_);
+      if (!terminates(cur->else_))
+        joinMovedInto(joined, moved, anyLive);
+      break;
+    }
+    if (anyLive)
+      restoreMoved(joined);
+  }
+  template <class B>
+  void walkSwitchMoves(Stmt* s, bool trackBreaks, B&& onArm) {
+    Vec<u8> before = saveMoved(), joined;
+    bool anyLive = false;
+    LoopState sw;
+    sw.defers = defers.n;
+    if (trackBreaks)
+      breaks++;
+    breakStack.push(&sw);
+    for (Case& c : s->cases) {
+      restoreMoved(before);
+      onArm(c.body);
+      if (!terminates(c.body))
+        joinMovedInto(joined, moved, anyLive);
+    }
+    breakStack.pop();
+    if (trackBreaks)
+      breaks--;
+    if (sw.hasBreak)
+      joinMovedInto(joined, sw.breakMoved, anyLive);
+    finishSwitchMoved(before, joined, anyLive, s->exhaustive);
+  }
   void stmt(Stmt* s);
   void lifetime(Stmt* s, Type* t);
   void loopBody(Stmt* loop, Stmt* body, LoopState* ls);

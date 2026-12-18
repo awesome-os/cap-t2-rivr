@@ -499,3 +499,27 @@ void parseTokens(Vec<Token>& toks, Module& m);
 // for main's parameters
 struct Target;
 void sema(Module& m, u32 ptrBytes, u32 maxAlign, bool program, bool freestanding, const Target* tgt = nullptr, bool checkAll = false);
+bool foldTokInt(Tok op, u64 a, u64 b, u32 bits, bool sign, u64& r);
+
+// generation-stamped Sym set for O(n) duplicate-name checks
+struct SymSet {
+  Vec<u32> mark;
+  u32 gen = 0;
+  template <class S, class F>
+  void checkDups(const S& items, F&& onDup) {
+    if (++gen == 0) {
+      mark.fill(0);
+      gen = 1;
+    }
+    for (const auto& it : items) {
+      if (!it.name)
+        continue;
+      if (it.name >= mark.n)
+        mark.resize(it.name + 1);
+      if (mark[it.name] == gen)
+        onDup(it);
+      else
+        mark[it.name] = gen;
+    }
+  }
+};

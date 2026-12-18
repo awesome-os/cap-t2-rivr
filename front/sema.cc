@@ -453,6 +453,53 @@ RIVR_NOINLINE bool Sema::place(Expr* p, CVal& c) {
   }
 }
 
+bool foldTokInt(Tok op, u64 a, u64 b, u32 bits, bool sign, u64& r) {
+  if (op == T_ROTL || op == T_ROTR) {
+    r = (u64)extConst(foldRot(op == T_ROTL ? Op::RotL : Op::RotR, (i64)a, (i64)b, bits), bits, sign);
+    return true;
+  }
+  if (op == T_GT || op == T_GE)
+    std::swap(a, b);
+  Op iop;
+  bool cmp = false;
+  switch (op) {
+  case T_PLUS: iop = Op::Add; break;
+  case T_MINUS: iop = Op::Sub; break;
+  case T_STAR: iop = Op::Mul; break;
+  case T_SLASH: iop = sign ? Op::DivS : Op::DivU; break;
+  case T_PERCENT: iop = sign ? Op::RemS : Op::RemU; break;
+  case T_AMP: iop = Op::And; break;
+  case T_PIPE: iop = Op::Or; break;
+  case T_CARET: iop = Op::Xor; break;
+  case T_SHL: iop = Op::Shl; break;
+  case T_SHR: iop = sign ? Op::ShrA : Op::ShrL; break;
+  case T_EQ:
+    iop = Op::Eq;
+    cmp = true;
+    break;
+  case T_NE:
+    iop = Op::Ne;
+    cmp = true;
+    break;
+  case T_LT:
+  case T_GT:
+    iop = sign ? Op::LtS : Op::LtU;
+    cmp = true;
+    break;
+  case T_LE:
+  case T_GE:
+    iop = sign ? Op::LeS : Op::LeU;
+    cmp = true;
+    break;
+  default: return false;
+  }
+  i64 v;
+  if (!foldBinary(iop, IT_I64, (i64)a, (i64)b, 64, v))
+    return false;
+  r = cmp ? (u64)v : (u64)extConst(v, bits, sign);
+  return true;
+}
+
 bool Sema::binaryConst(Expr* e, Type* t, CVal& c) {
   CVal a, b;
   if (!eval(e->a, a) || a.addr)
@@ -472,23 +519,16 @@ bool Sema::binaryConst(Expr* e, Type* t, CVal& c) {
     return false;
   Type* ot = e->a->ty->plain();
   if (op == T_EQ || op == T_NE || op == T_LT || op == T_LE || op == T_GT || op == T_GE) {
-    int r;  // -1, 0, 1, 2 unordered
-    if (ot->isFloat()) {
-      double x = fval(a.v, ot), y = fval(b.v, ot);
-      r = x < y ? -1 : x > y ? 1
-                   : x == y  ? 0
-                             : 2;
-    } else if (ot->isInt() || ot->kind == Type::Bool) {
-      r = a.v == b.v ? 0 : (ot->sign ? (i64)a.v < (i64)b.v : a.v < b.v) ? -1
-                                                                        : 1;
-    } else {
+    if (ot->isInt() || ot->kind == Type::Bool)
+      return foldTokInt(op, a.v, b.v, 64, ot->sign, c.v);
+    if (!ot->isFloat())
       return false;
-    }
-    c.v = op == T_EQ ? r == 0 : op == T_NE ? r != 0
-                            : op == T_LT   ? r == -1
-                            : op == T_LE   ? r == -1 || r == 0
-                            : op == T_GT   ? r == 1
-                                           : r == 1 || r == 0;
+    double x = fval(a.v, ot), y = fval(b.v, ot);
+    c.v = op == T_EQ ? x == y : op == T_NE ? x != y
+                            : op == T_LT   ? x < y
+                            : op == T_LE   ? x <= y
+                            : op == T_GT   ? x > y
+                                           : x >= y;
     return true;
   }
   // f32 operations in float precision, f16 rounded once more (exact)
@@ -511,48 +551,16 @@ bool Sema::binaryConst(Expr* e, Type* t, CVal& c) {
   if (!t->isInt())
     return false;
   u32 w = t->bits;
-  switch (op) {
-  case T_PLUS: c.v = wrap(a.v + b.v, t); return true;
-  case T_MINUS: c.v = wrap(a.v - b.v, t); return true;
-  case T_STAR: c.v = wrap(a.v * b.v, t); return true;
-  case T_AMP: c.v = a.v & b.v; return true;
-  case T_PIPE: c.v = a.v | b.v; return true;
-  case T_CARET: c.v = a.v ^ b.v; return true;
-  // division by zero and the overflowing division trap or differ by target
-  case T_SLASH:
-  case T_PERCENT: {
+  if (op == T_SLASH || op == T_PERCENT) {
     if (!b.v)
       return cerror(e->b->loc, "division by zero");
-    if (!t->sign) {
-      c.v = op == T_SLASH ? a.v / b.v : a.v % b.v;
-      return true;
-    }
-    i64 x = (i64)a.v, y = (i64)b.v;
-    if (y == -1 && x == (i64)wrap(1ull << (w - 1), t))
+    if (t->sign && (i64)b.v == -1 && (i64)a.v == (i64)wrap(1ull << (w - 1), t))
       return cerror(e->loc, "overflow of a division");
-    c.v = wrap(op == T_SLASH ? (u64)(x / y) : (u64)(x % y), t);
-    return true;
-  }
-  // shift counts beyond the width differ by target
-  case T_SHL:
-  case T_SHR:
+  } else if (op == T_SHL || op == T_SHR) {
     if ((e->b->ty->sign && (i64)b.v < 0) || b.v >= w)
       return cerror(e->b->loc, "shift count out of range");
-    c.v = op == T_SHL ? wrap(a.v << b.v, t) : t->sign ? (u64)((i64)a.v >> b.v)
-                                                      : a.v >> b.v;
-    return true;
-  // the count modulo the width, negative ones rotate the other way
-  case T_ROTL:
-  case T_ROTR: {
-    u64 m = w == 64 ? ~0ull : (1ull << w) - 1, x = a.v & m;
-    u32 s = (u32)b.v & (w - 1);
-    if (op == T_ROTR)
-      s = (w - s) & (w - 1);
-    c.v = wrap(s ? ((x << s) | (x >> (w - s))) & m : x, t);
-    return true;
   }
-  default: return false;
-  }
+  return foldTokInt(op, a.v, b.v, w, t->sign, c.v);
 }
 
 RIVR_NOINLINE bool Sema::castConst(Expr* e, Type* to, CVal& c) {
@@ -1072,11 +1080,9 @@ RIVR_NOINLINE void Sema::layout(StructDecl* d) {
   constexpr u64 MAX_SIZE = 1ull << 30;
   u64 off = 0;
   bool tooBig = false;
+  symSet.checkDups(d->fields, [](const Field& f) { errorAt(f.loc, "duplicate field '%s'", S(f.name)); });
   for (u32 k = 0; k < d->fields.n; k++) {
     Field& f = d->fields[k];
-    for (u32 j = 0; j < k; j++)
-      if (d->fields[j].name == f.name)
-        errorAt(f.loc, "duplicate field '%s'", S(f.name));
     f.ty = resolve(f.te);
     complete(f.ty);
     u32 al = f.ty->align();
@@ -1156,11 +1162,9 @@ void Sema::enumValues(EnumDecl* d) {
   i64 next = 0;
   // a u64 base takes its values as u64, up to the top bit
   bool wide = !b->sign && b->bits >= 64, uv = false, past = false;
+  symSet.checkDups(d->items, [](const EnumItem& it) { errorAt(it.loc, "duplicate item '%s'", S(it.name)); });
   for (u32 k = 0; k < d->items.n; k++) {
     EnumItem& it = d->items[k];
-    for (u32 j = 0; j < k; j++)
-      if (d->items[j].name == it.name)
-        errorAt(it.loc, "duplicate item '%s'", S(it.name));
     if (it.value) {
       past = false;
       u32 mark = errorCount();

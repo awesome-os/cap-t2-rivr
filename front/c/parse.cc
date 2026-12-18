@@ -63,6 +63,7 @@ const BuiltinName builtinNames[] = {
 // bit-fields as the bytes they share
 struct Member_ {
   Sym name = 0;  // 0: an anonymous struct or union
+  Loc loc;
   Type* ty = nullptr;
   u64 off = 0;
   i32 field = -1;  // in StructDecl::fields, -1 for a bit-field
@@ -166,6 +167,7 @@ struct CParser {
   Vec<LabelRef> labels;
   bool jumps = false;
   Vec<Stmt*> hoisted;
+  SymSet symSet;
   struct BitRef {
     Expr* unit;
     u32 shift, bits;
@@ -963,6 +965,7 @@ struct CParser {
           dc.ty = sp.ty, dc.loc = loc();
         Member_ x;
         x.name = dc.name;
+        x.loc = dc.loc;
         x.ty = dc.ty;
         if (accept(T_COLON)) {
           i64 w = constInt("a bit-field's width");
@@ -987,9 +990,6 @@ struct CParser {
         } else {
           needComplete(x.ty, dc.loc);
         }
-        for (Member_& o : d->members)
-          if (x.name && o.name == x.name)
-            cError(dc.loc, "duplicate member '%s'", S(x.name));
         Spec msp = sp;
         attributes(&msp);
         x.align = msp.align;
@@ -998,6 +998,7 @@ struct CParser {
       } while (accept(T_COMMA));
       expect(T_SEMI);
     }
+    symSet.checkDups(d->members, [](const Member_& m) { cError(m.loc, "duplicate member '%s'", S(m.name)); });
     d->fields = A.slice(fs);
     u64 finalSize = alignUp(size, d->align);
     if (finalSize > MAX_OBJ_SIZE)
@@ -1698,42 +1699,17 @@ struct CParser {
     return e;
   }
   Expr* foldRel(Tok op, i64 x, i64 y, bool u, const Loc& l) {
-    bool lt = u ? (u64)x < (u64)y : x < y;
-    bool r = op == T_EQ ? x == y : op == T_NE ? x != y
-                               : op == T_LT   ? lt
-                               : op == T_LE   ? lt || x == y
-                               : op == T_GT   ? !lt && x != y
-                                              : !lt;
+    u64 r = 0;
+    foldTokInt(op, (u64)x, (u64)y, 64, !u, r);
     return num(r, types.ti32, l);
   }
   // not where the behaviour is undefined
   static bool foldInt(Tok op, u64 x, u64 y, Type* t, u64& r) {
-    bool s = t->sign;
-    switch (op) {
-    case T_PLUS: r = x + y; return true;
-    case T_MINUS: r = x - y; return true;
-    case T_STAR: r = x * y; return true;
-    case T_SLASH:
-    case T_PERCENT:
-      if (!y || (s && (i64)y == -1 && (i64)x == INT64_MIN))
-        return false;
-      if (op == T_SLASH)
-        r = s ? (u64)((i64)x / (i64)y) : x / y;
-      else
-        r = s ? (u64)((i64)x % (i64)y) : x % y;
-      return true;
-    case T_AMP: r = x & y; return true;
-    case T_PIPE: r = x | y; return true;
-    case T_CARET: r = x ^ y; return true;
-    case T_SHL:
-    case T_SHR:
-      if (y >= t->bits)
-        return false;
-      r = op == T_SHL ? x << y : s ? (u64)((i64)x >> y)
-                                   : x >> y;
-      return true;
-    default: return false;
-    }
+    if ((op == T_SLASH || op == T_PERCENT) && (!y || (t->sign && (i64)y == -1 && (i64)x == INT64_MIN)))
+      return false;
+    if ((op == T_SHL || op == T_SHR) && y >= t->bits)
+      return false;
+    return foldTokInt(op, x, y, t->bits, t->sign, r);
   }
   // the size of what a pointer points to; void and functions count bytes
   u64 stride(Type* p, const Loc& l) {
@@ -4994,31 +4970,28 @@ struct CParser {
     ctl.push(&sw);
     Stmt* body = one();
     ctl.pop();
-    if (!sw.ty->sign) {
-      Vec<Pair<u64, u64>> seen;
+    auto checkCases = [&](auto tag) {
+      using V = decltype(tag);
+      Vec<Pair<V, V>> seen;
       for (auto& i : sw.items)
         if (i.lo) {
-          seen.push(makePair(i.lo->ival, (i.hi ? i.hi : i.lo)->ival));
+          seen.push(makePair((V)i.lo->ival, (V)(i.hi ? i.hi : i.lo)->ival));
           if (seen.back().second < seen.back().first)
             cError(i.lo->loc, "an empty range");
         }
-      msort(seen, [](const Pair<u64, u64>& a, const Pair<u64, u64>& b) { return a.first < b.first; });
+      msort(seen, [](const Pair<V, V>& a, const Pair<V, V>& b) { return a.first < b.first; });
       for (u32 i = 1; i < seen.n; i++)
-        if (seen[i].first <= seen[i - 1].second)
-          cError(l, "the case %llu is there twice", (unsigned long long)seen[i].first);
-    } else {
-      Vec<Pair<i64, i64>> seen;
-      for (auto& i : sw.items)
-        if (i.lo) {
-          seen.push(makePair((i64)i.lo->ival, (i64)(i.hi ? i.hi : i.lo)->ival));
-          if (seen.back().second < seen.back().first)
-            cError(i.lo->loc, "an empty range");
+        if (seen[i].first <= seen[i - 1].second) {
+          if constexpr (std::is_signed_v<V>)
+            cError(l, "the case %lld is there twice", (long long)seen[i].first);
+          else
+            cError(l, "the case %llu is there twice", (unsigned long long)seen[i].first);
         }
-      msort(seen, [](const Pair<i64, i64>& a, const Pair<i64, i64>& b) { return a.first < b.first; });
-      for (u32 i = 1; i < seen.n; i++)
-        if (seen[i].first <= seen[i - 1].second)
-          cError(l, "the case %lld is there twice", (long long)seen[i].first);
-    }
+    };
+    if (sw.ty->sign)
+      checkCases(i64(0));
+    else
+      checkCases(u64(0));
     Stmt* s = mkS(SK::Switch, l);
     s->e = e;
     Vec<Case> cases;

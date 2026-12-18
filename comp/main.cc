@@ -182,6 +182,32 @@ int main(int argc, char** argv) {
       fatal("invalid number '%s' for %s", s, flag);
     return (u64)v;
   };
+  auto parseU32 = [&](const char* s, const char* flag) -> u32 {
+    u64 k = parseU64(s, 10, flag);
+    if (k > 0xffffffffu)
+      fatal("invalid number for %s", flag);
+    return (u32)k;
+  };
+  auto nextItem = [](std::string_view& s) -> std::string_view {
+    size_t c = s.find(',');
+    std::string_view tok = svSub(s, 0, c);
+    s = c == std::string_view::npos ? std::string_view() : svSub(s, c + 1);
+    return tok;
+  };
+  auto defaultOut = [&](StrBuf& dst, const char* ext) {
+    if (out) {
+      dst.put(out);
+      return;
+    }
+    std::string_view in = inputs[0];
+    if (in == "-")
+      in = "a";
+    if (size_t sl = in.rfind('/'); sl != std::string_view::npos)
+      in.remove_prefix(sl + 1);
+    if (size_t dot = in.rfind('.'); dot != std::string_view::npos && dot && (svSub(in, dot) == ".rv" || svSub(in, dot) == ".c"))
+      in.remove_suffix(in.size() - dot);
+    dst.put(in).put(ext);
+  };
   enum : u8 { CK_BOOL,
               CK_STR,
               CK_I8,
@@ -321,21 +347,15 @@ int main(int argc, char** argv) {
     } else if (a.size() > 4 && a.substr(0, 4) == "-Wl,") {
       std::string_view rest = svSub(a, 4);
       while (!rest.empty()) {
-        size_t c = rest.find(',');
-        std::string_view tok = svSub(rest, 0, c);
-        rest = c == std::string_view::npos ? std::string_view() : svSub(rest, c + 1);
+        std::string_view tok = nextItem(rest);
         if (tok == "-pie" || tok == "--pie")
           pie = true;
         else if (tok == "-dynamic-linker" || tok == "--dynamic-linker") {
           if (rest.empty())
             fatal("option '%.*s' requires an argument", (int)tok.size(), tok.data());
-          size_t c2 = rest.find(',');
-          interp = S(strtab.intern(svSub(rest, 0, c2)));
-          rest = c2 == std::string_view::npos ? std::string_view() : svSub(rest, c2 + 1);
-        } else if (tok.size() > 16 && tok.substr(0, 16) == "-dynamic-linker=") {
-          interp = S(strtab.intern(svSub(tok, 16)));
-        } else if (tok.size() > 17 && tok.substr(0, 17) == "--dynamic-linker=") {
-          interp = S(strtab.intern(svSub(tok, 17)));
+          interp = S(strtab.intern(nextItem(rest)));
+        } else if (tok.size() > 16 && (tok.substr(0, 16) == "-dynamic-linker=" || (tok.size() > 17 && tok.substr(0, 17) == "--dynamic-linker="))) {
+          interp = S(strtab.intern(svSub(tok, tok[1] == '-' ? 17 : 16)));
         } else {
           fatal("unsupported linker option '%.*s' in -Wl", (int)tok.size(), tok.data());
         }
@@ -346,8 +366,7 @@ int main(int argc, char** argv) {
     } else if (a == "--no-feature") {
       std::string_view list = need("--no-feature");
       while (!list.empty()) {
-        size_t c = list.find(',');
-        std::string_view n = svSub(list, 0, c);
+        std::string_view n = nextItem(list);
         u64 bit = 0;
         if (n == "all")
           bit = FT_ALL | FT_CRC32C | FT_CRC32 | FT_CTZ | FT_POPCNT | FT_BITREV | FT_CLMUL;
@@ -357,7 +376,6 @@ int main(int argc, char** argv) {
         if (!bit)
           fatal("unknown feature '%.*s'", (int)n.size(), n.data());
         opt.noFeatures |= bit;
-        list = c == std::string_view::npos ? std::string_view() : svSub(list, c + 1);
       }
     } else if (a == "--cpu") {
       cpuSpecs.push(need("--cpu"));
@@ -369,15 +387,9 @@ int main(int argc, char** argv) {
     } else if (a == "--call-reach") {
       callReach = parseU64(need("--call-reach"), 10, "--call-reach");
     } else if (a == "--vec-regs") {
-      u64 k = parseU64(need("--vec-regs"), 10, "--vec-regs");
-      if (k > 0xffffffffu)
-        fatal("invalid number for --vec-regs");
-      opt.vecRegs = (u32)k;
+      opt.vecRegs = parseU32(need("--vec-regs"), "--vec-regs");
     } else if (a == "--error-limit") {
-      u64 k = parseU64(need("--error-limit"), 10, "--error-limit");
-      if (k > 0xffffffffu)
-        fatal("invalid number for --error-limit");
-      setErrorLimit((u32)k);
+      setErrorLimit(parseU32(need("--error-limit"), "--error-limit"));
     } else if (diagOption(a))
       continue;
     else if (a.size() > 2 && a[1] == 'm' && a[0] == '-')
@@ -433,11 +445,9 @@ int main(int argc, char** argv) {
   };
   for (std::string_view e : {std::string_view(T->baseExts), std::string_view(named ? named->exts : "")})
     for (std::string_view list = e; !list.empty();) {
-      size_t c = list.find(',');
-      std::string_view n = svSub(list, 0, c);
+      std::string_view n = nextItem(list);
       if (find(n) == exts.n)
         exts.push(n);
-      list = c == std::string_view::npos ? std::string_view() : svSub(list, c + 1);
     }
   for (std::string_view o : ops) {
     std::string_view n = svSub(o, 1);
@@ -534,18 +544,7 @@ int main(int argc, char** argv) {
       opt.libcExit = opt.dynamic;
   StrBuf irPath;
   if (cli.emitIr) {
-    if (out)
-      irPath.put(out);
-    else {
-      std::string_view in = inputs[0];
-      if (in == "-")
-        in = "a";
-      if (size_t sl = in.rfind('/'); sl != std::string_view::npos)
-        in.remove_prefix(sl + 1);
-      if (size_t dot = in.rfind('.'); dot != std::string_view::npos && dot && (svSub(in, dot) == ".rv" || svSub(in, dot) == ".c"))
-        in.remove_suffix(in.size() - dot);
-      irPath.put(in).put(".rvir");
-    }
+    defaultOut(irPath, ".rvir");
     opt.emitIr = irPath.c_str();
   }
   compile(inputs, *T, opt, M, o);
@@ -570,21 +569,10 @@ int main(int argc, char** argv) {
   }
   if (object || shared) {
     StrBuf path;
-    if (out)
-      path.put(out);
-    else {
-      std::string_view in = inputs[0];
-      if (in == "-")
-        in = "a";
-      if (size_t sl = in.rfind('/'); sl != std::string_view::npos)
-        in.remove_prefix(sl + 1);
-      if (size_t dot = in.rfind('.'); dot != std::string_view::npos && dot && (svSub(in, dot) == ".rv" || svSub(in, dot) == ".c"))
-        in.remove_suffix(in.size() - dot);
-      path.put(in).put(shared  ? (T->macho ? ".dylib" : T->pe ? ".dll"
-                                                              : ".so")
-                       : T->pe ? ".obj"
-                               : ".o");
-    }
+    defaultOut(path, shared  ? (T->macho ? ".dylib" : T->pe ? ".dll"
+                                                            : ".so")
+                     : T->pe ? ".obj"
+                             : ".o");
     size_t sl = path.sv().rfind('/');
     const char* so = soname ? soname : (sl != std::string_view::npos ? path.c_str() + sl + 1 : path.c_str());
     bool ok = T->macho ? (shared ? writeMachoShared(path.c_str(), o, *T, so, opt.debug)

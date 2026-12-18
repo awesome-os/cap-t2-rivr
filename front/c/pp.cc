@@ -49,8 +49,30 @@ struct Punct {
   const char* s;
   u16 k;
 };
-const Punct puncts[] = {
+constexpr Punct puncts[] = {
     {"...", T_ELLIPSIS}, {"<<=", T_SHLEQ}, {">>=", T_SHREQ}, {"->", C_ARROW}, {"++", C_INC}, {"--", C_DEC}, {"<<", T_SHL}, {">>", T_SHR}, {"<=", T_LE}, {">=", T_GE}, {"==", T_EQ}, {"!=", T_NE}, {"&&", T_ANDAND}, {"||", T_OROR}, {"*=", T_STAREQ}, {"/=", T_SLASHEQ}, {"%=", T_PERCENTEQ}, {"+=", T_PLUSEQ}, {"-=", T_MINUSEQ}, {"&=", T_AMPEQ}, {"^=", T_CARETEQ}, {"|=", T_PIPEEQ}, {"##", C_PASTE}, {"[", T_LBRACK}, {"]", T_RBRACK}, {"(", T_LPAREN}, {")", T_RPAREN}, {"{", T_LBRACE}, {"}", T_RBRACE}, {".", T_DOT}, {"&", T_AMP}, {"*", T_STAR}, {"+", T_PLUS}, {"-", T_MINUS}, {"~", T_TILDE}, {"!", T_BANG}, {"/", T_SLASH}, {"%", T_PERCENT}, {"<", T_LT}, {">", T_GT}, {"^", T_CARET}, {"|", T_PIPE}, {"?", C_QUEST}, {":", T_COLON}, {";", T_SEMI}, {"=", T_ASSIGN}, {",", T_COMMA}, {"#", C_HASH}};
+
+struct PunctTab {
+  static constexpr u32 N = sizeof(puncts) / sizeof(puncts[0]);
+  u8 off[256] = {}, cnt[256] = {}, idx[N] = {}, len[N] = {};
+  constexpr PunctTab() {
+    for (u32 i = 0; i < N; i++) {
+      u8 l = 0;
+      while (puncts[i].s[l])
+        l++;
+      len[i] = l;
+      cnt[(u8)puncts[i].s[0]]++;
+    }
+    u32 pos = 0;
+    for (u32 c = 0; c < 256; c++) {
+      off[c] = (u8)pos;
+      for (u32 i = 0; i < N; i++)
+        if ((u8)puncts[i].s[0] == c)
+          idx[pos++] = (u8)i;
+    }
+  }
+};
+constexpr PunctTab PT;
 
 // the tokens of a text; lines joined by a backslash count as one
 struct Lexer {
@@ -81,59 +103,57 @@ struct Lexer {
     return p < end ? *p : 0;
   }
   void take() { buf.put(*p++); }
-  void quoted(char q) {
-    take();
-    while (cur() && *p != q && *p != '\n') {
-      if (*p == '\\' && p + 1 < end) {
-        take();
-        cur();
+  bool skipWs(bool& nl, bool& sp, bool commentNl = false) {
+    char c = *p;
+    if (c == '\n') {
+      p++;
+      loc.line++;
+      line = p;
+      nl = true;
+    } else if (c == ' ' || (c >= '\t' && c <= '\r')) {
+      p++;
+      sp = true;
+    } else if (c == '\\' && isSplice()) {
+      splice();
+    } else if (c == '/' && p + 1 < end && p[1] == '/') {
+      p += 2;
+      while (p < end && *p != '\n')
+        if (*p == '\\' && isSplice())
+          splice();
+        else
+          p++;
+      if (commentNl)
+        nl = false;
+    } else if (c == '/' && p + 1 < end && p[1] == '*') {
+      p += 2;
+      while (p < end) {
+        if (*p == '*' && p + 1 < end && p[1] == '/') {
+          p += 2;
+          break;
+        }
+        if (*p == '\n') {
+          loc.line++;
+          line = p + 1;
+          if (commentNl)
+            nl = true;
+        }
+        p++;
       }
-      take();
+      sp = true;
+    } else {
+      return false;
     }
-    if (cur() == q)
-      take();
+    return true;
   }
   // Skip raw bytes inside an inactive #if branch until a '#' at the start of
   // a logical line (leaving p right after '#'), or return false at EOF.
   bool skipToHash(bool bol) {
+    bool sp = false;
     while (p < end) {
+      if (skipWs(bol, sp, true))
+        continue;
       char c = *p;
-      if (c == '\n') {
-        p++;
-        loc.line++;
-        line = p;
-        bol = true;
-      } else if (c == ' ' || (c >= '\t' && c <= '\r')) {
-        p++;
-      } else if (c == '\\' && isSplice()) {
-        splice();
-      } else if (c == '/' && p + 1 < end && p[1] == '/') {
-        p += 2;
-        while (p < end) {
-          if (*p == '\n')
-            break;
-          if (*p == '\\' && isSplice()) {
-            splice();
-            continue;
-          }
-          p++;
-        }
-        bol = false;
-      } else if (c == '/' && p + 1 < end && p[1] == '*') {
-        p += 2;
-        while (p < end) {
-          if (*p == '*' && p + 1 < end && p[1] == '/') {
-            p += 2;
-            break;
-          }
-          if (*p == '\n') {
-            loc.line++;
-            line = p + 1;
-            bol = true;
-          }
-          p++;
-        }
-      } else if (c == '#' && bol) {
+      if (c == '#' && bol) {
         loc.col = (u32)(p - line) + 1;
         p++;
         return true;
@@ -163,49 +183,10 @@ struct Lexer {
   bool next(CTok& t) {
     t = CTok();
     t.nl = p == line && loc.line == 1;
-    for (;;) {
-      if (p >= end)
-        return false;
-      char c = *p;
-      if (c == '\n') {
-        p++;
-        loc.line++;
-        line = p;
-        t.nl = true;
-      } else if (c == ' ' || (c >= '\t' && c <= '\r')) {
-        p++;
-        t.sp = true;
-      } else if (c == '\\' && isSplice()) {
-        splice();
-      } else if (c == '/' && p + 1 < end && p[1] == '/') {
-        p += 2;
-        while (p < end) {
-          if (*p == '\n')
-            break;
-          if (*p == '\\' && isSplice()) {
-            splice();
-            continue;
-          }
-          p++;
-        }
-      } else if (c == '/' && p + 1 < end && p[1] == '*') {
-        p += 2;
-        while (p < end) {
-          if (*p == '*' && p + 1 < end && p[1] == '/') {
-            p += 2;
-            break;
-          }
-          if (*p == '\n') {
-            loc.line++;
-            line = p + 1;
-          }
-          p++;
-        }
-        t.sp = true;
-      } else {
-        break;
-      }
-    }
+    while (p < end && skipWs(t.nl, t.sp))
+      ;
+    if (p >= end)
+      return false;
     loc.col = (u32)(p - line) + 1;
     t.loc = loc;
     const char* s = p;
@@ -310,126 +291,16 @@ struct Lexer {
       return true;
     }
     // O(1) punctuator dispatch with pre-interned symbols
-    char c1 = p + 1 < end ? p[1] : 0;
     u16 k = C_OTHER;
     u32 n = 1;
-    switch (c) {
-    case '(': k = T_LPAREN; break;
-    case ')': k = T_RPAREN; break;
-    case ';': k = T_SEMI; break;
-    case ',': k = T_COMMA; break;
-    case '{': k = T_LBRACE; break;
-    case '}': k = T_RBRACE; break;
-    case '[': k = T_LBRACK; break;
-    case ']': k = T_RBRACK; break;
-    case '~': k = T_TILDE; break;
-    case '?': k = C_QUEST; break;
-    case ':': k = T_COLON; break;
-    case '.':
-      if (c1 == '.' && p + 2 < end && p[2] == '.')
-        k = T_ELLIPSIS, n = 3;
-      else
-        k = T_DOT;
-      break;
-    case '-':
-      if (c1 == '>')
-        k = C_ARROW, n = 2;
-      else if (c1 == '-')
-        k = C_DEC, n = 2;
-      else if (c1 == '=')
-        k = T_MINUSEQ, n = 2;
-      else
-        k = T_MINUS;
-      break;
-    case '+':
-      if (c1 == '+')
-        k = C_INC, n = 2;
-      else if (c1 == '=')
-        k = T_PLUSEQ, n = 2;
-      else
-        k = T_PLUS;
-      break;
-    case '*':
-      if (c1 == '=')
-        k = T_STAREQ, n = 2;
-      else
-        k = T_STAR;
-      break;
-    case '/':
-      if (c1 == '=')
-        k = T_SLASHEQ, n = 2;
-      else
-        k = T_SLASH;
-      break;
-    case '%':
-      if (c1 == '=')
-        k = T_PERCENTEQ, n = 2;
-      else
-        k = T_PERCENT;
-      break;
-    case '=':
-      if (c1 == '=')
-        k = T_EQ, n = 2;
-      else
-        k = T_ASSIGN;
-      break;
-    case '!':
-      if (c1 == '=')
-        k = T_NE, n = 2;
-      else
-        k = T_BANG;
-      break;
-    case '&':
-      if (c1 == '&')
-        k = T_ANDAND, n = 2;
-      else if (c1 == '=')
-        k = T_AMPEQ, n = 2;
-      else
-        k = T_AMP;
-      break;
-    case '|':
-      if (c1 == '|')
-        k = T_OROR, n = 2;
-      else if (c1 == '=')
-        k = T_PIPEEQ, n = 2;
-      else
-        k = T_PIPE;
-      break;
-    case '^':
-      if (c1 == '=')
-        k = T_CARETEQ, n = 2;
-      else
-        k = T_CARET;
-      break;
-    case '<':
-      if (c1 == '<')
-        if (p + 2 < end && p[2] == '=')
-          k = T_SHLEQ, n = 3;
-        else
-          k = T_SHL, n = 2;
-      else if (c1 == '=')
-        k = T_LE, n = 2;
-      else
-        k = T_LT;
-      break;
-    case '>':
-      if (c1 == '>')
-        if (p + 2 < end && p[2] == '=')
-          k = T_SHREQ, n = 3;
-        else
-          k = T_SHR, n = 2;
-      else if (c1 == '=')
-        k = T_GE, n = 2;
-      else
-        k = T_GT;
-      break;
-    case '#':
-      if (c1 == '#')
-        k = C_PASTE, n = 2;
-      else
-        k = C_HASH;
-      break;
-    default: break;
+    for (u32 i = PT.off[(u8)c], e = i + PT.cnt[(u8)c]; i < e; i++) {
+      u32 j = PT.idx[i], l = PT.len[j];
+      const char* q = puncts[j].s;
+      if (p + l <= end && (l == 1 || (p[1] == q[1] && (l == 2 || p[2] == q[2])))) {
+        k = puncts[j].k;
+        n = l;
+        break;
+      }
     }
     p += n;
     t.k = k;
@@ -958,6 +829,10 @@ struct PP {
     push(out, m);
     return true;
   }
+  static void spoilGuard(File* f) {
+    if (f->guardState == 0 || f->guardState == 2)
+      f->guardState = 3;
+  }
   CTok next() {
     for (;;) {
       CTok t = raw();
@@ -966,9 +841,7 @@ struct PP {
           directive();
           continue;
         }
-        File* f = srcs.back().f;
-        if (f->guardState == 0 || f->guardState == 2)
-          f->guardState = 3;
+        spoilGuard(srcs.back().f);
       }
       Macro* m = t.k == T_IDENT && !t.noexp ? macro(t.s) : nullptr;
       if (!m)
@@ -1074,39 +947,18 @@ struct PP {
                                                                          : true);
         Val b = bin(p + 1, rhsEval);
         bool u = a.uns || b.uns;
-        i64 x = (i64)a.v, y = (i64)b.v;
-        if ((op == T_SLASH || op == T_PERCENT) && !y) {
+        if ((op == T_SLASH || op == T_PERCENT) && !b.v) {
           if (eval)
             cError(opLoc, "division by zero in #if");
           a.v = 0;
           continue;
         }
-        switch (op) {
-        case T_STAR: a.v *= b.v; break;
-        case T_SLASH:
-          a.v = u ? a.v / b.v : y == -1 ? 0 - a.v
-                                        : (u64)(x / y);
-          break;
-        case T_PERCENT:
-          a.v = u ? a.v % b.v : y == -1 ? 0
-                                        : (u64)(x % y);
-          break;
-        case T_PLUS: a.v += b.v; break;
-        case T_MINUS: a.v -= b.v; break;
-        case T_SHL: a.v <<= b.v & 63; break;
-        case T_SHR: a.v = a.uns ? a.v >> (b.v & 63) : (u64)(x >> (b.v & 63)); break;
-        case T_LT: a.v = u ? a.v < b.v : x < y; break;
-        case T_LE: a.v = u ? a.v <= b.v : x <= y; break;
-        case T_GT: a.v = u ? a.v > b.v : x > y; break;
-        case T_GE: a.v = u ? a.v >= b.v : x >= y; break;
-        case T_EQ: a.v = a.v == b.v; break;
-        case T_NE: a.v = a.v != b.v; break;
-        case T_AMP: a.v &= b.v; break;
-        case T_CARET: a.v ^= b.v; break;
-        case T_PIPE: a.v |= b.v; break;
-        case T_ANDAND: a.v = a.v && b.v; break;
-        default: a.v = a.v || b.v; break;
-        }
+        if (op == T_ANDAND)
+          a.v = a.v && b.v;
+        else if (op == T_OROR)
+          a.v = a.v || b.v;
+        else
+          foldTokInt((Tok)op, a.v, b.v, 64, op == T_SHR ? !a.uns : !u, a.v);
         if (op != T_SHL && op != T_SHR)
           a.uns = u && p != cPrec(T_EQ) && p != cPrec(T_LT) && op != T_ANDAND && op != T_OROR;
       }
@@ -1312,8 +1164,7 @@ struct PP {
       f->conds.pop();
       restOfLine(v);
     } else if (isSym(d, sInclude) || isSym(d, sIncludeNext) || isSym(d, sImport)) {
-      if (f->guardState == 0 || f->guardState == 2)
-        f->guardState = 3;
+      spoilGuard(f);
       restOfLine(v);
       StrBuf name;
       bool quote = false;
@@ -1328,13 +1179,11 @@ struct PP {
         return;
       include(path, d.loc);
     } else if (isSym(d, sDefine)) {
-      if (f->guardState == 0 || f->guardState == 2)
-        f->guardState = 3;
+      spoilGuard(f);
       restOfLine(v);
       defineLine(v, d.loc);
     } else if (isSym(d, sUndef)) {
-      if (f->guardState == 0 || f->guardState == 2)
-        f->guardState = 3;
+      spoilGuard(f);
       restOfLine(v);
       if (v.n && v[0].s < macros.n)
         macros[v[0].s] = nullptr;
