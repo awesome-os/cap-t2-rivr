@@ -5,7 +5,8 @@
 // sums of bytes and of their absolute differences in byte lanes, added
 // into wider accumulator lanes (VAccW: psadbw, vmsumubm, uadalp, uabal),
 // flushed where those lanes would wrap below the sum's bits: 16-, 32- and
-// 64-bit sums of buffers of bytes up to 255, long enough for several
+// 64-bit sums of buffers of bytes up to 255 (and signed bytes, which take no
+// such sums), long enough for several
 // flushes, at misaligned starts
 // ir-target: x86-64
 // asm: psadbw
@@ -36,6 +37,14 @@ fn u64 sum64(*u8 p, isize n) {
     s
 }
 
+// signed bytes: no unsigned byte sums (sign extended terms)
+fn u64 sums8(*i8 p, isize n) {
+    u64 s = 0;
+    for (isize i = 0; i < n; i += 1)
+        s += p[i] as u64;
+    s
+}
+
 fn u32 sad32(*u8 p, *u8 q, isize n) {
     u32 s = 0;
     for (isize i = 0; i < n; i += 1) {
@@ -60,7 +69,7 @@ fn isize main() {
             a[i] = if (k == 0) 255 else ((i * 167 + k) % 256) as u8;
             b[i] = if (k == 0) 0 else ((i * 59) % 256) as u8;
         }
-        for (isize o = 0; o < 4; o += 1)
+        for (isize o = 0; o < 4; o += 1) {
             for (isize n = N - 3; n > 0; n = n / 3) {
                 i64 s = 0, t = 0;
                 for (isize i = n; i > 0; i -= 1) {
@@ -73,7 +82,12 @@ fn isize main() {
                 bad += (sum64(&a[o], n) as i64 != s) as isize;
                 bad += (sad32(&a[o], &b[0], n) as i64 != (t & 0xffffffff)) as isize;
                 bad += (sad64(&a[o], &b[0], n) as i64 != t) as isize;
+                i64 u = 0;
+                for (isize i = n; i > 0; i -= 1)
+                    u += b[i - 1] as i8 as i64;
+                bad += (sums8(&b[0] as *i8, n) as i64 != u) as isize;
             }
+        }
     }
     bad
 }

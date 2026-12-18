@@ -2130,7 +2130,10 @@ struct Vectorizer : VecBase {
         // hold the bits the sum needs
         if (!at && wide) {
           r.accTy = laneType(U.accw);
-          at = (low ? low : M.wordBits) <= 8 * U.accw ? ~0u : narrowSteps(q, 8 * U.accw, U.accw);
+          // (terms of bytes 0 to 255 only: VAccW adds them unsigned)
+          at = narrowSteps(q, 8 * U.accw, U.accw);
+          if (at && (low ? low : M.wordBits) <= 8 * U.accw)
+            at = ~0u;
         }
         if (!at)
           return false;
