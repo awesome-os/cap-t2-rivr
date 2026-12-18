@@ -201,6 +201,7 @@ enum Op : u16 {
   VOR_VV,
   VXOR_VV,
   VMUL_VV,
+  VMULHU_VV,
   VSADDU_VV,
   VMIN_VV,
   VMAX_VV,

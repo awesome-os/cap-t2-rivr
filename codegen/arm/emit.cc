@@ -149,6 +149,7 @@ static constexpr char names[] =
     "dup.ve\0"
     "zip1.v\0"
     "uzp1.v\0"
+    "uzp2.v\0"
     "udot.v\0"
     "uadalp.v\0"
     "uabal.v\0"
@@ -220,6 +221,7 @@ static constexpr char names[] =
     "fcmge.z\0"
     "uabd.z\0"
     "urhadd.z\0"
+    "umulh.z\0"
     "mul.z\0"
     "fdiv.z\0"
     "movprfx\0"
@@ -357,6 +359,7 @@ ARM::ARM(bool macos, bool krnl) {
   vec.seg = 4;  // ld2-ld4, st2-st4 into v28-v31
   vec.avg = true;
   vec.abd = 1 | 2 | 4;
+  vec.mulhi16 = true;  // umull, umull2, uzp2 (SVE: umulh)
   vec.accw = 2;
   vec.sad = true;
   // frintz, frintm, frintp, frinta, frintn
@@ -570,6 +573,7 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {VDUPE, scOp(OC_VALU)},
       {VZIP1, scOp(OC_VALU)},
       {VUZP1, scOp(OC_VALU)},
+      {VUZP2, scOp(OC_VALU)},
       {VUDOT, scOp(OC_VMUL)},
       {VUADALP, scOp(OC_VALU)},
       {VUABAL, scOp(OC_VALU)},
@@ -658,6 +662,7 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {ZFCMGE, scOp(OC_VALU, 2, 5)},
       {ZUABD, scOp(OC_VALU)},
       {ZURHADD, scOp(OC_VALU)},
+      {ZUMULH, scOp(OC_VMUL)},
       {ZFMLA, scOp(OC_VFP, 2, 0)},
       {ZMLA, scOp(OC_VMUL, 2, 0)},
       {ZFADDV, scOp(OC_VFP, 2, 0)},
@@ -1597,6 +1602,7 @@ struct A64Emitter : Emitter {
         {VFCVTZS, 0x4EA1B800, EF_RD_RN},
         {VZIP1, 0x4E003800, EF_RD_RN_RM_SZ},
         {VUZP1, 0x4E001800, EF_RD_RN_RM_SZ},
+        {VUZP2, 0x4E005800, EF_RD_RN_RM_SZ},
         {VUDOT, 0x6E809400, EF_R320},
         // uadalp v.8h, v.16b; uabal(2) v.8h, v.8b (16b): bytes into halfwords
         {VUADALP, 0x6E206800, EF_R20},
@@ -1688,6 +1694,7 @@ struct A64Emitter : Emitter {
         {ZFCMGE, 0x65004001, EF_ZCMP},
         {ZUABD, 0x040D0000, EF_RD_R2_SZ},
         {ZURHADD, 0x44158000, EF_RD_R2_SZ},
+        {ZUMULH, 0x04130000, EF_RD_R2_SZ},
         {ZMUL, 0x04100000, EF_RD_R2_SZ},
         {ZFDIV, 0x658D8000, EF_RD_R2_SZ},
         {MOVPRFX, 0x0420BC00, EF_RD_RN},

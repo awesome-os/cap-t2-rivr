@@ -272,6 +272,7 @@ bool ARM32::enableExt(std::string_view name) {
     vec.bytes = 16;
     vec.avg = true;
     vec.abd = 1 | 2 | 4;
+    vec.mulhi16 = true;  // vmull.u16, vshrn
     // byte sums in halfwords (vpadal.u8, vabal.u8)
     vec.accw = 2;
     vec.sad = true;
@@ -1691,7 +1692,7 @@ struct A32Emitter : Emitter {
     case NFOLD: b32(0xF2200110 | dd(qLow(d)) | dn(qLow(a)) | dm(qLow(a) + 1)); break;
     case NSHRN: {
       u32 es = m.aux & 63, imm6 = 2 * es - (u32)m.imm;
-      b32((m.aux & 64 ? 0xF2800850 : 0xF2800810) | imm6 << 16 | dd(qLow(d)) | dm(qLow(a)));
+      b32((m.aux & 64 ? 0xF2800850 : 0xF2800810) | imm6 << 16 | dd(qLow(d) + (m.aux >> 7 & 1)) | dm(qLow(a)));
       break;
     }
     case VMOVRRD: w(AL, 0x0C500B10 | m.r[1] << 16 | d << 12 | dm(qLow(m.r[2]))); break;

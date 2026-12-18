@@ -2274,6 +2274,20 @@ struct Sel : ISel {
       putR3(VPERM, v(i), reg(be ? a : b), reg(be ? b : a), reg(i->args[2]));
       break;
     }
+    // high halves of 16-bit products: the even halfwords' 32-bit products
+    // (vmuleuh) keep theirs in place, the odd ones' (vmulouh) shifted down
+    // into the low halves (by position, either byte order)
+    case ::Op::MulHU: {
+      u32 ra = reg(a), rb = reg(b), s = vsplti(2, -16), e = newV(RC_VEC), o = newV(RC_VEC), eh = newV(RC_VEC),
+          el = newV(RC_VEC), oh = newV(RC_VEC);
+      putR(VMULEUH, e, ra, rb);
+      putR(VMULOUH, o, ra, rb);
+      putR(VSRW, el, e, s);
+      putR(VSLW, eh, el, s);
+      putR(VSRW, oh, o, s);
+      putR(VOR, v(i), eh, oh);
+      break;
+    }
     // 16-bit products a * b + 0; AltiVec 32-bit ones lo a * lo b (vmulouh)
     // plus the cross products (vmsumuhm, b's halves rotated) shifted up by 16,
     // none where both high halves are zero

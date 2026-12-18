@@ -167,6 +167,7 @@ static constexpr char opNames[] =
     "vor.vv\0"
     "vxor.vv\0"
     "vmul.vv\0"
+    "vmulhu.vv\0"
     "vsaddu.vv\0"
     "vmin.vv\0"
     "vmax.vv\0"
@@ -506,6 +507,7 @@ const OpInfo info[] = {
     {F_V, 0x57, 0, 0x0a},
     {F_V, 0x57, 0, 0x0b},
     {F_V, 0x57, 2, 0x25},
+    {F_V, 0x57, 2, 0x24},
     {F_V, 0x57, 0, 0x20},
     {F_V, 0x57, 0, 0x05},
     {F_V, 0x57, 0, 0x07},
@@ -765,6 +767,7 @@ bool RISCV::enableExt(std::string_view name) {
     vec.seg = 8;  // strided vlse and vsse per field
     vec.segUsed = true;
     vec.redMax = true;
+    vec.mulhi16 = true;  // vmulhu.vv
     // a word from the lanes (vcpop.m, csrr vl): measured on the SpacemiT
     // X100, UTF-8 validation of mixed text best from 18 scalar steps on
     vec.xfer = 32;
@@ -1034,6 +1037,7 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
       {P_VSLD, scLd(OC_FLOAD, 0)},
       {P_VSST, scSt(OC_VALU, 0)},
       {VMUL_VV, scOp(OC_VMUL)},
+      {VMULHU_VV, scOp(OC_VMUL)},
       {VMUL_VX, scOp(OC_VMUL)},
       {VMACC_VV, scOp(OC_VMUL)},
       {VMACC_VX, scOp(OC_VMUL)},

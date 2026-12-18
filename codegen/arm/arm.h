@@ -178,6 +178,7 @@ enum Op : u16 {
   VDUPE,  // d from a general register / element 0 of n
   VZIP1,  // d, n, m: zip1 vd.<T>, vn.<T>, vm.<T> (imm = log2 lane bytes)
   VUZP1,
+  VUZP2,    // d, n, m: the odd elements of n:m (imm = log2 lane bytes)
   VUDOT,    // d, d, n, m: four unsigned byte products per word
   VUADALP,  // d, d, n: each halfword plus a pair of bytes
   VUABAL,   // d, d, n, m: halfwords plus the low bytes' absolute differences
@@ -249,7 +250,8 @@ enum Op : u16 {
   ZFCMGT,
   ZFCMGE,  // d, n, m: float lanes compared as masks (through p1, like ZCMPEQ)
   ZUABD,
-  ZURHADD,  // d, d, m under p0, after movprfx d, n (urhadd: SVE2)
+  ZURHADD,
+  ZUMULH,  // d, d, m under p0, after movprfx d, n (urhadd: SVE2; umulh: the high halves)
   ZMUL,
   ZFDIV,    // d, d, m under p0, after movprfx d, n
   MOVPRFX,  // d, n

@@ -192,7 +192,7 @@ enum Op : u16 {
   NMOVN,    // d, a: d's low d register = vmovn of a, imm = log2 narrowed lane bytes
   NQMOVUN,  // d, a: d's low d register = vqmovun.s of a, imm = log2 narrowed lane bytes
   NFOLD,    // d, a: d's low d register = a's halves or'ed
-  NSHRN,    // d, a: d's low d register = a's halves shifted right by 4, narrowed to bytes
+  NSHRN,    // d, a: d's low d register (aux 128: high) = a's lanes shifted right by imm, narrowed (aux: their bits, 64 rounding)
   VMOVRRD,  // lo, hi, a: the core registers of q a's low d register
   CLZ,
   RBIT,  // d, a

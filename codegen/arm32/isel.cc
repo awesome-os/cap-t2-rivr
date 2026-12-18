@@ -1117,6 +1117,20 @@ struct Sel : ISel {
     }
     if (vecMulAcc(i) || notMask(i))
       return;
+    // high halves of 16-bit products: vmull.u16 of the low and the high d
+    // registers, vshrn.i32 #16 of each into the low and the high d register
+    if (i->op == ::Op::MulHU) {
+      u32 ra = reg(i->args[0]), rb = reg(i->args[1]), lo = newV(RC_VEC), hi = newV(RC_VEC);
+      putR(NMULL, lo, ra, rb).imm = 1 | 4;
+      putR(NMULL, hi, ra, rb).imm = 1 | 4 | 8;
+      MInst& n = putI(NSHRN, v(i), lo, 16);
+      n.aux = 16;
+      MInst x = mR(NSHRN, v(i), hi, v(i));
+      x.imm = 16;
+      x.aux = 16 | 128;
+      put(x);
+      return;
+    }
     if (vnarrow.n && vnarrow[i->id] == 2) {
       putI(NMVN, v(i), reg(i->args[1]), 0);
       return;
