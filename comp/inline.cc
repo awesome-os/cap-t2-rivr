@@ -1316,7 +1316,7 @@ struct Inliner {
             Vec<Inst*> indCalls;
             for (Block* b : f->blocks)
               for (Inst* i : b->insts)
-                if (!i->dead && i->op == Op::CallInd)
+                if (!i->dead && i->op == Op::CallInd && i->args[0]->op != Op::Func)
                   indCalls.push(i);
             if (!indCalls.n)
               break;
@@ -1336,7 +1336,6 @@ struct Inliner {
             costs[fi] = cost(M, f);
             for (Inst* ic : indCalls)
               if (!ic->dead && ic->bb->reachable && ic->op == Op::Call && comp[(u32)ic->imm] != comp[fi] &&
-                  M.funcs[(u32)ic->imm]->inlineHint &&
                   !(ic->bb->term() && ic->bb->term()->op == Op::Ret && ic->bb->term()->imm == RET_NEVER)) {
                 calls.push(ic);
                 atEntry.push(ic->bb == f->blocks[0]);
