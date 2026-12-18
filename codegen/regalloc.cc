@@ -1261,6 +1261,8 @@ void Allocator::buildLiveRanges() {
           u32 x = u - VREG0;
           weight[x] += freq;
           useFreq[x] += bfreq[b];
+          if (freq > peakFreq[x])
+            peakFreq[x] = freq;
           if (openEnd[x] == NONE) {
             openEnd[x] = pu;
             opened.push(x);
@@ -1280,8 +1282,6 @@ void Allocator::buildLiveRanges() {
       if (openEnd[x] != NONE) {
         live[x].push(Range{bs, openEnd[x]});
         wLen[x] += freq * (double)(openEnd[x] - bs + 1);
-        if (freq > peakFreq[x])
-          peakFreq[x] = freq;
         openEnd[x] = NONE;
       }
     // physical registers are never live across blocks
