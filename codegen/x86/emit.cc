@@ -210,6 +210,8 @@ static constexpr char names[] =
     "pshufb.m\0"
     "vcvtph2ps\0"
     "vcvtps2ph\0"
+    "cvtps2pd\0"
+    "cvtpd2ps\0"
     "vpinsrw\0"
     "vpextrw\0"
     "pextrw\0"
@@ -438,6 +440,8 @@ X86::X86(bool i386, bool macos, bool krnl, bool windows) {
   for (u32 k = 0; k < 3; k++)
     vec.caps[k] |= VC_LT | VC_NARROW;
   vec.caps[4] = vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_RED;
+  // f32 elements in f64 lanes (cvtps2pd, cvtpd2ps)
+  vec.caps[5] |= VC_HALF;
   vec.caps[4] |= VC_FTOI;
   vec.caps[1] |= VC_EXTRACT;
   vec.caps[3] |= VC_EXTRACT;
@@ -1015,6 +1019,8 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
       else
         mem(OC_STORE, false, true, 0, 0);
       break;
+    case CVTPS2PD: mem(OC_FLOAD, true, false, 1, 0); break;
+    case CVTPD2PS: s.cls = OC_FADD; break;
     case VPINSRW: mem(OC_FLOAD, true, false, 2, 2); break;
     case MOVDQU_LD:
     case PMOVX:
@@ -1555,7 +1561,7 @@ bool X86::enableExt64(std::string_view name) {
   vec.entry = 0;
   vec.regs = p->regs;
   vec.caps[4] = (vec.caps[4] & VC_HALF) | VC_FTOI | VC_FLOAT | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FMA | VC_RED;
-  vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FMA | VC_RED;
+  vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FMA | VC_RED | (p->bytes <= 32 ? (u32)VC_HALF : 0u);
   if (p->bytes == 64) {
     // short scans by ymm: a k register's mask costs latency, zmm loads split lines
     vec.entry = 32;
@@ -3730,6 +3736,10 @@ struct X64Emitter : Emitter {
         b8(4);
       break;
     }
+    // SDM vol. 2: cvtps2pd (0F 5A /r, VEX.256 from 128 bits of memory),
+    // cvtpd2ps (66 0F 5A /r, VEX.256 into an xmm register)
+    case CVTPS2PD: vxm(vxB(0, 1, 0x5A), r0, 0, r1, true, m.imm); break;
+    case CVTPD2PS: vxr(vxB(0x66, 1, 0x5A), r0, 0, r1); break;
     case VPINSRW:
       tail = 1;
       vxm(vxB(0x66, 1, 0xC4), r0, r1, r2, true, m.imm);

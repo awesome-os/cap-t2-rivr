@@ -241,6 +241,11 @@ static constexpr char names[] =
     "xxspltw\0"
     "xxspltib\0"
     "xxpermdi\0"
+    "xxsldwi\0"
+    "xxmrghw\0"
+    "xxmrglw\0"
+    "xvcvspdp\0"
+    "xvcvdpsp\0"
     "mtvsrwz\0"
     "lvx\0"
     "stvx\0"
@@ -659,6 +664,11 @@ void PPC::schedInfo(const MInst& m, SchedInfo& s) {
       {XXSPLTW, scOp(OC_VALU)},
       {XXSPLTIB, scOp(OC_VALU)},
       {XXPERMDI, scOp(OC_VALU)},
+      {XXSLDWI, scOp(OC_VALU)},
+      {XXMRGHW, scOp(OC_VALU)},
+      {XXMRGLW, scOp(OC_VALU)},
+      {XVCVSPDP, scOp(OC_VFP)},
+      {XVCVDPSP, scOp(OC_VFP)},
       {VSPLTISB, scOp(OC_VALU)},
       {VSPLTISH, scOp(OC_VALU)},
       {VSPLTISW, scOp(OC_VALU)},
@@ -911,6 +921,8 @@ bool PPC::enableExt(std::string_view name) {
     for (u32 k = 0; k < 4; k++)
       vec.caps[k] = VC_INT | VC_ROT | VC_CMP | VC_LT | VC_LTU | VC_SMIN | VC_UMIN | (k < 3 ? (u32)(VC_USAT | VC_RED) : 0u) | (k == 1 || k == 2 ? (u32)VC_MUL : 0u) | (k ? (u32)VC_WIDEN : 0u);
     vec.caps[4] = vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMA | VC_LOGIC;
+    // f32 elements in f64 lanes (xvcvspdp, xvcvdpsp)
+    vec.caps[5] |= VC_HALF;
     vec.caps[4] |= VC_CMP | VC_LT | VC_FMIN | VC_CVT | VC_FTOI;
     vec.fround[0] = vec.fround[1] = 0x1f;
     // vperm of 16 bytes, misaligned loads (lxvd2x) of the blocks
@@ -1413,6 +1425,10 @@ struct PpcEmitter : Emitter {
         {VSPLTB, 524, EF_VXI1},
         {VSPLTH, 588, EF_VXI1},
         {VSPLTW, 652, EF_VXI1},
+        {XXMRGHW, 18, EF_XX3},
+        {XXMRGLW, 50, EF_XX3},
+        {XVCVSPDP, 457, EF_XX2},
+        {XVCVDPSP, 393, EF_XX2},
         {XVADDSP, 64, EF_XX3},
         {XVSUBSP, 72, EF_XX3},
         {XVMULSP, 80, EF_XX3},
@@ -1617,9 +1633,10 @@ struct PpcEmitter : Emitter {
       b32(60u << 26 | (t & 31) << 21 | ((u32)m.imm & 0xff) << 11 | 360u << 1 | t >> 5);
       break;
     }
-    case XXPERMDI: {
+    case XXPERMDI:
+    case XXSLDWI: {
       u32 t = vsr(d), xa = vsr(a), xb = vsr(b);
-      b32(60u << 26 | (t & 31) << 21 | (xa & 31) << 16 | (xb & 31) << 11 | ((u32)m.imm & 3) << 8 | 10u << 3 |
+      b32(60u << 26 | (t & 31) << 21 | (xa & 31) << 16 | (xb & 31) << 11 | ((u32)m.imm & 3) << 8 | (m.op == XXSLDWI ? 2u : 10u) << 3 |
           (xa >> 5) << 2 | (xb >> 5) << 1 | t >> 5);
       break;
     }

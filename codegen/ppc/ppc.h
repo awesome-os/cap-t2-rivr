@@ -262,6 +262,11 @@ enum Op : u16 {
   XXSPLTW,
   XXSPLTIB,
   XXPERMDI,  // d, b, imm / d, imm8 (ISA 3.0) / d, a, b, imm = dm
+  XXSLDWI,   // d, a, b, imm = shw: words imm .. imm + 3 of a:b
+  XXMRGHW,   // d, a, b: words a0 b0 a1 b1
+  XXMRGLW,   // d, a, b: words a2 b2 a3 b3
+  XVCVSPDP,  // d, b: word 0 of each doubleword as f64
+  XVCVDPSP,  // d, b: each doubleword as f32 in both its words
   MTVSRWZ,   // vector d from general a, the word in element 1
   LVX,
   STVX,    // AltiVec, 16-byte aligned: like LXVW4X / STXVW4X

@@ -1,0 +1,78 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// f32 elements converted in f64 lanes (cvtps2pd, cvtpd2ps; fcvtl, fcvtn;
+// xvcvspdp, xvcvdpsp):
+// f64 results of f32 arrays, f32 results of f64 ones, an f64 sum of f32
+// elements (exact in any order), against the scalar results
+// modes: cpu ext
+// flags-i386: -mieee
+// ir-target: x86-64
+// asm: cvtps2pd
+// asm: cvtpd2ps
+
+const isize N = 203;
+
+[N]f32 a;
+[N]f64 b;
+[N]f32 o;
+[N]f64 p;
+
+fn widen(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        p[i] = a[i] as f64 * 2.5 + b[i];
+}
+
+fn narrow(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = (b[i] * 0.3) as f32;
+}
+
+fn both(isize n) {
+    for (isize i = 0; i < n; i += 1)
+        o[i] = (a[i] as f64 * b[i]) as f32;
+}
+
+fn f64 sum(isize n) {
+    f64 s = 0.0;
+    for (isize i = 0; i < n; i += 1)
+        s += a[i] as f64;
+    s
+}
+
+fn f64 one(isize i, i32 m) {
+    if (m == 0)
+        return a[i] as f64 * 2.5 + b[i];
+    if (m == 1)
+        return ((b[i] * 0.3) as f32) as f64;
+    if (m == 3)
+        return a[i] as f64;
+    ((a[i] as f64 * b[i]) as f32) as f64
+}
+
+volatile fn f64(isize, i32) ref = one;
+
+fn isize main() {
+    for (isize i = 0; i < N; i += 1) {
+        a[i] = ((i * 37) % 101 - 50) as f32 * 0.5 + (if (i % 9 == 0) 1.0e-3 else 0.0);
+        b[i] = ((i * 53) % 97) as f64 * 1.1 - 40.0;
+    }
+    isize bad = 0;
+    for (isize n = N; n > 0; n = n / 2) {
+        widen(n);
+        for (isize i = 0; i < n; i += 1)
+            bad += (p[i] != ref(i, 0)) as isize;
+        narrow(n);
+        for (isize i = 0; i < n; i += 1)
+            bad += (o[i] as f64 != ref(i, 1)) as isize;
+        both(n);
+        for (isize i = 0; i < n; i += 1)
+            bad += (o[i] as f64 != ref(i, 2)) as isize;
+    }
+    for (isize i = 0; i < N; i += 1)
+        a[i] = ((i * 37) % 101 - 50) as f32 * 0.5;
+    f64 s = 0.0;
+    for (isize i = 0; i < N; i += 1)
+        s += ref(i, 3);
+    bad + (sum(N) != s) as isize
+}

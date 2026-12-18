@@ -350,10 +350,12 @@ ARM::ARM(bool macos, bool krnl) {
   vec.caps[4] |= VC_FTOI;
   vec.caps[1] |= VC_EXTRACT;
   vec.caps[3] |= VC_EXTRACT;
-  vec.caps[4] |= VC_HALF;  // fcvtl, fcvtn (ARMv8.0)
-  elfAbs32 = 258;          // R_AARCH64_ABS32
-  elfAbsWord = 257;        // R_AARCH64_ABS64
-  elfRelative = 1027;      // R_AARCH64_RELATIVE
+  // fcvtl, fcvtn (ARMv8.0): f16 elements in f32 lanes, f32 in f64 lanes
+  vec.caps[5] |= VC_HALF;
+  vec.caps[4] |= VC_HALF;
+  elfAbs32 = 258;      // R_AARCH64_ABS32
+  elfAbsWord = 257;    // R_AARCH64_ABS64
+  elfRelative = 1027;  // R_AARCH64_RELATIVE
   pageSize = krnl ? 4096 : macos ? 0x4000
                                  : 0x10000;
   prefetchAhead = 256;
@@ -1770,7 +1772,7 @@ struct A64Emitter : Emitter {
         break;
       }
       case EF_VADDV:
-        w |= (m.op == VFCVTL ? (u32)(m.imm & 1) << 30 : (u32)(m.imm >> 2 & 1) << 30 | (u32)(m.imm & 3) << 22) |
+        w |= (m.op == VFCVTL ? (u32)(m.imm & 1) << 30 | (u32)(m.imm >> 1 & 1) << 22 : (u32)(m.imm >> 2 & 1) << 30 | (u32)(m.imm & 3) << 22) |
              E(m.r[1]) << 5 | E(m.r[0]);
         break;
       case EF_VDUP: {

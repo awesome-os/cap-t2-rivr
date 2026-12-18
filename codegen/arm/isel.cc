@@ -1685,7 +1685,7 @@ struct Sel : ISel {
     put(m);
     if (isVecFloat(i->ty)) {
       if (s < end)
-        putI(VFCVTL, v(i), cur, 0);
+        putI(VFCVTL, v(i), cur, (i->ty == IT_VF64) << 1);
       return;
     }
     for (u32 w = s; w < end; w++) {
@@ -1707,7 +1707,7 @@ struct Sel : ISel {
       u16 op = f ? VFCVTN : sh.sat ? VUQXTN
                                    : VXTN;
       MInst& x = hi ? putR(op, d, d, rv) : putI(op, d, rv, f ? 0 : (i64)(L - 1));
-      x.imm = f ? 0 : (i64)(L - 1);
+      x.imm = f ? (i64)(val->ty == IT_VF64) : (i64)(L - 1);
     }
     return d;
   }
@@ -1726,7 +1726,7 @@ struct Sel : ISel {
         u16 op = f ? VFCVTN : sh.sat ? VUQXTN
                                      : VXTN;
         MInst& x = q ? putR(op, d, d, rv) : putI(op, d, rv, f ? 0 : (i64)(w - 1));
-        x.imm = f ? 0 : (i64)(w - 1);
+        x.imm = f ? (i64)(val->ty == IT_VF64) : (i64)(w - 1);
       }
       rv = d;
     }
@@ -2122,7 +2122,7 @@ struct Sel : ISel {
           bindVec(i, reg(a));
           break;
         }
-        putI(VFCVTL, v(i), reg(a), i->imm & 1);
+        putI(VFCVTL, v(i), reg(a), (i->imm & 1) | (i->ty == IT_VF64) << 1);
         break;
       }
       u32 s = lg(i->size), end = vnarrow.n && vnarrow[i->id] ? sz - 1 : sz, part = (u32)i->imm;

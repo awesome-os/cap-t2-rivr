@@ -226,6 +226,9 @@ struct Sel : ISel {
   Vec<u8> vstoreGpos, vstoreGlen;
   Vec<StoreGrp> vstoreGrps;
   bool swapLE = false;
+  // little endian with lanes in big-endian order (lxvd2x unswapped, POWER8):
+  // the two words a doubleword holds in a general register, swapped
+  bool lanesBE() const { return !be && !isa3() && !swapLE; }
   RIVR_NOINLINE static bool narrow(Inst* i) {
     return (i->op == ::Op::VLoad || i->op == ::Op::VStore) &&
            i->size < laneBytes(i->op == ::Op::VLoad ? i->ty : i->args[1]->ty);
@@ -1696,6 +1699,15 @@ struct Sel : ISel {
       unpacks.clear();
       unpackBlock = bid;
     }
+    // f32 elements as f64 lanes (VSX): the half's words twice, word 0 of each
+    // doubleword converted
+    if (isVecFloat(i->ty)) {
+      bool hi = (be != (i->imm & 1)) ^ (!be && !isa3() && (!swapLE || unswappedSrc(i->args[0])));
+      u32 t = newV(RC_VEC);
+      putR(hi ? XXMRGHW : XXMRGLW, t, x, x);
+      putI(XVCVSPDP, v(i), t, 0);
+      return;
+    }
     u32 L = lg(laneBytes(i->ty)), s = lg(i->size), z = i->sign ? 0 : vsplti(2, 0);
     for (u32 l = s; l < L; l++) {
       bool bit = (u64)i->imm >> (L - 1 - l) & 1;
@@ -1739,7 +1751,20 @@ struct Sel : ISel {
         putI(SLDI, h, g, 64 - 8 * n);
         g = h;
       }
+      bool fl = isVecFloat(i->ty);
+      if (fl && lanesBE()) {
+        u32 h = newV();
+        putI(ROTLDI, h, g, 32);
+        g = h;
+      }
       putI(MTVSRD, x, g, 0);
+      // f32 elements of f64 lanes: words 0 0 1 1, word 0 of each doubleword converted
+      if (fl) {
+        u32 t = newV(RC_VEC);
+        putR(XXMRGHW, t, x, x);
+        putI(XVCVSPDP, v(i), t, 0);
+        return;
+      }
     } else {
       u32 ra = reg(a), lo = newV(RC_VEC), hi = lo, c = newV(RC_VEC);
       putI(LVX, lo, ra, 0);
@@ -1759,6 +1784,23 @@ struct Sel : ISel {
   // (POWER8) or as the words at the address aligned to n (AltiVec stvewx)
   RIVR_NOINLINE void truncStore(Inst* i, Inst* a, Inst* b) {
     u32 L = lg(laneBytes(b->ty)), s = lg(i->size), n = 16u >> (L - s), x = reg(b);
+    // f64 lanes as f32 elements: each in both words of its doubleword, words 1
+    // and 2 into doubleword 0 (Power ISA 3.1C xvcvdpsp)
+    if (isVecFloat(b->ty)) {
+      u32 c = newV(RC_VEC), w = newV(RC_VEC), g = newV();
+      putI(XVCVDPSP, c, x, 0);
+      putRI(XXSLDWI, w, c, c, 1);
+      putI(MFVSRD, g, w, 0);
+      if (lanesBE()) {
+        u32 h = newV();
+        putI(ROTLDI, h, g, 32);
+        g = h;
+      }
+      MInst m = mS(STD, 0, g, 0);
+      addrMode(a, m, 0, 8);
+      put(m);
+      return;
+    }
     for (u32 w = L; w > s; w--) {
       u32 t = newV(RC_VEC);
       putR((u16)(VPKUHUM + w - 1), t, x, x);

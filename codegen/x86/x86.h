@@ -307,6 +307,8 @@ enum Op : u16 {
   PSHUFBM,
   VCVTPH2PS,
   VCVTPS2PH,
+  CVTPS2PD,  // d from memory: its f32 elements as f64 lanes
+  CVTPD2PS,  // d, s: the f64 lanes of s as f32 elements in the low half of d
   VPINSRW,
   VPEXTRW,
   PEXTRW,  // general d from 16-bit lane imm of s

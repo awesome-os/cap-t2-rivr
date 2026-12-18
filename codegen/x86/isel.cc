@@ -3075,6 +3075,22 @@ struct Sel : ISel {
       m.msize = 2;
       return;
     }
+    // f32 elements of f64 lanes: cvtps2pd from half a vector of memory,
+    // cvtpd2ps and a store of its low half (8 bytes; 16 of ymm lanes)
+    if (fl && t == IT_VF64 && i->size == 4) {
+      u32 n = M.vec.width(t) / 2;
+      if (!st) {
+        vm(putAddrLd(CVTPS2PD, v(i), a, n)).msize = 4;
+        return;
+      }
+      u32 c = newV(RC_VEC);
+      vm(putRR(CVTPD2PS, c, reg(b)));
+      if (n == 8)
+        putAddrSt(MOVQ_ST, a, c, 8);
+      else
+        putAddrSt(MOVDQU_ST, a, c, 16, X_VEX | X_V128 | X_FLT);
+      return;
+    }
     if (i->aux == 4) {
       if (st)
         blockStore(i, a, b);
