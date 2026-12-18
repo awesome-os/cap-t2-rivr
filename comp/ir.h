@@ -923,13 +923,15 @@ inline bool isPure(Op o) {
   return !(IMPURE[v >> 6] & (1ull << (v & 63)));
 }
 inline bool isPure(Inst* i) { return isPure(i->op) && !i->vol && !((i->op == Op::Clz || i->op == Op::Ctz) && i->sign); }
+// a call of one result word: legalization returns a wide integer's high
+// word by a CallRes, which must stay right after its call
+inline bool oneWordRet(const IRFunc* g) { return g->abi.retTy.n <= 1 && !(g->abi.retTy.n && isWideTy(g->abi.retTy[0])); }
 inline bool isConstCall(const IRModule& M, const Inst* i) {
-  return i->op == Op::Call && (u32)i->imm < M.funcs.n && M.funcs[(u32)i->imm]->isConst &&
-         M.funcs[(u32)i->imm]->abi.retTy.n <= 1;
+  return i->op == Op::Call && (u32)i->imm < M.funcs.n && M.funcs[(u32)i->imm]->isConst && oneWordRet(M.funcs[(u32)i->imm]);
 }
 inline bool isPureCall(const IRModule& M, const Inst* i) {
-  return i->op == Op::Call && (u32)i->imm < M.funcs.n &&
-         (M.funcs[(u32)i->imm]->isPure || M.funcs[(u32)i->imm]->isConst) && M.funcs[(u32)i->imm]->abi.retTy.n <= 1;
+  return i->op == Op::Call && (u32)i->imm < M.funcs.n && (M.funcs[(u32)i->imm]->isPure || M.funcs[(u32)i->imm]->isConst) &&
+         oneWordRet(M.funcs[(u32)i->imm]);
 }
 const char* opName(Op o);
 void addArg(Inst* i, Inst* a);

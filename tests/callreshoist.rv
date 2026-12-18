@@ -1,0 +1,53 @@
+// a const helper call of a 64-bit result on a 32-bit target (__fixdfdi on
+// arm) was hoisted out of its loop without the CallRes of its high word
+// (fuzz 3300024)
+// flags: -Wno-unused-variable
+u64 gsum, gd;
+bool verbose;
+
+fn note(i64 id, u64 v) {
+    gsum = ((gsum ^ v) * 1099511628211);
+    if (verbose)
+        printf("f%d %u\n", id, v);
+}
+
+struct P0 {
+    i64 m4;
+}
+
+P0 gs_0;
+i8 g_i8_0 = 0;
+[64]i8 ga_i8_0;
+const u16 K_u16 = 0xb;
+i64 g_i64_1 = 0;
+
+fn u64 gstate() {
+    u64 r = gsum;
+    r
+}
+
+fn bool, u16 f19(f64 p0, u16 p1) {
+    u64 h = 10326504024761293;
+    [32]u32 a5;
+    for (isize i6 = 0; i6 < 32; i6 += 1)
+        a5[i6] = ((i6 as u32) * 266739729);
+    for (isize i7 = 0; i7 < 32; i7 += 1)
+        a5[i7] = (ga_i8_0[i7] as u32);
+    for (isize i8 = 0; i8 < 8; i8 += 1) {
+        h = (i8 as u64);
+        h ^= (((-min(((gs_0.m4 & 255) as f64), 139.0)) as i64) as u64);
+    }
+    return (((h ^ (h >> 6)) & 1) == 1), ((h ^ (h >> 17)) as u16);
+}
+
+fn drv0() {
+    auto a, b = f19((((g_i8_0 & 3) as f64) + ((g_i64_1 & 63) as f64)), K_u16);
+    u64 r = (a as u64) ^ (b as u64);
+    note(19, r * 31 + gstate());
+    printf("d0 %u\n", gsum);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    drv0();
+    0
+}
