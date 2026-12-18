@@ -2909,7 +2909,7 @@ struct CParser {
         i64 mo = 5;
         evalInt(me, mo);
         expect(T_RPAREN);
-        if (mo >= 5 && (vt->size() == 4 || vt->size() == 8 || (T.cc == CC_SYSV_X64 && vt->size() <= 8))) {
+        if (mo >= 5 && (vt->isInt() || vt->kind == Type::Ptr) && (vt->size() == 4 || vt->size() == 8)) {
           Vec<Expr*> aa;
           aa.push(p);
           aa.push(val);
@@ -2931,6 +2931,8 @@ struct CParser {
         e->st = bl;
         return e;
       }
+      if ((!vt->isInt() && vt->kind != Type::Ptr) || (vt->size() != 4 && vt->size() != 8))
+        cError(p->loc, "atomic builtin requires 32- or 64-bit integer or pointer operand");
       if (s == "__atomic_compare_exchange_n") {
         expect(T_COMMA);
         Expr* ep = rv(assignment());
@@ -2963,9 +2965,9 @@ struct CParser {
         Var* old = newVar(0, vt, l);
         ss.push(let(old, cas, l));
         Var* ok = newVar(0, types.tbool, l);
-        ss.push(let(ok, binary(T_EQ, nameOf(old, l), nameOf(exp, l), l), l));
+        ss.push(let(ok, isTrue(binary(T_EQ, nameOf(old, l), nameOf(exp, l), l)), l));
         Stmt* ifs = mkS(SK::If, l);
-        ifs->e = binary(T_NE, nameOf(old, l), nameOf(exp, l), l);
+        ifs->e = isTrue(binary(T_NE, nameOf(old, l), nameOf(exp, l), l));
         ifs->then_ = exprStmt(assign(deref(nameOf(ev, l), l), nameOf(old, l), l));
         ss.push(ifs);
         return seq(ss, nameOf(ok, l));
@@ -4472,11 +4474,18 @@ struct CParser {
       return r;
     };
 
-    auto emitRex = [&](bool w64, u32 reg, u32 rm) {
-      if (!isX64)
+    auto emit16 = [&](u16 v) {
+      emitB((u8)v);
+      emitB((u8)(v >> 8));
+    };
+    auto emitRex = [&](bool w64, u32 reg, u32 rm, bool b8 = false) {
+      if (!isX64) {
+        if (b8 && ((reg & 7) >= 4 || (rm & 7) >= 4))
+          cError(l, "i386 8-bit inline assembly register must be al/cl/dl/bl");
         return;
+      }
       u8 rex = 0x40 | (w64 ? 8 : 0) | ((reg >> 3 & 1) << 2) | (rm >> 3 & 1);
-      if (rex != 0x40)
+      if (rex != 0x40 || (b8 && ((reg & 7) >= 4 || (rm & 7) >= 4)))
         emitB(rex);
     };
     auto emitModRM = [&](bool mem, u32 reg, u32 rm) {
@@ -4587,28 +4596,33 @@ struct CParser {
         // Determine optional size suffix
         u32 sufW = 0;
         std::string_view baseMn = mn;
-        if (mn.size() > 2 && (mn.back() == 'q' || mn.back() == 'l')) {
+        if (mn.size() > 2 && (mn.back() == 'q' || mn.back() == 'l' || mn.back() == 'w' || mn.back() == 'b')) {
           std::string_view stem = mn.substr(0, mn.size() - 1);
           if (stem == "bswap" || stem == "mov" || stem == "add" || stem == "sub" || stem == "and" || stem == "or" ||
               stem == "xor" || stem == "xchg" || stem == "rol" || stem == "ror" || stem == "shl" || stem == "shr" ||
               stem == "sar" || stem == "bsf" || stem == "bsr" || stem == "popcnt" || stem == "lzcnt" || stem == "tzcnt" ||
               stem == "not" || stem == "neg" || stem == "inc" || stem == "dec") {
-            sufW = mn.back() == 'q' ? 8 : 4;
+            sufW = mn.back() == 'q' ? 8 : mn.back() == 'l' ? 4
+                                      : mn.back() == 'w'   ? 2
+                                                           : 1;
             baseMn = stem;
           }
         }
         if (argStrs.n == 1) {
           TmplOp o0 = parseTmplOp(argStrs[0]);
-          bool w64 = isX64 && (sufW == 8 || (!sufW && o0.width == 8));
-          if (baseMn == "bswap" && o0.k == TmplOp::Reg) {
+          u32 opW = sufW ? sufW : (o0.width ? o0.width : 4u);
+          bool w64 = isX64 && opW == 8, w16 = opW == 2, w8 = opW == 1;
+          if (baseMn == "bswap" && o0.k == TmplOp::Reg && opW >= 4) {
             emitRex(w64, 0, o0.reg);
             emitB(0x0F);
             emitB((u8)(0xC8 + (o0.reg & 7)));
             continue;
           }
           if ((baseMn == "not" || baseMn == "neg" || baseMn == "inc" || baseMn == "dec") && o0.k == TmplOp::Reg) {
-            emitRex(w64, 0, o0.reg);
-            emitB(baseMn == "inc" || baseMn == "dec" ? 0xFF : 0xF7);
+            if (w16)
+              emitB(0x66);
+            emitRex(w64, 0, o0.reg, w8);
+            emitB(baseMn == "inc" || baseMn == "dec" ? (w8 ? 0xFE : 0xFF) : (w8 ? 0xF6 : 0xF7));
             u32 ext = baseMn == "not" ? 2 : baseMn == "neg" ? 3
                                         : baseMn == "inc"   ? 0
                                                             : 1;
@@ -4618,22 +4632,37 @@ struct CParser {
         }
         if (argStrs.n == 2) {
           TmplOp src = parseTmplOp(argStrs[0]), dst = parseTmplOp(argStrs[1]);
-          bool w64 = isX64 && (sufW == 8 || (!sufW && (dst.width == 8 || src.width == 8)));
+          bool isShift = baseMn == "rol" || baseMn == "ror" || baseMn == "shl" || baseMn == "shr" || baseMn == "sar";
+          u32 opW = sufW ? sufW : (dst.width ? dst.width : (!isShift && src.width ? src.width : 4u));
+          bool w64 = isX64 && opW == 8, w16 = opW == 2, w8 = opW == 1;
           if (baseMn == "mov" && dst.k == TmplOp::Reg) {
             if (src.k == TmplOp::Reg) {
-              emitRex(w64, src.reg, dst.reg);
-              emitB(0x89);
+              if (w16)
+                emitB(0x66);
+              emitRex(w64, src.reg, dst.reg, w8);
+              emitB(w8 ? 0x88 : 0x89);
               emitModRM(false, src.reg, dst.reg);
               continue;
             }
             if (src.k == TmplOp::Mem) {
-              emitRex(w64, dst.reg, src.reg);
-              emitB(0x8B);
+              if (w16)
+                emitB(0x66);
+              emitRex(w64, dst.reg, src.reg, w8 && (dst.reg & 7) >= 4);
+              emitB(w8 ? 0x8A : 0x8B);
               emitModRM(true, dst.reg, src.reg);
               continue;
             }
             if (src.k == TmplOp::Imm) {
-              if (w64 && (src.imm < INT32_MIN || src.imm > INT32_MAX)) {
+              if (w8) {
+                emitRex(false, 0, dst.reg, true);
+                emitB((u8)(0xB0 + (dst.reg & 7)));
+                emitB((u8)src.imm);
+              } else if (w16) {
+                emitB(0x66);
+                emitRex(false, 0, dst.reg);
+                emitB((u8)(0xB8 + (dst.reg & 7)));
+                emit16((u16)src.imm);
+              } else if (w64 && (src.imm < INT32_MIN || src.imm > INT32_MAX)) {
                 emitRex(true, 0, dst.reg);
                 emitB((u8)(0xB8 + (dst.reg & 7)));
                 emit64((u64)src.imm);
@@ -4651,8 +4680,10 @@ struct CParser {
             }
           }
           if (baseMn == "mov" && src.k == TmplOp::Reg && dst.k == TmplOp::Mem) {
-            emitRex(w64, src.reg, dst.reg);
-            emitB(0x89);
+            if (w16)
+              emitB(0x66);
+            emitRex(w64, src.reg, dst.reg, w8 && (src.reg & 7) >= 4);
+            emitB(w8 ? 0x88 : 0x89);
             emitModRM(true, src.reg, dst.reg);
             continue;
           }
@@ -4666,68 +4697,91 @@ struct CParser {
                                         : baseMn == "sub"  ? 5
                                                            : 6;
             if (src.k == TmplOp::Reg && dst.k == TmplOp::Reg) {
-              emitRex(w64, src.reg, dst.reg);
-              emitB(opR);
+              if (w16)
+                emitB(0x66);
+              emitRex(w64, src.reg, dst.reg, w8);
+              emitB((u8)(opR - (w8 ? 1 : 0)));
               emitModRM(false, src.reg, dst.reg);
               continue;
             }
             if (src.k == TmplOp::Imm && dst.k == TmplOp::Reg) {
               if (w64 && (src.imm < INT32_MIN || src.imm > INT32_MAX))
                 cError(l, "immediate operand out of 32-bit signed range for x86-64 ALU instruction");
-              emitRex(w64, 0, dst.reg);
-              if (src.imm >= -128 && src.imm <= 127) {
+              if (w16)
+                emitB(0x66);
+              emitRex(w64, 0, dst.reg, w8);
+              if (w8) {
+                emitB(0x80);
+                emitModRM(false, ext, dst.reg);
+                emitB((u8)src.imm);
+              } else if (src.imm >= -128 && src.imm <= 127) {
                 emitB(0x83);
                 emitModRM(false, ext, dst.reg);
                 emitB((u8)src.imm);
               } else {
                 emitB(0x81);
                 emitModRM(false, ext, dst.reg);
-                emit32((u32)src.imm);
+                if (w16)
+                  emit16((u16)src.imm);
+                else
+                  emit32((u32)src.imm);
               }
               continue;
             }
           }
           if (baseMn == "xchg") {
             if (src.k == TmplOp::Reg && (dst.k == TmplOp::Reg || dst.k == TmplOp::Mem)) {
-              emitRex(w64, src.reg, dst.reg);
-              emitB(0x87);
+              if (w16)
+                emitB(0x66);
+              emitRex(w64, src.reg, dst.reg, w8 && (dst.k == TmplOp::Reg || (src.reg & 7) >= 4));
+              emitB(w8 ? 0x86 : 0x87);
               emitModRM(dst.k == TmplOp::Mem, src.reg, dst.reg);
               continue;
             }
             if (src.k == TmplOp::Mem && dst.k == TmplOp::Reg) {
-              emitRex(w64, dst.reg, src.reg);
-              emitB(0x87);
+              if (w16)
+                emitB(0x66);
+              emitRex(w64, dst.reg, src.reg, w8 && (dst.reg & 7) >= 4);
+              emitB(w8 ? 0x86 : 0x87);
               emitModRM(true, dst.reg, src.reg);
               continue;
             }
           }
-          if (baseMn == "rol" || baseMn == "ror" || baseMn == "shl" || baseMn == "shr" || baseMn == "sar") {
+          if (isShift) {
             u32 ext = baseMn == "rol" ? 0 : baseMn == "ror" ? 1
                                         : baseMn == "shl"   ? 4
                                         : baseMn == "shr"   ? 5
                                                             : 7;
             if (dst.k == TmplOp::Reg && src.k == TmplOp::Imm) {
-              emitRex(w64, 0, dst.reg);
-              emitB(0xC1);
+              if (w16)
+                emitB(0x66);
+              emitRex(w64, 0, dst.reg, w8);
+              emitB(w8 ? 0xC0 : 0xC1);
               emitModRM(false, ext, dst.reg);
               emitB((u8)src.imm);
               continue;
             }
             if (dst.k == TmplOp::Reg && src.k == TmplOp::Reg && src.reg == 1) {
-              emitRex(w64, 0, dst.reg);
-              emitB(0xD3);
+              if (w16)
+                emitB(0x66);
+              emitRex(w64, 0, dst.reg, w8);
+              emitB(w8 ? 0xD2 : 0xD3);
               emitModRM(false, ext, dst.reg);
               continue;
             }
           }
-          if ((baseMn == "bsf" || baseMn == "bsr") && src.k == TmplOp::Reg && dst.k == TmplOp::Reg) {
+          if ((baseMn == "bsf" || baseMn == "bsr") && !w8 && src.k == TmplOp::Reg && dst.k == TmplOp::Reg) {
+            if (w16)
+              emitB(0x66);
             emitRex(w64, dst.reg, src.reg);
             emitB(0x0F);
             emitB(baseMn == "bsf" ? 0xBC : 0xBD);
             emitModRM(false, dst.reg, src.reg);
             continue;
           }
-          if ((baseMn == "popcnt" || baseMn == "lzcnt" || baseMn == "tzcnt") && src.k == TmplOp::Reg && dst.k == TmplOp::Reg) {
+          if ((baseMn == "popcnt" || baseMn == "lzcnt" || baseMn == "tzcnt") && !w8 && src.k == TmplOp::Reg && dst.k == TmplOp::Reg) {
+            if (w16)
+              emitB(0x66);
             emitB(0xF3);
             emitRex(w64, dst.reg, src.reg);
             emitB(0x0F);

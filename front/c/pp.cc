@@ -1435,7 +1435,7 @@ void cPredefine(const Target& T, StrBuf& out) {
   };
   bool w64 = T.wordBits() == 64, l64 = w64 && !T.pe;
   bool hasAtomics = isTarget("x86-64") || isTarget("i386") || n.substr(0, 3) == "ppc" || isTarget("arm64") || isTarget("rv64");
-  for (const char* s : {"__STDC__", "__STDC_HOSTED__", "__STDC_NO_COMPLEX__", "__STDC_NO_THREADS__", "__STDC_NO_VLA__", "__rivr__"})
+  for (const char* s : {"__STDC__", "__STDC_HOSTED__", "__STDC_NO_COMPLEX__", "__STDC_NO_THREADS__", "__rivr__"})
     def(s);
   if (!hasAtomics)
     def("__STDC_NO_ATOMICS__");

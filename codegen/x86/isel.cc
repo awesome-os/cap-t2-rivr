@@ -3076,21 +3076,27 @@ struct Sel : ISel {
       return;
     }
     // f32 elements of f64 lanes: cvtps2pd from half a vector of memory,
-    // cvtpd2ps and a store of its low half (8 bytes; 16 of ymm lanes)
+    // cvtpd2ps and a store of its low half (8 bytes; 16 of ymm, 32 of zmm lanes)
     if (fl && t == IT_VF64 && i->size == 4) {
-      u32 n = M.vec.width(t) / 2;
+      u32 n = (!part ? (u32)cnt->imm * 4u : M.vec.width(t) / 2);
+      u32 wflag = evex() ? (n == 8 ? (u32)X_V128 : n == 16 ? (u32)X_V256
+                                                           : 0u)
+                         : (vex() && n == 8 ? (u32)X_V128 : 0u);
       if (!st) {
         MInst& m = vm(putAddrLd(CVTPS2PD, v(i), a, n));
-        m.aux |= fpSize(i);
+        m.aux = (m.aux & ~(u32)(X_W | X_V128 | X_V256)) | wflag | (part ? (u32)X_MASK : 0u);
         m.msize = 4;
         return;
       }
       u32 c = newV(RC_VEC);
-      vm(putRR(CVTPD2PS, c, reg(b))).aux |= fpSize(i);
+      MInst& cv = vm(putRR(CVTPD2PS, c, reg(b)));
+      cv.aux = (cv.aux & ~(u32)(X_V128 | X_V256)) | wflag | fpSize(i);
       if (n == 8)
         putAddrSt(MOVQ_ST, a, c, 8);
+      else if (n == 16)
+        putAddrSt(MOVDQU_ST, a, c, 16, (evex() ? (u32)X_EVEX : (u32)X_VEX) | X_V128 | X_FLT | (2u << X_LANE));
       else
-        putAddrSt(MOVDQU_ST, a, c, 16, X_VEX | X_V128 | X_FLT);
+        putAddrSt(MOVDQU_ST, a, c, 32, X_EVEX | X_V256 | X_FLT | (2u << X_LANE) | (part ? (u32)X_MASK : 0u));
       return;
     }
     if (i->aux == 4) {

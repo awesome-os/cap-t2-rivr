@@ -407,13 +407,18 @@ struct FuncInfo {
       for (u8 b : e)
         w.u8_(b);
     } else if (any) {
-      // DWARF 4 location list, addresses relative to the CU base
+      // DWARF 4 location list, addresses relative to the CU base (or function base in custom sections)
       Vec<u8>& loc = lw.b;
       w.secOff(loc.n, DS_LOC);
+      if (f.section) {
+        lw.addr(~0ull);
+        lw.text(f.off);
+      }
+      u32 baseOff = f.section ? f.off : 0;
       for (u32 ri : varRanges[vi]) {
         VarRange& r = f.vars[ri];
-        lw.addr(r.start);
-        lw.addr(r.end);
+        lw.addr(r.start - baseOff);
+        lw.addr(r.end - baseOff);
         u32 at = loc.n;
         lw.u16_(0);
         location(lw, c, r, size);
@@ -434,9 +439,14 @@ struct FuncInfo {
       w.uleb(AB_INLINED);
       w.u32_(abstractRef[is.callee]);
       w.secOff(rw.b.n, DS_RANGES);
+      if (f.section) {
+        rw.addr(~0ull);
+        rw.text(f.off);
+      }
+      u32 baseOff = f.section ? f.off : 0;
       for (auto& r : ranges[k]) {
-        rw.addr(r.first);
-        rw.addr(r.second);
+        rw.addr(r.first - baseOff);
+        rw.addr(r.second - baseOff);
       }
       rw.addr(0);
       rw.addr(0);

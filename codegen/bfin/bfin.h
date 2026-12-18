@@ -170,6 +170,7 @@ enum Op : u16 {
   // Pseudos
   P_MV,
   P_J,
+  P_TAIL,
   P_RET,
   P_ENTRY,
   P_CFI,

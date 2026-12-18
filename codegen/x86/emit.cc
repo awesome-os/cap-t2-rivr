@@ -1019,7 +1019,10 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
       else
         mem(OC_STORE, false, true, 0, 0);
       break;
-    case CVTPS2PD: mem(OC_FLOAD, true, false, 1, 0); break;
+    case CVTPS2PD:
+      if (!(m.aux & X_MASK))
+        mem(OC_FLOAD, true, false, 1, 0);
+      break;
     case CVTPD2PS: s.cls = OC_FADD; break;
     case VPINSRW: mem(OC_FLOAD, true, false, 2, 2); break;
     case MOVDQU_LD:
@@ -1540,9 +1543,8 @@ bool X86::enableExt64(std::string_view name) {
   vec.permPart = p->permPart;
   vec.permMem = p->permPart;
   features |= p->featAdd;
-  // SSE4.1 roundps/roundpd: all modes but halves away from zero (not on
-  // AVX-512's vrndscale, untested)
-  vec.fround[0] = vec.fround[1] = (features & FT_FROUND) && p->bytes <= 32 ? 0x17 : 0;
+  // SSE4.1 roundps/roundpd and AVX-512 vrndscaleps/vrndscalepd: all modes but halves away from zero
+  vec.fround[0] = vec.fround[1] = (features & FT_FROUND) ? 0x17 : 0;
   if (!p->bytes) {
     ext = (ext & (EXT_SCALAR | EXT_PCLMUL | EXT_SSSE3 | EXT_SSE41 | EXT_SSE42 | EXT_AVX | EXT_FMA4)) | p->extAdd;
     for (u32 k = 0; k < 3; k++)
@@ -1562,7 +1564,7 @@ bool X86::enableExt64(std::string_view name) {
   vec.entry = 0;
   vec.regs = p->regs;
   vec.caps[4] = (vec.caps[4] & VC_HALF) | VC_FTOI | VC_FLOAT | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FMA | VC_RED;
-  vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FMA | VC_RED | (p->bytes <= 32 ? (u32)VC_HALF : 0u);
+  vec.caps[5] = VC_FLOAT | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FMA | VC_RED | VC_HALF;
   if (p->bytes == 64) {
     // short scans by ymm: a k register's mask costs latency, zmm loads split lines
     vec.entry = 32;
@@ -2242,7 +2244,7 @@ void X86::finalize(MFunc& f) {
       savedX.push(makePair(r, off));
       off += 16;
     }
-  i64 F = m32 ? ((f.hasCalls || maxSlotAlign > W) ? (i64)alignUp(off + W, 16) - W : off)
+  i64 F = m32 ? ((f.hasCalls || f.hasAlloca || maxSlotAlign > W) ? (i64)alignUp(off + W, 16) - W : off)
               : ((off || f.hasCalls) ? (i64)alignUp(off + W, 16) - W : 0);
   if (F > INT32_MAX - 0x1000)
     fatal("stack frame of '%s' too large", S(f.name));
@@ -3739,7 +3741,12 @@ struct X64Emitter : Emitter {
     }
     // SDM vol. 2: cvtps2pd (0F 5A /r, VEX.256 from 128 bits of memory),
     // cvtpd2ps (66 0F 5A /r, VEX.256 into an xmm register)
-    case CVTPS2PD: vxm(vxB(0, 1, 0x5A), r0, 0, r1, true, m.imm); break;
+    case CVTPS2PD:
+      evexN = (m.aux & X_V128) ? 8 : (m.aux & X_V256) ? 16
+                                                      : 32;
+      vxm(vxB(0, 1, 0x5A), r0, 0, r1, true, m.imm);
+      evexN = 64;
+      break;
     case CVTPD2PS: vxr(vxB(0x66, 1, 0x5A), r0, 0, r1); break;
     case VPINSRW:
       tail = 1;

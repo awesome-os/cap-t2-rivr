@@ -117,6 +117,9 @@ struct Sel : ISel {
     return d;
   }
 
+  bool tailOk(Inst*) override { return true; }
+  void tailCall(Inst* i) override { stdTailCall(i, P_TAIL); }
+
   void copyTo(u32 dst, Inst* x) override {
     if (isC(x)) {
       putU(LI, dst, (i32)x->imm);

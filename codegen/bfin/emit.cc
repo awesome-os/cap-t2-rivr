@@ -82,6 +82,7 @@ static constexpr char names[] =
     "sadrow\0"
     "mv\0"
     "j\0"
+    "tail\0"
     "rts\0"
     "entry\0"
     "cfi\0"
@@ -184,7 +185,7 @@ u32 BFIN::immCost(::Op op, i64 v) const {
 
 void BFIN::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobber) {
   static constexpr u8 regs[] = {R0, R1, R2, P0}, rets[] = {R0, R1, R2};
-  static constexpr CallOps co = {P_ENTRY, CALL, CALLR, 0xffff, P_RET, countof(regs), regs, 0x7u, countof(rets), rets};
+  static constexpr CallOps co = {P_ENTRY, CALL, CALLR, P_TAIL, P_RET, countof(regs), regs, 0x7u, countof(rets), rets};
   if (stdOperands(m, co, uses, defs, clobber))
     return;
   // fixed registers, implicit so copy forwarding leaves them
@@ -390,7 +391,7 @@ void BFIN::finalize(MFunc& f) {
     markCfiRestore(p, DWARF_RETS);
   }
 
-  insertFrame(f, pro, epi, P_RET, (u16)~0u, need);
+  insertFrame(f, pro, epi, P_RET, P_TAIL, need);
 }
 
 namespace {
@@ -458,7 +459,7 @@ struct BfinEmit : Emitter {
         bool ind = x.op == JMPX || x.op == CALLR;
         if ((T.ext & WA_426) && ind && k < IND_SHADOW)
           atLeast(IND_SHADOW - k);
-        if (ind || x.op == P_J || x.op == CALL || x.op == P_RET || x.op == EXCPT || x.op == LC0_BR)
+        if (ind || x.op == P_J || x.op == CALL || x.op == P_TAIL || x.op == P_RET || x.op == EXCPT || x.op == LC0_BR)
           return need;
         k++;
       }
@@ -509,7 +510,7 @@ struct BfinEmit : Emitter {
   RIVR_NOINLINE void quickReturns() {
     u32 entry = 0;
     for (const MInst& x : f.blocks[0].insts) {
-      if (x.op == P_RET || x.op == P_J || x.op == JMPX || x.op == BRCC || x.op == LC0_BR)
+      if (x.op == P_RET || x.op == P_TAIL || x.op == P_J || x.op == JMPX || x.op == BRCC || x.op == LC0_BR)
         break;
       entry += slots(x);
     }
@@ -699,7 +700,7 @@ struct BfinEmit : Emitter {
         const MInst& x = mb.insts[k];
         if (!slots(x))
           continue;
-        straight &= x.op != CALL && x.op != CALLR && x.op != EXCPT && x.op != P_J && x.op != BRCC && x.op != JMPX &&
+        straight &= x.op != CALL && x.op != CALLR && x.op != P_TAIL && x.op != EXCPT && x.op != P_J && x.op != BRCC && x.op != JMPX &&
                     x.op != P_RET && x.op != LC0_BR && x.op != LAB;
         for (u32 d = 0; d < x.nd; d++)
           movable &= x.r[d] != set.r[0];
@@ -742,7 +743,7 @@ struct BfinEmit : Emitter {
             brIdx = (i32)j;
             break;
           }
-          if (x.op == LC0_SET || x.op == LC0_BR || x.op == CALL || x.op == CALLR || x.op == EXCPT || x.op == OP_TABLE || x.op == OP_ASM) {
+          if (x.op == LC0_SET || x.op == LC0_BR || x.op == CALL || x.op == CALLR || x.op == P_TAIL || x.op == EXCPT || x.op == OP_TABLE || x.op == OP_ASM) {
             ok = false;
             break;
           }
@@ -793,7 +794,7 @@ struct BfinEmit : Emitter {
         apart.push((u32)brBlk);
       // the loop ends where its last instruction falls through: after a branch,
       // and where branches reach the latch, that is a nop
-      if (entered || lastBody->op == P_J || lastBody->op == BRCC || lastBody->op == JMPX || lastBody->op == P_RET) {
+      if (entered || lastBody->op == P_J || lastBody->op == BRCC || lastBody->op == JMPX || lastBody->op == P_RET || lastBody->op == P_TAIL) {
         MInst pad = nop(f.blocks[brBlk].insts[brIdx]);
         f.blocks[brBlk].insts.insert((u32)brIdx++, pad);
       }
@@ -833,7 +834,7 @@ struct BfinEmit : Emitter {
             (x1 ? x2 : x1) = &f.blocks[k].insts[i];
       auto setup = [](const MInst* x) { return x && x->op == LC0_SET && x->aux == 1; };
       bool flows = x1 && x1->op != P_J && x1->op != BRCC && x1->op != JMPX && x1->op != CALL && x1->op != CALLR &&
-                   x1->op != P_RET && x1->op != EXCPT && x1->op != LC0_BR;
+                   x1->op != P_TAIL && x1->op != P_RET && x1->op != EXCPT && x1->op != LC0_BR;
       if (!setup(x1) && !(flows && x2 && !setup(x2))) {
         MInst pad = nop(in[end]);
         in.insert(end + 1, pad);
@@ -1058,6 +1059,10 @@ struct BfinEmit : Emitter {
     case CALL:
       reloc(RK_PCREL24, RS_FUNC, m.sym, 0);
       e32(0xE300, 0x0000);
+      break;
+    case P_TAIL:
+      reloc(RK_PCREL24, RS_FUNC, m.sym, 0);
+      e32(0xE200, 0x0000);
       break;
     case EXCPT:
       e16(0x00A0);
@@ -1325,7 +1330,7 @@ const char* BFIN::regName(u32 r, char* buf) {
 u8 BFIN::symKind(u16 op) {
   if (op == P_J || op == BRCC || op == LAB || op == LC0_BR)
     return SYM_BLOCK;
-  if (op == CALL || op == LAF)
+  if (op == CALL || op == P_TAIL || op == LAF)
     return SYM_FUNC;
   if (op == LA)
     return SYM_DATA;
