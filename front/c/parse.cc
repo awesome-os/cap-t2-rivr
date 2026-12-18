@@ -3156,6 +3156,13 @@ struct CParser {
       f->isConst = true;
     if (lsp.isPure)
       f->isPure = true;
+    // glibc <sys/cdefs.h> erases __attribute__((__const__)) when __GNUC__ is undefined.
+    if (!f->isConst && ft->params.n == 0) {
+      std::string_view fnm = S(link);
+      if (fnm == "__ctype_b_loc" || fnm == "__ctype_tolower_loc" || fnm == "__ctype_toupper_loc" ||
+          fnm == "__errno_location")
+        f->isConst = true;
+    }
     if (x && !x->fn) {
       if (x->var)
         cError(d.loc, "'%s' is a variable elsewhere", S(link));

@@ -1723,7 +1723,7 @@ bool Opt::simplifyInst(Inst* i) {
           Inst* base = nullptr;
           u64 coeff = 0;
           u32 terms = 0;
-          bool ok = true;
+          bool ok = true, hasMul = false;
           auto collect = [&](auto&& self, Inst* x, u64 scale, u32 d) -> void {
             if (!ok || d > 8) {
               ok = false;
@@ -1747,6 +1747,7 @@ bool Opt::simplifyInst(Inst* i) {
               }
             }
             if (x->op == Op::Mul && x->ty == IT_W && isC(x->args[1])) {
+              hasMul = true;
               self(self, x->args[0], scale * (u64)x->args[1]->imm, d + 1);
               return;
             }
@@ -1761,7 +1762,7 @@ bool Opt::simplifyInst(Inst* i) {
           };
           collect(collect, i, 1, 0);
           u64 c = coeff & wmask;
-          if (ok && base && terms >= 4 && c && (c & (c - 1)) != 0)
+          if (ok && base && (terms >= 4 || (hasMul && terms >= 2)) && c && (c & (c - 1)) != 0)
             return mutate2K(i, Op::Mul, base, canonW((i64)c, W));
         }
       }
