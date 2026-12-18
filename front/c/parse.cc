@@ -1058,6 +1058,7 @@ struct CParser {
   }
   Type* suffix(Type* t, Vec<Param_>* params, bool cnst, bool param = false) {
     Loc l = loc();
+    Depth _d(*this, l);
     if (accept(T_LBRACK)) {
       while (key() == K_static || key() == K_const || key() == K_restrict || key() == K_volatile ||
              key() == K__Atomic)
@@ -2044,6 +2045,7 @@ struct CParser {
     return e;
   }
   Expr* assignment() {
+    Depth _d(*this, loc());
     Expr* l = conditional();
     Loc at_ = loc();
     Tok op;
@@ -2067,6 +2069,7 @@ struct CParser {
     return update(op, l, assignment(), false, at_);
   }
   Expr* conditional() {
+    Depth _d(*this, loc());
     Expr* c = binaries(1);
     Loc l = loc();
     if (!accept(C_QUEST))
@@ -3189,7 +3192,6 @@ struct CParser {
   // --- initializers (6.7.9) ---
   struct Init {
     static constexpr bool relocatable = true;
-    static constexpr bool zeroInit = true;
     Vec<Init*> sub;  // elements, or members as written
     Expr* e = nullptr;
     i32 which = -1;  // a union's member
@@ -3966,13 +3968,24 @@ struct CParser {
     }
     switch (key()) {
     case K_if: {
-      at++;
-      Stmt* s = mkS(SK::If, l);
-      s->e = condition();
-      s->then_ = one();
-      if (acceptKey(K_else))
+      Stmt* root = mkS(SK::If, l);
+      Stmt* s = root;
+      for (;;) {
+        at++;
+        s->e = condition();
+        s->then_ = one();
+        if (!acceptKey(K_else))
+          break;
+        if (key() == K_if) {
+          Stmt* next = mkS(SK::If, loc());
+          s->else_ = next;
+          s = next;
+          continue;
+        }
         s->else_ = one();
-      out.push(s);
+        break;
+      }
+      out.push(root);
       return;
     }
     case K_while: {

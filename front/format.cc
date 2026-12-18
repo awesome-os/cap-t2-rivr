@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "front/ast.h"
 #include "comp/compile.h"
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static const u32 COLS = 100;
@@ -891,14 +893,23 @@ int formatMain(int argc, char** argv) {
     } else if (write) {
       if (o.sv() == std::string_view(sf.text, sf.len))
         continue;
+      struct stat st;
+      bool hasSt = stat(files[i], &st) == 0;
+      mode_t mode = hasSt ? (st.st_mode & 07777) : 0666;
       StrBuf tmp;
       tmp.put(files[i]).put(".tmp.").putU64((u64)getpid());
-      FILE* f = fopen(tmp.c_str(), "wb");
+      int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, mode);
+      FILE* f = fd >= 0 ? fdopen(fd, "wb") : nullptr;
+      if (!f && fd >= 0)
+        close(fd);
       bool ok = f && fwrite(o.c_str(), 1, o.size(), f) == o.size();
+      if (ok && hasSt)
+        (void)fchmod(fileno(f), mode);
       if (f && fclose(f))
         ok = false;
       if (!ok || rename(tmp.c_str(), files[i])) {
-        unlink(tmp.c_str());
+        if (fd >= 0)
+          unlink(tmp.c_str());
         fprintf(stderr, "rivr: cannot write '%s'\n", files[i]);
         rc = 1;
       }

@@ -396,6 +396,9 @@ struct Parser {
   }
   // at '<': skip '< type, ... >' (or '<>'), memoized per token index
   RIVR_NOINLINE bool skipAngleArgs(u32& outN) {
+    Depth _d(*this);
+    if (!_d.ok)
+      return false;
     u32 pos = i;
     if (!angleMemo.n)
       angleMemo.resize(t.n);
@@ -863,13 +866,24 @@ struct Parser {
   }
 
   RIVR_NOINLINE Stmt* ifStmt(Tok end) {
-    Stmt* s = mks(SK::If, cur().loc);
-    expect(T_IF);
-    s->e = cond();
-    s->then_ = body(T_ELSE);
-    if (accept(T_ELSE))
+    Stmt* root = mks(SK::If, cur().loc);
+    Stmt* s = root;
+    for (;;) {
+      expect(T_IF);
+      s->e = cond();
+      s->then_ = body(T_ELSE);
+      if (!accept(T_ELSE))
+        break;
+      if (is(T_IF)) {
+        Stmt* next = mks(SK::If, cur().loc);
+        s->else_ = next;
+        s = next;
+        continue;
+      }
       s->else_ = body(end);
-    return s;
+      break;
+    }
+    return root;
   }
 
   // if as a value: each branch is a block or a single expression
@@ -884,15 +898,26 @@ struct Parser {
     return wrap(s);
   }
   RIVR_NOINLINE Stmt* ifExpr() {
-    Stmt* s = mks(SK::If, cur().loc);
-    expect(T_IF);
-    s->e = cond();
-    s->then_ = exprBody();
-    if (is(T_ELSE))
-      cur().fmt |= FM_EXPR;
-    if (accept(T_ELSE))
+    Stmt* root = mks(SK::If, cur().loc);
+    Stmt* s = root;
+    for (;;) {
+      expect(T_IF);
+      s->e = cond();
+      s->then_ = exprBody();
+      if (is(T_ELSE))
+        cur().fmt |= FM_EXPR;
+      if (!accept(T_ELSE))
+        break;
+      if (is(T_IF)) {
+        Stmt* next = mks(SK::If, cur().loc);
+        s->else_ = next;
+        s = next;
+        continue;
+      }
       s->else_ = exprBody();
-    return s;
+      break;
+    }
+    return root;
   }
 
   RIVR_NOINLINE static Tok compoundOp(Tok k) {
@@ -945,6 +970,9 @@ struct Parser {
 
   // skip over a type without diagnostics, false if it is not one
   RIVR_NOINLINE bool skipType() {
+    Depth _d(*this);
+    if (!_d.ok)
+      return false;
     if (accept(T_STAR) || accept(T_VOLATILE))
       return skipType();
     if (accept(T_FN)) {

@@ -29,6 +29,8 @@ VecMem vecGrow(void* p, u32 cap, u32 c, size_t sz) {
     nc *= 2;
   if (nc > 0x80000000u)
     nc = 0x80000000u;
+  if (sz && nc > SIZE_MAX / sz)
+    fatal("out of memory");
   void* np = realloc(p, (size_t)nc * sz);
   if (!np)
     fatal("out of memory");
@@ -450,14 +452,16 @@ void* Arena::alloc(size_t sz, size_t align) {
   if (head) {
     uintptr_t base = (uintptr_t)(head + 1);
     uintptr_t p = (base + head->used + align - 1) & ~(uintptr_t)(align - 1);
-    if (p + sz <= base + head->size) {
-      head->used = p + sz - base;
+    if (p >= base && sz <= head->size && p - base <= head->size - sz) {
+      head->used = p - base + sz;
       return (void*)p;
     }
   }
   size_t next = head ? head->size * 2 : 4096;
   if (next > 64 * 1024)
     next = 64 * 1024;
+  if (align > SIZE_MAX - sizeof(Chunk) || sz > SIZE_MAX - sizeof(Chunk) - align)
+    fatal("out of memory");
   size_t csz = sz + align > next ? sz + align : next;
   Chunk* c = (Chunk*)malloc(sizeof(Chunk) + csz);
   if (!c)
@@ -472,6 +476,8 @@ void* Arena::alloc(size_t sz, size_t align) {
 void* Arena::copySlice(const void* p, u32 n, size_t sz, size_t align) {
   if (!n)
     return nullptr;
+  if (sz && (size_t)n > SIZE_MAX / sz)
+    fatal("out of memory");
   void* dst = alloc(sz * n, align);
   memcpy(dst, p, sz * n);
   return dst;

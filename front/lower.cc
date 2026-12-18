@@ -123,10 +123,10 @@ struct Lower {
   RIVR_NOINLINE Block* newBlockAfter(Block* after) {
     Block* b = newBlock(false);
     f->blocks.pop();
-    u32 k = 0;
-    while (f->blocks[k] != after)
-      k++;
-    f->blocks.insert(k + 1, b);
+    u32 k = f->blocks.n;
+    while (k && f->blocks[k - 1] != after)
+      k--;
+    f->blocks.insert(k, b);
     return b;
   }
   Inst* mk(Op op, Block* b) { return f->newInst(op, IT_W, b, curLoc); }
@@ -157,7 +157,7 @@ struct Lower {
     u32 n = vnHeads.n * 2;
     vnHeads.assign(n, -1);
     for (u32 k = 0; k < vnEnts.n; k++) {
-      u32 b = (u32)(vnEnts[k].h & (n - 1));
+      u32 b = defHash(vnEnts[k].h) & (n - 1);
       vnEnts[k].next = vnHeads[b];
       vnHeads[b] = (i32)k;
     }
@@ -180,8 +180,8 @@ struct Lower {
       h = h ^ a0 ^ (a1 * 31);
     }
     h ^= (u64)(uintptr_t)cur * 0x9E3779B97F4A7C15ull;
-    u32 mask = vnHeads.n - 1;
-    for (i32 e = vnHeads[h & mask]; e >= 0; e = vnEnts[e].next) {
+    u32 mask = vnHeads.n - 1, bkt = defHash(h) & mask;
+    for (i32 e = vnHeads[bkt]; e >= 0; e = vnEnts[e].next) {
       Inst* x = vnEnts[e].i;
       if (vnEnts[e].h != h || x->bb != cur || x->op != op || x->ty != ty || x->imm != imm || x->size != size ||
           x->sign != sign || (useAux && x->aux != aux) || x->args.n != nargs)
@@ -198,8 +198,8 @@ struct Lower {
     i->size = size;
     i->sign = sign;
     i->aux = aux;
-    vnEnts.pushFast(VnEnt{h, i, vnHeads[h & mask]});
-    vnHeads[h & mask] = (i32)vnEnts.n - 1;
+    vnEnts.pushFast(VnEnt{h, i, vnHeads[bkt]});
+    vnHeads[bkt] = (i32)vnEnts.n - 1;
     if (vnEnts.n > 2 * vnHeads.n)
       vnGrow();
     return i;
@@ -2445,19 +2445,29 @@ struct Lower {
     case SK::If: {
       Block* e0 = cur;
       u32 d0 = defs;
-      Block *th = newBlock(false), *el = s->else_ ? newBlock(false) : nullptr, *join = newBlock(false);
-      branch(s->e, th, el ? el : join);
-      seal(th);
-      if (el)
-        seal(el);
-      cur = th;
-      stmt(s->then_);
-      br(join);
-      if (el) {
-        cur = el;
-        stmt(s->else_);
+      Block* join = newBlock(false);
+      for (Stmt* curIf = s;;) {
+        Block* th = newBlock(false);
+        Block* el = curIf->else_ ? newBlock(false) : nullptr;
+        branch(curIf->e, th, el ? el : join);
+        seal(th);
+        if (el)
+          seal(el);
+        cur = th;
+        stmt(curIf->then_);
         br(join);
+        if (!el)
+          break;
+        cur = el;
+        if (curIf->else_->k == SK::If) {
+          curIf = curIf->else_;
+          continue;
+        }
+        stmt(curIf->else_);
+        br(join);
+        break;
       }
+      toEnd(join);
       region(e0, d0, join);
       seal(join);
       cur = join;

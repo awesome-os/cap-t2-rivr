@@ -182,8 +182,13 @@ struct Codec {
       a.byte = (fl & 16) != 0;
       if (a.stack)
         a.off = (i32)svar(a.off);
-      else
-        a.reg = (u16)u32v(a.reg);
+      else {
+        u32 r = u32v(a.reg);
+        if (!write) {
+          chk(r < 32);
+          a.reg = (u16)r;
+        }
+      }
     }
   }
   RIVR_NOINLINE void sig(CallSig& s) {
@@ -193,6 +198,9 @@ struct Codec {
     argLocs(s.rets);
     u32Vec(s.locFirst);
     byteVec(s.retTy, true);
+    if (!write)
+      for (u32 x : s.locFirst)
+        chk(x <= s.locs.n);
   }
   RIVR_NOINLINE void edges(IRFunc* f, SmallVec<Block*, 2>& e, u32 nblks) {
     u32 n = cnt(e.n);
@@ -238,6 +246,153 @@ RIVR_NOINLINE void codecHeader(Codec& c, Header& h) {
   h.ehFrame = (i32)c.svar(h.ehFrame);
 }
 
+RIVR_NOINLINE void opArgBounds(Op op, u32& lo, u32& hi) {
+  switch (op) {
+  case Op::Const:
+  case Op::Arg:
+  case Op::Slot:
+  case Op::Global:
+  case Op::Func:
+  case Op::Br:
+  case Op::CountBr:
+  case Op::VLanes:
+  case Op::Sp:
+  case Op::Pc:
+  case Op::Bsp:
+  case Op::SlotEnd:
+  case Op::Fp:
+  case Op::StackSave: lo = hi = 0; return;
+  case Op::Neg:
+  case Op::Not:
+  case Op::Bswap:
+  case Op::Clz:
+  case Op::Ctz:
+  case Op::Popcnt:
+  case Op::BitRev:
+  case Op::Abs:
+  case Op::SExt:
+  case Op::ZExt:
+  case Op::Load:
+  case Op::CondBr:
+  case Op::JumpTable:
+  case Op::CountSet:
+  case Op::FNeg:
+  case Op::FToI:
+  case Op::FConv:
+  case Op::FSqrt:
+  case Op::FAbs:
+  case Op::FRound:
+  case Op::Bitcast:
+  case Op::Ext64:
+  case Op::Trunc64:
+  case Op::CallRes:
+  case Op::VLen:
+  case Op::VSplat:
+  case Op::VAll:
+  case Op::VFirst:
+  case Op::VLoaded:
+  case Op::VAlignCtl:
+  case Op::VUnpack:
+  case Op::VReverse:
+  case Op::VExtract:
+  case Op::VSwap:
+  case Op::Prefetch:
+  case Op::VField:
+  case Op::BuildError:
+  case Op::Alloca:
+  case Op::StackRestore: lo = hi = 1; return;
+  case Op::IToF:
+  case Op::VLoad:
+    lo = 1;
+    hi = 2;
+    return;
+  case Op::Add:
+  case Op::Sub:
+  case Op::Mul:
+  case Op::DivS:
+  case Op::DivU:
+  case Op::RemS:
+  case Op::RemU:
+  case Op::And:
+  case Op::Or:
+  case Op::Xor:
+  case Op::Shl:
+  case Op::ShrL:
+  case Op::ShrA:
+  case Op::RotL:
+  case Op::RotR:
+  case Op::Crc32:
+  case Op::Clmul:
+  case Op::ClmulH:
+  case Op::UAddSat:
+  case Op::SMin:
+  case Op::SMax:
+  case Op::UMin:
+  case Op::UMax:
+  case Op::Eq:
+  case Op::Ne:
+  case Op::LtS:
+  case Op::LeS:
+  case Op::LtU:
+  case Op::LeU:
+  case Op::Store:
+  case Op::FAdd:
+  case Op::FSub:
+  case Op::FMul:
+  case Op::FDiv:
+  case Op::FEq:
+  case Op::FNe:
+  case Op::FLt:
+  case Op::FLe:
+  case Op::FMin:
+  case Op::FMax:
+  case Op::MulHU:
+  case Op::MulHS:
+  case Op::VDot:
+  case Op::VIota:
+  case Op::VNarrow:
+  case Op::VPack:
+  case Op::UAvg:
+  case Op::AtomicRmw:
+  case Op::VaStart:
+  case Op::UAbd: lo = hi = 2; return;
+  case Op::VRed:
+  case Op::VPerm:
+  case Op::VDotB:
+  case Op::VAccW:
+    lo = 2;
+    hi = 3;
+    return;
+  case Op::FMA:
+  case Op::Select:
+  case Op::VRealign:
+  case Op::AddC:
+  case Op::SubC:
+  case Op::MemCopy:
+  case Op::MemSet:
+  case Op::AtomicCmpXchg: lo = hi = 3; return;
+  case Op::Syscall:
+  case Op::CallInd:
+  case Op::Switch:
+    lo = 1;
+    hi = ~0u;
+    return;
+  case Op::VStore:
+    lo = 2;
+    hi = ~0u;
+    return;
+  case Op::Phi:
+  case Op::Call:
+  case Op::Ret:
+  case Op::DbgValue:
+  case Op::Asm:
+  case Op::COUNT:
+    lo = 0;
+    hi = ~0u;
+    return;
+  }
+}
+
 RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbgTypes, bool hasDbg,
                              bool keepDbg, const Vec<u8>* keep) {
   IRFunc* f = c.write ? M.funcs[fi] : M.A.make<IRFunc>();
@@ -269,10 +424,14 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
     c.chk(f->dbgRet >= -1 && (f->dbgRet < 0 || (u32)f->dbgRet < ndbgTypes));
   c.byteVec(f->paramTy, true);
   c.byteVec(f->noCapture);
-  if (!c.write)
+  if (!c.write) {
+    c.chk(f->nparams <= f->paramTy.n);
     for (u8 nc : f->noCapture)
       c.chk(nc <= 2);
+  }
   c.sig(f->abi);
+  if (!c.write && f->abi.locFirst.n)
+    c.chk(f->nparams <= f->abi.locFirst.n);
   u32 nsl = c.cnt(f->slots.n, 2);
   if (!c.write)
     f->slots.resize(nsl);
@@ -407,8 +566,9 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
         u32 t0 = c.u32v(c.write && i->tgt[0] ? c.blkIdx[i->tgt[0]->id] + 1 : 0);
         u32 t1 = c.u32v(c.write && i->tgt[1] ? c.blkIdx[i->tgt[1]->id] + 1 : 0);
         if (!c.write) {
-          c.chk(t0 <= nblks && t1 <= nblks);
-          i->tgt[0] = t0 ? f->blocks[t0 - 1] : nullptr;
+          c.chk(t0 > 0 && t0 <= nblks && t1 <= nblks);
+          c.chk(i->op == Op::Br ? t1 == 0 : t1 > 0);
+          i->tgt[0] = f->blocks[t0 - 1];
           i->tgt[1] = t1 ? f->blocks[t1 - 1] : nullptr;
         }
       } else if (i->op == Op::BuildError) {
@@ -419,6 +579,7 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
       if (!c.write) {
         i64 bound = -1;
         switch (i->op) {
+        case Op::Arg: bound = f->nparams; break;
         case Op::Call:
         case Op::Func: bound = nfuncs; break;
         case Op::Global: bound = M.globals.n; break;
@@ -431,6 +592,8 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
         }
         if (bound >= 0)
           c.chk(i->imm >= 0 && i->imm < bound);
+        if (i->op == Op::Load || i->op == Op::Store)
+          c.chk(i->size == 1 || i->size == 2 || i->size == 4 || i->size == 8 || i->size == 16);
       }
       u32 na = c.cnt(c.write ? i->args.n : 0);
       if (c.write) {
@@ -441,6 +604,13 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
           c.u32v(id);
         }
       } else {
+        u32 lo = 0, hi = ~0u;
+        opArgBounds(i->op, lo, hi);
+        c.chk(na >= lo && na <= hi);
+        if (i->op == Op::Phi)
+          c.chk(na == b->preds.n);
+        else if (i->op == Op::Switch)
+          c.chk(na == b->succs.n);
         c.argCounts.push(na);
         for (u32 j = 0; j < na; j++)
           c.argIds.push(c.u32v());
@@ -603,6 +773,15 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, u32 ptrBytes, bool hasDbg, b
   }
   for (u32 fi = 0; fi < nfuncs; fi++)
     codecFunc(c, M, fi, nfuncs, ndbgTypes, hasDbg, keepDbg, keep);
+  if (!c.write)
+    for (IRFunc* f : M.funcs)
+      for (Block* b : f->blocks)
+        for (Inst* i : b->insts)
+          if (i->op == Op::Call) {
+            IRFunc* g = M.funcs[(u32)i->imm];
+            if (g->blocks.n)
+              c.chk(g->variadic ? i->args.n >= g->nparams : i->args.n == g->nparams);
+          }
 }
 
 }  // namespace
@@ -686,4 +865,7 @@ void readIR(const char* path, IRModule& M, const Target& T, bool lib, u64 featur
   codecBody(c, M, h.wordBits / 8, hasDbg, wantDbg && hasDbg, nullptr);
   c.chk(c.pos == len);
   free(raw);
+  for (IRFunc* f : M.funcs)
+    if (f->blocks.n)
+      irVerify(M, f, "read-ir");
 }

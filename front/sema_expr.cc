@@ -1492,7 +1492,16 @@ RIVR_NOINLINE bool Sema::terminates(Stmt* s) {
       if (terminates(b))
         return true;
     return false;
-  case SK::If: return s->else_ && terminates(s->then_) && terminates(s->else_);
+  case SK::If:
+    for (Stmt* cur = s;;) {
+      if (!cur->else_ || !terminates(cur->then_))
+        return false;
+      if (cur->else_->k == SK::If) {
+        cur = cur->else_;
+        continue;
+      }
+      return terminates(cur->else_);
+    }
   // every way through, the default included, ends without a break out
   case SK::Switch: {
     bool def = false;
@@ -1989,17 +1998,30 @@ RIVR_NOINLINE void Sema::checkMovesStmt(Stmt* s) {
   case SK::Expr:
   case SK::Throw: checkMovesExpr(s->e); break;
   case SK::If: {
-    checkMovesExpr(s->e);
-    Vec<u8> before = saveMoved();
-    checkMovesStmt(s->then_);
-    bool td = terminates(s->then_);
-    if (s->else_) {
-      Vec<u8> afterThen = saveMoved();
+    Vec<u8> joined;
+    bool anyLive = false;
+    for (Stmt* cur = s;;) {
+      checkMovesExpr(cur->e);
+      Vec<u8> before = saveMoved();
+      checkMovesStmt(cur->then_);
+      if (!terminates(cur->then_))
+        joinMovedInto(joined, moved, anyLive);
       restoreMoved(before);
-      checkMovesStmt(s->else_);
-      joinIfMoved(afterThen, td, terminates(s->else_));
-    } else
-      joinIfMoved(before, false, td);
+      if (!cur->else_) {
+        joinMovedInto(joined, moved, anyLive);
+        break;
+      }
+      if (cur->else_->k == SK::If) {
+        cur = cur->else_;
+        continue;
+      }
+      checkMovesStmt(cur->else_);
+      if (!terminates(cur->else_))
+        joinMovedInto(joined, moved, anyLive);
+      break;
+    }
+    if (anyLive)
+      restoreMoved(joined);
     break;
   }
   case SK::While: {
@@ -2275,19 +2297,32 @@ RIVR_NOINLINE void Sema::stmt(Stmt* s) {
     }
     break;
   case SK::If: {
-    cond(s->e);
-    if (s->else_ && warnEnabled(W_DUPLICATED_BRANCHES) && sameStmt(s->then_, s->else_))
-      warnAt(W_DUPLICATED_BRANCHES, s->loc, "identical 'if' and 'else' branches");
-    Vec<u8> before = saveMoved();
-    stmt(s->then_);
-    bool td = terminates(s->then_);
-    if (s->else_) {
-      Vec<u8> afterThen = saveMoved();
+    Vec<u8> joined;
+    bool anyLive = false;
+    for (Stmt* cur = s;;) {
+      cond(cur->e);
+      if (cur->else_ && warnEnabled(W_DUPLICATED_BRANCHES) && sameStmt(cur->then_, cur->else_))
+        warnAt(W_DUPLICATED_BRANCHES, cur->loc, "identical 'if' and 'else' branches");
+      Vec<u8> before = saveMoved();
+      stmt(cur->then_);
+      if (!terminates(cur->then_))
+        joinMovedInto(joined, moved, anyLive);
       restoreMoved(before);
-      stmt(s->else_);
-      joinIfMoved(afterThen, td, terminates(s->else_));
-    } else
-      joinIfMoved(before, false, td);
+      if (!cur->else_) {
+        joinMovedInto(joined, moved, anyLive);
+        break;
+      }
+      if (cur->else_->k == SK::If) {
+        cur = cur->else_;
+        continue;
+      }
+      stmt(cur->else_);
+      if (!terminates(cur->else_))
+        joinMovedInto(joined, moved, anyLive);
+      break;
+    }
+    if (anyLive)
+      restoreMoved(joined);
     break;
   }
   case SK::While: {

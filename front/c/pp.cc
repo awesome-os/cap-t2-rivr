@@ -507,7 +507,7 @@ struct PP {
   Vec<CTok> dirBuf;
   static constexpr Sym ONCE_GUARD = ~0u;
   Vec<Sym> guardOf;  // by pathSym: 0 = none, ONCE_GUARD = #pragma once, else guard macro Sym
-  u32 counter = 0, depth = 0;
+  u32 counter = 0, depth = 0, macroDepth = 0;
   Sym punctSym[C_OTHER + 1] = {};
   Sym sDefined, sVaArgs, sVaOpt, sHasInclude, sHasNext;
   Sym sIf, sIfdef, sIfndef, sElif, sElse, sEndif;
@@ -635,6 +635,8 @@ struct PP {
     sf.len = len;
     sf.owned = true;
     sf.imported = srcFiles.n > 0;
+    if (srcFiles.n >= 65535)
+      cError(l, "too many included files");
     srcFiles.push(sf);
     File* f = A.make<File>(path, pathSym, sf.text, sf.len, srcFiles.n - 1, punctSym);
     Src& s = srcs.add();
@@ -768,7 +770,10 @@ struct PP {
   }
   // v with all its macros replaced, as if it were the rest of the input
   void expandAll(Vec<CTok>& v, Vec<CTok>& out) {
-    push(v, nullptr, true);
+    Src& s = srcs.add();
+    s.p = v.p;
+    s.n = v.n;
+    s.barrier = true;
     u32 base = srcs.n;
     for (CTok t = next(); t.k != T_EOF; t = next())
       out.push(t);
@@ -925,6 +930,13 @@ struct PP {
       m->busy = true;
       return true;
     }
+    if (macroDepth >= 256)
+      cError(t.loc, "macro expansion nested too deeply");
+    struct DepthGuard {
+      u32& d;
+      DepthGuard(u32& x) : d(x) { d++; }
+      ~DepthGuard() { d--; }
+    } _md(macroDepth);
     Vec<CTok> out;
     Vec<Vec<CTok>> av;
     if (m->func) {

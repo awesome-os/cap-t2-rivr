@@ -713,6 +713,23 @@ RIVR_NOINLINE Sym Sema::instName(Generic* g, const Vec<Type*>& args) {
   return n.intern();
 }
 
+static Sym boundedInstName(Generic* g, const Vec<Type*>& args, const Loc& l) {
+  constexpr u32 MAX_INST_NAME = 4096;
+  StrBuf n;
+  n.put(S(g->name)).put('<');
+  for (u32 k = 0; k < args.n; k++) {
+    if (k)
+      n.put(", ");
+    n.put(typeName(args[k]));
+    if (n.size() > MAX_INST_NAME) {
+      errorAt(l, "generic instance name of '%s' exceeds %u bytes", S(g->name), MAX_INST_NAME);
+      return 0;
+    }
+  }
+  n.put('>');
+  return n.intern();
+}
+
 bool Sema::tooDeep(Generic* g, const Loc& l) {
   if (depth < MAX_DEPTH)
     return false;
@@ -738,14 +755,17 @@ RIVR_NOINLINE StructDecl* Sema::instStruct(Sym s, Slice<TypeExpr*> targs, const 
     return in->sd;
   if (tooDeep(g, l))
     return nullptr;
-  Sym name = instName(g, args);
+  Sym name = boundedInstName(g, args, l);
+  if (!name)
+    return nullptr;
   Outside out(*this);
   u32 mark = errorCount();
   StructDecl* d = parseStructInstance(m, g, m.A.slice(args), name);
+  u32 instIdx = g->insts.n;
   g->insts.push(Generic::Inst{m.A.slice(args), d, nullptr});
   d->pub = g->pub;
   d->gen = g;
-  d->genArgs = g->insts.back().args;
+  d->genArgs = g->insts[instIdx].args;
   d->ty = types.A.make<Type>();
   d->ty->kind = Type::Struct;
   d->ty->sd = d;
@@ -756,6 +776,11 @@ RIVR_NOINLINE StructDecl* Sema::instStruct(Sym s, Slice<TypeExpr*> targs, const 
   hierarchy(d);
   hiddenFields(d);
   layout(d);
+  if (errorCount() > mark) {
+    g->insts[instIdx].sd = nullptr;
+    noteAt(l, "in '%s', made here", S(name));
+    return nullptr;
+  }
   members(d);
   for (Func* f : d->funcs)
     instFunc(f, g, l);
@@ -777,14 +802,20 @@ RIVR_NOINLINE Func* Sema::instFn(Sym s, Slice<TypeExpr*> targs, const Loc& l) {
     return in->fn;
   if (tooDeep(g, l))
     return nullptr;
-  Sym name = instName(g, args);
+  Sym name = boundedInstName(g, args, l);
+  if (!name)
+    return nullptr;
   Outside out(*this);
   u32 mark = errorCount();
   Func* f = parseFuncInstance(m, g, m.A.slice(args), name);
+  u32 instIdx = g->insts.n;
   g->insts.push(Generic::Inst{m.A.slice(args), nullptr, f});
   instFunc(f, g, l);
-  if (errorCount() > mark)
+  if (errorCount() > mark) {
+    g->insts[instIdx].fn = nullptr;
     noteAt(l, "in '%s', made here", S(name));
+    return nullptr;
+  }
   return f;
 }
 
