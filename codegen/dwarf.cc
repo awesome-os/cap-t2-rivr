@@ -94,6 +94,7 @@ enum {
   DW_CFA_register = 0x09,
   DW_CFA_def_cfa_register = 0x0d,
   DW_CFA_GNU_window_save = 0x2d,
+  DW_CFA_def_cfa_sf = 0x12,
   DW_CFA_def_cfa_offset_sf = 0x13,
 };
 
@@ -368,12 +369,17 @@ struct FuncInfo {
 
   // a range whose value is the address of data the program left out, or empty
   RIVR_NOINLINE bool gone(const VarRange& r) {
-    if (!r.pieces || (r.pieces == 1 && r.kind[0] == DK_NONE))
+    if (!r.pieces)
       return true;
-    for (u32 p = 0; p < r.pieces; p++)
+    bool any = false;
+    for (u32 p = 0; p < r.pieces; p++) {
+      if (r.kind[p] == DK_NONE)
+        continue;
+      any = true;
       if (r.kind[p] == DK_GLOBAL && c.o.dataSec[(u32)r.val[p]] == Global::NONE)
         return true;
-    return false;
+    }
+    return !any;
   }
 
   RIVR_NOINLINE void var(u32 vi) {
@@ -846,9 +852,15 @@ RIVR_NOINLINE void frame(W& w, Obj& o, ObjTarget& T, Vec<Pair<u32, u32>>* eh) {
         w.uleb((u64)e.val);
         break;
       case CFI_CFAREG:
-        w.u8_(DW_CFA_def_cfa);
-        w.uleb(e.reg);
-        w.uleb((u64)e.val);
+        if (e.val < 0) {
+          w.u8_(DW_CFA_def_cfa_sf);
+          w.uleb(e.reg);
+          w.sleb(e.val);
+        } else {
+          w.u8_(DW_CFA_def_cfa);
+          w.uleb(e.reg);
+          w.uleb((u64)e.val);
+        }
         break;
       }
     }

@@ -2481,14 +2481,26 @@ void ISel::stdSyscall(Inst* i, u16 op, u16 mvOp, u32 nrReg, u32 retReg, const u3
     putI(mvOp, v(i), retReg);
 }
 
+static bool poolMatches(const IRModule& M, const Target::PoolEnt& e) {
+  if (e.idx >= M.globals.n)
+    return false;
+  const Global& g = M.globals[e.idx];
+  if (g.sect != Global::RODATA || g.align != e.size || g.data.n != e.size || g.undef || g.exported || g.refs.n)
+    return false;
+  for (u32 k = 0; k < e.size; k++)
+    if (g.data[k] != (u8)(e.bits >> (8 * (M.bigEndian ? e.size - 1 - k : k))))
+      return false;
+  return true;
+}
+
 u32 Target::poolEntry(IRModule& M, u64 bits, u32 size) {
-  if (poolMod != &M || (pool.n && pool.back().second >= M.globals.n)) {
+  if (poolMod != &M || (pool.n && !poolMatches(M, pool.back()))) {
     pool.clear();
     poolMod = &M;
   }
-  for (auto& p : pool)
-    if (p.first == bits && M.globals[p.second].data.n == size)
-      return p.second;
+  for (const PoolEnt& p : pool)
+    if (p.bits == bits && p.size == size && poolMatches(M, p))
+      return p.idx;
   Global& g = M.globals.add();
   char nm[32];
   snprintf(nm, sizeof nm, ".Lfp%u", M.globals.n - 1);
@@ -2496,6 +2508,6 @@ u32 Target::poolEntry(IRModule& M, u64 bits, u32 size) {
   g.align = size;
   for (u32 k = 0; k < size; k++)
     g.data.push((u8)(bits >> (8 * (M.bigEndian ? size - 1 - k : k))));
-  pool.push(makePair(bits, M.globals.n - 1));
+  pool.push(PoolEnt{bits, M.globals.n - 1, size});
   return M.globals.n - 1;
 }

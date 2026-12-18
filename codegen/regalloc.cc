@@ -3394,14 +3394,16 @@ struct ExitCopy {
   i64 imm;
   u16 reg, op;
   i16 src;
-  u8 aux, full;
+  u32 aux;
+  u8 full;
 };
 
 struct CopyTracker {
   Target& T;
   i16 copy[NPHYS];
   u16 copyOp[NPHYS], active[NPHYS];
-  u8 copyAux[NPHYS], copyFull[NPHYS];
+  u32 copyAux[NPHYS];
+  u8 copyFull[NPHYS];
   i64 copyImm[NPHYS];
   u32 activeN = 0;
 

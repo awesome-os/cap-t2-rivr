@@ -438,11 +438,11 @@ struct Licm {
   static constexpr u32 KEY_FIELDS = 4, KEY_WORDS = KEY_FIELDS + MI_OPS - 1;
   RIVR_NOINLINE void key(const MInst& m, u64* k) {
     u32 x = m.r[0] - VREG0;
-    k[0] = m.op | (u64)m.nd << 16 | (u64)m.nu << 20 | (u64)m.flags << 24 | (u64)m.base << 32 | (u64)m.index << 40 |
+    k[0] = m.op | (u64)m.nd << 16 | (u64)m.nu << 24 | (u64)m.base << 32 | (u64)m.index << 40 |
            (u64)m.shift << 48;
     k[1] = (u64)m.imm;
     k[2] = m.sym | (u64)m.aux << 32;
-    k[3] = m.msize | (u64)f.vclass[x] << 8 | (u64)(x < f.vsub.n ? f.vsub[x] : 0) << 16;
+    k[3] = m.msize | (u64)f.vclass[x] << 8 | (u64)(x < f.vsub.n ? f.vsub[x] : 0) << 16 | (u64)m.flags << 24;
     for (u32 j = 0; j < MI_OPS - 1; j++)
       k[KEY_FIELDS + j] = j >= m.nu ? 0 : m.r[m.nd + j] == m.r[0] ? ~0ull
                                                                   : rep(m.r[m.nd + j]);

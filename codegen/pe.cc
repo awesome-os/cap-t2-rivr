@@ -160,7 +160,11 @@ RIVR_NOINLINE void buildImports(Vec<u8>& out, Obj& o, u32 rva, u32 w, u32& dir, 
     if (r.skind == RS_IMPORT)
       used[r.sym] = 1;
   for (u32 i = 0; i < o.imports.n; i++) {
-    std::string_view n = S(o.imports[i]), d = svSub(n, 0, n.find('!'));
+    std::string_view n = S(o.imports[i]);
+    size_t bang = n.find('!');
+    if (used[i] && bang == std::string_view::npos)
+      fatal("invalid import name '%s': missing '!'", n.data());
+    std::string_view d = bang == std::string_view::npos ? n : svSub(n, 0, bang);
     u32 k = 0;
     while (k < dlls.n && dlls[k] != d)
       k++;
@@ -171,7 +175,7 @@ RIVR_NOINLINE void buildImports(Vec<u8>& out, Obj& o, u32 rva, u32 w, u32& dir, 
     if (k == dlls.n)
       dlls.push(d);
     put16(str, 0);
-    putZStr(str, svSub(n, d.size() + 1));
+    putZStr(str, svSub(n, bang + 1));
     if (str.n & 1)
       put8(str, 0);
   }
@@ -784,7 +788,8 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   Vec<i32> popped;
   for (u32 k = 0; k < o.imports.n; k++) {
     std::string_view f = S(o.imports[k]);
-    std::string_view fn = svSub(f, f.find('!') + 1);
+    size_t bang = f.find('!');
+    std::string_view fn = bang == std::string_view::npos ? f : svSub(f, bang + 1);
     popped.push(!w64 && k < o.importArgs.n ? o.importArgs[k] : -1);
     if (popped[k] >= 0) {
       putStr(drectve, " /ALTERNATENAME:__imp_");
@@ -840,11 +845,12 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
     secs[k].sym = symbol(secs[k].name, 0, k + 1, 0, SYM_STATIC);
   if (!w64)
     symbol("@feat.00", 1, 0xFFFF, 0, SYM_STATIC);
-  Vec<u32> funcSym, impSym;
-  funcSym.resize(o.funcs.n);
+  Vec<u32> funcSym, extDataSym, impSym;
+  funcSym.assign(o.funcs.n, ~0u);
+  extDataSym.assign(o.dataSec.n, ~0u);
   for (u32 i = 0; i < o.funcs.n; i++)
     if (o.funcs[i].emitted) {
-      i32 atVal = !w64 && i < o.ir->funcs.n && !o.ir->funcs[i]->cConv
+      i32 atVal = !w64 && o.ir && i < o.ir->funcs.n && !o.ir->funcs[i]->cConv
                       ? (i32)(o.ir->funcs[i]->abi.argStack - (o.ir->funcs[i]->sret ? w : 0))
                       : -1;
       funcSym[i] = symPre(pre, "", S(o.funcs[i].name), atVal, o.funcs[i].off, text, SYM_FUNCTION,
@@ -857,16 +863,53 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
       symPre(pre, "", S(o.dataName[g]), -1, (u32)o.dataOff[g], sec[o.dataSec[g]], 0, SYM_EXTERNAL);
   for (u32 k = 0; k < o.imports.n; k++) {
     std::string_view f = S(o.imports[k]);
-    impSym.push(symPre("__imp_", pre, svSub(f, f.find('!') + 1), popped[k], 0, 0, 0, SYM_EXTERNAL));
+    size_t bang = f.find('!');
+    std::string_view fn = bang == std::string_view::npos ? f : svSub(f, bang + 1);
+    impSym.push(symPre("__imp_", pre, fn, popped[k], 0, 0, 0, SYM_EXTERNAL));
   }
+  Vec<u32> undefs;  // by name: 1 + symbol index (for undecorated external symbols)
+  auto ensureUndef = [&](u8 skind, u32 sym) {
+    if (skind == RS_FUNC) {
+      if (o.funcs[sym].emitted || funcSym[sym] != ~0u)
+        return;
+      i32 atVal = !w64 && o.ir && sym < o.ir->funcs.n && !o.ir->funcs[sym]->cConv
+                      ? (i32)(o.ir->funcs[sym]->abi.argStack - (o.ir->funcs[sym]->sret ? w : 0))
+                      : -1;
+      if (atVal >= 0) {
+        funcSym[sym] = symPre(pre, "", S(o.funcs[sym].name), atVal, 0, 0, SYM_FUNCTION, SYM_EXTERNAL);
+        return;
+      }
+      ::Sym name = o.funcs[sym].name;
+      if (undefs.n <= name)
+        undefs.resize(name + 1);
+      if (!undefs[name])
+        undefs[name] = symPre(pre, "", S(name), -1, 0, 0, SYM_FUNCTION, SYM_EXTERNAL) + 1;
+      funcSym[sym] = undefs[name] - 1;
+    } else if (skind == RS_DATA) {
+      if (o.dataSec[sym] != Global::NONE || extDataSym[sym] != ~0u)
+        return;
+      ::Sym name = o.dataName[sym];
+      if (undefs.n <= name)
+        undefs.resize(name + 1);
+      if (!undefs[name])
+        undefs[name] = symPre(pre, "", S(name), -1, 0, 0, 0, SYM_EXTERNAL) + 1;
+      extDataSym[sym] = undefs[name] - 1;
+    }
+  };
+  for (const Reloc& r : o.relocs)
+    ensureUndef(r.skind, r.sym);
+  for (const DataReloc& r : o.dataRelocs)
+    ensureUndef(r.skind, r.sym);
 
   // relocations: offset, symbol, type
   auto reloc = [&](u32 s, u64 off, u32 sym, u16 type) { addObjReloc(secs, s, off, sym, type); };
-  auto dataSym = [&](u32 g) { return secs[sec[o.dataSec[g]] - 1].sym; };
+  auto dataSym = [&](u32 g) {
+    return o.dataSec[g] == Global::NONE ? extDataSym[g] : secs[sec[o.dataSec[g]] - 1].sym;
+  };
   for (const Reloc& r : o.relocs) {
     if (r.skind != RS_FUNC && r.skind != RS_DATA && r.skind != RS_IMPORT)
       fatal("internal: %s: a layout relocation in an object", T.name);
-    i64 a = r.addend + (r.skind == RS_DATA ? (i64)o.dataOff[r.sym] : 0);
+    i64 a = r.addend + (r.skind == RS_DATA && o.dataSec[r.sym] != Global::NONE ? (i64)o.dataOff[r.sym] : 0);
     u16 type = T.coffReloc(r, a);
     if (!type)
       fatal("internal: %s: a relocation without a COFF type", T.name);
@@ -877,7 +920,8 @@ bool writePeObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   }
   for (const DataReloc& r : o.dataRelocs) {
     bool fn = r.skind != RS_DATA;
-    setN(&(r.sect == Global::RELRO ? o.relro : o.data)[(u32)r.off], (u64)(r.addend + (fn ? 0 : (i64)o.dataOff[r.sym])), w, false);
+    i64 a = r.addend + (!fn && o.dataSec[r.sym] != Global::NONE ? (i64)o.dataOff[r.sym] : 0);
+    setN(&(r.sect == Global::RELRO ? o.relro : o.data)[(u32)r.off], (u64)a, w, false);
     reloc(sec[r.sect], r.off, fn ? funcSym[r.sym] : dataSym(r.sym), w64 ? REL_ADDR64 : REL_DIR32);
   }
   // a backtrace's names: the image's addresses, the frame table's word of it

@@ -160,6 +160,7 @@ void Emitter::fallthrough() {
             in.push(m);
           ni.clear();
           f.blocks[b].succs = std::move(f.blocks[nx].succs);
+          f.blocks[b].weight = std::move(f.blocks[nx].weight);
           b--;
         }
       }
@@ -956,7 +957,9 @@ void Emitter::run() {
       for (u32 j = 0; j < f.blocks[b].insts.n; j++, k++) {
         tmp.clear();
         dummy.clear();
-        if (list[k]->op == OP_TABLE)
+        if (list[k]->op == OP_TABLE && list[k]->imm && o.ir && o.ir->wordBits == 64)
+          b64(0);
+        else if (list[k]->op == OP_TABLE)
           b32(0);
         else if (list[k]->op == OP_ASM)
           for (u8 byte : (*f.asms)[list[k]->sym].bytes)
@@ -1059,15 +1062,20 @@ void Emitter::run() {
     of.vars[(u32)open[v]].end = o.text.n;
     open[v] = -1;
   };
-  Vec<u8> blockStart;
-  Vec<u32> padAt;
+  Vec<u8> blockStart, alignAt;
+  Vec<u32> padAt, resAt, blockAt;
   blockStart.resize(list.n + 1);
+  alignAt.assign(list.n + 1, 0);
   padAt.assign(list.n + 1, 0);
-  Vec<u32> blockAt;
+  resAt.assign(list.n + 1, 0);
   blockAt.resize(list.n + 1);
   for (u32 b = 0, s = 0; b < f.blocks.n; s += f.blocks[b++].insts.n) {
     blockStart[s] = 1;
     padAt[s] += pad[b];
+    if (aligns[b] && aligns[b] >= alignAt[s]) {
+      alignAt[s] = aligns[b];
+      resAt[s] = res[b];
+    }
     blockAt[s] = b;
   }
   // a shrink-wrapped frame: the CFI state each block's code starts in, the
@@ -1081,8 +1089,8 @@ void Emitter::run() {
   };
   for (u32 k = 0; k < list.n; k++) {
     const MInst& m = *list[k];
-    if (padAt[k] && blockStart[k] && aligns[blockAt[k]]) {
-      u32 r = res[blockAt[k]];
+    if (padAt[k] && blockStart[k] && alignAt[k]) {
+      u32 r = resAt[k];
       nops(padAt[k] - (la - 4) - r);
       alignMark(la - 4);
       nops(la - 4);

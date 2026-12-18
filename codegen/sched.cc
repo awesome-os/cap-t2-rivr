@@ -857,15 +857,37 @@ struct Sched {
       }
   }
 
+  bool isInOrderCls(u8 c) const {
+    if ((C.tune & CT_VEC_INORDER) && (c == OC_VALU || c == OC_VMUL || c == OC_VFP))
+      return true;
+    if ((C.tune & CT_FP_INORDER) && (c == OC_FADD || c == OC_FMUL || c == OC_FMA || c == OC_FDIV || c == OC_FLOAD))
+      return true;
+    return false;
+  }
+
   // a region with in-order vector or scalar FP operations
   RIVR_NOINLINE bool vector(u32 s, u32 e) {
-    for (u32 k = s; k < e; k++) {
-      u8 c = nodes[k].cls;
-      if ((C.tune & CT_VEC_INORDER) && (c == OC_VALU || c == OC_VMUL || c == OC_VFP))
+    for (u32 k = s; k < e; k++)
+      if (isInOrderCls(nodes[k].cls))
         return true;
-      if ((C.tune & CT_FP_INORDER) && (c == OC_FADD || c == OC_FMUL || c == OC_FMA || c == OC_FDIV || c == OC_FLOAD))
-        return true;
-    }
+    return false;
+  }
+
+  // quick scan before collect(): on OoO CPUs that only schedule in-order
+  // vector/FP regions, skip collect() when the function has none
+  RIVR_NOINLINE bool hasInOrderInst() {
+    if (!(C.tune & (CT_VEC_INORDER | CT_FP_INORDER)))
+      return false;
+    SchedInfo si;
+    for (const MBlock& b : f.blocks)
+      for (const MInst& m : b.insts) {
+        if ((m.flags & MF_DBG) || m.op == OP_ASM || m.op == OP_TABLE)
+          continue;
+        si.reset();
+        T.schedInfo(m, si);
+        if (isInOrderCls(si.cls))
+          return true;
+      }
     return false;
   }
 
@@ -891,6 +913,8 @@ struct Sched {
   }
 
   RIVR_NOINLINE void run(u64* est) {
+    if (C.ooo && !C.group && !est && !hasInOrderInst())
+      return;
     collect();
     if (C.ooo && !C.group && !est && !vector(0, nodes.n))
       return;

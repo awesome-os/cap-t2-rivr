@@ -60,6 +60,7 @@ static const char* const dwarfSectNames[DS_COUNT] = {
 };
 
 enum {
+  N_UNDF = 0x00u,
   N_EXT = 0x01u,
   N_SECT = 0x0eu,
 };
@@ -240,12 +241,16 @@ RIVR_NOINLINE void putNList(Vec<u8>& b, const NList& s) {
   put64(b, s.value);
 }
 
-RIVR_NOINLINE void putSymTable(Vec<u8>& img, u32 symOff, const Vec<NList>& locals, const Vec<NList>& extdefs, const Vec<u8>& strtab) {
+RIVR_NOINLINE void putSymTable(Vec<u8>& img, u32 symOff, const Vec<NList>& locals, const Vec<NList>& extdefs,
+                               const Vec<u8>& strtab, const Vec<NList>* undefs = nullptr) {
   padTo(img, symOff);
   for (const NList& s : locals)
     putNList(img, s);
   for (const NList& s : extdefs)
     putNList(img, s);
+  if (undefs)
+    for (const NList& s : *undefs)
+      putNList(img, s);
   appendBytes(img, strtab.p, strtab.n);
 }
 
@@ -283,10 +288,10 @@ RIVR_NOINLINE void putMachHdr(Vec<u8>& b, bool x64, u32 filetype, u32 ncmds, u32
   putWords(b, w);
 }
 
-RIVR_NOINLINE void putSymtabs(Vec<u8>& b, u32 symOff, u32 nLocals, u32 nExt, u32 strOff, u32 strSz) {
-  u32 nsyms = nLocals + nExt;
+RIVR_NOINLINE void putSymtabs(Vec<u8>& b, u32 symOff, u32 nLocals, u32 nExt, u32 strOff, u32 strSz, u32 nUndef = 0) {
+  u32 nsyms = nLocals + nExt + nUndef;
   u32 w[] = {LC_SYMTAB, 24, symOff, nsyms, strOff, strSz,
-             LC_DYSYMTAB, 80, 0, nLocals, nLocals, nExt, nsyms, 0,
+             LC_DYSYMTAB, 80, 0, nLocals, nLocals, nExt, nLocals + nExt, nUndef,
              0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   putWords(b, w);
 }
@@ -904,13 +909,13 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
         ++nsects;
   }
 
-  // Build symbol table: locals first, then extdefs (so LC_DYSYMTAB ranges are exact)
+  // Build symbol table: locals, extdefs, then undefs (so LC_DYSYMTAB ranges are exact)
   Vec<u8> strtab;
   strtab.push((u8)0);
-  Vec<NList> locals, extdefs;
-  Vec<u32> funcSym, dataSym;  // temporary: (isExt << 31) | idx
-  funcSym.resize(o.funcs.n);
-  dataSym.resize(o.dataSec.n);
+  Vec<NList> locals, extdefs, undefs;
+  Vec<u32> funcSym, dataSym;  // temporary: (kind << 30) | idx (0 local, 1 extdef, 2 undef); ~0u unset
+  funcSym.assign(o.funcs.n, ~0u);
+  dataSym.assign(o.dataSec.n, ~0u);
 
   for (u32 i = 0; i < o.funcs.n; i++) {
     const ObjFunc& f = o.funcs[i];
@@ -918,7 +923,7 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
       continue;
     u32 nm = putSymName(strtab, T, S(f.name));
     if (!f.local) {
-      funcSym[i] = 0x80000000u | extdefs.n;
+      funcSym[i] = 0x40000000u | extdefs.n;
       extdefs.push(NList{nm, (u8)(N_SECT | N_EXT), textSect, 0, textVA + f.off});
     } else {
       funcSym[i] = locals.n;
@@ -936,7 +941,7 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
                : sec == Global::DATA  ? dataVA + dataOffInSeg + o.dataOff[i]
                                       : bssVA + o.dataOff[i];
     if (o.dataExport[i] && o.dataName[i]) {
-      dataSym[i] = 0x80000000u | extdefs.n;
+      dataSym[i] = 0x40000000u | extdefs.n;
       extdefs.push(NList{putSymName(strtab, T, S(o.dataName[i])), (u8)(N_SECT | N_EXT), msect, 0, addr});
     } else {
       u32 nm;
@@ -951,12 +956,34 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
       locals.push(NList{nm, (u8)N_SECT, msect, 0, addr});
     }
   }
+  Vec<u32> undefByName;  // Sym -> 1 + index in undefs
+  auto ensureUndef = [&](u8 skind, u32 sym) {
+    bool fn = skind == RS_FUNC;
+    if (fn ? o.funcs[sym].emitted || funcSym[sym] != ~0u
+           : skind != RS_DATA || o.dataSec[sym] != Global::NONE || dataSym[sym] != ~0u)
+      return;
+    ::Sym name = fn ? o.funcs[sym].name : o.dataName[sym];
+    if (undefByName.n <= name)
+      undefByName.resize(name + 1);
+    if (!undefByName[name]) {
+      u32 nm = putSymName(strtab, T, S(name));
+      undefByName[name] = undefs.n + 1;
+      undefs.push(NList{nm, (u8)(N_UNDF | N_EXT), 0, 0, 0});
+    }
+    (fn ? funcSym : dataSym)[sym] = 0x80000000u | (undefByName[name] - 1);
+  };
+  for (const Reloc& r : o.relocs)
+    ensureUndef(r.skind, r.sym);
+  for (const DataReloc& r : o.dataRelocs)
+    ensureUndef(r.skind, r.sym);
   while (strtab.n % 8)
     strtab.push((u8)0);
 
   auto symIdx = [&](u8 skind, u32 sym) -> u32 {
     u32 raw = skind == RS_FUNC ? funcSym[sym] : dataSym[sym];
-    return (raw & 0x80000000u) ? locals.n + (raw & 0x7fffffffu) : raw;
+    u32 kind = raw >> 30, idx = raw & 0x3fffffffu;
+    return kind == 2 ? locals.n + extdefs.n + idx : kind == 1 ? locals.n + idx
+                                                              : idx;
   };
 
   // Build Mach-O relocations for __text, __data, and __DWARF
@@ -1058,7 +1085,7 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
     relCursor += dbgRels[k].n * 8;
   }
   u32 symOff = (u32)alignUp(relCursor, 8);
-  u32 nsyms = locals.n + extdefs.n;
+  u32 nsyms = locals.n + extdefs.n + undefs.n;
   u32 strOff = symOff + nsyms * 16;
 
   Vec<u8> img;
@@ -1079,7 +1106,7 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
   putSegment(img, "", 0, segVmSize, fileBase, segFileSize, 7, 7, secs);
 
   putBuildVersion(img, x64 ? 0x000a0e00u : 0x000e0000u);
-  putSymtabs(img, symOff, locals.n, extdefs.n, strOff, strtab.n);
+  putSymtabs(img, symOff, locals.n, extdefs.n, strOff, strtab.n, undefs.n);
 
   padTo(img, textOff);
   appendBytes(img, o.text.p, o.text.n);
@@ -1110,6 +1137,6 @@ bool writeMachoObject(const char* path, Obj& o, ObjTarget& T, bool debug) {
       put32le(img, r.addr);
       put32le(img, r.bits);
     }
-  putSymTable(img, symOff, locals, extdefs, strtab);
+  putSymTable(img, symOff, locals, extdefs, strtab, &undefs);
   return writeFile(path, img, false);
 }

@@ -79,8 +79,16 @@ struct Target : TargetCost, ObjTarget {
   // --- register file and codegen hooks ---
   const u64* impOpBits = nullptr;  // opcodes 0..511 with implicit operands (non-set: explicit m.r[] only)
   RegInfo ri;
+  struct PoolEnt {
+    u64 bits;
+    u32 idx, size;
+  };
   const IRModule* poolMod = nullptr;
-  Vec<Pair<u64, u32>> pool;
+  Vec<PoolEnt> pool;
+  void resetPool() {
+    pool.clear();
+    poolMod = nullptr;
+  }
   u32 poolEntry(IRModule& M, u64 bits, u32 size);
   Target();
   virtual ~Target();

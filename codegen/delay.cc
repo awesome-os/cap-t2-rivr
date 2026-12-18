@@ -24,7 +24,7 @@
 namespace {
 
 // call frame events that apply after their instruction
-const u8 CFI_AFTER = CFI_DEF | CFI_REG | CFI_SAVE | CFI_RESTORE | CFI_RESTATE | CFI_WINDOW;
+const u8 CFI_AFTER = CFI_DEF | CFI_REG | CFI_SAVE | CFI_RESTORE | CFI_RESTATE | CFI_WINDOW | CFI_CFAREG;
 
 // an instruction at a position of a path (null: any instruction); the
 // group tells which pairs a change brings closer
@@ -410,7 +410,7 @@ struct Filler {
     if (x.cfi && (passed || e.isJump(br) || e.isCondBr(br)))
       return false;
     u8 a = br.cfi & CFI_AFTER;
-    return !a || (a == CFI_RESTATE ? !(x.cfi & (CFI_RESTATE | CFI_WINDOW)) : !x.cfi);
+    return !a || (a == CFI_RESTATE ? !(x.cfi & (CFI_RESTATE | CFI_WINDOW | CFI_CFAREG)) : !x.cfi);
   }
   RIVR_NOINLINE bool hazardFree(u32 b, u32 i, u32 k) {
     if (!W)

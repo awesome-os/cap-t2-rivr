@@ -461,6 +461,7 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
     u32 hash, off;
   };
   Vec<StrEnt> strTab;
+  u32 strCount = 0;
   auto addStr = [&](const char* s) -> u32 {
     if (!*s)
       return 0;
@@ -477,7 +478,7 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
     for (const char* p = s; *p; p++)
       strs.push((u8)*p);
     strs.push(0);
-    if (!strTab.n || (strs.n > strTab.n * 8)) {
+    if (!strTab.n || strCount * 2 >= strTab.n) {
       u32 cap = strTab.n ? strTab.n * 2 : 64;
       Vec<StrEnt> nt;
       nt.assign(cap, StrEnt{0, 0});
@@ -496,6 +497,7 @@ static void buildBtf(const Obj& o, ObjTarget& T, const Vec<u16>& fSecOv, const V
     while (strTab[sl].off)
       sl = (sl + 1) & mask;
     strTab[sl] = StrEnt{h, off};
+    strCount++;
     return off;
   };
   auto btfType = [&](u32 nameOff, u32 kind, u32 vlen, u32 sizeOrType) {

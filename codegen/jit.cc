@@ -134,6 +134,8 @@ static void bindImports(const Obj& o, u8* iat) {
     if (used[k]) {
       std::string_view n(S(o.imports[k]));
       size_t bang = n.find('!');
+      if (bang == std::string_view::npos)
+        fatal("%s: invalid import name (missing '!')", n.data());
       StrBuf dllName;
       dllName.put(svSub(n, 0, bang));
       void* dll = LoadLibraryA(dllName.c_str());
@@ -297,7 +299,7 @@ static F fnPtr(void* d) {
 static void* entryOf(const JitImage& img, const Obj& o, u32 idx, void* desc[3]) {
   u32 k = o.funcs[idx].other >> 5 & 7;
   desc[0] = (u8*)img.func(o, idx) + ((1u << k) >> 2 << 2);
-  desc[1] = (void*)(uintptr_t)img.L.textVA;
+  desc[1] = (void*)(uintptr_t)layoutAddr(o, img.L, LS_GP);
   desc[2] = nullptr;
   return desc;
 }
