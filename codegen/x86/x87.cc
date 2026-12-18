@@ -491,7 +491,8 @@ struct Stackifier {
         continue;
       }
       auto isIntCmp = [](u16 op) {
-        return op == CMP || op == CMPI || op == CMPM || op == CMPMI || op == CMPMR || op == TEST || op == TESTI;
+        return op == CMP || op == CMPI || op == CMPM || op == CMPMI || op == CMPMR || op == TEST || op == TESTI ||
+               op == TESTMI;
       };
       auto nextIsJcc = [&]() {
         for (u32 j = k + 1; j < mb.insts.n; j++) {

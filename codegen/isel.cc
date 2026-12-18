@@ -1617,16 +1617,27 @@ void ISel::memOperands(Block* b) {
     if ((!single(l, b) && !vld) || folded[l->id])
       continue;
     Inst* u = realUser(l);
-    if (u->bb != b || u->op == Op::Phi || folded[u->id] >= F_EXT32 || (bitIdx.n && bitIdx[u->id]) || takenApart(u) || condUser(u))
+    bool andTest = u->op == Op::And && folded[u->id] == F_AND;
+    if (u->bb != b || u->op == Op::Phi || (!andTest && (folded[u->id] >= F_EXT32 || (bitIdx.n && bitIdx[u->id]))) ||
+        takenApart(u) || condUser(u))
       continue;
     bool other = false;
     for (Inst* a : u->args)
       other |= memLoad(a);
     Inst* e = u;
-    if (folded[u->id] == F_COND) {
+    if (andTest) {
       if (realUsers(u) != 1)
         continue;
       e = realUser(u);
+      if (e->bb != b)
+        continue;
+    }
+    if (folded[e->id] == F_COND) {
+      if (realUsers(e) != 1)
+        continue;
+      e = realUser(e);
+      if (e->bb != b)
+        continue;
     }
     if (!other && memSource(u, l) && unchanged(l, at[e->id]))
       folded[l->id] = F_MEM;

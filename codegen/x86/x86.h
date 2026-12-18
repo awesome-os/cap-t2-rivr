@@ -383,6 +383,7 @@ enum Op : u16 {
   // cmp [m], aux; read-modify-write (ISel::memUpdate) [m] op= b / aux
   CMPMR,
   CMPMI,
+  TESTMI,
   ADDMR,
   SUBMR,
   ANDMR,

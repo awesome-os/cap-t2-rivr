@@ -280,6 +280,7 @@ static constexpr char names[] =
     "cvttf2si.m\0"
     "cmp.mr\0"
     "cmp.mi\0"
+    "test.mi\0"
     "add.mr\0"
     "sub.mr\0"
     "and.mr\0"
@@ -1029,6 +1030,7 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
     case CVTTF2SIM: mem(OC_FADD, true, false, 1, m.aux & 1 ? 8 : 4); break;
     case CMPMR:
     case CMPMI:
+    case TESTMI:
       mem(OC_ALU, true, false, 0, m.msize);
       s.defs.push(FLAGS);
       break;
@@ -1260,12 +1262,13 @@ bool X86::foldSpill(const MFunc& f, MInst& m, u32 j, u32 slot) {
   // test a, a and cmp [m], 0 set the same flags
   case CMPI:
   case TEST:
+  case TESTI:
     if (m.nu != 1 || !fits32(m.imm))
       return false;
-    x.op = CMPMI;
+    x.op = m.op == TESTI ? TESTMI : CMPMI;
     x.nu = 1;
     x.r[0] = RSP;
-    x.aux = m.op == CMPI ? (u32)m.imm : 0;
+    x.aux = m.op == TEST ? 0 : (u32)m.imm;
     x.msize = m.aux ? 4 : msize;
     break;
   case FADD:
@@ -3157,6 +3160,19 @@ struct X64Emitter : Emitter {
     case XORMR: {
       u8 o = m.op == CMPMR ? 0x39 : (u8)rmwRow(rmwForms, countof(rmwForms), m.op).enc;
       rm(m.msize == 2 ? 0x66 : 0, m.msize == 8, (u8)(m.msize == 1 ? o - 1 : o), mv, mb, m.imm, m.msize == 1);
+      break;
+    }
+    case TESTMI: {
+      u32 sz = m.msize, v = m.aux;
+      tail = sz == 1 ? 1 : sz == 2 ? 2
+                                   : 4;
+      rm(sz == 2 ? 0x66 : 0, sz == 8, (u8)(sz == 1 ? 0xF6 : 0xF7), 0, mb, m.imm);
+      if (tail == 1)
+        b8(v);
+      else if (tail == 2)
+        b16(v);
+      else
+        b32(v);
       break;
     }
     // the immediate sign extended from 8 bits where it fits

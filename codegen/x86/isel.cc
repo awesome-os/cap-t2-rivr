@@ -576,13 +576,22 @@ struct Sel : ISel {
     // single bit as bt or test
     bool self = c->op == ::Op::And;
     if (Inst* t = self ? c : tested(c); t && folded[t->id] == F_AND) {
+      Inst *x = t->args[0], *y = t->args[1];
+      if (cImm(x))
+        std::swap(x, y);
+      if (memLoad(x) && cImm(y)) {
+        MInst m = mP(TESTMI);
+        m.nu = 1;
+        m.aux = (u32)y->imm;
+        m.msize = x->size;
+        memAt(m, x, 0);
+        put(m);
+        return self ? (u8)CNE : cond(c->op);
+      }
       if (const Bit* r = bitAt(t)) {
         u8 s = bitTest(*r);
         return self || c->op == ::Op::Ne ? s : s ^ 1;
       }
-      Inst *x = t->args[0], *y = t->args[1];
-      if (cImm(x))
-        std::swap(x, y);
       MInst m = mP(cImm(y) ? TESTI : TEST);
       m.r[0] = reg(x);
       m.nu = 1;
@@ -966,6 +975,15 @@ struct Sel : ISel {
       }
     }
     u32 W = M.wordBits / 8;
+    if (l->ty == IT_W && u->op == ::Op::And && folded[u->id] == F_AND && l->size <= W &&
+        (l->size == 1 || l->size == 2 || l->size == 4 || l->size == 8)) {
+      Inst* x = a == l ? b : a;
+      if (x == l || !cImm(x))
+        return false;
+      if (l->size == 8)
+        return fits32(x->imm);
+      return x->imm >= 0 && (u64)x->imm < (1ull << (l->size * 8));
+    }
     if (l->ty == IT_W && (l->size == 1 || l->size == 2) && isCmp(u->op)) {
       Inst* x = a == l ? b : a;
       if (x == l)
