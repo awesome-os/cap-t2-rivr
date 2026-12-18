@@ -100,7 +100,7 @@ bool decrementNegative(Inst* x) {
   return (a == s && c->imm == 32) || (a->op == Op::SExt && a->imm == 32 && a->args[0] == s);
 }
 
-// whether p is in a loop without h (one before h's loop, not one around it):
+// whether p is in a loop without h (if h is null: in any loop):
 // code placed in p for h's loop would run in that loop. Natural loops of
 // the back edges t -> d (d dominates t): d and what reaches t avoiding d
 bool otherLoop(IRFunc* f, Block* p, Block* h) {
@@ -112,9 +112,9 @@ bool otherLoop(IRFunc* f, Block* p, Block* h) {
   Vec<u8> in;
   for (Block* d = p;;) {
     for (Block* t : d->preds)
-      if (irDominates(f, d, t)) {
+      if (t->id < f->domOrder.n && f->domOrder[t->id] >= 0 && irDominates(f, d, t)) {
         irLoopBody(f, d, t, in);
-        if (in[p->id] && !in[h->id])
+        if (in[p->id] && (!h || !in[h->id]))
           return true;
       }
     i32 id = idom[d->id];
@@ -125,25 +125,19 @@ bool otherLoop(IRFunc* f, Block* p, Block* h) {
   return false;
 }
 
-// whether b lies inside any natural loop of f (dominator walk from b)
-RIVR_NOINLINE bool inAnyLoop(IRFunc* f, Block* b) {
-  ensureDominators(f);
-  if (b->id >= f->domOrder.n || f->domOrder[b->id] < 0)
+bool inAnyLoop(IRFunc* f, Block* b) { return otherLoop(f, b, nullptr); }
+
+bool collectHeaderLoop(IRFunc* f, Block* h, Vec<u8>& in) {
+  if (h->preds.n < 2 || h->id >= f->domOrder.n || f->domOrder[h->id] < 0)
     return false;
-  Vec<u8> in;
-  for (Block* d = b;;) {
-    for (Block* p : d->preds)
-      if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, d, p)) {
-        irLoopBody(f, d, p, in);
-        if (in[b->id])
-          return true;
-      }
-    i32 id = f->domIdom[d->id];
-    if (id < 0 || (u32)id == d->id)
-      break;
-    d = f->blocks[(u32)id];
-  }
-  return false;
+  Vec<Block*> latches;
+  for (Block* p : h->preds)
+    if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, h, p))
+      latches.push(p);
+  if (!latches.n)
+    return false;
+  irLoopBody(f, h, latches, in);
+  return true;
 }
 
 // shared IR builder and lowering helpers for Vectorizer and EarlyExit
@@ -223,32 +217,17 @@ struct VecBase {
       a = a->args[0];
     }
   }
-  RIVR_NOINLINE Inst* make(Block* b, Op op, u8 ty) {
-    Inst* i = f->newInst(op, ty, b, loc);
+  RIVR_NOINLINE Inst* put(Block* b, Inst* i) {
     if (b == preB)
       b->insts.insert(b->insts.n - 1, i);
     else
       b->insts.push(i);
     return i;
   }
-  RIVR_NOINLINE Inst* make(Block* b, Op op, u8 ty, Inst* a) {
-    Inst* i = make(b, op, ty);
-    if (a)
-      addArg(i, a);
-    return i;
-  }
-  RIVR_NOINLINE Inst* make(Block* b, Op op, u8 ty, Inst* a, Inst* c) {
-    Inst* i = make(b, op, ty, a);
-    if (c)
-      addArg(i, c);
-    return i;
-  }
-  RIVR_NOINLINE Inst* make(Block* b, Op op, u8 ty, Inst* a, Inst* c, Inst* d) {
-    Inst* i = make(b, op, ty, a, c);
-    if (d)
-      addArg(i, d);
-    return i;
-  }
+  Inst* make(Block* b, Op op, u8 ty) { return put(b, f->newInst(op, ty, b, loc)); }
+  Inst* make(Block* b, Op op, u8 ty, Inst* a) { return put(b, f->newInst(op, ty, b, loc, a)); }
+  Inst* make(Block* b, Op op, u8 ty, Inst* a, Inst* c) { return put(b, f->newInst(op, ty, b, loc, a, c)); }
+  Inst* make(Block* b, Op op, u8 ty, Inst* a, Inst* c, Inst* d) { return put(b, f->newInst(op, ty, b, loc, a, c, d)); }
   RIVR_NOINLINE Inst* mkW(Block* b, Op op) { return make(b, op, IT_W); }
   RIVR_NOINLINE Inst* mkW(Block* b, Op op, Inst* a) { return make(b, op, IT_W, a); }
   RIVR_NOINLINE Inst* mkW(Block* b, Op op, Inst* a, Inst* c) { return make(b, op, IT_W, a, c); }
@@ -6635,16 +6614,7 @@ bool Opt::vectorizeLoops() {
     return false;
   ensureDominators(f);
   Vec<Block*> heads;
-  auto hasBackEdge = [&](Block* h) {
-    if (h->preds.n < 2)
-      return false;
-    if (h->id >= f->domOrder.n || f->domOrder[h->id] < 0)
-      return false;
-    for (Block* p : h->preds)
-      if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, h, p))
-        return true;
-    return false;
-  };
+  auto hasBackEdge = [&](Block* h) { return h->preds.n >= 2 && irLoopHeader(f, h); };
   for (Block* b : f->blocks)
     if (hasBackEdge(b))
       heads.push(b);
@@ -6738,21 +6708,7 @@ struct SLP {
     loopHdr.assign(f->blocks.n, nullptr);
     Vec<u8> in;
     for (Block* h : f->blocks) {
-      if (h->preds.n < 2 || h->id >= f->domOrder.n || f->domOrder[h->id] < 0)
-        continue;
-      bool any = false;
-      for (Block* p : h->preds)
-        if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, h, p)) {
-          if (!any) {
-            in.assign(f->blocks.n, 0);
-            any = true;
-          }
-          Vec<u8> sub;
-          irLoopBody(f, h, p, sub);
-          for (u32 k = 0; k < sub.n; k++)
-            in[k] |= sub[k];
-        }
-      if (!any)
+      if (!collectHeaderLoop(f, h, in))
         continue;
       for (Block* b : f->blocks)
         if (in[b->id] && (!loopHdr[b->id] || irDominates(f, loopHdr[b->id], h)))
@@ -7239,12 +7195,7 @@ struct SLP {
     return (i32)nodes.n - 1;
   }
 
-  RIVR_NOINLINE u32 indexOf(Inst* x) const {
-    for (u32 k = 0; k < B->insts.n; k++)
-      if (B->insts[k] == x)
-        return k;
-    return 0;
-  }
+  u32 indexOf(Inst* x) const { return Opt::indexOf(B, x); }
 
   RIVR_NOINLINE Inst* newInst(Op op, u8 ty, const Loc& loc) { return f->newInst(op, ty, B, loc); }
   RIVR_NOINLINE Inst* newInst(Op op, u8 ty, const Loc& loc, Inst* a) { return f->newInst(op, ty, B, loc, a); }
@@ -8063,14 +8014,8 @@ struct SLP {
     if (curLoopHdr && (curLoopHdr != inHdr || f->cfgEpoch != inEpoch)) {
       inHdr = curLoopHdr;
       inEpoch = f->cfgEpoch;
-      curLoopIn.assign(f->blocks.n, 0);
-      for (Block* p : curLoopHdr->preds)
-        if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, curLoopHdr, p)) {
-          Vec<u8> sub;
-          irLoopBody(f, curLoopHdr, p, sub);
-          for (u32 k = 0; k < sub.n; k++)
-            curLoopIn[k] |= sub[k];
-        }
+      if (!collectHeaderLoop(f, curLoopHdr, curLoopIn))
+        curLoopIn.assign(f->blocks.n, 0);
     }
     bundleMap.clear();
     permCache.clear();

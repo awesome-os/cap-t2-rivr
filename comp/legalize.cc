@@ -86,11 +86,8 @@ struct Legalizer {
 
   RIVR_NOINLINE u32 helper(const char* a, const char* b = "", const char* c = "") {
     char buf[40];
-    snprintf(buf, sizeof(buf), "%s%s%s", a, b, c);
-    for (u32 n = 0; n < M.funcs.n; n++)
-      if (S(M.funcs[n]->name) == std::string_view(buf))
-        return n;
-    fatal("internal: runtime helper '%s' missing", buf);
+    int n = snprintf(buf, sizeof(buf), "%s%s%s", a, b, c);
+    return helperFunc(M, std::string_view(buf, (size_t)n));
   }
   // libgcc's mode suffix of the split type
   const char* mode() const { return H == 32 ? "di" : "si"; }
@@ -447,71 +444,31 @@ struct Legalizer {
     case Op::RotL:
     case Op::RotR: rotate(i); return nullptr;
     // the high half's, plus the low half's when the high half is 0
-    case Op::Clz: {
-      Pair x = P(a);
-      if (i->imm > 0 && (u64)i->imm <= H) {
-        Inst* lc = h(Op::Clz, x.lo);
-        lc->imm = i->imm;
-        lc->sign = i->sign;
-        setPair(i, lc, kh(0));
-        return nullptr;
-      }
-      Inst *hc = h(Op::Clz, x.hi), *lc = h(Op::Clz, x.lo);
-      hc->imm = lc->imm = H;
-      setPair(i, h(Op::Add, hc, h(Op::And, toH(w(Op::Neg, w(Op::Eq, x.hi, kh(0))), true), lc)), kh(0));
-      return nullptr;
-    }
-    case Op::Ctz: {
-      Pair x = P(a);
-      if (i->imm > 0 && (u64)i->imm <= H) {
-        Inst* lc = h(Op::Ctz, x.lo);
-        lc->imm = i->imm;
-        lc->sign = i->sign;
-        setPair(i, lc, kh(0));
-        return nullptr;
-      }
-      Inst *lc = h(Op::Ctz, x.lo), *hc = h(Op::Ctz, x.hi);
-      lc->imm = hc->imm = H;
-      setPair(i, h(Op::Add, lc, h(Op::And, toH(w(Op::Neg, w(Op::Eq, x.lo, kh(0))), true), hc)), kh(0));
-      return nullptr;
-    }
-    case Op::Popcnt: {
-      Pair x = P(a);
-      if (i->imm > 0 && (u64)i->imm <= H) {
-        Inst* lc = h(Op::Popcnt, x.lo);
-        lc->imm = i->imm;
-        setPair(i, lc, kh(0));
-        return nullptr;
-      }
-      Inst *lc = h(Op::Popcnt, x.lo), *hc = h(Op::Popcnt, x.hi);
-      lc->imm = hc->imm = H;
-      setPair(i, h(Op::Add, lc, hc), kh(0));
-      return nullptr;
-    }
-    case Op::Bswap: {
-      Pair x = P(a);
-      if (i->imm > 0 && (u64)i->imm <= H) {
-        Inst* lo = h(Op::Bswap, x.lo);
-        lo->imm = i->imm;
-        setPair(i, lo, kh(0));
-        return nullptr;
-      }
-      Inst *lo = h(Op::Bswap, x.hi), *hi = h(Op::Bswap, x.lo);
-      lo->imm = hi->imm = H;
-      setPair(i, lo, hi);
-      return nullptr;
-    }
+    case Op::Clz:
+    case Op::Ctz:
+    case Op::Popcnt:
+    case Op::Bswap:
     case Op::BitRev: {
       Pair x = P(a);
       if (i->imm > 0 && (u64)i->imm <= H) {
-        Inst* lo = h(Op::BitRev, x.lo);
+        Inst* lo = h(i->op, x.lo);
         lo->imm = i->imm;
+        if (i->op == Op::Clz || i->op == Op::Ctz)
+          lo->sign = i->sign;
         setPair(i, lo, kh(0));
         return nullptr;
       }
-      Inst *lo = h(Op::BitRev, x.hi), *hi = h(Op::BitRev, x.lo);
+      Inst *lo = h(i->op, x.lo), *hi = h(i->op, x.hi);
       lo->imm = hi->imm = H;
-      setPair(i, lo, hi);
+      if (i->op == Op::Bswap || i->op == Op::BitRev)
+        setPair(i, hi, lo);
+      else if (i->op == Op::Popcnt)
+        setPair(i, h(Op::Add, lo, hi), kh(0));
+      else {
+        bool clz = i->op == Op::Clz;
+        Inst* z = w(Op::Eq, clz ? x.hi : x.lo, kh(0));
+        setPair(i, h(Op::Add, clz ? hi : lo, h(Op::And, toH(w(Op::Neg, z), true), clz ? lo : hi)), kh(0));
+      }
       return nullptr;
     }
     case Op::Crc32: {

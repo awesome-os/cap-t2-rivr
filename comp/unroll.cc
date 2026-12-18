@@ -299,17 +299,7 @@ struct Unroller {
     return x;
   }
   Inst* k(Block* b, i64 v) { return f->emitConstEnd(b, canonW(v, M.wordBits), IT_W, loc); }
-  RIVR_NOINLINE Inst* clone(Inst* i, Block* b) {
-    Inst* c = make(b, i->op, i->ty);
-    irCopyMeta(c, i);
-    c->loc = i->loc;
-    if (hasTgt(i->op)) {
-      c->tgt[0] = i->tgt[0];
-      c->tgt[1] = i->tgt[1];
-    } else
-      c->imm = i->imm;
-    return c;
-  }
+  Inst* clone(Inst* i, Block* b) { return irCloneInst(f, i, b, nullptr, true); }
   RIVR_NOINLINE Block* block(u32& at) {
     Block* b = f->newBlock(true, false);
     b->id = f->blocks.n;

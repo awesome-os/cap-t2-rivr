@@ -896,7 +896,11 @@ struct IRModule {
   u8 unroll = 0;                    // runtime unrolling of small loops by up to this factor (--unroll)
   bool unrollKnown = false;         // only those of constant trip counts
   i8 mainCalled = -1;               // -1 unknown, 0 main never called/addressed, 1 called/addressed
+  mutable Vec<u32> funcBySym;       // by Sym: func index + 1 (0 none)
+  mutable u32 funcBySymN = 0;
 };
+u32 helperFunc(const IRModule& m, std::string_view name);
+u32 findGlobal(const IRModule& m, Sym name);
 
 inline bool isCmp(Op o) { return o >= Op::Eq && o <= Op::LeU; }
 inline bool isCall(Op o) { return o == Op::Call || o == Op::CallInd; }
@@ -950,6 +954,7 @@ void addArg(Inst* i, Inst* a);
 void removeUser(Inst* v, Inst* user);
 void removeDeadUsers(Inst* v);
 void replaceAllUses(Inst* old, Inst* nw);
+Inst* irCloneInst(IRFunc* f, Inst* i, Block* b, const Vec<Block*>* bm = nullptr, bool push = false);
 void clearDbg(Inst* u);
 // a block of its own, after `after` in f's blocks (null: last), for the edges into b
 // from its predecessors ks (ascending), in the place of the first: b's phis take their
@@ -1026,9 +1031,18 @@ inline bool irDominates(const IRFunc* f, Block* a, Block* b) {
   u32 ia = f->domIn[aid], ib = f->domIn[bid];
   return ia && ia <= ib && ib < f->domOut[aid];
 }
+inline bool irLoopHeader(const IRFunc* f, Block* b) {
+  if (b->id >= f->domIn.n || !f->domIn[b->id])
+    return false;
+  for (Block* p : b->preds)
+    if (irDominates(f, b, p))
+      return true;
+  return false;
+}
 // natural loop of back edge latch -> header: marks members in `in`, and if
 // body is given fills it in rpo order (if rpo is provided) or reverse walk order
 void irLoopBody(IRFunc* f, Block* header, Block* latch, Vec<u8>& in, Vec<Block*>* body = nullptr, const Vec<Block*>* rpo = nullptr);
+void irLoopBody(IRFunc* f, Block* header, const Vec<Block*>& latches, Vec<u8>& in, Vec<Block*>* body = nullptr, const Vec<Block*>* rpo = nullptr);
 // common structure of a counted loop's header, preheader, latch, exit and counter
 struct CountedLoop {
   Block *H = nullptr, *P = nullptr, *L = nullptr, *X = nullptr;

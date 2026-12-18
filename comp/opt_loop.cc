@@ -3,6 +3,82 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "opt.h"
 
+namespace {
+struct GenMark {
+  Vec<u32> mark;
+  u32 gen = 0;
+  u32 bump(u32 n) {
+    if (mark.n < n)
+      mark.resize(n);
+    if (++gen == 0) {
+      mark.fill(0);
+      gen = 1;
+    }
+    return gen;
+  }
+  bool has(u32 id) const { return id < mark.n && mark[id] == gen; }
+  void trim() {
+    if ((size_t)mark.cap * sizeof(u32) > 16384) {
+      mark.reset();
+      gen = 0;
+    }
+  }
+  template <class F>
+  bool collectLoop(u32 nblocks, Block* H, const Vec<Block*>& latches, Vec<Block*>& work, Vec<Block*>* out, F&& check) {
+    bump(nblocks);
+    mark[H->id] = gen;
+    if (out) {
+      out->clear();
+      out->push(H);
+    }
+    work.clear();
+    for (Block* l : latches)
+      if (mark[l->id] != gen) {
+        mark[l->id] = gen;
+        work.push(l);
+      }
+    while (work.n) {
+      Block* b = work.back();
+      work.pop();
+      if (!check(b))
+        return false;
+      if (out)
+        out->push(b);
+      for (Block* p : b->preds)
+        if (mark[p->id] != gen) {
+          mark[p->id] = gen;
+          work.push(p);
+        }
+    }
+    return true;
+  }
+};
+
+template <class F>
+struct ScopeExit {
+  F fn;
+  ~ScopeExit() { fn(); }
+};
+template <class F>
+ScopeExit(F) -> ScopeExit<F>;
+
+static void splitLoopPreds(Opt& O, Block* H, Vec<Block*>& latches, Vec<Block*>& outside) {
+  latches.clear();
+  outside.clear();
+  for (Block* p : H->preds)
+    (O.order[p->id] >= 0 && O.dominates(H, p) ? latches : outside).push(p);
+}
+
+static bool hasInnerLoop(Opt& O, const Opt::Loop& L) {
+  for (Block* b : L.blocks)
+    if (b != L.H)
+      for (Block* p : b->preds)
+        if (L.in[p->id] && O.order[p->id] >= 0 && O.dominates(b, p))
+          return true;
+  return false;
+}
+}  // namespace
+
 RIVR_NOINLINE bool Opt::extendedFrom(Inst* x, u32 b, bool sign, u32 depth) {
   switch (x->op) {
   case Op::SExt: return sign && x->imm <= b;
@@ -234,7 +310,7 @@ bool Opt::strengthReduce() {
   if (!hasLoops())
     return false;
   Vec<u8>& body = scrByte;
-  Vec<Block*>&work = scrBlocks, &latches = scrBlocks2;
+  Vec<Block*>& latches = scrBlocks2;
   Vec<SrUse> cand;
   for (u32 hi = 0; hi < loopHeaders.n; hi++) {
     Block* H = loopHeaders[hi];
@@ -244,23 +320,7 @@ bool Opt::strengthReduce() {
         latches.push(p);
     if (!latches.n || idom[H->id] < 0)
       continue;
-    body.assign(f->blocks.n, 0);
-    body[H->id] = 1;
-    work.clear();
-    for (Block* l : latches)
-      if (!body[l->id]) {
-        body[l->id] = 1;
-        work.push(l);
-      }
-    while (work.n) {
-      Block* b = work.back();
-      work.pop();
-      for (Block* p : b->preds)
-        if (!body[p->id] && order[p->id] >= 0) {
-          body[p->id] = 1;
-          work.push(p);
-        }
-    }
+    irLoopBody(f, H, latches, body);
     // invariants available on entry: dominating every edge into H (then
     // also H's immediate dominator D, where the new invariants go)
     Block* D = f->blocks[(u32)idom[H->id]];
@@ -346,17 +406,7 @@ bool Opt::strengthReduce() {
 
 // --- loop rotation ---
 
-RIVR_NOINLINE Inst* Opt::clone(Inst* i, Block* b) {
-  Inst* c = f->newInst(i->op, i->ty, b, i->loc);
-  irCopyMeta(c, i);
-  if (hasTgt(i->op))
-    for (u32 t = 0; t < countof(c->tgt); t++)
-      c->tgt[t] = i->tgt[t];
-  else
-    c->imm = i->imm;
-  b->insts.push(c);
-  return c;
-}
+RIVR_NOINLINE Inst* Opt::clone(Inst* i, Block* b) { return irCloneInst(f, i, b, nullptr, true); }
 
 RIVR_NOINLINE Block* Opt::blockAfter(Block* after) {
   Block* b = f->newBlock(true, false);
@@ -818,43 +868,29 @@ RIVR_NOINLINE bool Opt::memoryAt(KnownMem& km) {
 // operations that do not fold, the evaluation bounded at 16 times that.
 // A branch out of the loop on an unknown value stays as an exit of each copy
 // (few iterations and instructions then).
-static Vec<u32> unrollInMark;
-static u32 unrollInGen = 0;
+static GenMark unrollMark;
 
 RIVR_NOINLINE bool Opt::unroll(Block* H) {
   const u32 MAXIT = 128, MAXINSTS = M.level >= 3 ? 1200 : 600;
   const u32 SIDEIT = 8, SIDEINSTS = M.level >= 3 ? 128 : 64;
   bool driven = false, side = false;
   static Vec<Block*> latches, outside, work, loop, path;
-  Vec<u32>& inMark = unrollInMark;
-  u32& inGen = unrollInGen;
+  Vec<u32>& inMark = unrollMark.mark;
+  u32& inGen = unrollMark.gen;
   static Vec<EVal> phis;
   static Vec<u32> starts;
   static Vec<i8> stay;  // per path block: the target an undecided branch stays in the loop by, or -1
-  struct UnrollTrim {
-    ~UnrollTrim() {
-      trimScratchVec(latches);
-      trimScratchVec(outside);
-      trimScratchVec(work);
-      trimScratchVec(loop);
-      trimScratchVec(path);
-      trimScratchVec(phis);
-      trimScratchVec(starts);
-      trimScratchVec(stay);
-    }
-  } unrollTrim;
-  auto bumpGen = [&]() {
-    if (inMark.n < f->blocks.n)
-      inMark.resize(f->blocks.n);
-    if (++inGen == 0) {
-      inMark.fill(0);
-      inGen = 1;
-    }
-  };
-  latches.clear();
-  outside.clear();
-  for (Block* p : H->preds)
-    (order[p->id] >= 0 && dominates(H, p) ? latches : outside).push(p);
+  ScopeExit trim{[&] {
+    trimScratchVec(latches);
+    trimScratchVec(outside);
+    trimScratchVec(work);
+    trimScratchVec(loop);
+    trimScratchVec(path);
+    trimScratchVec(phis);
+    trimScratchVec(starts);
+    trimScratchVec(stay);
+  }};
+  splitLoopPreds(*this, H, latches, outside);
   if (!latches.n || !outside.n)
     return false;
   auto hasDisq = [](Block* b) {
@@ -869,31 +905,12 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
   };
   if (hasDisq(H))
     return false;
+  auto noDisq = [&](Block* b) { return !hasDisq(b); };
   // one entry and one latch, funneled
   if (outside.n > 1 || latches.n > 1) {
     // skip un-unrollable loops before funnel() bumps cfgEpoch
-    bumpGen();
-    loop.clear();
-    inMark[H->id] = inGen;
-    loop.push(H);
-    work.clear();
-    for (Block* l : latches)
-      if (inMark[l->id] != inGen) {
-        inMark[l->id] = inGen;
-        work.push(l);
-      }
-    while (work.n) {
-      Block* b = work.back();
-      work.pop();
-      if (hasDisq(b))
-        return false;
-      loop.push(b);
-      for (Block* p : b->preds)
-        if (inMark[p->id] != inGen) {
-          inMark[p->id] = inGen;
-          work.push(p);
-        }
-    }
+    if (!unrollMark.collectLoop(f->blocks.n, H, latches, work, &loop, noDisq))
+      return false;
     // pre-check that the loop has a constant-evolvable exit condition before funnel() + dominators()
     Vec<u8>& ev = scrByte;
     if (ev.n < f->nextId)
@@ -982,35 +999,13 @@ RIVR_NOINLINE bool Opt::unroll(Block* H) {
       funnel(H, latches);
     dominators();
     stale = false;
-    latches.clear();
-    outside.clear();
-    for (Block* p : H->preds)
-      (order[p->id] >= 0 && dominates(H, p) ? latches : outside).push(p);
+    splitLoopPreds(*this, H, latches, outside);
     if (latches.n != 1 || outside.n != 1)
       return false;
   }
   Block *P = outside[0], *L = latches[0];
-  bumpGen();
-  loop.clear();
-  inMark[H->id] = inGen;
-  loop.push(H);
-  work.clear();
-  if (inMark[L->id] != inGen) {
-    inMark[L->id] = inGen;
-    work.push(L);
-  }
-  while (work.n) {
-    Block* b = work.back();
-    work.pop();
-    if (hasDisq(b))
-      return false;
-    loop.push(b);
-    for (Block* p : b->preds)
-      if (inMark[p->id] != inGen) {
-        inMark[p->id] = inGen;
-        work.push(p);
-      }
-  }
+  if (!unrollMark.collectLoop(f->blocks.n, H, latches, work, &loop, noDisq))
+    return false;
   knownMem.clear();
   evalP = P;
   evalLoop = &loop;
@@ -1451,10 +1446,7 @@ bool Opt::unrollLoops() {
     irCleanup(f, false);
   }
   trimScratchVec(unrollEnv);
-  if ((size_t)unrollInMark.cap * sizeof(u32) > 16384) {
-    unrollInMark.reset();
-    unrollInGen = 0;
-  }
+  unrollMark.trim();
   return any;
 }
 
@@ -1474,59 +1466,30 @@ static Block* latchEnd(Block* L) {
 // register that counts at the latch only (CL_LATCH), a latch that leaves the
 // loop itself stays the test at its end: rotating again would save no branch
 // and take a counted test off the latch.
-static Vec<u32> rotInMark;
-static u32 rotInGen = 0;
+static GenMark rotMark;
 
 RIVR_NOINLINE bool Opt::rotate(Block* H) {
   Inst* t = H->term();
   if (!t || t->op != Op::CondBr || t->tgt[0] == t->tgt[1] || H == f->blocks[0] || H->preds.n < 2)
     return false;
-  static Vec<Block*> latches, outside;
-  static Vec<Block*> work;
-  struct RotateTrim {
-    ~RotateTrim() {
-      trimScratchVec(latches);
-      trimScratchVec(outside);
-      trimScratchVec(work);
-    }
-  } rotateTrim;
-  latches.clear();
-  outside.clear();
-  for (Block* p : H->preds)
-    (order[p->id] >= 0 && dominates(H, p) ? latches : outside).push(p);
+  static Vec<Block*> latches, outside, work;
+  ScopeExit trim{[&] {
+    trimScratchVec(latches);
+    trimScratchVec(outside);
+    trimScratchVec(work);
+  }};
+  splitLoopPreds(*this, H, latches, outside);
   if (!latches.n || !outside.n)
     return false;
   // the loop: blocks that reach a latch without passing H
-  if (rotInMark.n < f->blocks.n)
-    rotInMark.resize(f->blocks.n);
-  if (++rotInGen == 0) {
-    rotInMark.fill(0);
-    rotInGen = 1;
-  }
-  u32 inG = rotInGen;
-  rotInMark[H->id] = inG;
-  work.clear();
-  for (Block* l : latches)
-    if (rotInMark[l->id] != inG) {
-      rotInMark[l->id] = inG;
-      work.push(l);
-    }
-  while (work.n) {
-    Block* b = work.back();
-    work.pop();
-    for (Block* p : b->preds)
-      if (rotInMark[p->id] != inG) {
-        rotInMark[p->id] = inG;
-        work.push(p);
-      }
-  }
-  u32 bk = rotInMark[t->tgt[0]->id] == inG ? 0 : 1;
+  rotMark.collectLoop(f->blocks.n, H, latches, work, nullptr, [](Block*) { return true; });
+  u32 bk = rotMark.has(t->tgt[0]->id) ? 0 : 1;
   Block *B = t->tgt[bk], *X = t->tgt[1 - bk];
-  if (rotInMark[B->id] != inG || rotInMark[X->id] == inG || B == H)
+  if (!rotMark.has(B->id) || rotMark.has(X->id) || B == H)
     return false;
   Inst* lt = latchEnd(latches[0])->term();
   if ((M.features & FT_CLOOP) && (M.cloop & CL_LATCH) && latches.n == 1 && lt->op == Op::CondBr &&
-      !(rotInMark[lt->tgt[0]->id] == inG && rotInMark[lt->tgt[1]->id] == inG))
+      !(rotMark.has(lt->tgt[0]->id) && rotMark.has(lt->tgt[1]->id)))
     return false;
   u32 ops = 0;
   for (Inst* i : H->insts) {
@@ -1557,7 +1520,7 @@ RIVR_NOINLINE bool Opt::rotate(Block* H) {
     bool inv = i->op != Op::Phi && i != t && i->op != Op::DbgValue && isPure(i->op) && i->op != Op::Load &&
                i->op != Op::VLoad;
     for (Inst* a : i->args)
-      inv = inv && (a->bb == H ? shared[a->id] != 0 : a->bb->id >= rotInMark.n || rotInMark[a->bb->id] != inG);
+      inv = inv && (a->bb == H ? shared[a->id] != 0 : !rotMark.has(a->bb->id));
     if (inv) {
       shared[i->id] = 1;
       map[i->id] = i;
@@ -1977,10 +1940,7 @@ bool Opt::rotateLoops() {
           }
     }
   }
-  if ((size_t)rotInMark.cap * sizeof(u32) > 16384) {
-    rotInMark.reset();
-    rotInGen = 0;
-  }
+  rotMark.trim();
   return any;
 }
 
@@ -2627,12 +2587,9 @@ bool Opt::hoistInvariants(bool pureOnly) {
 // block of it heads a loop), one latch, no calls or jumps through tables
 // where the register does not survive them
 RIVR_NOINLINE bool Opt::countable(const Loop& L) {
-  if (!(M.features & FT_CLOOP) || L.latches.n != 1)
+  if (!(M.features & FT_CLOOP) || L.latches.n != 1 || hasInnerLoop(*this, L))
     return false;
   for (Block* b : L.blocks) {
-    for (Block* p : b->preds)
-      if (b != L.H && L.in[p->id] && order[p->id] >= 0 && dominates(b, p))
-        return false;
     for (Inst* i : b->insts) {
       if (i->dead)
         continue;
@@ -2647,7 +2604,7 @@ RIVR_NOINLINE bool Opt::countable(const Loop& L) {
 
 // the step of a basic induction variable: a word phi of H that every
 // latch edge steps by the same addition of a constant
-RIVR_NOINLINE Inst* Opt::ivStep(const Loop& L, Inst* iv) {
+static Inst* matchIvAdd(const Opt::Loop& L, Inst* iv) {
   if (iv->dead || iv->op != Op::Phi || iv->ty != IT_W)
     return nullptr;
   Inst* x = nullptr;
@@ -2655,27 +2612,26 @@ RIVR_NOINLINE Inst* Opt::ivStep(const Loop& L, Inst* iv) {
     if (k == L.pk)
       continue;
     Inst* a = iv->args[k];
-    if (a->op != Op::Add || a->args[0] != iv || !isC(a->args[1]) || (x && a != x))
+    if (a->op != Op::Add || a->args[0] != iv || (x && a != x))
       return nullptr;
     x = a;
   }
   return x;
 }
 
+RIVR_NOINLINE Inst* Opt::ivStep(const Loop& L, Inst* iv) {
+  Inst* x = matchIvAdd(L, iv);
+  return x && isC(x->args[1]) ? x : nullptr;
+}
+
 // or, with reg, by a loop invariant register: an induction variable for
 // the address induction variables only
 RIVR_NOINLINE Inst* Opt::ivStepReg(const Loop& L, Inst* iv) {
-  if (iv->dead || iv->op != Op::Phi || iv->ty != IT_W)
+  Inst* x = matchIvAdd(L, iv);
+  if (!x)
     return nullptr;
-  Inst* x = nullptr;
-  for (u32 k = 0; k < L.H->preds.n; k++) {
-    Inst* a = iv->args[k];
-    if (k != L.pk && (a->op != Op::Add || a->args[0] != iv || (x && a != x)))
-      return nullptr;
-    x = k != L.pk ? a : x;
-  }
-  Inst* s = x ? x->args[1] : nullptr;
-  return s && !isC(s) && s->ty == IT_W && (!L.in[s->bb->id] || invOp(L, s)) ? x : ivStep(L, iv);
+  Inst* s = x->args[1];
+  return isC(s) || (s->ty == IT_W && (!L.in[s->bb->id] || invOp(L, s))) ? x : nullptr;
 }
 
 // an operation of the loop on invariants or constants only (an invariant
@@ -4326,10 +4282,9 @@ RIVR_NOINLINE bool Opt::promoteLoop(Loop& L) {
   Vec<Inst*> acc;
   bool vectors = false;
   u32 ops = 0;
+  if (hasInnerLoop(*this, L))
+    return false;
   for (Block* b : body) {
-    for (Block* p : b->preds)
-      if (b != H && L.in[p->id] && order[p->id] >= 0 && dominates(b, p))
-        return false;
     for (Inst* i : b->insts) {
       if (i->dead || i->op == Op::DbgValue)
         continue;
@@ -4515,11 +4470,11 @@ bool Opt::sinkLoopStores() {
       escFresh = true;
     }
     const Vec<Block*>& body = L.blocks;
-    bool inner = true;
+    bool inner = !hasInnerLoop(*this, L);
     for (Block* b : body)
-      if (b != H)
+      if (inner && b != H)
         for (Block* p : b->preds)
-          if (!L.in[p->id] || (order[p->id] >= 0 && dominates(b, p)))
+          if (!L.in[p->id])
             inner = false;
     if (!inner)
       continue;
@@ -5348,9 +5303,6 @@ bool Opt::prefetchLoops() {
   if (!hasLoops())
     return false;
   bool any = false;
-  u32 nb = f->blocks.n;
-  Vec<u8> in;
-  Vec<Block*> work, heads;
   struct Stream {
     Inst* base;
     i64 stride, lead;
@@ -5358,64 +5310,23 @@ bool Opt::prefetchLoops() {
     bool store;
   };
   Vec<Stream> streams;
-  for (Block* b : f->blocks)
-    heads.push(b);
-  for (Block* H : heads) {
-    Block *L = nullptr, *P = nullptr;
-    bool bad = false;
-    for (Block* p : H->preds) {
-      if (order[p->id] >= 0 && dominates(H, p)) {
-        bad |= L != nullptr;
-        L = p;
-      } else {
-        bad |= P != nullptr;
-        P = p;
-      }
-    }
-    if (bad || !L || !P)
-      continue;
-    in.assign(nb, 0);
-    in[H->id] = 1;
-    if (L != H) {
-      in[L->id] = 1;
-      work.push(L);
-    }
-    while (work.n) {
-      Block* b = work.back();
-      work.pop();
-      for (Block* p : b->preds)
-        if (!in[p->id]) {
-          in[p->id] = 1;
-          work.push(p);
-        }
-    }
-    bool inner = true;
-    for (u32 k = 0; k < nb && inner; k++) {
-      Block* b = f->blocks[k];
-      if (!in[b->id] || b == H)
-        continue;
-      for (Block* p : b->preds)
-        if (in[p->id] && order[p->id] >= 0 && dominates(b, p))
-          inner = false;
-    }
-    if (!inner)
+  Loop lp;
+  for (Block* H : loopHeaders) {
+    if (!loopAt(H, lp) || lp.latches.n != 1 || hasInnerLoop(*this, lp))
       continue;
     streams.clear();
-    for (u32 k = 0; k < nb; k++) {
-      Block* b = f->blocks[k];
-      if (!in[b->id])
-        continue;
+    for (Block* b : lp.blocks) {
       for (Inst* i : b->insts) {
         bool st = i->op == Op::Store || i->op == Op::VStore;
         if (i->dead || i->vol || !(st || i->op == Op::Load || i->op == Op::VLoad))
           continue;
         Inst* x = i->args[0];
         i64 disp = 0;
-        while (x->op == Op::Add && isC(x->args[1]) && in[x->bb->id]) {
+        while (x->op == Op::Add && isC(x->args[1]) && lp.in[x->bb->id]) {
           disp += x->args[1]->imm;
           x = x->args[0];
         }
-        i64 s = loopStride(x, H, in);
+        i64 s = loopStride(x, H, lp.in);
         if (!s || (u64)(s < 0 ? -s : s) * 4 < M.prefetchLine)
           continue;
         Stream* g = nullptr;
@@ -5656,9 +5567,9 @@ static Inst* stripCrcExt(Inst* x, u32 minW, bool allowSExt = false) {
   else
     snprintf(buf, sizeof(buf), ".Lcrc16_%04x", poly);
   ::Sym nm = strtab.intern(buf);
-  for (u32 g = 0; g < M.globals.n; g++)
-    if (M.globals[g].name == nm)
-      return g;
+  u32 gi = findGlobal(M, nm);
+  if (gi != ~0u)
+    return gi;
   Global& g = M.globals.add();
   g.name = nm;
   g.align = es;

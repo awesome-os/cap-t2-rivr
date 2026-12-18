@@ -1439,14 +1439,12 @@ static inline u64 baseHash(Inst* base) {
   return k;
 }
 
-static inline u32 objBucket(Inst* o) {
-  u32 k = (u32)o->imm * 2u + (o->op == Op::Global ? 1u : 0u);
-  return (k ^ (k >> 6)) & 63u;
+static inline u32 objHash(Op op, i64 imm) {
+  u32 k = (u32)imm * 2u + (op == Op::Global ? 1u : 0u);
+  return k ^ (k >> 6);
 }
 
 RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<Inst*>& av, bool apply) {
-  const u32 CAP = 128;
-  const u32 BKT = 64;
   const MemOp* all = scrMemOps.p;
   const u32* idxMap = memOpIdx.p;
 
@@ -1516,10 +1514,7 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
           addrBase(i->args[0], ioff);
           u32 sh = (u32)(M.bigEndian ? (aoff + (i64)wid->size) - (ioff + (i64)i->size) : ioff - aoff) * 8u;
           if (sh) {
-            u32 at = 0;
-            while (at < i->bb->insts.n && i->bb->insts[at] != i)
-              at++;
-            Inst* r = insertAt(i->bb, at, Op::ShrL, IT_W, i->loc, v);
+            Inst* r = insertAt(i->bb, indexOf(i->bb, i), Op::ShrL, IT_W, i->loc, v);
             addArg(r, constBefore(r, (i64)sh, IT_W));
             v = r;
           }
@@ -1627,158 +1622,159 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
     memOpsEpoch = irEpoch;
   };
 
-  bool bucketed = nops >= 3 && av.n + nops >= 12;
-
-  // Bucketed transfer: base-hash buckets for O(1) load/store lookups and
-  // object-hash buckets + 128-bit class masks for O(1) store/call invalidations.
-  Inst* slotInst[CAP];
-  u32 slotOpIdx[CAP];
-  u64 live[2] = {0, 0}, unkMask[2] = {0, 0}, escMask[2] = {0, 0}, globMask[2] = {0, 0};
-  i16 baseHead[BKT], objHead[BKT];
-  i16 basePrev[CAP], baseNext[CAP], objPrev[CAP], objNext[CAP], allPrev[CAP], allNext[CAP];
-  u8 slotBh[CAP], slotOh[CAP];
-  i16 allHead = -1, allTail = -1;
+  // Dynamically sized hash index by base and object, with mutually exclusive
+  // class lists (0: unknown object, 1: escaping object, 2: private global).
+  struct AvailEnt {
+    Inst* inst;
+    u32 oi, bh, oh;
+    i32 allPrev, allNext, basePrev, baseNext, objPrev, objNext, clsPrev, clsNext;
+    u8 cls;
+  };
+  u32 bkt = 16;
+  while (bkt < av.n + nops)
+    bkt <<= 1;
+  u32 mask = bkt - 1;
+  static Vec<AvailEnt> ents;
+  static Vec<i32> baseHead, objHead;
+  baseHead.resize(bkt);
+  objHead.resize(bkt);
+  i32 allHead = -1, allTail = -1;
+  i32 clsHead[3] = {-1, -1, -1};
   u32 liveCount = 0;
 
-  auto unlinkSlot = [&](u32 s) {
-    u32 w = s >> 6;
-    u64 bit = 1ull << (s & 63u);
-    live[w] &= ~bit;
-    unkMask[w] &= ~bit;
-    escMask[w] &= ~bit;
-    globMask[w] &= ~bit;
+  auto linkHead = [](i32& head, i32 s, auto prev, auto next) {
+    i32 h = head;
+    prev(s) = -1;
+    next(s) = h;
+    if (h >= 0)
+      prev(h) = s;
+    head = s;
+  };
+  auto unlinkList = [](i32& head, i32 s, auto prev, auto next) {
+    i32 p = prev(s), n = next(s);
+    (p >= 0 ? next(p) : head) = n;
+    if (n >= 0)
+      prev(n) = p;
+  };
+  auto baseP = [&](i32 s) -> i32& { return ents[(u32)s].basePrev; };
+  auto baseN = [&](i32 s) -> i32& { return ents[(u32)s].baseNext; };
+  auto objP = [&](i32 s) -> i32& { return ents[(u32)s].objPrev; };
+  auto objN = [&](i32 s) -> i32& { return ents[(u32)s].objNext; };
+  auto clsP = [&](i32 s) -> i32& { return ents[(u32)s].clsPrev; };
+  auto clsN = [&](i32 s) -> i32& { return ents[(u32)s].clsNext; };
+
+  auto unlinkSlot = [&](i32 s) {
+    AvailEnt& e = ents[(u32)s];
     liveCount--;
-    i16 ap = allPrev[s], an = allNext[s];
-    if (ap >= 0)
-      allNext[ap] = an;
+    if (e.allPrev >= 0)
+      ents[(u32)e.allPrev].allNext = e.allNext;
     else
-      allHead = an;
-    if (an >= 0)
-      allPrev[an] = ap;
+      allHead = e.allNext;
+    if (e.allNext >= 0)
+      ents[(u32)e.allNext].allPrev = e.allPrev;
     else
-      allTail = ap;
-    u8 bh = slotBh[s];
-    i16 bp = basePrev[s], bn = baseNext[s];
-    if (bp >= 0)
-      baseNext[bp] = bn;
-    else
-      baseHead[bh] = bn;
-    if (bn >= 0)
-      basePrev[bn] = bp;
-    u8 oh = slotOh[s];
-    if (oh != 0xff) {
-      i16 op = objPrev[s], on = objNext[s];
-      if (op >= 0)
-        objNext[op] = on;
-      else
-        objHead[oh] = on;
-      if (on >= 0)
-        objPrev[on] = op;
-    }
+      allTail = e.allPrev;
+    unlinkList(baseHead[e.bh], s, baseP, baseN);
+    if (e.oh != ~0u)
+      unlinkList(objHead[e.oh], s, objP, objN);
+    if (e.cls < 3)
+      unlinkList(clsHead[e.cls], s, clsP, clsN);
   };
 
   auto insertSlot = [&](Inst* x) {
-    if (liveCount >= CAP)
-      return;
-    u32 s = ~live[0] ? (u32)__builtin_ctzll(~live[0]) : 64u + (u32)__builtin_ctzll(~live[1]);
-    u32 w = s >> 6;
-    u64 bit = 1ull << (s & 63u);
-    live[w] |= bit;
-    liveCount++;
-    slotInst[s] = x;
+    i32 s = (i32)ents.n;
     u32 oi = idxMap[x->id];
-    slotOpIdx[s] = oi;
     const MemOp& xm = all[oi];
-    allPrev[s] = allTail;
-    allNext[s] = -1;
-    if (allTail >= 0)
-      allNext[allTail] = (i16)s;
-    else
-      allHead = (i16)s;
-    allTail = (i16)s;
-    u8 bh = (u8)(baseHash(xm.base) & (BKT - 1));
-    slotBh[s] = bh;
-    i16 bh0 = baseHead[bh];
-    basePrev[s] = -1;
-    baseNext[s] = bh0;
-    if (bh0 >= 0)
-      basePrev[bh0] = (i16)s;
-    baseHead[bh] = (i16)s;
-    if (xm.ro) {
-      slotOh[s] = 0xff;
-    } else if (xm.obj) {
-      u8 oh = (u8)objBucket(xm.obj);
-      slotOh[s] = oh;
-      i16 oh0 = objHead[oh];
-      objPrev[s] = -1;
-      objNext[s] = oh0;
-      if (oh0 >= 0)
-        objPrev[oh0] = (i16)s;
-      objHead[oh] = (i16)s;
-      bool isPriv = (xm.obj->op == Op::Slot && slotPrivateAt((u32)xm.obj->imm, b)) || xm.priv;
-      if (!isPriv)
-        escMask[w] |= bit;
-      if (xm.obj->op == Op::Global)
-        globMask[w] |= bit;
-    } else {
-      slotOh[s] = 0xff;
-      unkMask[w] |= bit;
-    }
-  };
-
-  auto killMask = [&](u64 m0, u64 m1) {
-    while (m0) {
-      u32 s = (u32)__builtin_ctzll(m0);
-      m0 &= m0 - 1;
-      unlinkSlot(s);
-    }
-    while (m1) {
-      u32 s = (u32)__builtin_ctzll(m1);
-      m1 &= m1 - 1;
-      unlinkSlot(64u + s);
-    }
-  };
-
-  auto killAliasingMask = [&](u64 m0, u64 m1, Inst* i, const MemOp& im) RIVR_NOINLINE {
-    Inst* sa = i->args[0];
-    for (u32 w = 0; w < 2; w++) {
-      u64 m = w ? m1 : m0;
-      while (m) {
-        u32 s = w * 64u + (u32)__builtin_ctzll(m);
-        m &= m - 1;
-        Inst* x = slotInst[s];
-        const MemOp& xm = all[slotOpIdx[s]];
-        if (mayAliasStore(sa, im, x, xm))
-          unlinkSlot(s);
+    u32 bh = baseHash(xm.base) & mask;
+    u32 oh = ~0u;
+    u8 cls = 3;
+    if (!xm.ro) {
+      if (xm.obj) {
+        oh = objHash(xm.obj->op, xm.obj->imm) & mask;
+        bool isPriv = (xm.obj->op == Op::Slot && slotPrivateAt((u32)xm.obj->imm, b)) || xm.priv;
+        if (!isPriv)
+          cls = 1;
+        else if (xm.obj->op == Op::Global)
+          cls = 2;
+      } else {
+        cls = 0;
       }
+    }
+    ents.push(AvailEnt{x, oi, bh, oh, allTail, -1, -1, -1, -1, -1, -1, -1, cls});
+    liveCount++;
+    if (allTail >= 0)
+      ents[(u32)allTail].allNext = s;
+    else
+      allHead = s;
+    allTail = s;
+    linkHead(baseHead[bh], s, baseP, baseN);
+    if (oh != ~0u)
+      linkHead(objHead[oh], s, objP, objN);
+    if (cls < 3)
+      linkHead(clsHead[cls], s, clsP, clsN);
+  };
+
+  auto killCls = [&](u8 c) {
+    for (i32 s = clsHead[c]; s >= 0;) {
+      i32 nxt = ents[(u32)s].clsNext;
+      unlinkSlot(s);
+      s = nxt;
+    }
+  };
+
+  auto killAliasingCls = [&](u8 c, Inst* i, const MemOp& im) {
+    Inst* sa = i->args[0];
+    for (i32 s = clsHead[c]; s >= 0;) {
+      i32 nxt = ents[(u32)s].clsNext;
+      const MemOp& xm = all[ents[(u32)s].oi];
+      if (mayAliasStore(sa, im, ents[(u32)s].inst, xm))
+        unlinkSlot(s);
+      s = nxt;
+    }
+  };
+
+  auto killByStore = [&](Inst* i, const MemOp& im) {
+    if (!liveCount)
+      return;
+    Inst *sa = i->args[0], *os = im.obj;
+    bool osPrivAt = os && ((os->op == Op::Slot && slotPrivateAt((u32)os->imm, b)) || im.priv);
+    if (os) {
+      u32 oh = objHash(os->op, os->imm) & mask;
+      for (i32 s = objHead[oh]; s >= 0;) {
+        i32 nxt = ents[(u32)s].objNext;
+        const MemOp& xm = all[ents[(u32)s].oi];
+        if (xm.obj->op == os->op && xm.obj->imm == os->imm && mayAliasStore(sa, im, ents[(u32)s].inst, xm))
+          unlinkSlot(s);
+        s = nxt;
+      }
+      if (!osPrivAt)
+        killAliasingCls(0, i, im);
+    } else {
+      killAliasingCls(0, i, im);
+      killAliasingCls(1, i, im);
     }
   };
 
   auto flushAv = [&]() {
     av.reserve(liveCount);
     u32 n = 0;
-    for (i16 s = allHead; s >= 0; s = allNext[s])
-      av.p[n++] = slotInst[s];
+    for (i32 s = allHead; s >= 0; s = ents[(u32)s].allNext)
+      av.p[n++] = ents[(u32)s].inst;
     av.n = n;
   };
 
-  auto rebuildBuckets = [&]() RIVR_NOINLINE {
-    flushAv();
-    live[0] = live[1] = unkMask[0] = unkMask[1] = escMask[0] = escMask[1] = globMask[0] = globMask[1] = 0;
-    memset(baseHead, -1, sizeof(baseHead));
-    memset(objHead, -1, sizeof(objHead));
+  auto resetBuckets = [&]() {
+    ents.clear();
+    memset(baseHead.p, -1, (size_t)bkt * sizeof(i32));
+    memset(objHead.p, -1, (size_t)bkt * sizeof(i32));
     allHead = allTail = -1;
+    clsHead[0] = clsHead[1] = clsHead[2] = -1;
     liveCount = 0;
     for (u32 k = 0; k < av.n; k++)
       insertSlot(av[k]);
   };
 
-  if (bucketed) {
-    memset(baseHead, -1, sizeof(baseHead));
-    memset(objHead, -1, sizeof(objHead));
-    for (u32 k = 0; k < av.n; k++)
-      insertSlot(av[k]);
-  }
+  resetBuckets();
 
   for (u32 idx = 0; idx < nops; idx++) {
     const MemOp& im = ops[idx];
@@ -1788,127 +1784,62 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
     // a slot's bytes are dead from its scope's end: what was read or written
     // before says nothing of a later access (the slot may share memory then)
     if (i->op == Op::SlotEnd) {
-      if (bucketed) {
-        for (i16 s = allHead; s >= 0;) {
-          i16 nxt = allNext[s];
-          Inst* o = all[slotOpIdx[s]].obj;
-          if (o && o->op == Op::Slot && o->imm == i->imm)
-            unlinkSlot((u32)s);
-          s = nxt;
-        }
-      } else {
-        u32 w = 0;
-        for (Inst* x : av) {
-          Inst* o = all[idxMap[x->id]].obj;
-          if (!o || o->op != Op::Slot || o->imm != i->imm)
-            av[w++] = x;
-        }
-        av.n = w;
+      u32 oh = objHash(Op::Slot, i->imm) & mask;
+      for (i32 s = objHead[oh]; s >= 0;) {
+        i32 nxt = ents[(u32)s].objNext;
+        Inst* o = all[ents[(u32)s].oi].obj;
+        if (o && o->op == Op::Slot && o->imm == i->imm)
+          unlinkSlot(s);
+        s = nxt;
       }
       continue;
     }
     if ((i->op == Op::MemCopy || i->op == Op::MemSet) && !i->vol) {
-      if (isC(i->args[2]) && i->args[2]->imm == 0)
-        continue;
-      if (bucketed ? liveCount : av.n) {
-        Inst *sa = i->args[0], *os = im.obj;
-        bool osPrivAt = os && ((os->op == Op::Slot && slotPrivateAt((u32)os->imm, b)) || im.priv);
-        if (bucketed) {
-          if (os) {
-            u8 oh = (u8)objBucket(os);
-            for (i16 s = objHead[oh]; s >= 0;) {
-              i16 nxt = objNext[s];
-              const MemOp& xm = all[slotOpIdx[s]];
-              if (xm.obj->op == os->op && xm.obj->imm == os->imm && mayAliasStore(sa, im, slotInst[s], xm))
-                unlinkSlot((u32)s);
-              s = nxt;
-            }
-            if (!osPrivAt)
-              killAliasingMask(unkMask[0], unkMask[1], i, im);
-          } else {
-            killAliasingMask(unkMask[0] | escMask[0], unkMask[1] | escMask[1], i, im);
-          }
-        } else {
-          u32 w = 0;
-          for (u32 k = 0; k < av.n; k++) {
-            Inst* x = av[k];
-            const MemOp& xm = all[idxMap[x->id]];
-            Inst* ol = xm.obj;
-            if (xm.ro || distinctObjects(os, ol) || (!os && ol && ol->op == Op::Slot && slotPrivateAt((u32)ol->imm, b)) ||
-                (!ol && osPrivAt) || (!os && xm.priv) || !mayAliasStore(sa, im, x, xm))
-              av[w++] = x;
-          }
-          av.n = w;
-        }
-      }
+      if (!isC(i->args[2]) || i->args[2]->imm != 0)
+        killByStore(i, im);
       continue;
     }
     // calls write globals by name, but no slot whose address stays here;
     // volatile accesses order those of memory other hands may reach
     if (isMemBarrier(i->op) || i->vol) {
       bool pureCall = isPureCall(M, i);
-      if (pureCall && M.vec.bytes)
+      if ((pureCall && M.vec.bytes) || !liveCount)
         continue;
-      if (bucketed ? !liveCount : !av.n)
+      if (!M.vec.bytes && (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm)) {
+        for (i32 s = allHead; s >= 0;) {
+          i32 nxt = ents[(u32)s].allNext;
+          if (ents[(u32)s].inst->op == Op::VLoad || ents[(u32)s].inst->op == Op::VStore)
+            unlinkSlot(s);
+          s = nxt;
+        }
+        if (!liveCount || pureCall)
+          continue;
+      }
+      killCls(0);
+      killCls(1);
+      if (!i->vol) {
+        killCls(2);
         continue;
-      bool dropScalableVec = !M.vec.bytes && (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm);
-      bool vstore = i->vol && (i->op == Op::Store || i->op == Op::VStore);
-      if (bucketed) {
-        if (dropScalableVec) {
-          for (i16 s = allHead; s >= 0;) {
-            i16 nxt = allNext[s];
-            if (slotInst[s]->op == Op::VLoad || slotInst[s]->op == Op::VStore)
-              unlinkSlot((u32)s);
+      }
+      if (i->op == Op::Store || i->op == Op::VStore) {
+        if (im.obj) {
+          u32 oh = objHash(im.obj->op, im.obj->imm) & mask;
+          for (i32 s = objHead[oh]; s >= 0;) {
+            i32 nxt = ents[(u32)s].objNext;
+            const MemOp& xm = all[ents[(u32)s].oi];
+            if (mayAlias(i->args[0], im.size, ents[(u32)s].inst->args[0], xm.size, b, i->tc, xm.tc))
+              unlinkSlot(s);
             s = nxt;
           }
-          if (!liveCount || pureCall)
-            continue;
-        }
-        if (!i->vol) {
-          killMask(unkMask[0] | escMask[0] | globMask[0], unkMask[1] | escMask[1] | globMask[1]);
-          continue;
-        }
-        killMask(unkMask[0] | escMask[0], unkMask[1] | escMask[1]);
-        if (vstore) {
-          if (im.obj) {
-            u8 oh = (u8)objBucket(im.obj);
-            for (i16 s = objHead[oh]; s >= 0;) {
-              i16 nxt = objNext[s];
-              const MemOp& xm = all[slotOpIdx[s]];
-              if (mayAlias(i->args[0], im.size, slotInst[s]->args[0], xm.size, b, i->tc, xm.tc))
-                unlinkSlot((u32)s);
-              s = nxt;
-            }
-          } else {
-            for (i16 s = allHead; s >= 0;) {
-              i16 nxt = allNext[s];
-              const MemOp& xm = all[slotOpIdx[s]];
-              if (!xm.ro && mayAlias(i->args[0], im.size, slotInst[s]->args[0], xm.size, b, i->tc, xm.tc))
-                unlinkSlot((u32)s);
-              s = nxt;
-            }
+        } else {
+          for (i32 s = allHead; s >= 0;) {
+            i32 nxt = ents[(u32)s].allNext;
+            const MemOp& xm = all[ents[(u32)s].oi];
+            if (!xm.ro && mayAlias(i->args[0], im.size, ents[(u32)s].inst->args[0], xm.size, b, i->tc, xm.tc))
+              unlinkSlot(s);
+            s = nxt;
           }
         }
-      } else if (pureCall) {
-        u32 w = 0;
-        for (u32 k = 0; k < av.n; k++)
-          if (av[k]->op != Op::VLoad && av[k]->op != Op::VStore)
-            av[w++] = av[k];
-        av.n = w;
-      } else {
-        u32 w = 0;
-        for (u32 k = 0; k < av.n; k++) {
-          Inst* x = av[k];
-          if (dropScalableVec && (x->op == Op::VLoad || x->op == Op::VStore))
-            continue;
-          const MemOp& xm = all[idxMap[x->id]];
-          Inst* o = xm.obj;
-          bool priv = xm.ro || (o && o->op == Op::Slot && slotPrivateAt((u32)o->imm, b)) ||
-                      (i->vol && o && o->op == Op::Global && xm.priv);
-          if (priv && (!vstore || !mayAlias(i->args[0], im.size, x->args[0], xm.size, b, i->tc, xm.tc)))
-            av[w++] = x;
-        }
-        av.n = w;
       }
       continue;
     }
@@ -1917,26 +1848,16 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
       if (i->op == Op::Store) {
         bool red = false;
         bool imFixed = fixedAddr(im.base);
-        auto checkRed = [&](Inst* x, const MemOp& xm) -> bool {
-          if (x->size != i->size || xm.off != im.off)
-            return false;
-          if (xm.base != im.base && !(imFixed && xm.base->op == im.base->op && xm.base->imm == im.base->imm))
-            return false;
-          return isRedundantStore(x, i);
-        };
-        if (bucketed) {
-          u8 bh = (u8)(baseHash(im.base) & (BKT - 1));
-          for (i16 s = baseHead[bh]; s >= 0; s = baseNext[s])
-            if (checkRed(slotInst[s], all[slotOpIdx[s]])) {
-              red = true;
-              break;
-            }
-        } else {
-          for (Inst* x : av)
-            if (checkRed(x, all[idxMap[x->id]])) {
-              red = true;
-              break;
-            }
+        u32 bh = baseHash(im.base) & mask;
+        for (i32 s = baseHead[bh]; s >= 0; s = ents[(u32)s].baseNext) {
+          Inst* x = ents[(u32)s].inst;
+          const MemOp& xm = all[ents[(u32)s].oi];
+          if (x->size == i->size && xm.off == im.off &&
+              (xm.base == im.base || (imFixed && xm.base->op == im.base->op && xm.base->imm == im.base->imm)) &&
+              isRedundantStore(x, i)) {
+            red = true;
+            break;
+          }
         }
         if (red) {
           if (apply)
@@ -1944,89 +1865,48 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
           continue;
         }
       }
-      if (bucketed ? liveCount : av.n) {
-        Inst *sa = i->args[0], *os = im.obj;
-        bool osPrivAt = os && ((os->op == Op::Slot && slotPrivateAt((u32)os->imm, b)) || im.priv);
-        if (bucketed) {
-          if (os) {
-            u8 oh = (u8)objBucket(os);
-            for (i16 s = objHead[oh]; s >= 0;) {
-              i16 nxt = objNext[s];
-              const MemOp& xm = all[slotOpIdx[s]];
-              if (xm.obj->op == os->op && xm.obj->imm == os->imm && mayAliasStore(sa, im, slotInst[s], xm))
-                unlinkSlot((u32)s);
-              s = nxt;
-            }
-            if (!osPrivAt)
-              killAliasingMask(unkMask[0], unkMask[1], i, im);
-          } else {
-            killAliasingMask(unkMask[0] | escMask[0], unkMask[1] | escMask[1], i, im);
-          }
-        } else {
-          u32 w = 0;
-          for (u32 k = 0; k < av.n; k++) {
-            Inst* x = av[k];
-            const MemOp& xm = all[idxMap[x->id]];
-            Inst* ol = xm.obj;
-            if (xm.ro || distinctObjects(os, ol) || (!os && ol && ol->op == Op::Slot && slotPrivateAt((u32)ol->imm, b)) ||
-                (!ol && osPrivAt) || (!os && xm.priv) || !mayAliasStore(sa, im, x, xm))
-              av[w++] = x;
-          }
-          av.n = w;
-        }
-      }
-      if (i->op == Op::Store || (i->op == Op::VStore && i->args.n == 3 && !i->imm && (i->aux == 0 || i->aux == 2))) {
-        if (bucketed)
-          insertSlot(i);
-        else if (av.n < CAP)
-          av.push(i);
-      }
+      killByStore(i, im);
+      if (i->op == Op::Store || (i->op == Op::VStore && i->args.n == 3 && !i->imm && (i->aux == 0 || i->aux == 2)))
+        insertSlot(i);
       continue;
     }
     if (i->op != Op::Load && i->op != Op::VLoad)
       continue;
-    if (!apply && (bucketed ? liveCount : av.n) >= CAP)
-      continue;
     Inst *same = nullptr, *st = nullptr, *wid = nullptr;
     bool imFixed = fixedAddr(im.base);
-    auto checkLoad = [&](Inst* a, const MemOp& am) -> bool {
+    u32 bh = baseHash(im.base) & mask;
+    for (i32 s = baseHead[bh]; s >= 0; s = ents[(u32)s].baseNext) {
+      Inst* a = ents[(u32)s].inst;
       if (a->dead)
-        return false;
+        continue;
+      const MemOp& am = all[ents[(u32)s].oi];
       if (am.base != im.base && !(imFixed && am.base->op == im.base->op && am.base->imm == im.base->imm))
-        return false;
+        continue;
       if (am.off != im.off) {
         i64 iend = 0, aend = 0;
         if (a->size <= i->size || !i->size || am.off > im.off || __builtin_add_overflow(im.off, (i64)i->size, &iend) ||
             __builtin_add_overflow(am.off, (i64)a->size, &aend) || iend > aend)
-          return false;
+          continue;
       }
-      return matchAvailLoad(i, a, &im, &am, st, same, wid);
-    };
-    if (bucketed) {
-      u8 bh = (u8)(baseHash(im.base) & (BKT - 1));
-      for (i16 s = baseHead[bh]; s >= 0; s = baseNext[s])
-        if (checkLoad(slotInst[s], all[slotOpIdx[s]]))
-          break;
-    } else {
-      for (Inst* a : av)
-        if (checkLoad(a, all[idxMap[a->id]]))
-          break;
+      if (matchAvailLoad(i, a, &im, &am, st, same, wid))
+        break;
     }
     if (applyLoadMatch(i, st, same, wid)) {
       if (apply && !memOpsEpoch) {
         refreshMemOps();
-        if (bucketed && (fullRefresh || affectedOps.n) && idx + 1 < nops)
-          rebuildBuckets();
+        if ((fullRefresh || affectedOps.n) && idx + 1 < nops) {
+          flushAv();
+          resetBuckets();
+        }
       }
       continue;
     }
-    if (bucketed)
-      insertSlot(i);
-    else if (av.n < CAP)
-      av.push(i);
+    insertSlot(i);
   }
-  if (bucketed)
-    flushAv();
+  flushAv();
+  trimScratchVec(ents);
+  trimScratchVec(baseHead);
+  trimScratchVec(objHead);
 }
 
 // A load of the same address, size and lanes as one available on every

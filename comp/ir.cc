@@ -5,6 +5,45 @@
 
 IRFunc::~IRFunc() = default;
 
+u32 helperFunc(const IRModule& m, std::string_view name) {
+  if (m.funcBySymN > m.funcs.n) {
+    m.funcBySym.clear();
+    m.funcBySymN = 0;
+  }
+  while (m.funcBySymN < m.funcs.n) {
+    Sym nm = m.funcs[m.funcBySymN]->name;
+    if (nm >= m.funcBySym.n)
+      m.funcBySym.resize(nm + 1);
+    if (!m.funcBySym[nm])
+      m.funcBySym[nm] = m.funcBySymN + 1;
+    m.funcBySymN++;
+  }
+  Sym s = strtab.intern(name);
+  if (s < m.funcBySym.n && m.funcBySym[s])
+    return m.funcBySym[s] - 1;
+  fatal("internal: runtime helper '%.*s' missing", (int)name.size(), name.data());
+}
+
+u32 findGlobal(const IRModule& m, Sym name) {
+  for (u32 g = 0; g < m.globals.n; g++)
+    if (m.globals[g].name == name)
+      return g;
+  return ~0u;
+}
+
+Inst* irCloneInst(IRFunc* f, Inst* i, Block* b, const Vec<Block*>* bm, bool push) {
+  Inst* c = f->newInst(i->op, i->ty, b, i->loc);
+  irCopyMeta(c, i);
+  if (hasTgt(i->op))
+    for (u32 t = 0; t < countof(c->tgt); t++)
+      c->tgt[t] = (bm && i->tgt[t]) ? (*bm)[i->tgt[t]->id] : i->tgt[t];
+  else
+    c->imm = i->imm;
+  if (push)
+    b->insts.push(c);
+  return c;
+}
+
 template <class T>
 static inline void trimVec(Vec<T>& v, u32 maxBytes = 65536) {
   if ((size_t)v.cap * sizeof(T) > maxBytes)
@@ -2104,12 +2143,15 @@ void dominatorTree(IRFunc* f, Vec<Block*>& rpo, Vec<i32>& order, Vec<i32>& idom)
   }
 }
 
-void irLoopBody(IRFunc* f, Block* header, Block* latch, Vec<u8>& in, Vec<Block*>* body, const Vec<Block*>* rpo) {
+void irLoopBody(IRFunc* f, Block* header, const Vec<Block*>& latches, Vec<u8>& in, Vec<Block*>* body, const Vec<Block*>* rpo) {
   in.assign(f->blocks.n, 0);
-  in[header->id] = in[latch->id] = 1;
+  in[header->id] = 1;
   Vec<Block*> work;
-  if (latch != header)
-    work.push(latch);
+  for (Block* l : latches)
+    if (!in[l->id]) {
+      in[l->id] = 1;
+      work.push(l);
+    }
   while (work.n) {
     Block* b = work.back();
     work.pop();
@@ -2121,16 +2163,17 @@ void irLoopBody(IRFunc* f, Block* header, Block* latch, Vec<u8>& in, Vec<Block*>
   }
   if (body) {
     body->clear();
-    if (rpo) {
-      for (Block* b : *rpo)
-        if (in[b->id])
-          body->push(b);
-    } else {
-      for (Block* b : f->blocks)
-        if (in[b->id])
-          body->push(b);
-    }
+    const Vec<Block*>& src = rpo ? *rpo : f->blocks;
+    for (Block* b : src)
+      if (in[b->id])
+        body->push(b);
   }
+}
+
+void irLoopBody(IRFunc* f, Block* header, Block* latch, Vec<u8>& in, Vec<Block*>* body, const Vec<Block*>* rpo) {
+  Vec<Block*> one;
+  one.push(latch);
+  irLoopBody(f, header, one, in, body, rpo);
 }
 
 bool irMatchLoopHeader(Block* H, const Vec<i32>& domOrder, const Vec<i32>& domIdom, Block*& P, u32& pk, Vec<Block*>& latches) {

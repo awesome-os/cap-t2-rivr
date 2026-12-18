@@ -261,14 +261,42 @@ struct Inliner {
   Inst* make(IRFunc* f, Block* b, Op op, u8 ty, Loc loc) { return f->newInst(op, ty, b, loc); }
   Block* block(IRFunc* f) { return f->newBlock(true, false); }
 
-  // replaces call in f by a copy of g's body; returns whether g can return
-  RIVR_NOINLINE static void cloneInstMeta(Inst* c, Inst* i, const Vec<Block*>& bm) {
-    irCopyMeta(c, i);
-    if (hasTgt(i->op))
-      for (u32 t = 0; t < countof(c->tgt); t++)
-        c->tgt[t] = i->tgt[t] ? bm[i->tgt[t]->id] : nullptr;
-    else
-      c->imm = i->imm;
+  // clones `blocks` into `dst` (using block map `bm` and inst map `im`);
+  // `onInst(nb, i)` returns false to use the default irCloneInst, `keepPred` filters preds, `wire(sb, i)` attaches operands
+  template <class F1, class F2, class F3>
+  static void cloneRegion(IRFunc* dst, const Vec<Block*>& blocks, const Vec<Block*>& bm, Vec<Inst*>& im,
+                          F1&& onInst, F2&& keepPred, F3&& wire) {
+    for (Block* sb : blocks) {
+      Block* nb = bm[sb->id];
+      if (sb->insts.n)
+        nb->insts.reserve(nb->insts.n + sb->insts.n);
+      if (sb->preds.n)
+        nb->preds.reserve(sb->preds.n);
+      if (sb->succs.n)
+        nb->succs.reserve(sb->succs.n);
+      for (Inst* i : sb->insts)
+        if (!i->dead && !onInst(nb, i)) {
+          Inst* c = irCloneInst(dst, i, nb, &bm, true);
+          im[i->id] = c;
+        }
+      for (Block* p : sb->preds)
+        if (keepPred(p))
+          nb->preds.push(bm[p->id]);
+      for (Block* s : sb->succs)
+        nb->succs.push(bm[s->id]);
+    }
+    for (Block* sb : blocks)
+      for (Inst* i : sb->insts)
+        if (!i->dead)
+          wire(sb, i);
+  }
+
+  RIVR_NOINLINE void emitSlotEnds(IRFunc* f, Block* nb, Vec<Inst*>& dst, u32 slotBase, Loc loc) {
+    for (u32 s = slotBase; s < f->slots.n; s++) {
+      Inst* e = make(f, nb, Op::SlotEnd, IT_VOID, loc);
+      e->imm = s;
+      dst.push(e);
+    }
   }
 
   RIVR_NOINLINE static void copyAbiMeta(CallSig& dst, const Vec<ArgLoc>& locs, const Vec<ArgLoc>& rets,
@@ -377,6 +405,27 @@ struct Inliner {
       irEpoch++;
     };
 
+    auto cloneInlined = [&](Block* nb, Inst* i, const Vec<Block*>* bm, Vec<Inst*>& dst) {
+      Loc loc = i->loc;
+      loc.site = mapSite(loc.site);
+      Inst* c = irCloneInst(f, i, nb, bm);
+      c->loc = loc;
+      if (!hasTgt(i->op)) {
+        if (i->op == Op::Slot || i->op == Op::SlotEnd)
+          c->imm += slotBase;
+        if (i->op == Op::DbgValue)
+          c->imm += varBase;
+      }
+      im[i->id] = c;
+      dst.push(c);
+    };
+    auto wireInlined = [&](Block*, Inst* i) {
+      if (i->op == Op::Arg || i->op == Op::Ret)
+        return;
+      for (Inst* a : i->args)
+        addArg(im[i->id], im[a->id]);
+    };
+
     // single-block fast path: splice directly into b at `at` (0 new blocks, 0 Br, no cfgEpoch++)
     Inst* singleRet = nullptr;
     if (g->blocks.n == 1) {
@@ -396,32 +445,17 @@ struct Inliner {
       for (Inst* i : g0->insts) {
         if (i->dead || i->op == Op::Arg)
           continue;
-        Loc loc = i->loc;
-        loc.site = mapSite(loc.site);
         if (i == singleRet) {
-          for (u32 s = slotBase; s < f->slots.n; s++) {
-            Inst* e = make(f, b, Op::SlotEnd, IT_VOID, loc);
-            e->imm = s;
-            spliced.push(e);
-          }
+          Loc loc = i->loc;
+          loc.site = mapSite(loc.site);
+          emitSlotEnds(f, b, spliced, slotBase, loc);
           continue;
         }
-        Inst* c = make(f, b, i->op, i->ty, loc);
-        irCopyMeta(c, i);
-        c->imm = i->imm;
-        if (i->op == Op::Slot || i->op == Op::SlotEnd)
-          c->imm += slotBase;
-        if (i->op == Op::DbgValue)
-          c->imm += varBase;
-        im[i->id] = c;
-        spliced.push(c);
+        cloneInlined(b, i, nullptr, spliced);
       }
-      for (Inst* i : g0->insts) {
-        if (i->dead || i->op == Op::Arg || i->op == Op::Ret)
-          continue;
-        for (Inst* a : i->args)
-          addArg(im[i->id], im[a->id]);
-      }
+      for (Inst* i : g0->insts)
+        if (!i->dead)
+          wireInlined(g0, i);
       u32 m = spliced.n, oldN = b->insts.n, tail = oldN - (at + 1);
       if (m == 0) {
         if (tail)
@@ -476,56 +510,25 @@ struct Inliner {
     }
     Vec<Pair<Block*, Inst*>>& rets = inlRets;
     rets.clear();
-    for (Block* gb : g->blocks) {
-      Block* nb = bm[gb->id];
-      if (gb->insts.n)
-        nb->insts.reserve(gb->id ? gb->insts.n : nb->insts.n + gb->insts.n);
-      if (gb->preds.n)
-        nb->preds.reserve(gb->preds.n);
-      if (gb->succs.n)
-        nb->succs.reserve(gb->succs.n);
-      for (Inst* i : gb->insts) {
-        if (i->dead || i->op == Op::Arg)
-          continue;
-        Loc loc = i->loc;
-        loc.site = mapSite(loc.site);
-        if (i->op == Op::Ret && i->imm != RET_NEVER) {
-          // the callee's variables end where it returns
-          for (u32 s = slotBase; s < f->slots.n; s++) {
-            Inst* e = make(f, nb, Op::SlotEnd, IT_VOID, loc);
-            e->imm = s;
-            nb->insts.push(e);
+    cloneRegion(
+        f, g->blocks, bm, im,
+        [&](Block* nb, Inst* i) {
+          if (i->op == Op::Arg)
+            return true;
+          if (i->op == Op::Ret && i->imm != RET_NEVER) {
+            Loc loc = i->loc;
+            loc.site = mapSite(loc.site);
+            emitSlotEnds(f, nb, nb->insts, slotBase, loc);
+            Inst* j = make(f, nb, Op::Br, IT_VOID, loc);
+            j->tgt[0] = cont;
+            nb->insts.push(j);
+            rets.push(makePair(nb, i));
+            return true;
           }
-          Inst* j = make(f, nb, Op::Br, IT_VOID, loc);
-          j->tgt[0] = cont;
-          nb->insts.push(j);
-          rets.push(makePair(nb, i));
-          continue;
-        }
-        Inst* c = make(f, nb, i->op, i->ty, loc);
-        cloneInstMeta(c, i, bm);
-        if (!hasTgt(i->op)) {
-          if (i->op == Op::Slot || i->op == Op::SlotEnd)
-            c->imm += slotBase;
-          if (i->op == Op::DbgValue)
-            c->imm += varBase;
-        }
-        im[i->id] = c;
-        nb->insts.push(c);
-      }
-      for (Block* p : gb->preds)
-        nb->preds.push(bm[p->id]);
-      for (Block* s : gb->succs)
-        nb->succs.push(bm[s->id]);
-    }
-    // operands once every value has its copy, phis refer to later ones
-    for (Block* gb : g->blocks)
-      for (Inst* i : gb->insts) {
-        if (i->dead || i->op == Op::Arg || i->op == Op::Ret)
-          continue;
-        for (Inst* a : i->args)
-          addArg(im[i->id], im[a->id]);
-      }
+          cloneInlined(nb, i, &bm, nb->insts);
+          return true;
+        },
+        [](Block*) { return true; }, wireInlined);
     for (auto& r : rets) {
       r.first->succs.push(cont);
       cont->preds.push(r.first);
@@ -722,33 +725,22 @@ struct Inliner {
     }
     Vec<Inst*> im;
     im.resize(g->nextId);
-    for (Block* gb : g->blocks) {
-      Block* nb = bm[gb->id];
-      if (gb->insts.n)
-        nb->insts.reserve(gb->insts.n);
-      if (gb->preds.n)
-        nb->preds.reserve(gb->preds.n);
-      if (gb->succs.n)
-        nb->succs.reserve(gb->succs.n);
-      for (Inst* i : gb->insts) {
-        if (i->dead)
-          continue;
-        const Binding* bound = binding(i->op == Op::CallInd && i->args.n ? i->args[0] : i);
-        Inst* c = nullptr;
-        if (i->op == Op::Arg && bound) {
-          c = make(nf, nb, bound->op, i->ty, i->loc);
-          c->imm = bound->value;
-        } else if (i->op == Op::CallInd && bound && bound->op == Op::Func) {
-          c = make(nf, nb, Op::Call, i->ty, i->loc);
-          c->size = i->size;
-          c->sign = i->sign;
-          c->aux = i->aux;
-          c->imm = bound->value;
-        } else {
-          c = make(nf, nb, i->op, i->ty, i->loc);
-          cloneInstMeta(c, i, bm);
-          if (!hasTgt(i->op)) {
-            // specialize recursive self-calls that forward the same arguments
+    cloneRegion(
+        nf, g->blocks, bm, im,
+        [&](Block* nb, Inst* i) {
+          const Binding* bound = binding(i->op == Op::CallInd && i->args.n ? i->args[0] : i);
+          Inst* c = nullptr;
+          if (i->op == Op::Arg && bound) {
+            c = make(nf, nb, bound->op, i->ty, i->loc);
+            c->imm = bound->value;
+          } else if (i->op == Op::CallInd && bound && bound->op == Op::Func) {
+            c = make(nf, nb, Op::Call, i->ty, i->loc);
+            c->size = i->size;
+            c->sign = i->sign;
+            c->aux = i->aux;
+            c->imm = bound->value;
+          } else {
+            c = irCloneInst(nf, i, nb, &bm);
             if (i->op == Op::Call && (u32)i->imm == g->index) {
               bool same = true;
               for (auto& kv : spec)
@@ -757,24 +749,17 @@ struct Inliner {
                 c->imm = nf->index;
             }
           }
-        }
-        im[i->id] = c;
-        nb->insts.push(c);
-      }
-      for (Block* p : gb->preds)
-        nb->preds.push(bm[p->id]);
-      for (Block* s : gb->succs)
-        nb->succs.push(bm[s->id]);
-    }
-    for (Block* gb : g->blocks)
-      for (Inst* i : gb->insts) {
-        if (i->dead)
-          continue;
-        Inst* c = im[i->id];
-        u32 start = i->op == Op::CallInd && c->op == Op::Call ? 1u : 0u;
-        for (u32 k = start; k < i->args.n; k++)
-          addArg(c, im[i->args[k]->id]);
-      }
+          im[i->id] = c;
+          nb->insts.push(c);
+          return true;
+        },
+        [](Block*) { return true; },
+        [&](Block*, Inst* i) {
+          Inst* c = im[i->id];
+          u32 start = i->op == Op::CallInd && c->op == Op::Call ? 1u : 0u;
+          for (u32 k = start; k < i->args.n; k++)
+            addArg(c, im[i->args[k]->id]);
+        });
     irCleanup(nf);
     return nf;
   }
@@ -1172,43 +1157,26 @@ struct Inliner {
         im[i->id] = c;
         coldEntry->insts.push(c);
       }
-      for (Block* sb : slowBlocks) {
-        Block* nb = bm[sb->id];
-        for (Inst* i : sb->insts) {
-          if (i->dead)
-            continue;
-          Inst* c = make(cold, nb, i->op, i->ty, i->loc);
-          cloneInstMeta(c, i, bm);
-          im[i->id] = c;
-          nb->insts.push(c);
-        }
-        for (Block* p : sb->preds)
-          if (inSlow[p->id])
-            nb->preds.push(bm[p->id]);
-        for (Block* s : sb->succs)
-          nb->succs.push(bm[s->id]);
-      }
-      for (Block* sb : slowBlocks)
-        for (Inst* i : sb->insts) {
-          if (i->dead)
-            continue;
-          Inst* c = im[i->id];
-          if (i->op == Op::DbgValue) {
-            bool allMapped = true;
+      cloneRegion(
+          cold, slowBlocks, bm, im,
+          [](Block*, Inst*) { return false; },
+          [&](Block* p) { return inSlow[p->id] != 0; },
+          [&](Block* sb, Inst* i) {
+            Inst* c = im[i->id];
+            if (i->op == Op::DbgValue) {
+              for (Inst* a : i->args)
+                if (!im[a->id])
+                  return;
+            }
+            if (i->op == Op::Phi) {
+              for (u32 k = 0; k < i->args.n && k < sb->preds.n; k++)
+                if (inSlow[sb->preds[k]->id])
+                  addArg(c, im[i->args[k]->id]);
+              return;
+            }
             for (Inst* a : i->args)
-              allMapped &= im[a->id] != nullptr;
-            if (!allMapped)
-              continue;
-          }
-          if (i->op == Op::Phi) {
-            for (u32 k = 0; k < i->args.n && k < sb->preds.n; k++)
-              if (inSlow[sb->preds[k]->id])
-                addArg(c, im[i->args[k]->id]);
-            continue;
-          }
-          for (Inst* a : i->args)
-            addArg(c, im[a->id]);
-        }
+              addArg(c, im[a->id]);
+          });
       irCleanup(cold);
 
       Block* callBlk = block(g);

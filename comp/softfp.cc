@@ -478,12 +478,8 @@ struct SoftFP {
     Inst* r = mk(Op::Call, ty, a, b);
     if (c)
       addArg(r, c);
-    for (u32 n = 0; n < M.funcs.n; n++)
-      if (S(M.funcs[n]->name) == std::string_view(name)) {
-        r->imm = n;
-        return r;
-      }
-    fatal("internal: soft-float helper '%s' missing", name);
+    r->imm = helperFunc(M, name);
+    return r;
   }
 
   RIVR_NOINLINE Inst* fcmp(bool is32, Inst* a, Inst* b) {

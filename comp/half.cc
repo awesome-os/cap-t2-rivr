@@ -32,12 +32,8 @@ struct Half {
   }
   Inst* call(const char* name, u8 ty, Inst* a) {
     Inst* c = mk(Op::Call, ty, a);
-    for (u32 n = 0; n < M.funcs.n; n++)
-      if (S(M.funcs[n]->name) == std::string_view(name)) {
-        c->imm = n;
-        return c;
-      }
-    fatal("internal: runtime helper '%s' missing", name);
+    c->imm = helperFunc(M, name);
+    return c;
   }
 
   // the f32 value of f16 x, once per block

@@ -82,15 +82,9 @@ struct Expander {
   [[gnu::noinline]] Inst* at(Inst* addr, u32 off) { return off ? w(Op::Add, addr, k(off)) : addr; }
   static u64 mask(u32 bits) { return bits >= 64 ? ~0ull : (1ull << bits) - 1; }
 
-  RIVR_NOINLINE u32 helper(const char* name) {
-    for (u32 n = 0; n < M.funcs.n; n++)
-      if (S(M.funcs[n]->name) == std::string_view(name))
-        return n;
-    fatal("internal: runtime helper '%s' missing", name);
-  }
   RIVR_NOINLINE Inst* call(const char* name, Inst* a, Inst* b) {
     Inst* c = raw(Op::Call, a, b);
-    c->imm = helper(name);
+    c->imm = helperFunc(M, name);
     return c;
   }
 
@@ -574,62 +568,24 @@ struct Expander {
       a = w(Op::And, a, k((i64)mask(n)));
       b = w(Op::And, b, k((i64)mask(n)));
     }
-    Inst* z = k(0);
-    Inst* b0 = hi ? w(Op::ShrL, b, k(1)) : b;
-    Inst* k0 = hi ? k(1) : nullptr;
-    auto addInst = [&](Block* blk, Op op, Inst* x = nullptr, Inst* y = nullptr) {
-      return addBlkInst(blk, op, IT_W, x, y);
-    };
-    Block *hdr, *body, *exit = splitForLoop(hdr, body);
-
-    Inst* pRes = addInst(hdr, Op::Phi);
-    Inst* pB = addInst(hdr, Op::Phi);
-    Inst* pA = hi ? nullptr : addInst(hdr, Op::Phi);
-    Inst* pK = hi ? addInst(hdr, Op::Phi) : nullptr;
-    Inst* k0h = addInst(hdr, Op::Const);
-    k0h->imm = 0;
-    Inst* cond = addInst(hdr, Op::Ne, pB, k0h);
-    Inst* cbr = addInst(hdr, Op::CondBr, cond);
-    cbr->ty = IT_VOID;
-    cbr->tgt[0] = body;
-    cbr->tgt[1] = exit;
-
-    Inst* k1 = addInst(body, Op::Const);
-    k1->imm = 1;
-    Inst* bit = addInst(body, Op::And, pB, k1);
-    Inst* msk = addInst(body, Op::Neg, bit);
-    Inst *term, *nA = nullptr, *nK = nullptr;
-    if (hi) {
-      Inst* kn = addInst(body, Op::Const);
-      kn->imm = canonW((i64)n, W);
-      Inst* sh = addInst(body, Op::Sub, kn, pK);
-      term = addInst(body, Op::ShrL, a, sh);
-      nK = addInst(body, Op::Add, pK, k1);
-    } else {
-      term = pA;
-      nA = addInst(body, Op::Shl, pA, k1);
-    }
-    Inst* nRes = addInst(body, Op::Xor, pRes, addInst(body, Op::And, term, msk));
-    Inst* nB = addInst(body, Op::ShrL, pB, k1);
-    Inst* bbr = addInst(body, Op::Br);
-    bbr->ty = IT_VOID;
-    bbr->tgt[0] = hdr;
-
-    addArg(pRes, z);
-    addArg(pRes, nRes);
-    addArg(pB, b0);
-    addArg(pB, nB);
-    if (hi) {
-      addArg(pK, k0);
-      addArg(pK, nK);
-    } else {
-      addArg(pA, a);
-      addArg(pA, nA);
-    }
-
-    cur = exit;
-    f->cfgEpoch++;
-    return !hi && n < W ? w(Op::And, pRes, k((i64)mask(n))) : pRes;
+    Inst* inits[3] = {hi ? w(Op::ShrL, b, k(1)) : b, k(0), hi ? k(1) : a};
+    Inst* phis[3] = {};
+    buildLoop(inits, phis, [&](Block* body, Inst*(&p)[3], Inst*(&nx)[3]) {
+      Inst* k1 = f->emitConstEnd(body, 1, IT_W, loc);
+      Inst* msk = addBlkInst(body, Op::Neg, IT_W, addBlkInst(body, Op::And, IT_W, p[0], k1));
+      Inst* term;
+      if (hi) {
+        Inst* kn = f->emitConstEnd(body, canonW((i64)n, W), IT_W, loc);
+        term = addBlkInst(body, Op::ShrL, IT_W, a, addBlkInst(body, Op::Sub, IT_W, kn, p[2]));
+        nx[2] = addBlkInst(body, Op::Add, IT_W, p[2], k1);
+      } else {
+        term = p[2];
+        nx[2] = addBlkInst(body, Op::Shl, IT_W, p[2], k1);
+      }
+      nx[1] = addBlkInst(body, Op::Xor, IT_W, p[1], addBlkInst(body, Op::And, IT_W, term, msk));
+      nx[0] = addBlkInst(body, Op::ShrL, IT_W, p[0], k1);
+    });
+    return !hi && n < W ? w(Op::And, phis[1], k((i64)mask(n))) : phis[1];
   }
 
   RIVR_NOINLINE bool wordAligned(Inst* a) const {
@@ -677,6 +633,27 @@ struct Expander {
     return f->emitEnd(blk, op, ty, loc, x, y);
   }
 
+  template <u32 N, class F>
+  void buildLoop(Inst* const (&inits)[N], Inst* (&phis)[N], F buildBody) {
+    Block *hdr = nullptr, *body = nullptr;
+    Block* exit = splitForLoop(hdr, body);
+    for (u32 j = 0; j < N; j++)
+      phis[j] = addBlkInst(hdr, Op::Phi);
+    Inst* k0 = f->emitConstEnd(hdr, 0, IT_W, loc);
+    Inst* cbr = addBlkInst(hdr, Op::CondBr, IT_VOID, addBlkInst(hdr, Op::Ne, IT_W, phis[0], k0));
+    cbr->tgt[0] = body;
+    cbr->tgt[1] = exit;
+    Inst* nexts[N] = {};
+    buildBody(body, phis, nexts);
+    addBlkInst(body, Op::Br, IT_VOID)->tgt[0] = hdr;
+    for (u32 j = 0; j < N; j++) {
+      addArg(phis[j], inits[j]);
+      addArg(phis[j], nexts[j]);
+    }
+    cur = exit;
+    f->cfgEpoch++;
+  }
+
   RIVR_NOINLINE void expandMemSet(Inst* i) {
     Inst *dst = i->args[0], *val = i->args[1], *len = i->args[2];
     if (len->op == Op::Const && len->imm == 0)
@@ -686,8 +663,7 @@ struct Expander {
     u32 step = wordMode ? wb : 1;
     Inst* sv = val;
     if (wordMode) {
-      u64 b = (u8)val->imm;
-      sv = k((i64)(b * 0x0101010101010101ull));
+      sv = k((i64)((u64)(u8)val->imm * 0x0101010101010101ull));
       if ((u64)len->imm <= 64) {
         for (u64 off = 0; off < (u64)len->imm; off += wb) {
           Inst* st = raw(Op::Store, at(dst, (u32)off), sv);
@@ -697,32 +673,13 @@ struct Expander {
         return;
       }
     }
-    Block *hdr = nullptr, *body = nullptr;
-    Block* exit = splitForLoop(hdr, body);
-    Inst* pD = addBlkInst(hdr, Op::Phi);
-    Inst* pN = addBlkInst(hdr, Op::Phi);
-    Inst* k0 = addBlkInst(hdr, Op::Const);
-    k0->imm = 0;
-    Inst* cond = addBlkInst(hdr, Op::Ne, IT_W, pN, k0);
-    Inst* cbr = addBlkInst(hdr, Op::CondBr, IT_VOID, cond);
-    cbr->tgt[0] = body;
-    cbr->tgt[1] = exit;
-
-    Inst* st = addBlkInst(body, Op::Store, IT_VOID, pD, sv);
-    st->size = (u8)step;
-    Inst* ks = addBlkInst(body, Op::Const);
-    ks->imm = (i64)step;
-    Inst* nD = addBlkInst(body, Op::Add, IT_W, pD, ks);
-    Inst* nN = addBlkInst(body, Op::Sub, IT_W, pN, ks);
-    Inst* bbr = addBlkInst(body, Op::Br, IT_VOID);
-    bbr->tgt[0] = hdr;
-
-    addArg(pD, dst);
-    addArg(pD, nD);
-    addArg(pN, len);
-    addArg(pN, nN);
-    cur = exit;
-    f->cfgEpoch++;
+    Inst *inits[2] = {len, dst}, *phis[2] = {};
+    buildLoop(inits, phis, [&](Block* body, Inst*(&p)[2], Inst*(&nx)[2]) {
+      addBlkInst(body, Op::Store, IT_VOID, p[1], sv)->size = (u8)step;
+      Inst* ks = f->emitConstEnd(body, (i64)step, IT_W, loc);
+      nx[0] = addBlkInst(body, Op::Sub, IT_W, p[0], ks);
+      nx[1] = addBlkInst(body, Op::Add, IT_W, p[1], ks);
+    });
   }
 
   RIVR_NOINLINE void expandMemCopy(Inst* i) {
@@ -742,46 +699,24 @@ struct Expander {
       }
       return;
     }
-    Block *hdr = nullptr, *body = nullptr;
-    Block* exit = splitForLoop(hdr, body);
-    Inst* pD = addBlkInst(hdr, Op::Phi);
-    Inst* pS = addBlkInst(hdr, Op::Phi);
-    Inst* pN = addBlkInst(hdr, Op::Phi);
-    Inst* k0 = addBlkInst(hdr, Op::Const);
-    k0->imm = 0;
-    Inst* cond = addBlkInst(hdr, Op::Ne, IT_W, pN, k0);
-    Inst* cbr = addBlkInst(hdr, Op::CondBr, IT_VOID, cond);
-    cbr->tgt[0] = body;
-    cbr->tgt[1] = exit;
-
-    Inst* ld = addBlkInst(body, Op::Load, IT_W, pS);
-    ld->size = (u8)step;
-    Inst* st = addBlkInst(body, Op::Store, IT_VOID, pD, ld);
-    st->size = (u8)step;
-    Inst* ks = addBlkInst(body, Op::Const);
-    ks->imm = (i64)step;
-    Inst* nD = addBlkInst(body, Op::Add, IT_W, pD, ks);
-    Inst* nS = addBlkInst(body, Op::Add, IT_W, pS, ks);
-    Inst* nN = addBlkInst(body, Op::Sub, IT_W, pN, ks);
-    Inst* bbr = addBlkInst(body, Op::Br, IT_VOID);
-    bbr->tgt[0] = hdr;
-
-    addArg(pD, dst);
-    addArg(pD, nD);
-    addArg(pS, src);
-    addArg(pS, nS);
-    addArg(pN, len);
-    addArg(pN, nN);
-    cur = exit;
-    f->cfgEpoch++;
+    Inst *inits[3] = {len, dst, src}, *phis[3] = {};
+    buildLoop(inits, phis, [&](Block* body, Inst*(&p)[3], Inst*(&nx)[3]) {
+      Inst* ld = addBlkInst(body, Op::Load, IT_W, p[2]);
+      ld->size = (u8)step;
+      addBlkInst(body, Op::Store, IT_VOID, p[1], ld)->size = (u8)step;
+      Inst* ks = f->emitConstEnd(body, (i64)step, IT_W, loc);
+      nx[0] = addBlkInst(body, Op::Sub, IT_W, p[0], ks);
+      nx[1] = addBlkInst(body, Op::Add, IT_W, p[1], ks);
+      nx[2] = addBlkInst(body, Op::Add, IT_W, p[2], ks);
+    });
   }
   // the table of the reciprocal's first 11 bits, floor((2^19 - 3 * 2^8) / d9)
   // for the top 9 bits d9 of the normalized divisor
   RIVR_NOINLINE u32 recipTable() {
     Sym nm = strtab.intern(".Lrecip");
-    for (u32 g = 0; g < M.globals.n; g++)
-      if (M.globals[g].name == nm)
-        return g;
+    u32 gi = findGlobal(M, nm);
+    if (gi != ~0u)
+      return gi;
     Global& g = M.globals.add();
     g.name = nm;
     g.sect = Global::RODATA;
@@ -1604,9 +1539,9 @@ void formCarries(IRModule& m, IRFunc* f) {
 
 u32 crc32Table(IRModule& M, bool castagnoli) {
   Sym nm = strtab.intern(castagnoli ? ".Lcrc32_c" : ".Lcrc32_ieee");
-  for (u32 g = 0; g < M.globals.n; g++)
-    if (M.globals[g].name == nm)
-      return g;
+  u32 gi = findGlobal(M, nm);
+  if (gi != ~0u)
+    return gi;
   Global& g = M.globals.add();
   g.name = nm;
   g.align = 4;

@@ -100,19 +100,26 @@ static ConstCache optConstCache;
 Opt::Opt(IRModule& m, IRFunc* fn) : M(m), f(fn) { optConstCache.f = nullptr; }
 Opt::~Opt() { optConstCache.clear(); }
 
-RIVR_NOINLINE void Opt::kill(Inst* i) {
-  if (simpActive) {
-    SmallVec<Inst*, 2> oldArgs;
+static void detachArgs(Opt& O, Inst* i, bool doKill) {
+  SmallVec<Inst*, 2> oldArgs;
+  if (O.simpActive)
     for (Inst* a : i->args)
       oldArgs.push(a);
+  if (doKill)
     killInst(i);
-    for (Inst* a : oldArgs)
-      if (!a->dead && irRealUsers(a, 3) <= 2)
-        for (Inst* u : a->users)
-          simpPush(u);
-  } else {
-    killInst(i);
+  else {
+    for (Inst* a : i->args)
+      removeUser(a, i);
+    i->args.clear();
   }
+  for (Inst* a : oldArgs)
+    if (!a->dead && irRealUsers(a, 3) <= 2)
+      for (Inst* u : a->users)
+        O.simpPush(u);
+}
+
+RIVR_NOINLINE void Opt::kill(Inst* i) {
+  detachArgs(*this, i, true);
   changed = true;
 }
 
@@ -133,22 +140,7 @@ RIVR_NOINLINE void Opt::toConst(Inst* i, i64 v, u8 ty) {
     mem |= isMemOrAddrOp(u->op);
   if (mem)
     memEpoch++;
-  if (simpActive) {
-    SmallVec<Inst*, 2> oldArgs;
-    for (Inst* a : i->args)
-      oldArgs.push(a);
-    for (Inst* a : i->args)
-      removeUser(a, i);
-    i->args.clear();
-    for (Inst* a : oldArgs)
-      if (!a->dead && irRealUsers(a, 3) <= 2)
-        for (Inst* u : a->users)
-          simpPush(u);
-  } else {
-    for (Inst* a : i->args)
-      removeUser(a, i);
-    i->args.clear();
-  }
+  detachArgs(*this, i, false);
   i->op = Op::Const;
   i->ty = ty;
   i->imm = ty == IT_W ? canonW(v, M.wordBits) : v;
@@ -159,11 +151,7 @@ RIVR_NOINLINE void Opt::toConst(Inst* i, i64 v, u8 ty) {
 // a new constant right before at, in its block (for callers that track block indices)
 RIVR_NOINLINE Inst* Opt::constBefore(Inst* at, i64 v, u8 ty) {
   Inst* k = f->newConst(v, ty, at->bb, at->loc);
-  for (u32 j = 0; j < at->bb->insts.n; j++)
-    if (at->bb->insts[j] == at) {
-      at->bb->insts.insert(j, k);
-      break;
-    }
+  at->bb->insts.insert(indexOf(at->bb, at), k);
   return k;
 }
 
@@ -171,11 +159,7 @@ static Inst* entryConst(IRFunc* f, Inst* at, i64 v, u8 ty) {
   if (!isFloatTy(ty) && f->blocks.n && f->blocks[0]->insts.n)
     return optConstCache.getOrInsert(f, f->blocks[0], v, ty);
   Inst* k = f->newConst(v, ty, at->bb, at->loc);
-  for (u32 j = 0; j < at->bb->insts.n; j++)
-    if (at->bb->insts[j] == at) {
-      at->bb->insts.insert(j, k);
-      break;
-    }
+  at->bb->insts.insert(Opt::indexOf(at->bb, at), k);
   return k;
 }
 
@@ -588,6 +572,38 @@ RIVR_NOINLINE static Opt::ValBounds boundsOfCore(u32 W, Inst* x, const Opt::ValB
     s = W;
   return Opt::ValBounds{(u8)u, (u8)s};
 }
+static bool leafBounds(u32 W, Inst* x, Opt::ValBounds& out) {
+  Op op = x->op;
+  if (op == Op::Const) {
+    u32 u = x->imm >= 0 ? (x->imm ? 64u - (u32)__builtin_clzll((u64)x->imm) : 0u) : W;
+    u64 av = x->imm < 0 ? ~(u64)x->imm : (u64)x->imm;
+    u32 s = av ? 65u - (u32)__builtin_clzll(av) : 1u;
+    if (u > W)
+      u = W;
+    if (u < W && u + 1 < s)
+      s = u + 1;
+    if (s > W)
+      s = W;
+    out = Opt::ValBounds{(u8)u, (u8)s};
+    return true;
+  }
+  if (isCmp(op) || isFCmp(op)) {
+    out = Opt::ValBounds{1, 2};
+    return true;
+  }
+  if (op == Op::Load || op == Op::Arg) {
+    u32 bits = x->size * 8u;
+    out = bits && bits < W ? Opt::ValBounds{(u8)(x->sign ? W : bits), (u8)(bits + !x->sign)}
+                           : Opt::ValBounds{(u8)W, (u8)W};
+    return true;
+  }
+  if (op == Op::Slot || op == Op::Global || op == Op::Func ||
+      op == Op::Call || op == Op::CallInd || op == Op::Syscall) {
+    out = Opt::ValBounds{(u8)W, (u8)W};
+    return true;
+  }
+  return false;
+}
 }  // namespace
 
 Opt::ValBounds Opt::boundsOf(Inst* x, ValBounds (*argFn)(Inst*, void*), void* ctx) {
@@ -620,38 +636,13 @@ void Opt::computeBounds() {
       // (debug markers are no users: -g must not change the code)
       if (x->dead || x->ty != IT_W || !hasRealUser(x))
         continue;
+      ValBounds leaf;
+      if (leafBounds(W, x, leaf)) {
+        byteP[x->id] = 3;
+        btabP[x->id] = leaf;
+        continue;
+      }
       Op op = x->op;
-      if (op == Op::Const) {
-        u32 u = x->imm >= 0 ? (x->imm ? 64u - (u32)__builtin_clzll((u64)x->imm) : 0u) : W;
-        u64 av = x->imm < 0 ? ~(u64)x->imm : (u64)x->imm;
-        u32 s = av ? 65u - (u32)__builtin_clzll(av) : 1u;
-        if (u > W)
-          u = W;
-        if (u < W && u + 1 < s)
-          s = u + 1;
-        if (s > W)
-          s = W;
-        byteP[x->id] = 3;
-        btabP[x->id] = ValBounds{(u8)u, (u8)s};
-        continue;
-      }
-      if (isCmp(op) || isFCmp(op)) {
-        byteP[x->id] = 3;
-        btabP[x->id] = ValBounds{1, 2};
-        continue;
-      }
-      if (op == Op::Load || op == Op::Arg) {
-        u32 bits = x->size * 8u;
-        byteP[x->id] = 3;
-        btabP[x->id] = bits && bits < W ? ValBounds{(u8)(x->sign ? W : bits), (u8)(bits + !x->sign)} : full;
-        continue;
-      }
-      if (op == Op::Slot || op == Op::Global || op == Op::Func ||
-          op == Op::Call || op == Op::CallInd || op == Op::Syscall) {
-        byteP[x->id] = 3;
-        btabP[x->id] = full;
-        continue;
-      }
       ValBounds v = boundsOfCore(W, x, btabP, n, nullptr, nullptr);
       if (op == Op::Phi) {
         bool back = false;
@@ -739,30 +730,9 @@ Opt::ValBounds Opt::bounds(Inst* x) {
   u8 W = (u8)M.wordBits;
   if (x->ty != IT_W)
     return ValBounds{W, W};
-  Op op = x->op;
-  if (op == Op::Const) {
-    u32 u = x->imm >= 0 ? (x->imm ? 64u - (u32)__builtin_clzll((u64)x->imm) : 0u) : W;
-    u64 av = x->imm < 0 ? ~(u64)x->imm : (u64)x->imm;
-    u32 s = av ? 65u - (u32)__builtin_clzll(av) : 1u;
-    if (u > W)
-      u = W;
-    if (u < W && u + 1 < s)
-      s = u + 1;
-    if (s > W)
-      s = W;
-    return ValBounds{(u8)u, (u8)s};
-  }
-  if (isCmp(op) || isFCmp(op))
-    return ValBounds{1, 2};
-  if (op == Op::Slot || op == Op::Global || op == Op::Func ||
-      op == Op::Call || op == Op::CallInd || op == Op::Syscall)
-    return ValBounds{W, W};
-  if (op == Op::Load || op == Op::Arg) {
-    if (!x->size || x->size * 8u >= W)
-      return ValBounds{W, W};
-    u8 bits = (u8)(x->size * 8u);
-    return x->sign ? ValBounds{W, bits} : ValBounds{bits, (u8)(bits + 1)};
-  }
+  ValBounds leaf;
+  if (leafBounds(W, x, leaf))
+    return leaf;
   if (wEpoch != irEpoch && !(wKeep && wEpoch))
     computeBounds();
   if (x->id < btab.n) {
@@ -3072,10 +3042,10 @@ void Opt::ifConvert() {
         // of two objects, the next one followed would wait for the compare
         // and its mask operations: a predicted branch does not
         ok &= p->ty != IT_W || (M.features & FT_SELECT) || !dereferenced(p->args[k0]) || !dereferenced(p->args[k1]);
-        Inst* q[8] = {p};
-        u32 qh = 0, qt = 1;
-        while (qh < qt && ok) {
-          Inst* cur = q[qh++];
+        SmallVec<Inst*, 8> q;
+        q.push(p);
+        for (u32 qh = 0; qh < q.n && ok; qh++) {
+          Inst* cur = q[qh];
           for (Inst* u : cur->users) {
             if (u->dead)
               continue;
@@ -3083,13 +3053,15 @@ void Opt::ifConvert() {
               ok = false;
               break;
             }
-            if (u->op == Op::Phi && qt < countof(q)) {
+            if (u->op == Op::Phi) {
               bool seen = false;
-              for (u32 qi = 0; qi < qt; qi++)
-                if (q[qi] == u)
+              for (Inst* x : q)
+                if (x == u) {
                   seen = true;
+                  break;
+                }
               if (!seen)
-                q[qt++] = u;
+                q.push(u);
             }
           }
         }
@@ -4068,14 +4040,10 @@ RIVR_NOINLINE void Opt::ensureLoopHeaders() {
   if (loopHeadersEpoch == f->cfgEpoch)
     return;
   loopHeaders.clear();
-  if (!f->domTree) {
+  if (!f->domTree)
     for (Block* b : rpo)
-      for (Block* p : b->preds)
-        if (order[p->id] >= 0 && dominates(b, p)) {
-          loopHeaders.push(b);
-          break;
-        }
-  }
+      if (irLoopHeader(f, b))
+        loopHeaders.push(b);
   loopHeadersEpoch = f->cfgEpoch;
 }
 
