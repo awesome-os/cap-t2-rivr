@@ -822,6 +822,7 @@ struct Opt : OptEpochs {
   // element-wise loops to scalable vector loops (-O1, FT_VEC)
   bool vectorize();
   bool vectorizeLoops();
+  bool hoistOuterVRed();
 
   struct Promo {
     Inst* X;

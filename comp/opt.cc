@@ -8353,6 +8353,10 @@ void Opt::run() {
       irCleanup(f, false);
       fixpoint(true);
     }
+    if ((M.features & FT_VEC) && M.vec.regs && hoistOuterVRed()) {
+      irCleanup(f);
+      fixpoint();
+    }
     if (promoteLoops()) {
       irCleanup(f);
       changed = false;

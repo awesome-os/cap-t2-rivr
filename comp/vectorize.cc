@@ -410,7 +410,8 @@ struct Vectorizer : VecBase {
     bool pre = false;
     Op mm = Op::Const;  // FMin or FMax: root is mm(with, phi)
     Inst* with = nullptr;
-    u8 accTy = 0;  // a sum of byte lanes in wider accumulator lanes (VAccW), 0: the lanes
+    u8 accTy = 0;           // a sum of byte lanes in wider accumulator lanes (VAccW), 0: the lanes
+    bool exactSum = false;  // narrow lanes summed exactly into wider word (VRed aux 1)
     bool minMax() const { return mm != Op::Const; }
   };
   Vec<Red> reds;
@@ -2194,8 +2195,38 @@ struct Vectorizer : VecBase {
         }
         if (!at)
           return false;
-        if (at != ~0u)
-          flushAt = flushAt && flushAt < at ? flushAt : at;
+        if (at != ~0u) {
+          r.exactSum = true;
+          // If the loop has a known constant trip count that cannot overflow
+          // the narrow accumulator lanes, skip strip-mining flushes.
+          bool fitsKnown = false;
+          if (i0 && n && cmp && i0->op == Op::Const && n->op == Op::Const) {
+            bool w32 = cmp->imm == 32 || M.wordBits == 32;
+            u64 tr = 0;
+            bool ok = false;
+            if (cmp->op == Op::LtS) {
+              i64 a = w32 ? (i32)i0->imm : i0->imm, b = w32 ? (i32)n->imm : n->imm;
+              if (a <= b) {
+                tr = (u64)b - (u64)a;
+                ok = true;
+              }
+            } else {
+              u64 a = w32 ? (u32)i0->imm : (u64)i0->imm, b = w32 ? (u32)n->imm : (u64)n->imm;
+              if (a <= b) {
+                tr = b - a;
+                ok = true;
+              }
+            }
+            if (ok) {
+              u64 lanes = U.bytes ? (u64)(vbytes() / S) : 1;
+              u64 steps = (tr + lanes - 1) / lanes;
+              if (steps <= at)
+                fitsKnown = true;
+            }
+          }
+          if (!fitsKnown)
+            flushAt = flushAt && flushAt < at ? flushAt : at;
+        }
         continue;
       }
       if (r.op->op == Op::And && (!low || low > bits) && !fits(range(r.phi->args[1 - pb]), bits, false))
@@ -3727,7 +3758,7 @@ struct Vectorizer : VecBase {
     }
     Inst* s = make(b, Op::VRed, ty, v, curVl);
     s->imm = (i64)comb(r);
-    s->aux = flushAt || r.accTy ? 1 : 0;
+    s->aux = flushAt || r.accTy || r.exactSum ? 1 : 0;
     s = redWord(b, r, s);
     r.acc = r.minMax() ? minMax(b, op, ty, s, r.acc) : make(b, op, ty, r.acc, s);
   }
@@ -3876,7 +3907,7 @@ struct Vectorizer : VecBase {
       s->imm = (i64)Op::FAdd;
       return s;
     }
-    return lanes(b, r.acc, comb(r), false);
+    return lanes(b, r.acc, comb(r), r.exactSum);
   }
   // (integer accumulators in their own lanes: a wider one's, VAccW)
   RIVR_NOINLINE Inst* lanes(Block* b, Inst* acc, Op comb, bool exact = true) {
@@ -4891,11 +4922,45 @@ struct Vectorizer : VecBase {
     // scalable: whole vectors when accumulating in lanes or 2x unrolled on
     // single-group units (SVE), then partial vectors for the tail
     if (!U.bytes) {
-      if (U.exact && !M.size && M.level >= 2 && !flushAt && !dep && !scalarRed && regNeed + reds.n + 4 <= U.regs)
-        loop(cur, i, 2, i);
-      else if (flushAt || dep || vred)
-        loop(cur, i, 1, i);
-      loop(cur, i, 0, i);
+      bool knownSc = false;
+      u64 remSc = 0;
+      if (!pl && i0->op == Op::Const && n->op == Op::Const) {
+        bool w32 = cmp->imm == 32 || M.wordBits == 32;
+        if (cmp->op == Op::LtS) {
+          i64 a = w32 ? (i32)i0->imm : i0->imm, b = w32 ? (i32)n->imm : n->imm;
+          if (a <= b) {
+            knownSc = true;
+            u64 tr = (u64)b - (u64)a;
+            remSc = tr > tail ? tr - tail : 0;
+          }
+        } else {
+          u64 a = w32 ? (u32)i0->imm : (u64)i0->imm, b = w32 ? (u32)n->imm : (u64)n->imm;
+          if (a <= b) {
+            knownSc = true;
+            u64 tr = b - a;
+            remSc = tr > tail ? tr - tail : 0;
+          }
+        }
+      }
+      // RVV (!U.exact) with S <= 2 uses LMUL >= 1 (e8) / LMUL = 4 (e16),
+      // guaranteeing VLMAX >= 16 even on VLEN = 128: a single straight-line
+      // vector step handles remSc <= 16 with no loop or dead whole-vector check.
+      if (knownSc && remSc > 0 && remSc <= 16 && !U.exact && S <= 2 && !tail && !inds.n && !streams.n && !dep &&
+          !scalarRed && !flushAt) {
+        curCopies = 0;
+        for (Red& r : reds)
+          r.acc = r.wide;
+        Inst* vl = mkW(cur, Op::VLen, k(cur, (i64)remSc));
+        vl->imm = S;
+        body(cur, i, 0, vl);
+        i = mkW(cur, Op::Add, i, k(cur, (i64)remSc));
+      } else {
+        if (U.exact && !M.size && M.level >= 2 && !flushAt && !dep && !scalarRed && regNeed + reds.n + 4 <= U.regs)
+          loop(cur, i, 2, i);
+        else if (flushAt || dep || vred)
+          loop(cur, i, 1, i);
+        loop(cur, i, 0, i);
+      }
     } else {
       bool knownTrips = false;
       u64 remTrips = 0;
@@ -6251,6 +6316,280 @@ struct EarlyExit : VecBase {
 };
 
 }  // namespace
+
+static bool isU8AbsDiff(Inst* v) {
+  auto isU8Vec = [](Inst* x) -> bool {
+    if (x->op == Op::ZExt && x->args.n == 1 && x->args[0]->ty == IT_V8)
+      return true;
+    if (x->op == Op::VLoad && x->size == 1)
+      return true;
+    return false;
+  };
+  auto isU8Sub = [&](Inst* d) -> bool {
+    return d->op == Op::Sub && d->args.n == 2 && isU8Vec(d->args[0]) && isU8Vec(d->args[1]);
+  };
+  if (v->op == Op::Abs && v->args.n == 1)
+    return isU8Sub(v->args[0]);
+  if (v->op == Op::SMax && v->args.n == 2) {
+    Inst *a = v->args[0], *b = v->args[1];
+    if (b->op == Op::Neg && b->args.n == 1 && b->args[0] == a && isU8Sub(a))
+      return true;
+    if (a->op == Op::Neg && a->args.n == 1 && a->args[0] == b && isU8Sub(b))
+      return true;
+    if (b->op == Op::Sub && b->args.n == 2 && b->args[0]->op == Op::VSplat &&
+        b->args[0]->args[0]->op == Op::Const && b->args[0]->args[0]->imm == 0 && b->args[1] == a && isU8Sub(a))
+      return true;
+  }
+  return false;
+}
+
+// Hoist horizontal integer VRed sums out of single-block counted outer loops
+// (e.g. 16x16 block SAD): sum_y VRed(v_y) -> VRed(sum_y v_y) when lanes cannot overflow.
+bool Opt::hoistOuterVRed() {
+  bool any = false;
+  for (Block* B : f->blocks) {
+    if (B->preds.n != 2 || !B->insts.n)
+      continue;
+    Inst* term = B->term();
+    if (term->op != Op::CondBr)
+      continue;
+    auto isBack = [&](Block* t) -> bool {
+      if (t == B)
+        return true;
+      if (t->preds.n == 1 && t->preds[0] == B && t->insts.n == 1 && t->term()->op == Op::Br && t->term()->tgt[0] == B)
+        return true;
+      return false;
+    };
+    Block* latch = term->tgt[0];
+    if (!isBack(latch) || term->tgt[1] == B)
+      continue;
+    u32 bi = B->preds[0] == latch ? 0 : B->preds[1] == latch ? 1
+                                                             : 2;
+    if (bi == 2)
+      continue;
+    u32 pi = 1 - bi;
+    Block* P = B->preds[pi];
+    Block* E = term->tgt[1];
+    if (E->preds.n != 1)
+      continue;
+    // Match constant trip count K >= 2: iv = Phi(0, iv1), iv1 = Add(iv, 1), CondBr(LtS/LtU/Ne(iv1, K), B, E).
+    Inst* cond = term->args[0];
+    if ((cond->op != Op::LtS && cond->op != Op::LtU && cond->op != Op::Ne) || cond->args.n != 2 ||
+        cond->args[1]->op != Op::Const || cond->args[1]->imm < 2)
+      continue;
+    u64 K = (u64)cond->args[1]->imm;
+    Inst* iv1 = cond->args[0];
+    if (iv1->op != Op::Add || iv1->bb != B || iv1->args.n != 2 || iv1->args[1]->op != Op::Const || iv1->args[1]->imm != 1)
+      continue;
+    Inst* iv = iv1->args[0];
+    if (iv->op != Op::Phi || iv->bb != B || iv->args.n != 2 || iv->args[bi] != iv1 ||
+        iv->args[pi]->op != Op::Const || iv->args[pi]->imm != 0)
+      continue;
+
+    u32 nVLen = 0;
+    bool hasCall = false;
+    for (Inst* x : B->insts) {
+      if (x->dead)
+        continue;
+      if (x->op == Op::VLen)
+        nVLen++;
+      if (isCall(x->op) || x->op == Op::Syscall || x->op == Op::Asm)
+        hasCall = true;
+    }
+
+    for (u32 idx = 0; idx < B->insts.n; idx++) {
+      Inst* s = B->insts[idx];
+      if (s->dead || s->op != Op::Phi)
+        continue;
+      if (s->ty != IT_W || s->args.n != 2)
+        continue;
+      Inst* init = s->args[pi];
+      Inst* backVal = s->args[bi];
+      Inst* s1 = backVal;
+      u32 extBits = 0;
+      if (!s1->dead && s1->op == Op::ZExt && s1->bb == B && s1->imm >= 32 && s1->args.n == 1) {
+        extBits = (u32)s1->imm;
+        s1 = s1->args[0];
+      }
+      if (s1->dead || s1->op != Op::Add || s1->bb != B || s1->args.n != 2)
+        continue;
+      // s must only be used by s1.
+      u32 sUses = 0;
+      for (Inst* u : s->users)
+        if (!u->dead && u->op != Op::DbgValue)
+          sUses++;
+      if (sUses != 1)
+        continue;
+      Inst* h = s1->args[0] == s ? s1->args[1] : s1->args[1] == s ? s1->args[0]
+                                                                  : nullptr;
+      if (!h || h->dead || h->op != Op::VRed || h->bb != B || h->imm != (i64)Op::Add || h->aux > 1 || h->args.n < 2)
+        continue;
+      u32 hUses = 0;
+      for (Inst* u : h->users)
+        if (!u->dead && u->op != Op::DbgValue)
+          hUses++;
+      if (hUses != 1)
+        continue;
+      // backVal (and s1 if unwrapped) must not be used inside B except by s / backVal.
+      bool usedInB = false;
+      for (Inst* u : backVal->users)
+        if (!u->dead && u->op != Op::DbgValue && u->bb == B && u != s) {
+          usedInB = true;
+          break;
+        }
+      if (s1 != backVal)
+        for (Inst* u : s1->users)
+          if (!u->dead && u->op != Op::DbgValue && u != backVal) {
+            usedInB = true;
+            break;
+          }
+      if (usedInB)
+        continue;
+      Inst* v = h->args[0];
+      Inst* vl = h->args[1];
+      u8 vt = v->ty;
+      if (!isVecTy(vt) || isVecFloat(vt) || v->bb != B)
+        continue;
+      // Prove lane sums cannot overflow across K iterations.
+      bool safe = false;
+      if (vt == IT_V64)
+        safe = true;
+      else if (vt == IT_V32)
+        safe = K <= 65536 && (v->op == Op::VAccW || isU8AbsDiff(v));
+      else if (vt == IT_V16)
+        safe = (v->op == Op::VAccW && K <= 128) || (isU8AbsDiff(v) && K <= 257);
+      if (!safe)
+        continue;
+      bool hoistVl = false;
+      if (vl->bb == B) {
+        if (vl->op == Op::VLen && vl->args.n == 1 && vl->args[0]->op == Op::Const && nVLen == 1 && !hasCall)
+          hoistVl = true;
+        else if (vl->op != Op::Const)
+          continue;
+      } else if (!M.vec.bytes && (nVLen || hasCall)) {
+        continue;
+      }
+      bool foldAccW = v->op == Op::VAccW && v->args.n >= 3 && v->args[0]->op == Op::VSplat &&
+                      v->args[0]->args[0]->op == Op::Const && v->args[0]->args[0]->imm == 0;
+      if (!foldAccW && !(M.vec.caps[vt - IT_V8] & VC_ADD))
+        continue;
+
+      // 1. Insert zero splat (and hoisted vl) at the end of preheader P.
+      auto insPre = [&](Inst* x) {
+        x->bb = P;
+        P->insts.insert(P->insts.n - 1, x);
+      };
+      Inst* zc = f->newInst(Op::Const, IT_W, nullptr, s->loc);
+      zc->imm = 0;
+      insPre(zc);
+      Inst* zvec = f->newInst(Op::VSplat, vt, nullptr, s->loc);
+      addArg(zvec, zc);
+      insPre(zvec);
+      auto findInst = [](Block* blk, Inst* x) -> u32 {
+        for (u32 k = 0; k < blk->insts.n; k++)
+          if (blk->insts[k] == x)
+            return k;
+        return blk->insts.n;
+      };
+      auto rmUser = [](Inst* val, Inst* u) {
+        for (u32 k = 0; k < val->users.n; k++)
+          if (val->users[k] == u) {
+            val->users.erase(k);
+            return;
+          }
+      };
+      if (hoistVl) {
+        Inst* vlArg = vl->args[0];
+        if (vlArg->bb == B) {
+          Inst* nc = f->newInst(Op::Const, IT_W, nullptr, vlArg->loc);
+          nc->imm = vlArg->imm;
+          insPre(nc);
+          rmUser(vl->args[0], vl);
+          vl->args[0] = nc;
+          nc->users.push(vl);
+        }
+        B->insts.erase(findInst(B, vl));
+        insPre(vl);
+        nVLen = 0;
+      } else if (vl->bb == B && vl->op == Op::Const) {
+        Inst* nc = f->newInst(Op::Const, IT_W, nullptr, vl->loc);
+        nc->imm = vl->imm;
+        insPre(nc);
+        vl = nc;
+      }
+
+      // 2. Create vector accumulator Phi in B.
+      Inst* vacc = f->newInst(Op::Phi, vt, B, s->loc);
+      B->insts.insert(idx, vacc);
+      idx++;
+      Inst* vacc1 = nullptr;
+      if (foldAccW) {
+        rmUser(v->args[0], v);
+        v->args[0] = vacc;
+        vacc->users.push(v);
+        vacc1 = v;
+      } else {
+        vacc1 = f->newInst(Op::Add, vt, B, h->loc);
+        addArg(vacc1, vacc);
+        addArg(vacc1, v);
+        B->insts.insert(findInst(B, v) + 1, vacc1);
+      }
+      if (pi == 0) {
+        addArg(vacc, zvec);
+        addArg(vacc, vacc1);
+      } else {
+        addArg(vacc, vacc1);
+        addArg(vacc, zvec);
+      }
+
+      // 3. Emit single VRed in exit block E after Phis.
+      u32 epos = 0;
+      while (epos < E->insts.n && E->insts[epos]->op == Op::Phi)
+        epos++;
+      Inst* hOut = f->newInst(Op::VRed, h->ty, E, h->loc);
+      hOut->imm = h->imm;
+      hOut->aux = h->aux;
+      addArg(hOut, vacc1);
+      addArg(hOut, vl);
+      E->insts.insert(epos++, hOut);
+      Inst* sOut = hOut;
+      if (!(init->op == Op::Const && init->imm == 0)) {
+        sOut = f->newInst(Op::Add, IT_W, E, s1->loc);
+        addArg(sOut, init);
+        addArg(sOut, hOut);
+        E->insts.insert(epos++, sOut);
+      }
+      if (extBits) {
+        Inst* z = f->newInst(Op::ZExt, IT_W, E, backVal->loc);
+        z->imm = extBits;
+        addArg(z, sOut);
+        E->insts.insert(epos++, z);
+        sOut = z;
+      }
+      // Replace all outside uses of backVal with sOut.
+      Vec<Inst*> uses;
+      for (Inst* u : backVal->users)
+        uses.push(u);
+      for (Inst* u : uses) {
+        if (u == s || u->dead)
+          continue;
+        for (u32 k = 0; k < u->args.n; k++)
+          if (u->args[k] == backVal) {
+            u->args[k] = sOut;
+            sOut->users.push(u);
+          }
+        rmUser(backVal, u);
+      }
+      if (backVal != s1)
+        killInst(backVal);
+      killInst(h);
+      killInst(s1);
+      killInst(s);
+      any = true;
+    }
+  }
+  return any;
+}
 
 bool Opt::vectorize() {
   u32 regs = M.vec.regs;
