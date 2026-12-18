@@ -202,6 +202,10 @@ struct Sel : ISel {
   RIVR_NOINLINE void analyzeNeonWide() {
     // 2. widening multiplies (umull / smull) on v16/v32 and widening add/sub
     // (uaddl/saddl/usubl/ssubl/uaddw/saddw/usubw/ssubw) on v16/v32/v64
+    auto shlNarrow = [](Inst* x, Inst* u) -> bool {
+      return isNarrowSrc(x) && u->op == ::Op::Shl && u->args[0] == x && u->ty == x->ty && isC(u->args[1]) &&
+             u->args[1]->imm > 0 && u->args[1]->imm < (i64)(4u * laneBytes(x->ty));
+    };
     for (Block* b : f.blocks)
       for (Inst* i : b->insts) {
         if (i->dead || !isVecTy(i->ty) || isVecFloat(i->ty) || laneBytes(i->ty) < 2)
@@ -215,7 +219,7 @@ struct Sel : ISel {
             continue;
           bool mulOk = u->op == ::Op::Mul && u->ty == i->ty && (i->ty == IT_V16 || i->ty == IT_V32);
           bool addOk = ns && (u->op == ::Op::Add || u->op == ::Op::Sub) && u->ty == i->ty && !vshrnSkip[u->id];
-          if (!mulOk && !addOk)
+          if (!mulOk && !addOk && !shlNarrow(i, u))
             ok = false;
         }
         if (ok)
@@ -282,7 +286,7 @@ struct Sel : ISel {
             continue;
           bool ok = true;
           for (Inst* u : i->users) {
-            if (u->op == ::Op::DbgValue || wmul[u->id])
+            if (u->op == ::Op::DbgValue || wmul[u->id] || shlNarrow(i, u))
               continue;
             u32 kind = wadd[u->id] & 3;
             bool usedNarrow = kind == 1 || (kind == 2 && u->args[1] == i && u->args[0] != i) ||
@@ -1988,6 +1992,11 @@ struct Sel : ISel {
       u32 sub = i->op == ::Op::Sub ? 1u : 0u;
       u32 rn = reg(kind == 3 ? b : a), rm = reg(kind == 3 ? a : b);
       putVm(kind == 1 ? VADDL : VADDW, v(i), rn, rm, (sz - 1) | uns << 2 | sub << 3 | q << 4);
+      return;
+    }
+    if (!sve && i->op == ::Op::Shl && a->ty == i->ty && vnarrow.n && vnarrow[a->id] && isC(b)) {
+      u32 s = lg(laneBytes(i->ty)) - 1, q = narrowQ(a), k = (u32)b->imm;
+      putIA(VXTL, v(i), reg(a), s | q << 2 | k << 3, a->sign);
       return;
     }
     if (i->op == ::Op::Shl && shlUnpack(a) == i) {

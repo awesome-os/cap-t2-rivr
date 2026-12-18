@@ -313,6 +313,22 @@ nn16 `-O2 +fp16` matvec / matmul / relu / gelu / softmax 2483 / 3630 / 39421
 matvec / matmul / relu 26992 / 24835 / 35442 (`-O3` NEON matvec 27970, 1.48x
 gcc `-O3` assoc 18919; matmul 25640).
 
+On `97612971` + NEON `shlNarrow` widening (`ushll`/`sshll` preserving `vnarrow`
+for multi-use narrow sources), same Qualcomm Oryon (12 cores, `rivr -O2` NEON
+and `+fp16` vs gcc 16.1.0): SHA-256 **350.5 MB/s** (1.77x gcc `-O2`), Dhrystone
+**184751 DMIPS** (3.13x), UTF-8 ascii / count / lead / latin1 / valid-a /
+valid-m **102234 / 100911 / 57648 / 37206 / 101659 / 572 MB/s** (3.37x / 26.6x
+/ 1.02x / 1.00x / 3.35x / 1.27x gcc `-O3`), Adler-32 bytes / sums **7986 /
+13319 MB/s** (2.71x gcc `-O3`, 2.14x zlib / 1.55x), image rgba-y / planar-y /
+ycbcr / blend / adds / thresh / blur / sobel **15013 / 26974 / 2952 / 21392 /
+38075 / 58165 / 9141 / 6287 Mpixel/s** (`ycbcr` +10.3% from 2677 via
+`shlNarrow` keeping `r`/`b` in `umull`/`umlal`/`ushll #15`), LINPACK 100 /
+100-u / 500 / 500-u **11795 / 12856 / 10937 / 11541 MFLOPS**, SciMark composite
+**5454 MFLOPS** (1.17x gcc `-O3` 4678, 1.38x `-O2` 3964; LU 12291), CoreMark
+**60119 iter/s** (1.20x `-O3`, 1.35x `-O2`), Richards **28.1 ms** (1.12x faster
+than `-O3`), nn16 `+fp16` matvec / matmul / relu / gelu / softmax **2482 / 3680
+/ 55307 / 1968 / 528** (relu 37.0x, gelu 4.33x, softmax 2.13x gcc `-O3`).
+
 ### 32-bit ARM
 
 On an Ouya Game Console (NVIDIA Tegra 3, 4× ARM Cortex-A9 at 1.70 GHz,
