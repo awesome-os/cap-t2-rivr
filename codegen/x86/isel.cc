@@ -3943,6 +3943,26 @@ struct Sel : ISel {
     }
     case ::Op::VaStart: {
       u32 ap = reg(a), save = reg(b);
+      if (m32 || T->pe) {
+        i64 off = 4 + f.abi.argStack;
+        if (!m32) {
+          u32 nReg = 0;
+          for (const ArgLoc& l : f.abi.locs)
+            if (!l.stack)
+              nReg = std::max(nReg, (u32)l.reg + 1);
+          off = 8 + (nReg < 4 ? (i64)nReg * 8 : (i64)f.abi.argStack);
+        }
+        u32 ov = newV();
+        MInst& lea = putP(LEA);
+        lea.nd = 1;
+        lea.nu = 1;
+        lea.r[0] = ov;
+        lea.r[1] = RSP;
+        lea.imm = off;
+        lea.flags = MF_INARG;
+        putSt(m32 ? ST32 : ST64, ap, ov, 0);
+        break;
+      }
       u32 nInt = 0, nFp = 0;
       for (const ArgLoc& l : f.abi.locs)
         if (!l.stack) {
@@ -4710,7 +4730,10 @@ struct Sel : ISel {
     for (ArgLoc& l : f.abi.locs)
       if (!l.stack)
         e.aux |= argBit(argReg(l));
-    if (f.variadic && !m32 && !M.pe && f.vaSaveSlot != ~0u) {
+    if (f.variadic && !m32 && M.pe) {
+      for (u32 r : winRegs)
+        e.aux |= argBit(r);
+    } else if (f.variadic && !m32 && !M.pe && f.vaSaveSlot != ~0u) {
       static const u32 gpr[6] = {RDI, RSI, RDX, RCX, R8, R9};
       for (u32 r : gpr)
         e.aux |= argBit(r);
@@ -4718,7 +4741,12 @@ struct Sel : ISel {
         e.aux |= argBit(XMM0 + k);
     }
     put(e);
-    if (f.variadic && !m32 && !M.pe && f.vaSaveSlot != ~0u) {
+    if (f.variadic && !m32 && M.pe) {
+      for (u32 k = 0; k < countof(winRegs); k++) {
+        MInst& m = putSt(ST64, RSP, winRegs[k], 8 + (i64)k * 8);
+        m.flags = MF_INARG;
+      }
+    } else if (f.variadic && !m32 && !M.pe && f.vaSaveSlot != ~0u) {
       static const u32 gpr[6] = {RDI, RSI, RDX, RCX, R8, R9};
       for (u32 k = 0; k < 6; k++) {
         MInst& m = putSt(ST64, RSP, gpr[k], (i64)k * 8);

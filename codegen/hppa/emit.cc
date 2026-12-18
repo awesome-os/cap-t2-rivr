@@ -841,11 +841,20 @@ struct HppaEmitter : Emitter {
         fatal("branch out of range in '%s'", S(f.name));
       return 0;
     }
-    if (m.ds & DS_SLOT)
-      return fits12(d - 8) ? 0 : 2;
+    if (m.ds & DS_SLOT) {
+      if (fits12(d - 8))
+        return 0;
+      if (!fits17(d - 12))
+        fatal("branch out of range in '%s'", S(f.name));
+      return 2;
+    }
     if (d >= 8 && fits12(d - 8))
       return 0;
-    return fits12(d - 8) ? 1 : 2;
+    if (fits12(d - 8))
+      return 1;
+    if (!fits17(d - 12))
+      fatal("branch out of range in '%s'", S(f.name));
+    return 2;
   }
 
   // r1 = b + d

@@ -81,13 +81,13 @@ static const VecForm sveForms[] = {
     {::Op::UAddSat, VL_INT, VS_BIN, ZUQADD},
     {::Op::Abs, VL_INT, VS_UN, ZABS},
     {::Op::Sub, VL_INT, VS_BIN, ZSUB},
-    {::Op::And, VL_INT, VS_BIN, ZAND},
-    {::Op::Or, VL_INT, VS_BIN, ZORR},
-    {::Op::Xor, VL_INT, VS_BIN, ZEOR},
+    {::Op::And, VL_INT | VL_FLOAT | VL_F16, VS_BIN, ZAND},
+    {::Op::Or, VL_INT | VL_FLOAT | VL_F16, VS_BIN, ZORR},
+    {::Op::Xor, VL_INT | VL_FLOAT | VL_F16, VS_BIN, ZEOR},
     {::Op::FAdd, VL_FLOAT | VL_F16, VS_BIN, ZFADD},
     {::Op::FSub, VL_FLOAT | VL_F16, VS_BIN, ZFSUB},
     {::Op::FMul, VL_FLOAT | VL_F16, VS_BIN, ZFMUL},
-    {::Op::Not, VL_INT, VS_UN, ZNOT},
+    {::Op::Not, VL_INT | VL_FLOAT | VL_F16, VS_UN, ZNOT},
     {::Op::Neg, VL_INT, VS_UN, ZNEG},
     {::Op::FNeg, VL_FLOAT | VL_F16, VS_UN, ZFNEG},
     {::Op::FAbs, VL_FLOAT | VL_F16, VS_UN, ZFABS},
@@ -2396,8 +2396,39 @@ struct Sel : ISel {
     case ::Op::Func: break;
     case ::Op::CallRes: putMov(v(i), argReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putI(ADDI, v(i), SP, 0); break;
+    case ::Op::AtomicRmw: {
+      if (i->imm == 0xf0) {
+        MInst& m = putP(ATOMIC_RMW);
+        m.imm = 0xf0;
+        break;
+      }
+      u32 ptr = reg(i->args[0]), val = reg(i->args[1]);
+      putMov(X0, ptr);
+      putMov(X0 + 1, val);
+      MInst& m = putP(ATOMIC_RMW);
+      m.aux = i->size;
+      m.imm = i->imm;
+      putMov(v(i), X0);
+      break;
+    }
+    case ::Op::AtomicCmpXchg: {
+      u32 ptr = reg(i->args[0]), exp = reg(i->args[1]), des = reg(i->args[2]);
+      putMov(X0, ptr);
+      putMov(X0 + 1, exp);
+      putMov(X0 + 2, des);
+      MInst& m = putP(ATOMIC_CAS);
+      m.aux = i->size;
+      putMov(v(i), X0);
+      break;
+    }
     case ::Op::VaStart: {
       u32 ap = reg(i->args[0]), save = reg(i->args[1]);
+      u32 ov = newV();
+      MInst& stk = putI(ADDI, ov, SP, f.abi.argStack);
+      stk.flags = MF_INARG;
+      putS(STRX, ap, ov, 0);
+      if (tgt->macho)
+        break;
       u32 nInt = 0, nFp = 0;
       for (const ArgLoc& l : f.abi.locs)
         if (!l.stack) {
@@ -2406,10 +2437,6 @@ struct Sel : ISel {
           else
             nInt = std::max(nInt, (u32)l.reg + 1);
         }
-      u32 ov = newV();
-      MInst& stk = putI(ADDI, ov, SP, f.abi.argStack);
-      stk.flags = MF_INARG;
-      putS(STRX, ap, ov, 0);
       u32 gt = newV();
       putI(ADDI, gt, save, 64);
       putS(STRX, ap, gt, 8);
@@ -2902,14 +2929,14 @@ struct Sel : ISel {
     for (ArgLoc& l : f.abi.locs)
       if (!l.stack)
         aux |= abiArgBit(l);
-    if (f.variadic && f.vaSaveSlot != ~0u) {
+    if (f.variadic && !tgt->macho && f.vaSaveSlot != ~0u) {
       for (u32 k = 0; k < 8; k++) {
         aux |= argBit(X0 + k);
         aux |= argBit(V0 + k);
       }
     }
     putP(P_ENTRY).aux = aux;
-    if (f.variadic && f.vaSaveSlot != ~0u) {
+    if (f.variadic && !tgt->macho && f.vaSaveSlot != ~0u) {
       for (u32 k = 0; k < 8; k++) {
         MInst& m = putS(STRX, SP, X0 + k, (i64)k * 8);
         m.flags = MF_FRAME;

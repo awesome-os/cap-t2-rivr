@@ -248,6 +248,8 @@ static constexpr char names[] =
     "prfm\0"
     "mops.cpy\0"
     "mops.set\0"
+    "atomic.rmw\0"
+    "atomic.cas\0"
     "blr\0"
     "laf\0"
     "mov\0"
@@ -397,6 +399,25 @@ void ARM::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobber
     uses.push(X0 + 11);
     defs.push(X0 + 9);
     defs.push(X0 + 11);
+    break;
+  case ATOMIC_RMW:
+    if (m.imm != 0xf0) {
+      uses.push(X0);
+      uses.push(X0 + 1);
+      defs.push(X0);
+      defs.push(X0 + 2);
+      defs.push(X0 + 3);
+      defs.push(X0 + 4);
+    }
+    break;
+  case ATOMIC_CAS:
+    uses.push(X0);
+    uses.push(X0 + 1);
+    uses.push(X0 + 2);
+    defs.push(X0);
+    defs.push(X0 + 3);
+    defs.push(X0 + 4);
+    defs.push(X0 + 5);
     break;
   case SVC:
     for (u32 k = 0; k < m.aux; k++)
@@ -733,6 +754,8 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
     s.uses.push(FFR);
     s.defs.push(P1);
     break;
+  case ATOMIC_RMW: break;
+  case ATOMIC_CAS: s.defs.push(FLAGS); break;
   default: break;
   }
 }
@@ -820,8 +843,7 @@ bool ARM::enableExt(std::string_view name) {
   vec.exact = true;
   for (u32 k = 0; k < 4; k++)
     vec.caps[k] = VC_INT | VC_MUL | VC_CMP | (ext & EXT_SVE2 ? (u32)VC_ROT : 0u) | VC_LT | VC_LTU | VC_USAT | VC_ABS | VC_SMIN | VC_UMIN | VC_RED | VC_IOTA | (k ? (u32)VC_WIDEN : 0u);
-  vec.caps[4] = vec.caps[5] = VC_FLOAT | VC_FMA | VC_RED;
-  vec.caps[6] = VC_FLOAT | VC_FMA;
+  vec.caps[4] = vec.caps[5] = vec.caps[6] = VC_FLOAT | VC_FMA | VC_RED | VC_LOGIC;
   return true;
 }
 
@@ -1297,9 +1319,12 @@ struct A64Emitter : Emitter {
       return 0;
     }
     // tbz and tbnz reach 32 KiB
-    if (m.op == TBZ || m.op == TBNZ)
-      return d >= -(1 << 15) && d < (1 << 15) ? 0 : 1;
-    return fits19(d) ? 0 : 1;
+    bool fits = (m.op == TBZ || m.op == TBNZ) ? (d >= -(1 << 15) && d < (1 << 15)) : fits19(d);
+    if (fits)
+      return 0;
+    if (!fits26(d - 4))
+      fatal("branch out of range in '%s'", S(f.name));
+    return 1;
   }
 
   RIVR_NOINLINE void li(u32 rd, u64 v) {
@@ -1311,18 +1336,17 @@ struct A64Emitter : Emitter {
   }
 
   RIVR_NOINLINE void addImm(bool sub, u32 rd, u32 rn, i64 v, bool w32 = false, bool setf = false) {
-    if (v < 0) {
-      v = -v;
+    u64 uv = v < 0 ? -(u64)v : (u64)v;
+    if (v < 0)
       sub = !sub;
-    }
     u32 sf = setf ? 0x20000000u : 0u;
     u32 base = ((sub ? 0xD1000000 : 0x91000000) | sf) & (w32 ? 0x7fffffffu : ~0u);
-    if (v < 4096)
-      b32(base | (u32)v << 10 | rn << 5 | rd);
-    else if (!(v & 0xfff) && (v >> 12) < 4096)
-      b32(base | 1u << 22 | (u32)(v >> 12) << 10 | rn << 5 | rd);
+    if (uv < 4096)
+      b32(base | (u32)uv << 10 | rn << 5 | rd);
+    else if (!(uv & 0xfff) && (uv >> 12) < 4096)
+      b32(base | 1u << 22 | (u32)(uv >> 12) << 10 | rn << 5 | rd);
     else {
-      li(X15, (u64)v);
+      li(X15, uv);
       // extended register (uxtx, or uxtw for W), 31 = SP
       u32 x = (w32 ? (sub ? 0x4B204000 : 0x0B204000) : (sub ? 0xCB206000 : 0x8B206000)) | sf;
       b32(x | X15 << 16 | rn << 5 | rd);
@@ -1944,6 +1968,54 @@ struct A64Emitter : Emitter {
       invert(x);
       enc(x.op, x.imm, 8);
       b32(0x14000000 | (u32)(((d - 4) >> 2) & 0x3ffffff));
+      break;
+    }
+    case ATOMIC_RMW: {
+      if (m.imm == 0xf0) {
+        b32(0xD5033BBF);  // dmb ish
+        break;
+      }
+      u32 sz = m.aux;
+      u32 sb = sz == 1 ? 0u : sz == 2 ? 1u
+                          : sz == 4   ? 2u
+                                      : 3u;
+      u32 sf = sz == 8 ? 0x80000000u : 0u;
+      b32(sb << 30 | 0x085FFC00u | 0u << 5 | 2u);  // ldaxr{b,h,,} w2/x2, [x0]
+      if (m.imm == 0x00)
+        b32(sf | 0x0B000000u | 1u << 16 | 2u << 5 | 3u);  // add w3/x3, w2/x2, w1/x1
+      else if (m.imm == 0x40)
+        b32(sf | 0x2A000000u | 1u << 16 | 2u << 5 | 3u);  // orr
+      else if (m.imm == 0x50)
+        b32(sf | 0x0A000000u | 1u << 16 | 2u << 5 | 3u);  // and
+      else if (m.imm == 0xa0)
+        b32(sf | 0x4A000000u | 1u << 16 | 2u << 5 | 3u);  // eor
+      else
+        b32(sf | 0x2A0003E0u | 1u << 16 | 3u);                // mov w3/x3, w1/x1
+      b32(sb << 30 | 0x0800FC00u | 4u << 16 | 0u << 5 | 3u);  // stlxr{b,h,,} w4, w3/x3, [x0]
+      b32(0x35000000u | (((u32)(-3) & 0x7ffffu) << 5) | 4u);  // cbnz w4, -12
+      b32(0xAA0003E0u | 2u << 16 | 0u);                       // mov x0, x2
+      break;
+    }
+    case ATOMIC_CAS: {
+      u32 sz = m.aux;
+      u32 sb = sz == 1 ? 0u : sz == 2 ? 1u
+                          : sz == 4   ? 2u
+                                      : 3u;
+      u32 sf = sz == 8 ? 0x80000000u : 0u;
+      u32 cmpReg = 1u;
+      if (sz == 1) {
+        b32(0x53001C00u | 1u << 5 | 5u);  // uxtb w5, w1
+        cmpReg = 5u;
+      } else if (sz == 2) {
+        b32(0x53003C00u | 1u << 5 | 5u);  // uxth w5, w1
+        cmpReg = 5u;
+      }
+      b32(sb << 30 | 0x085FFC00u | 0u << 5 | 3u);             // ldaxr{b,h,,} w3/x3, [x0]
+      b32(sf | 0x6B00001Fu | cmpReg << 16 | 3u << 5);         // cmp w3/x3, cmpReg
+      b32(0x54000001u | (3u << 5));                           // b.ne +12
+      b32(sb << 30 | 0x0800FC00u | 4u << 16 | 0u << 5 | 2u);  // stlxr{b,h,,} w4, w2/x2, [x0]
+      b32(0x35000000u | (((u32)(-4) & 0x7ffffu) << 5) | 4u);  // cbnz w4, -16
+      b32(0xAA0003E0u | 3u << 16 | 0u);                       // mov x0, x3
       break;
     }
     case SVC:

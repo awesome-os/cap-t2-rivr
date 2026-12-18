@@ -2121,6 +2121,31 @@ struct Sel : ISel {
     case ::Op::Func: break;
     case ::Op::CallRes: putMov(v(i), argReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putMov(v(i), SP); break;
+    case ::Op::AtomicRmw: {
+      if (i->imm == 0xf0) {
+        MInst& m = putP(ATOMIC_RMW);
+        m.imm = 0xf0;
+        break;
+      }
+      u32 ptr = reg(a), val = reg(b);
+      putMov(A0, ptr);
+      putMov(A0 + 1, val);
+      MInst& m = putP(ATOMIC_RMW);
+      m.aux = i->size;
+      m.imm = i->imm;
+      putMov(v(i), A0);
+      break;
+    }
+    case ::Op::AtomicCmpXchg: {
+      u32 ptr = reg(a), exp = reg(b), des = reg(i->args[2]);
+      putMov(A0, ptr);
+      putMov(A0 + 1, exp);
+      putMov(A0 + 2, des);
+      MInst& m = putP(ATOMIC_CAS);
+      m.aux = i->size;
+      putMov(v(i), A0);
+      break;
+    }
     case ::Op::Fp: putMov(v(i), S0); break;
     case ::Op::Arg: {
       const ArgLoc& l = paramLoc(i);

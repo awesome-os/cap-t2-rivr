@@ -2341,11 +2341,12 @@ struct X64Emitter : Emitter {
   }
 
   // byte operands of regs 4-7 need a REX prefix to mean spl/bpl/sil/dil
-  RIVR_NOINLINE void rex(bool w, u32 reg, u32 base, bool byteRegs = false, u32 index = 0) {
+  // byteRegs: bit 0 = reg is a byte register, bit 1 = base/rm is a byte register
+  RIVR_NOINLINE void rex(bool w, u32 reg, u32 base, u32 byteRegs = 0, u32 index = 0) {
     if (m32)
       return;
     u8 r = 0x40 | (w ? 8 : 0) | ((reg >> 3) & 1) << 2 | ((index >> 3) & 1) << 1 | ((base >> 3) & 1);
-    if (r != 0x40 || (byteRegs && ((reg >= 4 && reg < 8) || (base >= 4 && base < 8))))
+    if (r != 0x40 || ((byteRegs & 1) && reg >= 4 && reg < 8) || ((byteRegs & 2) && base >= 4 && base < 8))
       b8(r);
   }
   void modrr(u32 reg, u32 rm) { b8(0xC0 | (reg & 7) << 3 | (rm & 7)); }
@@ -2419,7 +2420,7 @@ struct X64Emitter : Emitter {
       u32 pp = ppTab[ppc];
       if (pp && !(aux & X_MMX))
         b8(pp);
-      rex(aux & X_W, reg, rmr, false, x);
+      rex(aux & X_W, reg, rmr, 0, x);
       b8(0x0F);
       if (map == 2)
         b8(0x38);
@@ -2463,6 +2464,8 @@ struct X64Emitter : Emitter {
   RIVR_NOINLINE void modmem(u32 reg, u32 base, i64 disp) {
     if (pcrel) {
       if (xreg != NONE) {
+        if ((xreg & 15) == 4)
+          fatal("internal: rsp as index");
         b8(2 << 6 | (reg & 7) << 3 | 4);
         b8(xshift << 6 | (xreg & 7) << 3 | (base & 7));
       } else {
@@ -2475,6 +2478,8 @@ struct X64Emitter : Emitter {
       return;
     }
     if (data && m32 && xreg != NONE) {
+      if ((xreg & 15) == 4)
+        fatal("internal: rsp as index");
       b8((reg & 7) << 3 | 4);
       b8(xshift << 6 | (xreg & 7) << 3 | 5);
       reloc(REL_ABS32, RS_DATA, dataSym, disp);
@@ -2510,8 +2515,11 @@ struct X64Emitter : Emitter {
     }
     if (mod == 1)
       b8((u32)disp);
-    else if (mod == 2)
+    else if (mod == 2) {
+      if (!fits32(disp))
+        fatal("displacement out of range in '%s'", S(f.name));
       b32((u32)disp);
+    }
   }
   RIVR_NOINLINE void emitOp(u32 op) {
     if (op >> 16)
@@ -2524,14 +2532,14 @@ struct X64Emitter : Emitter {
   RIVR_NOINLINE void rr(u32 pre, bool w, u32 op, u32 reg, u32 rm, bool byteRegs = false) {
     if (pre)
       b8(pre);
-    rex(w, reg, rm, byteRegs);
+    rex(w, reg, rm, byteRegs ? 3u : 0u);
     emitOp(op);
     modrr(reg, rm);
   }
   RIVR_NOINLINE void rm(u32 pre, bool w, u32 op, u32 reg, u32 base, i64 disp, bool byteRegs = false) {
     if (pre)
       b8(pre);
-    rex(w, reg, base, byteRegs, xreg != NONE ? xreg : 0);
+    rex(w, reg, base, byteRegs ? 1u : 0u, xreg != NONE ? xreg : 0);
     emitOp(op);
     modmem(reg, base, disp);
   }
@@ -3319,6 +3327,8 @@ struct X64Emitter : Emitter {
       break;
     case ATOMIC_CAS: {
       u32 sz = m.aux;
+      if (m32 && sz == 8)
+        fatal("internal: 64-bit atomic on i386");
       b8(0xF0);
       if (sz == 2)
         b8(0x66);
@@ -3340,6 +3350,8 @@ struct X64Emitter : Emitter {
     }
     case ATOMIC_RMW: {
       u32 sz = m.aux;
+      if (m32 && sz == 8)
+        fatal("internal: 64-bit atomic on i386");
       if (m.imm == 0x00 || m.imm == 0xe0) {
         if (sz == 8)
           b8(0x48);

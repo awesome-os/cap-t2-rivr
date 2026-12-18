@@ -736,14 +736,29 @@ struct SparcEmitter : Emitter {
         fatal("branch out of range in '%s'", S(f.name));
       return 0;
     }
-    if (m.op == BPR)
-      return fitsDisp(d, 16) ? 0 : 1;
+    if (m.op == BPR) {
+      if (fitsDisp(d, 16))
+        return 0;
+      if (!fitsDisp(d - 8, 22))
+        fatal("branch out of range in '%s'", S(f.name));
+      return 1;
+    }
     // CBcond reaches +-2 KB, beyond that cmp and b<cc> (1), an inverted
     // one over ba (2)
-    if (m.op == CBCOND)
-      return fitsDisp(d, 10) ? 0 : fitsDisp(d - 4, m.imm & CC_X ? 19 : 22) ? 1
-                                                                           : 2;
-    return fitsDisp(d, m.imm & CC_X ? 19 : 22) ? 0 : 1;
+    if (m.op == CBCOND) {
+      if (fitsDisp(d, 10))
+        return 0;
+      if (fitsDisp(d - 4, m.imm & CC_X ? 19 : 22))
+        return 1;
+      if (!fitsDisp(d - 12, 22))
+        fatal("branch out of range in '%s'", S(f.name));
+      return 2;
+    }
+    if (fitsDisp(d, m.imm & CC_X ? 19 : 22))
+      return 0;
+    if (!fitsDisp(d - 8, 22))
+      fatal("branch out of range in '%s'", S(f.name));
+    return 1;
   }
   // CBcond should not follow another transfer, CBconds in sequence separated
   // by nops (Oracle SPARC Architecture 2011, CBcond programming note); a

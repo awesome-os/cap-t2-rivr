@@ -272,7 +272,7 @@ bool ARM32::enableExt(std::string_view name) {
     vec.splatLocal = true;
     for (u32 k = 0; k < 3; k++)
       vec.caps[k] = VC_INT | VC_MUL | VC_ROT | VC_CMP | VC_LT | VC_ABS | VC_SMIN | VC_UMIN | (k ? (u32)VC_WIDEN : 0u);
-    vec.caps[4] = VC_FADD | VC_FMUL;
+    vec.caps[4] = VC_FADD | VC_FMUL | VC_LOGIC;
     for (u32 r = Q8; r < Q0 + 16; r++) {
       ri.cls[r] = RC_VEC;
       if (r < Q0 + 14) {
@@ -1272,17 +1272,21 @@ struct A32Emitter : Emitter {
       dpi(op == DP_ADD ? DP_SUB : DP_ADD, d, n, (u32)e, cond, s);
       return;
     }
-    if (op == DP_SUB)
-      v = -v;
     if (d == n && d == R12) {
-      for (u32 s = 0; s < 32; s += 8)
-        if (u32 part = v & (0xffu << s))
-          dpi(DP_ADD, d, d, (u32)armImm(part), cond);
+      if (op == DP_SUB)
+        v = -v;
+      u32 last = 0;
+      for (u32 sh = 0; sh < 32; sh += 8)
+        if (v & (0xffu << sh))
+          last = sh;
+      for (u32 sh = 0; sh < 32; sh += 8)
+        if (u32 part = v & (0xffu << sh))
+          dpi(DP_ADD, d, d, (u32)armImm(part), cond, sh == last ? s : 0);
       return;
     }
     u32 t = d != n && d != SP ? d : R12;
     li(t, v, cond);
-    dpr(DP_ADD, d, n, t, 0, cond);
+    dpr(op, d, n, t, 0, cond, s);
   }
 
   // a temporary for an offset that does not fit (only of frame accesses):
@@ -1306,7 +1310,8 @@ struct A32Emitter : Emitter {
       return;
     }
     i64 o = m.imm;
-    u32 u = o >= 0, a = (u32)(o >= 0 ? o : -o);
+    u64 ao = o >= 0 ? (u64)o : -(u64)o;
+    u32 u = o >= 0, a = (u32)ao;
     // post-indexed: P 0, pre-indexed: P 1 and W 1
     if (m.aux & AUX_UREG) {
       w(cond, (m.aux & AUX_PRE ? 0x07200000u : 0x06000000u) | 1u << 23 | bits | n << 16 | t << 12 | m.r[m.nd + m.nu - 1]);
@@ -1316,7 +1321,7 @@ struct A32Emitter : Emitter {
       w(cond, (m.aux & AUX_PRE ? 0x05200000u : 0x04000000u) | u << 23 | bits | n << 16 | t << 12 | a);
       return;
     }
-    if (a <= 4095) {
+    if (ao <= 4095) {
       w(cond, 0x05000000 | u << 23 | bits | n << 16 | t << 12 | a);
       return;
     }
@@ -1331,7 +1336,8 @@ struct A32Emitter : Emitter {
       return;
     }
     i64 o = m.imm;
-    u32 u = o >= 0, a = (u32)(o >= 0 ? o : -o);
+    u64 ao = o >= 0 ? (u64)o : -(u64)o;
+    u32 u = o >= 0, a = (u32)ao;
     if (m.aux & AUX_UREG) {
       w(cond, (m.aux & AUX_PRE ? 0x01200090u : 0x00000090u) | 1u << 23 | bits | n << 16 | t << 12 | m.r[m.nd + m.nu - 1]);
       return;
@@ -1340,7 +1346,7 @@ struct A32Emitter : Emitter {
       w(cond, (m.aux & AUX_PRE ? 0x01600090u : 0x00400090u) | u << 23 | bits | n << 16 | t << 12 | (a >> 4) << 8 | (a & 15));
       return;
     }
-    if (a <= 255) {
+    if (ao <= 255) {
       w(cond, 0x01400090 | u << 23 | bits | n << 16 | t << 12 | (a >> 4) << 8 | (a & 15));
       return;
     }
@@ -1355,8 +1361,9 @@ struct A32Emitter : Emitter {
       w(cond, (m.aux & AUX_PRE ? 0x0D200A00u : 0x0CA00A00u) | bits | n << 16 | (bits & 0x100 ? 2 : 1));
       return;
     }
-    u32 u = o >= 0, a = (u32)(o >= 0 ? o : -o);
-    if (a <= 1020 && !(a & 3)) {
+    u64 ao = o >= 0 ? (u64)o : -(u64)o;
+    u32 u = o >= 0, a = (u32)ao;
+    if (ao <= 1020 && !(ao & 3)) {
       w(cond, 0x0D000A00 | u << 23 | bits | n << 16 | a >> 2);
       return;
     }
