@@ -1808,6 +1808,11 @@ struct Vectorizer : VecBase {
   // the accumulator's identity in lanes: all ones for And, else zero
   // (+0.0 for float sums: reassociation ignores the sign of zero, as GCC's)
   RIVR_NOINLINE Inst* ident(const Red& r) {
+    if (!isFloat(r) && r.minMax()) {
+      u64 top = 1ull << (8 * S - 1);
+      bool sg = r.mm == Op::SMin || r.mm == Op::SMax, max = r.mm == Op::SMax || r.mm == Op::UMax;
+      return mkV(G, Op::VSplat, k(G, max ? (sg ? -(i64)top : 0) : (i64)(sg ? top - 1 : 2 * top - 1)));
+    }
     if (!isFloat(r))
       return make(G, Op::VSplat, aty(r), k(G, r.op->op == Op::And ? -1 : 0));
     Inst* z = make(G, Op::Const, r.phi->ty);
@@ -1817,7 +1822,7 @@ struct Vectorizer : VecBase {
   // scalar min or max(x, acc): acc unless x is beyond it (FMin, FMax), by the
   // bits where the target has no such operation
   RIVR_NOINLINE Inst* minMax(Block* b, Op op, u8 ty, Inst* x, Inst* acc) {
-    if (M.features & FT_FMINMAX)
+    if (!isFloatTy(ty) || (M.features & FT_FMINMAX))
       return make(b, op, ty, x, acc);
     bool max = op == Op::FMax;
     Inst *lt = mkW(b, Op::FLt, max ? acc : x, max ? x : acc), *a = mkW(b, Op::Bitcast, acc);
@@ -1828,13 +1833,15 @@ struct Vectorizer : VecBase {
     return r.minMax() ? minMax(b, r.mm, ty, x, acc) : make(b, comb(r), ty, acc, x);
   }
   // root = x < r ? x : r or r < x ? x : r (<=: the same but for zeros'
-  // signs): FMin or FMax, a select, or a join after blocks of branches only
+  // signs): FMin or FMax, a select, or a join after blocks of branches only;
+  // integers by SMin, SMax, UMin, UMax and signed or unsigned compares
   RIVR_NOINLINE bool minMaxReduction(Inst* r) {
     Inst *u = r->args[pb], *c = nullptr, *x = nullptr;
-    if (!M.minMax || !inBody(u) || !always(u->bb) || role[u->id] || u == r)
+    bool fl = isFloatTy(r->ty);
+    if ((fl && !M.minMax) || !inBody(u) || !always(u->bb) || role[u->id] || u == r)
       return false;
     Red red{r, u, nullptr, u, nullptr};
-    if (u->op == Op::FMin || u->op == Op::FMax) {
+    if (fl ? u->op == Op::FMin || u->op == Op::FMax : u->op == Op::SMin || u->op == Op::SMax || u->op == Op::UMin || u->op == Op::UMax) {
       if ((u->args[0] == r) == (u->args[1] == r))
         return false;
       x = u->args[u->args[0] == r];
@@ -1876,13 +1883,17 @@ struct Vectorizer : VecBase {
       return false;
     }
     if (c) {
-      if ((c->op != Op::FLt && c->op != Op::FLe) || !inBody(c) || role[c->id] ||
+      bool sg = c->op == Op::LtS || c->op == Op::LeS;
+      if ((fl ? c->op != Op::FLt && c->op != Op::FLe : !sg && c->op != Op::LtU && c->op != Op::LeU) || !inBody(c) || role[c->id] ||
           !((c->args[0] == r && c->args[1] == x) || (c->args[0] == x && c->args[1] == r)))
         return false;
       for (Inst* i : c->users)
         if (!dbg(i) && i != u && i->op != Op::CondBr)
           return false;
-      red.mm = c->args[0] == r ? Op::FMax : Op::FMin;
+      bool max = c->args[0] == r;
+      red.mm = fl ? (max ? Op::FMax : Op::FMin) : sg ? (max ? Op::SMax : Op::SMin)
+                                              : max  ? Op::UMax
+                                                     : Op::UMin;
     }
     if (x == r || !x)
       return false;
@@ -1892,7 +1903,7 @@ struct Vectorizer : VecBase {
     for (Inst* i : u->users)
       if (!dbg(i) && i != r)
         return false;
-    if (!(M.features & FT_FMINMAX) && 8 * (r->ty == IT_F32 ? 4u : 8u) > M.wordBits)
+    if (fl && !(M.features & FT_FMINMAX) && 8 * (r->ty == IT_F32 ? 4u : 8u) > M.wordBits)
       return false;
     red.with = x;
     role[r->id] = 4;
@@ -1924,7 +1935,7 @@ struct Vectorizer : VecBase {
   RIVR_NOINLINE bool reduction(Inst* r, const Vec<DepCand>& deps) {
     bool fl = (r->ty == IT_F32 || r->ty == IT_F64) &&
               (M.assoc || (U.caps[(r->ty == IT_F32 ? IT_VF32 : IT_VF64) - IT_V8] & VC_OREDF));
-    if ((r->ty == IT_F32 || r->ty == IT_F64) && minMaxReduction(r))
+    if ((r->ty == IT_F32 || r->ty == IT_F64 || r->ty == IT_W) && minMaxReduction(r))
       return true;
     if (r->ty != IT_W && !fl)
       return false;
@@ -2058,6 +2069,14 @@ struct Vectorizer : VecBase {
           return false;
         continue;
       }
+      // integer minima and maxima: values that fit the lanes as the compare reads
+      // them (fixed width: whole vectors only, the lanes' extreme to start)
+      if (r.minMax()) {
+        bool sg = r.mm == Op::SMin || r.mm == Op::SMax;
+        if (!U.bytes || !(c & (sg ? VC_SMIN : VC_UMIN)) || bits >= M.wordBits || !fits(range(r.with), bits, sg))
+          return false;
+        continue;
+      }
       // a sum of bytes into wider accumulator lanes (VAccW) adds no lanes itself
       bool wide = r.op->op == Op::Add && S == 1 && U.accw && U.bytes && bits < M.wordBits;
       if (isVecFloat(lane) || (!(c & (add ? VC_ADD : VC_LOGIC)) && !wide) || (!U.bytes && !(c & VC_RED)))
@@ -2094,8 +2113,8 @@ struct Vectorizer : VecBase {
       if (reds[q].op->op != Op::Add)
         return false;
     for (Inst* x : seq)
-      if (role[x->id] == 5 && x->op != Op::Phi && x->op != Op::Select && !isExt(x) && x->op != Op::Add && x->op != Op::Sub &&
-          !isVecFloat(lane) && 8 * S < M.wordBits && !fits(range(redX(x)), 8 * S, false))
+      if (role[x->id] == 5 && !reds[chain[x->id]].minMax() && x->op != Op::Phi && x->op != Op::Select && !isExt(x) && x->op != Op::Add &&
+          x->op != Op::Sub && !isVecFloat(lane) && 8 * S < M.wordBits && !fits(range(redX(x)), 8 * S, false))
         return false;
     return true;
   }
@@ -3773,6 +3792,7 @@ struct Vectorizer : VecBase {
       u8 ty = isVecFloat(lane) ? laneTy(lane) : (u8)IT_W;
       Inst* l = make(b, Op::Load, ty, j ? make(b, Op::Add, IT_W, s, k(b, j * S)) : s);
       l->size = (u8)S;
+      l->sign = comb == Op::SMin || comb == Op::SMax;
       v = !v ? l : comb == Op::FMin || comb == Op::FMax ? minMax(b, comb, ty, l, v)
                                                         : make(b, comb, ty, v, l);
     }
@@ -4912,6 +4932,10 @@ struct Vectorizer : VecBase {
           v = dotOnly() ? r.acc : lanes(cur, r);
           if (!isFloat(r) || r.minMax() || r.wide->op != Op::Const || r.wide->imm)
             v = join(cur, r, isFloat(r) ? r.phi->ty : (u8)IT_W, r.wide, v);
+          // an integer extreme only where a vector step ran (the lanes' start is no
+          // identity of every word)
+          if (!isFloat(r) && r.minMax())
+            v = make(cur, Op::Select, IT_W, mkW(cur, Op::Ne, i, iStart), v, r.wide);
         }
       }
       if (r.ext) {

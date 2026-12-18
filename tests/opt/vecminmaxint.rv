@@ -1,0 +1,124 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// exit: 0
+// modes: cpu ext
+// integer minima and maxima of loops in vector lanes (SMin, SMax, UMin,
+// UMax, selects and branches): bytes, halves and words, signed and unsigned,
+// elements at the lanes' extremes, starts beyond the lanes' range, counts
+// without a vector step; the reference through an index array (no lanes)
+// ir-target: x86-64
+// ir-flags: --cpu x86-64-v2
+// asm: pmaxub
+// asm: pminsd
+// asm: pmaxsw
+
+const isize N = 203;
+
+[N]u8 ub;
+[N]i8 sb;
+[N]u16 uh;
+[N]i16 sh;
+[N]i32 sw;
+[N]u32 uw;
+[N]isize ix;
+
+fn u8 maxub(*u8 a, isize n) {
+    u8 m = 0;
+    for (isize i = 0; i < n; i += 1)
+        if (a[i] > m)
+            m = a[i];
+    m
+}
+
+fn i32 minsb(*i8 a, isize n, i32 m) {
+    for (isize i = 0; i < n; i += 1)
+        m = if (a[i] as i32 < m) a[i] as i32 else m;
+    m
+}
+
+fn i32 maxsb(*i8 a, isize n, i32 m) {
+    for (isize i = 0; i < n; i += 1)
+        m = max(m, a[i] as i32);
+    m
+}
+
+fn u16 minuh(*u16 a, isize n) {
+    u16 m = 65535;
+    for (isize i = 0; i < n; i += 1)
+        m = min(m, a[i]);
+    m
+}
+
+fn i16 maxsh(*i16 a, isize n) {
+    i16 m = -32768;
+    for (isize i = 0; i < n; i += 1)
+        if (a[i] > m)
+            m = a[i];
+    m
+}
+
+fn i32 minsw(*i32 a, isize n) {
+    i32 m = 2147483647;
+    for (isize i = 0; i < n; i += 1)
+        m = if (a[i] < m) a[i] else m;
+    m
+}
+
+fn u32 maxuw(*u32 a, isize n) {
+    u32 m = 0;
+    for (isize i = 0; i < n; i += 1)
+        m = max(m, a[i]);
+    m
+}
+
+fn isize main() {
+    isize bad = 0;
+    for (isize k = 0; k < 4; k += 1) {
+        for (isize i = 0; i < N; i += 1) {
+            isize v = (i * 7919 + k * 104729) % 65536;
+            ub[i] = v as u8;
+            sb[i] = v as i8;
+            uh[i] = v as u16;
+            sh[i] = v as i16;
+            sw[i] = (v * 65599 - 2147483) as i32;
+            uw[i] = (v * 65599) as u32;
+            ix[i] = i;
+        }
+        // the extremes somewhere in the middle
+        if k == 1 {
+            ub[100] = 255;
+            sb[101] = -128;
+            sb[57] = 127;
+            uh[102] = 0;
+            sh[103] = 32767;
+            sw[104] = -2147483648;
+            uw[105] = 4294967295;
+        }
+        for (isize n = 0; n <= N; n += if (n < 40) 1 else 23) {
+            u8 e8 = 0;
+            i32 en = 1000, ex = -1000;
+            u16 e16 = 65535;
+            i16 f16 = -32768;
+            i32 e32 = 2147483647;
+            u32 f32 = 0;
+            for (isize j = 0; j < n; j += 1) {
+                isize i = ix[j];
+                e8 = max(e8, ub[i]);
+                en = min(en, sb[i] as i32);
+                ex = max(ex, sb[i] as i32);
+                e16 = min(e16, uh[i]);
+                f16 = max(f16, sh[i]);
+                e32 = min(e32, sw[i]);
+                f32 = max(f32, uw[i]);
+            }
+            bad += (maxub(&ub[0], n) != e8) as isize;
+            bad += (minsb(&sb[0], n, 1000) != en) as isize;
+            bad += (maxsb(&sb[0], n, -1000) != ex) as isize;
+            bad += (minuh(&uh[0], n) != e16) as isize;
+            bad += (maxsh(&sh[0], n) != f16) as isize;
+            bad += (minsw(&sw[0], n) != e32) as isize;
+            bad += (maxuw(&uw[0], n) != f32) as isize;
+        }
+    }
+    bad
+}
