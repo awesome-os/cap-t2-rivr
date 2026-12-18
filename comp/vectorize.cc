@@ -1885,6 +1885,18 @@ struct Vectorizer : VecBase {
     Inst* d = mkW(b, Op::And, mkW(b, Op::Xor, mkW(b, Op::Bitcast, x), a), mkW(b, Op::Sub, k(b, 0), lt));
     return make(b, Op::Bitcast, ty, mkW(b, Op::Xor, a, d));
   }
+  // a VRed's word, modulo the lanes' width: logic and unsigned extremes clear
+  // the bits above, signed extremes extend the sign
+  RIVR_NOINLINE Inst* redWord(Block* b, const Red& r, Inst* s) {
+    Op op = comb(r);
+    if (op == Op::Add || isFloat(r) || 8 * S >= M.wordBits)
+      return s;
+    if (op != Op::SMin && op != Op::SMax)
+      return mkW(b, Op::And, s, k(b, (i64)((1ull << (8 * S)) - 1)));
+    Inst* x = mkW(b, Op::SExt, s);
+    x->imm = 8 * S;
+    return x;
+  }
   RIVR_NOINLINE Inst* join(Block* b, const Red& r, u8 ty, Inst* acc, Inst* x) {
     return r.minMax() ? minMax(b, r.mm, ty, x, acc) : make(b, comb(r), ty, acc, x);
   }
@@ -2129,7 +2141,7 @@ struct Vectorizer : VecBase {
       // them (fixed width: whole vectors only, the lanes' extreme to start)
       if (r.minMax()) {
         bool sg = r.mm == Op::SMin || r.mm == Op::SMax;
-        if (!U.bytes || !(c & (sg ? VC_SMIN : VC_UMIN)) || bits >= M.wordBits || !fits(range(r.with), bits, sg))
+        if ((!U.bytes && !U.redMax) || !(c & (sg ? VC_SMIN : VC_UMIN)) || bits >= M.wordBits || !fits(range(r.with), bits, sg))
           return false;
         continue;
       }
@@ -3691,9 +3703,7 @@ struct Vectorizer : VecBase {
     Inst* s = make(b, Op::VRed, ty, v, curVl);
     s->imm = (i64)comb(r);
     s->aux = flushAt ? 1 : 0;
-    // VRed is modulo the lanes' width: logic operations clear the bits above
-    if (op != Op::Add && op != Op::Sub && !isFloat(r) && 8 * S < M.wordBits)
-      s = mkW(b, Op::And, s, k(b, (i64)((1ull << (8 * S)) - 1)));
+    s = redWord(b, r, s);
     r.acc = r.minMax() ? minMax(b, op, ty, s, r.acc) : make(b, op, ty, r.acc, s);
   }
 
@@ -4457,9 +4467,7 @@ struct Vectorizer : VecBase {
       u8 ty = isFloat(r) ? r.phi->ty : (u8)IT_W;
       Inst* s = make(lxit, Op::VRed, ty, t0, lv);
       s->imm = (i64)comb(r);
-      if (r.op->op != Op::Add && r.op->op != Op::Sub && !isFloat(r) && 8 * S < M.wordBits)
-        s = mkW(lxit, Op::And, s, k(lxit, (i64)((1ull << (8 * S)) - 1)));
-      wout[q] = join(lxit, r, ty, r.wide, s);
+      wout[q] = join(lxit, r, ty, r.wide, redWord(lxit, r, s));
     }
     br(lxit, exit);
   }
