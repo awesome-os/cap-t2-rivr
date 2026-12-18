@@ -367,6 +367,10 @@ pub fn bool tls_connect(i64 fd, Str host, *TlsConn c) {
     c.established = c.closed = false;
     c.alpn_len = 0;
     c.err = null;
+    if !c.insecure && host.n == 0 {
+        c.err = "empty hostname for TLS verification";
+        return false;
+    }
 
     [32]u8 client_random, server_random;
     if !rand_bytes(&client_random[0], sizeof(client_random)) {
@@ -679,6 +683,10 @@ pub fn bool tls13_connect(i64 fd, Str host, *TlsConn c) {
         c.err = "invalid host name";
         return false;
     }
+    if !c.insecure && host.n == 0 {
+        c.err = "empty hostname for TLS verification";
+        return false;
+    }
 
     [32]u8 client_rand, priv_key, pub_key;
     if !rand_bytes(&client_rand[0], 32) || !rand_bytes(&priv_key[0], 32) {
@@ -978,10 +986,10 @@ pub fn i64 tls_write(*TlsConn c, *u8 buf, isize n) {
     off as i64
 }
 
-// read up to n plaintext bytes; returns >0 bytes, 0 on EOF/close_notify, -1 on error
+// read up to n plaintext bytes; returns >0 bytes, 0 on close_notify, -1 on error or truncation
 pub fn i64 tls_read(*TlsConn c, *u8 buf, isize n) {
     if (!c.established || n <= 0)
-        return if (c.closed) 0 else -1;
+        return if (c.closed && c.err == null) 0 else -1;
     if c.rpos < c.rlen {
         isize avail = c.rlen - c.rpos, take = if (n < avail) n else avail;
         mem_copy(buf, &c.rbuf[c.rpos], take);
@@ -989,15 +997,16 @@ pub fn i64 tls_read(*TlsConn c, *u8 buf, isize n) {
         return take as i64;
     }
     if (c.closed)
-        return 0;
+        return if (c.err == null) 0 else -1;
 
     while true {
         u8 ctype = 0;
         isize pt_len = 0;
         i64 r = recv_record_enc(c, &ctype, &c.rbuf[0], &pt_len);
         if r == 0 {
+            c.err = "TLS connection truncated without close_notify";
             c.closed = true;
-            return 0;
+            return -1;
         }
         if r < 0 {
             c.err = "TLS record decrypt failed";

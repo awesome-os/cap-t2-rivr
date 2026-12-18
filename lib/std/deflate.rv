@@ -393,7 +393,7 @@ pub struct Inflate {
     isize op, olo, flushed;  // olo: the stream's first byte, distances reach no further
     u64 bb;                  // the bit buffer, the next bits of the input least significant
     u32 bc;                  // its count; the bits above it are the input's next too
-    i64 fd, out_fd, rerr, werr;
+    i64 fd, out_fd, rerr, werr, max_out, total_out;
     bool eof;
     InflateErr err;
     u32 crc, size;
@@ -409,7 +409,7 @@ pub struct Inflate {
     }
 
     fn reset() {
-        rerr = werr = 0;
+        rerr = werr = total_out = 0;
         eof = false;
         ip = iend = op = olo = flushed = 0;
         bb = 0;
@@ -423,6 +423,7 @@ pub struct Inflate {
         dst = null;
         fd = in_f;
         out_fd = out_f;
+        max_out = -1;
         reset();
     }
 
@@ -432,6 +433,7 @@ pub struct Inflate {
         src_len = len;
         dst = out_s;
         fd = out_fd = -1;
+        max_out = -1;
         reset();
     }
 
@@ -510,6 +512,12 @@ pub struct Inflate {
         isize n = op - flushed;
         if (n == 0)
             return;
+        if max_out >= 0 && n as i64 > max_out - total_out {
+            err = InflateErr.Data;
+            flushed = op;
+            return;
+        }
+        total_out += n as i64;
         crc = crc32_update(crc, &out[flushed], n);
         size += n as u32;
         if (dst != null)
@@ -1340,8 +1348,8 @@ pub fn bool deflate(*u8 src, isize src_len, *String dst) {
     true
 }
 
-// decompress raw DEFLATE stream src[0..src_len) into dst
-pub fn bool inflate(*u8 src, isize src_len, *String dst) {
+// decompress raw DEFLATE stream src[0..src_len) into dst, failing if output exceeds max_out
+pub fn bool inflate_limit(*u8 src, isize src_len, *String dst, i64 max_out) {
     *Inflate z = alloc(sizeof(Inflate) as i64) as *Inflate;
     if (z == null)
         return false;
@@ -1357,5 +1365,10 @@ pub fn bool inflate(*u8 src, isize src_len, *String dst) {
     defer free(z.out);
     z.init_fixed();
     z.start_mem(src, src_len, dst);
+    z.max_out = max_out;
     z.inflate_stream() == InflateErr.None
 }
+
+// decompress raw DEFLATE stream src[0..src_len) into dst
+pub fn bool inflate(*u8 src, isize src_len, *String dst) return inflate_limit(src, src_len, dst,
+    -1);

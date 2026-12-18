@@ -185,7 +185,7 @@ fn bool decompress_entry(*u8 p, isize n, *CdEntry e, *String out) {
         if (e.comp_size > 0)
             out.append(&p[idoff], e.comp_size as isize);
     } else if e.method == METHOD_DEFLATE {
-        if (!inflate(&p[idoff], e.comp_size as isize, out))
+        if (!inflate_limit(&p[idoff], e.comp_size as isize, out, e.uncomp_size as i64))
             return false;
     } else {
         return false;

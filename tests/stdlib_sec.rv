@@ -1,0 +1,303 @@
+// Security and protocol hardening tests for std.http2, std.deflate, std.tls,
+// std.regex, and std.crypto.x509
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+// not-on: avr i860 bfin
+
+import std.crypto.x509;
+import std.deflate;
+import std.http2;
+import std.int;
+import std.regex;
+import std.string;
+import std.sys;
+import std.tls;
+import std.vector;
+
+fn der_push_len(*Vec<u8> out, isize n) {
+    if n < 0x80 {
+        out.push(n as u8);
+    } else if n < 0x100 {
+        out.push(0x81);
+        out.push(n as u8);
+    } else {
+        out.push(0x82);
+        out.push((n >> 8) as u8);
+        out.push((n & 0xff) as u8);
+    }
+}
+
+fn der_wrap(*Vec<u8> out, u8 tag, *u8 p, isize n) {
+    out.push(tag);
+    der_push_len(out, n);
+    for (isize i = 0; i < n; i += 1)
+        out.push(p[i]);
+}
+
+fn build_min_cert(*Vec<u8> out, *u8 exp_bytes, isize exp_len, *u8 ext_inner, isize ext_len) {
+    // Minimal v3 X.509 cert with RSA SPKI and optional extensions
+    Vec<u8> tbs;
+    // [0] EXPLICIT INTEGER 2 (v3)
+    const [5]u8 ver = [0xa0, 0x03, 0x02, 0x01, 0x02];
+    for (isize i = 0; i < sizeof(ver) as isize; i += 1)
+        tbs.push(ver[i]);
+    // serialNumber = 1
+    const [3]u8 ser = [0x02, 0x01, 0x01];
+    for (isize i = 0; i < sizeof(ser) as isize; i += 1)
+        tbs.push(ser[i]);
+    // signatureAlgorithm = sha256WithRSAEncryption
+    const [15]u8 salg = [
+        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00,
+    ];
+    for (isize i = 0; i < sizeof(salg) as isize; i += 1)
+        tbs.push(salg[i]);
+    // issuer = CN=example.com
+    const [24]u8 name = [
+        0x30, 0x16, 0x31, 0x14, 0x30, 0x12, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x0b, 'e', 'x', 'a',
+        'm', 'p', 'l', 'e', '.', 'c', 'o', 'm',
+    ];
+    for (isize i = 0; i < sizeof(name) as isize; i += 1)
+        tbs.push(name[i]);
+    // validity: 20200101000000Z .. 20350101000000Z
+    const [32]u8 valid = [
+        0x30, 0x1e, 0x17, 0x0d, '2', '0', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z',
+        0x17, 0x0d, '3', '5', '0', '1', '0', '1', '0', '0', '0', '0', '0', '0', 'Z',
+    ];
+    for (isize i = 0; i < sizeof(valid) as isize; i += 1)
+        tbs.push(valid[i]);
+    // subject = CN=example.com
+    for (isize i = 0; i < sizeof(name) as isize; i += 1)
+        tbs.push(name[i]);
+
+    // SPKI: RSA 1024-bit odd modulus + exp_bytes
+    Vec<u8> rsa_body;
+    [129]u8 mod_bytes;
+    mem_set(&mod_bytes[0], 0, sizeof(mod_bytes));
+    mod_bytes[0] = 0x00;
+    mod_bytes[1] = 0x80;
+    mod_bytes[128] = 0x01;
+    der_wrap(&rsa_body, DER_INTEGER, &mod_bytes[0], sizeof(mod_bytes));
+    der_wrap(&rsa_body, DER_INTEGER, exp_bytes, exp_len);
+    Vec<u8> rsa_seq;
+    der_wrap(&rsa_seq, DER_SEQUENCE, rsa_body.data(), rsa_body.len());
+    Vec<u8> pub_bits;
+    pub_bits.push(0x00);
+    for (isize i = 0; i < rsa_seq.len(); i += 1)
+        pub_bits.push(rsa_seq.data()[i]);
+    Vec<u8> spki_body;
+    const [15]u8 rsa_alg = [
+        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+    ];
+    for (isize i = 0; i < sizeof(rsa_alg) as isize; i += 1)
+        spki_body.push(rsa_alg[i]);
+    der_wrap(&spki_body, DER_BIT_STRING, pub_bits.data(), pub_bits.len());
+    der_wrap(&tbs, DER_SEQUENCE, spki_body.data(), spki_body.len());
+
+    if ext_len > 0 {
+        Vec<u8> exts_seq;
+        der_wrap(&exts_seq, DER_SEQUENCE, ext_inner, ext_len);
+        der_wrap(&tbs, 0xa3, exts_seq.data(), exts_seq.len());
+    }
+
+    Vec<u8> cert_body;
+    der_wrap(&cert_body, DER_SEQUENCE, tbs.data(), tbs.len());
+    for (isize i = 0; i < sizeof(salg) as isize; i += 1)
+        cert_body.push(salg[i]);
+    const [4]u8 dummy_sig = [0x03, 0x02, 0x00, 0x01];
+    for (isize i = 0; i < sizeof(dummy_sig) as isize; i += 1)
+        cert_body.push(dummy_sig[i]);
+
+    out.clear();
+    der_wrap(out, DER_SEQUENCE, cert_body.data(), cert_body.len());
+}
+
+fn isize test_h2_limits() {
+    // 1. HPACK bomb: one 4000-byte dynamic entry repeated 20 times via 1-byte index 62 (0xbe)
+    HpackDecoder dec;
+    dec.init();
+    Vec<u8> blk;
+    blk.push(0x40);  // literal with incremental indexing, new name
+    hpack_encode_int(&blk, 7, 0x00, 1);
+    blk.push('x');
+    hpack_encode_int(&blk, 7, 0x00, 4000);
+    for (isize i = 0; i < 4000; i += 1)
+        blk.push('a');
+    for (isize i = 0; i < 20; i += 1)
+        blk.push(0xbe);
+    H2Response resp;
+    if (dec.decode(blk.data(), blk.len(), &resp))
+        return 10;
+
+    // 2. Normal HPACK header block under limit succeeds
+    dec.init();
+    resp.clear();
+    [2]u8 ok_blk = [0x88, 0x82];  // :status 200, :method GET
+    if (!dec.decode(&ok_blk[0], sizeof(ok_blk), &resp) || resp.status != 200)
+        return 11;
+
+    // 3. SETTINGS length not a multiple of 6 and non-empty SETTINGS ACK rejected
+    H2Conn h2;
+    mem_set(&h2 as *u8, 0, sizeof(H2Conn));
+    [6]u8 bad_set;
+    mem_set(&bad_set[0], 0, sizeof(bad_set));
+    if (h2.handle_control(4, 0, 0, &bad_set[0], 5, 1))
+        return 12;
+    if (h2.handle_control(4, 1, 0, &bad_set[0], 6, 1))
+        return 13;
+
+    // 4. Incoming frame larger than advertised 16384 rejected by read_frame
+    [2]i32 fds;
+    if (pipe(&fds[0]) != 0)
+        return 14;
+    [9]u8 fhdr = [0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];  // len = 16385
+    write(fds[1] as i64, &fhdr[0], sizeof(fhdr) as i64);
+    close(fds[1] as i64);
+    h2.fd = fds[0] as i64;
+    u8 ftype = 0, flags = 0;
+    u32 sid = 0;
+    Vec<u8> payload;
+    bool ok = h2.read_frame(&ftype, &flags, &sid, &payload);
+    close(fds[0] as i64);
+    if (ok)
+        return 15;
+    0
+}
+
+fn isize test_deflate_limit() {
+    const isize BIG = 100 * 1024;
+    String zeros, comp, out;
+    zeros.reserve(BIG);
+    for (isize i = 0; i < BIG; i += 1)
+        zeros.push(0);
+    if (!deflate(zeros.c(), zeros.len(), &comp))
+        return 20;
+    if (inflate_limit(comp.c(), comp.len(), &out, 1024))
+        return 21;
+    if (out.len() > 1024)
+        return 22;
+    out.clear();
+    if (!inflate_limit(comp.c(), comp.len(), &out, BIG as i64) || out.len() != BIG)
+        return 23;
+    0
+}
+
+fn isize test_tls_hardening() {
+    // 1. Empty hostname rejected unless insecure
+    TlsConn c;
+    mem_set(&c as *u8, 0, sizeof(TlsConn));
+    if (tls_connect(-1, Str(""), &c) || c.err == null)
+        return 30;
+    mem_set(&c as *u8, 0, sizeof(TlsConn));
+    if (tls13_connect(-1, Str(""), &c) || c.err == null)
+        return 31;
+
+    // 2. TCP EOF without close_notify reported as error (-1), not clean close (0)
+    [2]i32 fds;
+    if (pipe(&fds[0]) != 0)
+        return 32;
+    close(fds[1] as i64);
+    mem_set(&c as *u8, 0, sizeof(TlsConn));
+    c.fd = fds[0] as i64;
+    c.established = true;
+    [16]u8 buf;
+    i64 r1 = tls_read(&c, &buf[0], sizeof(buf));
+    i64 r2 = tls_read(&c, &buf[0], sizeof(buf));
+    close(fds[0] as i64);
+    if (r1 != -1 || c.err == null || r2 != -1)
+        return 33;
+    0
+}
+
+fn isize test_regex_limits() {
+    // 1. Deeply nested groups rejected cleanly
+    String deep;
+    for (isize i = 0; i < 200; i += 1)
+        deep.push('(');
+    deep.push('a');
+    for (isize i = 0; i < 200; i += 1)
+        deep.push(')');
+    Regex re_deep(deep.view());
+    if (re_deep.error() < 0)
+        return 40;
+
+    // 2. Excessive capture groups rejected cleanly
+    String many;
+    for (isize i = 0; i < 300; i += 1)
+        many.append_c("(a)");
+    Regex re_many(many.view());
+    if (re_many.error() < 0)
+        return 41;
+
+    // 3. Chained POSIX quantifiers rejected cleanly
+    String qchain;
+    qchain.push('a');
+    for (isize i = 0; i < 200; i += 1)
+        qchain.push('*');
+    Regex re_q(qchain.view(), ReMode.Extended);
+    if (re_q.error() < 0)
+        return 42;
+    0
+}
+
+fn isize test_x509_hardening() {
+    // 1. RSA public exponent > 4 bytes (2^32-1) rejected
+    const [5]u8 big_e = [0x01, 0x00, 0x00, 0x00, 0x01];
+    Vec<u8> cert_der;
+    build_min_cert(&cert_der, &big_e[0], sizeof(big_e), null, 0);
+    X509Cert c;
+    if (x509_parse(cert_der.data(), cert_der.len(), &c))
+        return 50;
+
+    // 2. Normal exponent 65537 parses
+    const [3]u8 ok_e = [0x01, 0x00, 0x01];
+    build_min_cert(&cert_der, &ok_e[0], sizeof(ok_e), null, 0);
+    if (!x509_parse(cert_der.data(), cert_der.len(), &c) || c.key_type != X509_KEY_RSA)
+        return 51;
+
+    // 3. EKU = clientAuth only (1.3.6.1.5.5.7.3.2) parsed and rejected for leaf
+    const [21]u8 ext_client_eku = [
+        0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06,
+        0x01, 0x05, 0x05, 0x07, 0x03, 0x02,
+    ];
+    build_min_cert(&cert_der, &ok_e[0], sizeof(ok_e), &ext_client_eku[0], sizeof(ext_client_eku));
+    if (!x509_parse(cert_der.data(), cert_der.len(), &c) || !c.has_eku || c.eku_server_auth ||
+            c.eku_any)
+        return 52;
+    DerSlice ds = { .p = cert_der.data(), .n = cert_der.len() };
+    X509TrustStore empty;
+    *u8 err = null;
+    if (x509_verify_chain(&ds, 1, Str("example.com"), &empty, 1735689600, &err) || err == null)
+        return 53;
+
+    // 4. KU = keyCertSign only (0x04) parsed and rejected as TLS leaf
+    const [16]u8 ext_ku_ca = [
+        0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x02,
+        0x04,
+    ];
+    build_min_cert(&cert_der, &ok_e[0], sizeof(ok_e), &ext_ku_ca[0], sizeof(ext_ku_ca));
+    if (!x509_parse(cert_der.data(), cert_der.len(), &c) || !c.has_key_usage ||
+            c.key_usage != X509_KU_KEY_CERT_SIGN)
+        return 54;
+    ds.p = cert_der.data();
+    ds.n = cert_der.len();
+    err = null;
+    if (x509_verify_chain(&ds, 1, Str("example.com"), &empty, 1735689600, &err) || err == null)
+        return 55;
+    0
+}
+
+fn isize main() {
+    isize rc = test_h2_limits();
+    if (rc != 0)
+        return rc;
+    rc = test_deflate_limit();
+    if (rc != 0)
+        return rc;
+    rc = test_tls_hardening();
+    if (rc != 0)
+        return rc;
+    rc = test_regex_limits();
+    if (rc != 0)
+        return rc;
+    test_x509_hardening()
+}

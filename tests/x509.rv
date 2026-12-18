@@ -368,5 +368,18 @@ fn isize main() {
     if (x509_verify_chain(&chain1[0], 2, Str("api.example.com"), &root_store, -1, &err))
         return 63;
 
+    // Empty hostname rejected
+    if (x509_verify_chain(&chain1[0], 2, Str(""), &root_store, TEST_NOW, &err))
+        return 64;
+
+    // Repeated intermediates bounded by failed-node memo and signature budget
+    [13]DerSlice dup_chain;
+    dup_chain[0] = leaf1_der;
+    for (isize i = 1; i < countof(dup_chain); i += 1)
+        dup_chain[i] = inter_der;
+    if (x509_verify_chain(&dup_chain[0], countof(dup_chain), Str("api.example.com"), &empty_store,
+            TEST_NOW, &err))
+        return 65;
+
     0
 }

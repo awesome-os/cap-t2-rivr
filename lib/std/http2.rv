@@ -35,11 +35,13 @@ const u16 H2_SET_HEADER_TABLE_SIZE = 1;
 const u16 H2_SET_ENABLE_PUSH = 2;
 const u16 H2_SET_INITIAL_WINDOW = 4;
 const u16 H2_SET_MAX_FRAME_SIZE = 5;
+const u16 H2_SET_MAX_HEADER_LIST_SIZE = 6;
 
 const isize H2_FRAME_HDR = 9;
 const isize H2_DEFAULT_FRAME = 16 * 1024;
-const isize H2_MAX_RECV_FRAME = 1024 * 1024;
+const isize H2_MAX_RECV_FRAME = H2_DEFAULT_FRAME;
 const isize H2_MAX_HEADER_BLOCK = 1024 * 1024;
+pub const isize H2_MAX_HEADER_LIST_SIZE = 65536;
 const isize H2_DEFAULT_WINDOW = 65535;
 const isize H2_INIT_WINDOW = 256 * 1024;
 const isize H2_WIN_UPDATE_THRESH = 32 * 1024;
@@ -405,7 +407,7 @@ pub struct HpackDecoder {
     }
 
     fn bool decode(*u8 buf, isize len, *H2Response resp) {
-        isize pos = 0;
+        isize pos = 0, list_size = 0;
         Vec<u8> nbuf, vbuf;
         while pos < len {
             u8 b = buf[pos];
@@ -418,6 +420,10 @@ pub struct HpackDecoder {
                 isize nl = 0, vl = 0;
                 if (!lookup(idx, &np, &nl, &vp, &vl))
                     return false;
+                isize esz = nl + vl + HPACK_ENTRY_OVERHEAD;
+                if (nl < 0 || vl < 0 || esz > H2_MAX_HEADER_LIST_SIZE - list_size)
+                    return false;
+                list_size += esz;
                 if (resp != null)
                     resp.add_header(np, nl, vp, vl);
             } else if (b & 0xc0) == 0x40 {
@@ -439,6 +445,10 @@ pub struct HpackDecoder {
                 }
                 if (!hpack_decode_str(buf, len, &pos, &vbuf))
                     return false;
+                isize esz = nbuf.len() + vbuf.len() + HPACK_ENTRY_OVERHEAD;
+                if (esz > H2_MAX_HEADER_LIST_SIZE - list_size)
+                    return false;
+                list_size += esz;
                 if (resp != null)
                     resp.add_header(nbuf.data(), nbuf.len(), vbuf.data(), vbuf.len());
                 add(nbuf.data(), nbuf.len(), vbuf.data(), vbuf.len());
@@ -470,6 +480,10 @@ pub struct HpackDecoder {
                 }
                 if (!hpack_decode_str(buf, len, &pos, &vbuf))
                     return false;
+                isize esz = nbuf.len() + vbuf.len() + HPACK_ENTRY_OVERHEAD;
+                if (esz > H2_MAX_HEADER_LIST_SIZE - list_size)
+                    return false;
+                list_size += esz;
                 if (resp != null)
                     resp.add_header(nbuf.data(), nbuf.len(), vbuf.data(), vbuf.len());
             }
@@ -679,12 +693,14 @@ pub struct H2Conn {
         if (!write_raw(preface.p, preface.n))
             return false;
 
-        // SETTINGS: ENABLE_PUSH = 0, INITIAL_WINDOW_SIZE = 256 KiB
-        [12]u8 set;
+        // SETTINGS: ENABLE_PUSH = 0, INITIAL_WINDOW_SIZE = 256 KiB, MAX_HEADER_LIST_SIZE = 64 KiB
+        [18]u8 set;
         store_be16(&set[0], H2_SET_ENABLE_PUSH);
         store_be32(&set[2], 0);
         store_be16(&set[6], H2_SET_INITIAL_WINDOW);
         store_be32(&set[8], H2_INIT_WINDOW as u32);
+        store_be16(&set[12], H2_SET_MAX_HEADER_LIST_SIZE);
+        store_be32(&set[14], H2_MAX_HEADER_LIST_SIZE as u32);
         if (!write_frame(H2_SETTINGS, 0, 0, &set[0], sizeof(set) as isize))
             return false;
 
@@ -694,8 +710,17 @@ pub struct H2Conn {
 
     fn bool handle_control(u8 ftype, u8 flags, u32 fsid, *u8 data, isize len, u32 cur_sid) {
         if ftype == H2_SETTINGS {
-            if ((flags & H2_FLAG_ACK) != 0)
+            if (flags & H2_FLAG_ACK) != 0 {
+                if len != 0 {
+                    err = "HTTP/2 invalid SETTINGS ACK";
+                    return false;
+                }
                 return true;
+            }
+            if len % 6 != 0 {
+                err = "HTTP/2 invalid SETTINGS length";
+                return false;
+            }
             for (isize off = 0; off + 6 <= len; off += 6) {
                 u16 id = load_be16(&data[off]);
                 u32 val = load_be32(&data[off + 2]);

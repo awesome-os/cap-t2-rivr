@@ -53,8 +53,13 @@ pub const u16 TLS_SIG_RSA_PSS_RSAE_SHA384 = 0x0805;
 const isize RSA_MAX_BYTES = 512;
 const isize RSA_MAX_LIMBS = RSA_MAX_BYTES / 4;
 const isize MAX_CHAIN_DEPTH = 10;
+const isize MAX_CHAIN_SIG_CHECKS = 32;
 const i64 CLOCK_REALTIME = 0;
 const i64 EINTR = 4;
+
+pub const u8 X509_KU_DIGITAL_SIGNATURE = 0x80;
+pub const u8 X509_KU_KEY_ENCIPHERMENT = 0x20;
+pub const u8 X509_KU_KEY_CERT_SIGN = 0x04;
 
 // --- ASN.1 DER Reader ---
 
@@ -210,6 +215,8 @@ const [3]u8 OID_KEY_USAGE = [0x55, 0x1d, 0x0f];
 const [3]u8 OID_SAN = [0x55, 0x1d, 0x11];
 const [3]u8 OID_BASIC_CONSTRAINTS = [0x55, 0x1d, 0x13];
 const [3]u8 OID_EXT_KEY_USAGE = [0x55, 0x1d, 0x25];
+const [8]u8 OID_EKU_SERVER_AUTH = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const [4]u8 OID_EKU_ANY = [0x55, 0x1d, 0x25, 0x00];
 
 // --- Big-Integer Montgomery Modular Exponentiation (up to 4096-bit RSA) ---
 
@@ -558,9 +565,10 @@ pub fn bool ecdsa_p256_verify_der(*u8 pubkey, *u8 hash, isize hlen, *u8 sig_der,
 pub struct X509Cert {
     DerSlice tbs, sig, issuer, subject, subject_cn;
     i64 not_before, not_after, path_len;
-    u8 sig_alg, key_type;
+    u8 sig_alg, key_type, key_usage;
     DerSlice rsa_n, rsa_e, ec_pub, san_ext;
-    bool is_ca, has_basic_constraints, has_path_len, has_san;
+    bool is_ca, has_basic_constraints, has_path_len, has_san, has_key_usage, has_eku,
+        eku_server_auth, eku_any;
 }
 
 fn i64, bool parse_digits(*u8 p, isize n) {
@@ -785,7 +793,7 @@ fn bool parse_spki(*DerReader r, *X509Cert c) {
         DerReader ksr = der_sub(kseq);
         if (!der_read_uint(&ksr, &n) || !der_read_uint(&ksr, &e) || !ksr.eof())
             return false;
-        if (n.n < 128 || n.n > RSA_MAX_BYTES || (n.p[n.n - 1] & 1) == 0 || e.n == 0 ||
+        if (n.n < 128 || n.n > RSA_MAX_BYTES || (n.p[n.n - 1] & 1) == 0 || e.n == 0 || e.n > 4 ||
                 (e.p[e.n - 1] & 1) == 0 || (e.n == 1 && e.p[0] < 3))
             return false;
         c.key_type = X509_KEY_RSA;
@@ -871,15 +879,35 @@ fn bool parse_extensions(DerSlice ext_wrap, *X509Cert c) {
             c.has_san = true;
             c.san_ext = san_seq;
         } else if slice_eq_const(oid, &OID_KEY_USAGE[0], sizeof(OID_KEY_USAGE)) {
+            if (c.has_key_usage)
+                return false;
             DerReader kr = der_sub(val);
             DerSlice ku;
             if (!der_expect(&kr, DER_BIT_STRING, &ku) || !kr.eof() || ku.n < 2 || ku.p[0] > 7)
                 return false;
+            c.has_key_usage = true;
+            c.key_usage = if (ku.n == 2) ku.p[1] & (0xff as u32 <<
+                ku.p[0] as u32) as u8 else ku.p[1];
         } else if slice_eq_const(oid, &OID_EXT_KEY_USAGE[0], sizeof(OID_EXT_KEY_USAGE)) {
+            if (c.has_eku)
+                return false;
             DerReader er2 = der_sub(val);
             DerSlice eku;
             if (!der_expect(&er2, DER_SEQUENCE, &eku) || !er2.eof())
                 return false;
+            DerReader ekr = der_sub(eku);
+            if (ekr.eof())
+                return false;
+            c.has_eku = true;
+            while !ekr.eof() {
+                DerSlice eoid;
+                if (!der_expect(&ekr, DER_OID, &eoid))
+                    return false;
+                if (slice_eq_const(eoid, &OID_EKU_SERVER_AUTH[0], sizeof(OID_EKU_SERVER_AUTH)))
+                    c.eku_server_auth = true;
+                else if (slice_eq_const(eoid, &OID_EKU_ANY[0], sizeof(OID_EKU_ANY)))
+                    c.eku_any = true;
+            }
         } else if critical {
             return false;
         }
@@ -1440,8 +1468,17 @@ pub fn i64 x509_now() {
     sec
 }
 
+fn bool x509_ca_usage_ok(*X509Cert ca) {
+    if (ca.has_key_usage && (ca.key_usage & X509_KU_KEY_CERT_SIGN) == 0)
+        return false;
+    if (ca.has_eku && !ca.eku_server_auth && !ca.eku_any)
+        return false;
+    true
+}
+
 fn bool x509_verify_chain_dfs(*X509Cert cur, *DerSlice peer_certs, isize n_peer,
-        *X509TrustStore store, i64 now, isize depth, *u8 used, *bool hit_depth) {
+        *X509TrustStore store, i64 now, isize depth, *u8 used, *u8 min_fail_depth,
+        *isize sig_budget, *bool hit_depth) {
     // 1. Check if cur is signed by a trusted CA in store
     if store != null {
         for (isize i = 0; i < store.count(); i += 1) {
@@ -1457,6 +1494,11 @@ fn bool x509_verify_chain_dfs(*X509Cert cur, *DerSlice peer_certs, isize n_peer,
                 continue;
             if (ca.has_path_len && depth as i64 > ca.path_len)
                 continue;
+            if (!x509_ca_usage_ok(&ca))
+                continue;
+            if (*sig_budget <= 0)
+                return false;
+            *sig_budget -= 1;
             if (x509_verify_cert_sig(cur, &ca))
                 return true;
         }
@@ -1468,7 +1510,7 @@ fn bool x509_verify_chain_dfs(*X509Cert cur, *DerSlice peer_certs, isize n_peer,
 
     // 2. Backtracking DFS across intermediate CAs in peer_certs (handles cross-signed paths)
     for (isize i = 1; i < n_peer; i += 1) {
-        if (used[i] != 0)
+        if (used[i] != 0 || depth >= min_fail_depth[i] as isize)
             continue;
         X509Cert inter;
         if (!x509_parse(peer_certs[i].p, peer_certs[i].n, &inter))
@@ -1481,13 +1523,22 @@ fn bool x509_verify_chain_dfs(*X509Cert cur, *DerSlice peer_certs, isize n_peer,
             continue;
         if (inter.has_path_len && depth as i64 > inter.path_len)
             continue;
+        if (!x509_ca_usage_ok(&inter))
+            continue;
+        if (*sig_budget <= 0)
+            return false;
+        *sig_budget -= 1;
         if (!x509_verify_cert_sig(cur, &inter))
             continue;
         used[i] = 1;
         if (x509_verify_chain_dfs(&inter, peer_certs, n_peer, store, now, depth + 1, used,
-                hit_depth))
+                min_fail_depth, sig_budget, hit_depth))
             return true;
         used[i] = 0;
+        if (*sig_budget <= 0)
+            return false;
+        if (depth < min_fail_depth[i] as isize)
+            min_fail_depth[i] = depth as u8;
     }
     false
 }
@@ -1516,19 +1567,36 @@ pub fn bool x509_verify_chain(*DerSlice peer_certs, isize n_peer, Str host, *X50
             *err_out = "leaf certificate expired or not yet valid";
         return false;
     }
-    if host.n > 0 && !x509_verify_hostname(&cur, host) {
+    if cur.has_eku && !cur.eku_server_auth && !cur.eku_any {
         if (err_out != null)
-            *err_out = "certificate hostname mismatch";
+            *err_out = "leaf certificate not valid for serverAuth";
+        return false;
+    }
+    if cur.has_key_usage && (cur.key_usage & (X509_KU_DIGITAL_SIGNATURE |
+            X509_KU_KEY_ENCIPHERMENT)) == 0 {
+        if (err_out != null)
+            *err_out = "leaf certificate key usage does not permit TLS";
+        return false;
+    }
+    if host.n == 0 || !x509_verify_hostname(&cur, host) {
+        if (err_out != null)
+            *err_out = if (host.n ==
+                0) "empty hostname for certificate verification" else "certificate hostname mismatch";
         return false;
     }
 
-    Vec<u8> used;
+    Vec<u8> used, min_fail_depth;
     used.reserve(n_peer);
-    for (isize i = 0; i < n_peer; i += 1)
+    min_fail_depth.reserve(n_peer);
+    for (isize i = 0; i < n_peer; i += 1) {
         used.push(if (i == 0) 1 else 0);
+        min_fail_depth.push((MAX_CHAIN_DEPTH + 2) as u8);
+    }
 
+    isize sig_budget = MAX_CHAIN_SIG_CHECKS;
     bool hit_depth = false;
-    if (x509_verify_chain_dfs(&cur, peer_certs, n_peer, store, now, 0, used.data(), &hit_depth))
+    if (x509_verify_chain_dfs(&cur, peer_certs, n_peer, store, now, 0, used.data(),
+            min_fail_depth.data(), &sig_budget, &hit_depth))
         return true;
     if (err_out != null)
         *err_out = if (hit_depth) "certificate chain too deep" else "certificate chain verification failed";

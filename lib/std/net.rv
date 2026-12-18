@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 import sys;
+import std.crypto;
 import std.errno;
 import std.int;
 import std.io;
@@ -81,6 +82,11 @@ fn bool lookup_hosts(Str host, *u32 out) {
 u16 dns_txid = 0x1234;
 
 fn u16 next_dns_txid() {
+    [2]u8 b;
+    if rand_bytes(&b[0], sizeof(b)) {
+        u16 id = load_be16(&b[0]);
+        return if (id == 0) 1 else id;
+    }
     dns_txid = (dns_txid + 0x9e37) as u16;
     u16 id = dns_txid ^ (syscall(NR_GETPID) as u16);
     if (id == 0) 1 else id
@@ -152,18 +158,23 @@ fn bool dns_query(Str host, u32 ns_ip, *u32 out) {
         return false;
     }
     [512]u8 r;
-    i64 rn = udp_recvfrom(fd, &r[0], sizeof(r) as isize, 0, null, null);
+    u32 src_ip = 0;
+    u16 src_port = 0;
+    i64 rn = udp_recvfrom(fd, &r[0], sizeof(r) as isize, 0, &src_ip, &src_port);
     close(fd);
-    if (rn < 12 || load_be16(&r[0]) != txid || (r[2] & 0x80) == 0 || (r[3] & 0x0f) != 0)
+    if (rn < 12 || src_ip != ns_ip || src_port != 53 || load_be16(&r[0]) != txid ||
+            (r[2] & 0x80) == 0 || (r[3] & 0x0f) != 0)
         return false;
 
     isize qd = load_be16(&r[4]) as isize, an = load_be16(&r[6]) as isize, off = 12;
-    for (isize k = 0; k < qd; k += 1) {
-        off = skip_dns_name(&r[0], rn as isize, off);
-        if (off < 0 || off + 4 > rn as isize)
-            return false;
-        off += 4;
-    }
+    if (qd != 1)
+        return false;
+    String qname;
+    off = decode_dns_name(&r[0], rn as isize, off, &qname);
+    if (off < 0 || off + 4 > rn as isize || qname.view().cmp_icase(host) != 0 ||
+            load_be16(&r[off]) != DNS_A || load_be16(&r[off + 2]) != 1)
+        return false;
+    off += 4;
     for (isize k = 0; k < an; k += 1) {
         off = skip_dns_name(&r[0], rn as isize, off);
         if (off < 0 || off + 10 > rn as isize)
@@ -588,9 +599,12 @@ pub fn i64 dns_lookup(Str host, u16 qtype, u32 ns_ip, u16 ns_port, i64 timeout_m
     }
 
     [1500]u8 r;
-    i64 rn = udp_recvfrom(fd, &r[0], sizeof(r) as isize, 0, null, null);
+    u32 src_ip = 0;
+    u16 src_port = 0;
+    i64 rn = udp_recvfrom(fd, &r[0], sizeof(r) as isize, 0, &src_ip, &src_port);
     close(fd);
-    if (rn < 12 || load_be16(&r[0]) != txid || (r[2] & 0x80) == 0)
+    if (rn < 12 || src_ip != ns_ip || src_port != ns_port || load_be16(&r[0]) != txid ||
+            (r[2] & 0x80) == 0)
         return -1;
 
     i64 rcode = (r[3] & 0x0f) as i64;
@@ -598,12 +612,14 @@ pub fn i64 dns_lookup(Str host, u16 qtype, u32 ns_ip, u16 ns_port, i64 timeout_m
         return rcode;
 
     isize qd = load_be16(&r[4]) as isize, an = load_be16(&r[6]) as isize, off = 12;
-    for (isize k = 0; k < qd; k += 1) {
-        off = skip_dns_name(&r[0], rn as isize, off);
-        if (off < 0 || off + 4 > rn as isize)
-            return -1;
-        off += 4;
-    }
+    if (qd != 1)
+        return -1;
+    String qname;
+    off = decode_dns_name(&r[0], rn as isize, off, &qname);
+    if (off < 0 || off + 4 > rn as isize || qname.view().cmp_icase(host) != 0 ||
+            load_be16(&r[off]) != qtype || load_be16(&r[off + 2]) != 1)
+        return -1;
+    off += 4;
 
     String rname, rval;
     for (isize k = 0; k < an; k += 1) {
