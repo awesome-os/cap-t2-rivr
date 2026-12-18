@@ -1185,7 +1185,7 @@ struct Sel : ISel {
   // a signed byte load whose only user is x < 0, the branch condition of its
   // block (not a value: those take the extended byte): lbz, andi. of the sign bit (gt)
   bool signTestLoad(Inst* ld) {
-    if (ld->op != ::Op::Load || ld->size != 1 || !ld->sign || isFloatTy(ld->ty))
+    if (sr || ld->op != ::Op::Load || ld->size != 1 || !ld->sign || isFloatTy(ld->ty))
       return false;
     Inst* c = realUsers(ld) == 1 ? realUser(ld) : nullptr;
     Inst* u = c && realUsers(c) == 1 ? realUser(c) : nullptr;

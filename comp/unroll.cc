@@ -429,7 +429,7 @@ struct Unroller {
       if (p->dead || p->op != Op::Phi || (p->ty != IT_F32 && p->ty != IT_F64) || reductionOp(p, comb))
         continue;
       Inst* acc = p->args[lk];
-      if (acc && inLoop(acc) && (acc->op == Op::FAdd || acc->op == Op::FSub || acc->op == Op::FMul || acc->op == Op::FMA))
+      if (acc && !acc->dead && inLoop(acc) && (acc->op == Op::FAdd || acc->op == Op::FSub || acc->op == Op::FMul || acc->op == Op::FMA))
         for (Inst* a : acc->args)
           if (a == p)
             return true;
@@ -898,7 +898,7 @@ bool unrollRuntime(IRModule& m, IRFunc* f) {
       while (K >= 2 && (ctc < K || (ctc % K) != 0))
         K /= 2;
       if (K < 2) {
-        if (free || u.ops > UNROLL_BODY)
+        if (free || u.ops > UNROLL_BODY || u.fpRecurrence())
           continue;
         exact = false;
         K = m.unroll;

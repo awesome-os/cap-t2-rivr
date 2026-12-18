@@ -211,9 +211,11 @@ void SPARC::visUnit() {
   vec.caps[0] = VC_LOGIC | VC_USAT;
   vec.caps[1] = vec.caps[2] = VC_ADD | VC_LOGIC | VC_CMP | VC_LT;
   vec.cmpCost = 10;  // fpcmp (FP->INT) + sllx + table lddf
-  // pdist: a double plus 8 bytes' absolute differences
-  vec.accw = 8;
-  vec.sad = true;
+  if (v9) {
+    // pdist: a double plus 8 bytes' absolute differences
+    vec.accw = 8;
+    vec.sad = true;
+  }
 }
 
 // 32-bit sparc: V8's multiply and divide (+v8); V8+ (+v8plus, implied

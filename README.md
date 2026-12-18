@@ -57,6 +57,16 @@ loop covers the whole range and its counter is unused afterwards, it
 skips the cleanup loop and its additional overlap checks.
 Scalable vector loops advance a counter used after the loop by the
 number of active lanes, including in the final partial vector.
+The vectorizer also lowers unsigned absolute differences and widened byte-sum
+or SAD accumulations across x86 (`psadbw`), AArch64 NEON/SVE (`uabd`,
+`uadalp`, `uabal`, `udot`), ARMv7 NEON (`vpadal.u8`, `vabal.u8`), PowerPC
+AltiVec (`vabsdu*`, realigned loads, search loops, VMX `f32`
+compares/min/max/conversions/FMA/estimates, and in-order `e5500`/`e6500`
+models), SPARC VIS (`pdist`), Alpha MVI (`perr`), IA-64 (`psad1`), and
+Blackfin (`SAA` chains and misaligned rows), along with fixed-width and
+scalable (SVE/RVV) integer min/max reductions, float early-exit searches,
+lane rounding, `f32`-in-`f64` widening, and 16-bit high-half multiplies for
+constant division.
 Scalar runtime unrolling can reuse the same temporaries for consecutive
 copies and fills with constant-offset addresses, even when unrelated values
 are live across the loop. Guarded strided loops can test the span before

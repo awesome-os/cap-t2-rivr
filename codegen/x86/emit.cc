@@ -1532,6 +1532,7 @@ bool X86::enableExt64(std::string_view name) {
     vec.perm = 0;
     vec.slp = false;
     vec.earlyUnroll = false;
+    vec.fround[0] = vec.fround[1] = 0;
     vec.entry = 0;
     return true;
   }

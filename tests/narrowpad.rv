@@ -1,3 +1,5 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
 // sroa narrowed a load to the bytes stores cover in a padded struct: a span
 // of five to seven bytes became four and lost the last field (fuzz 3200208)
 volatile u64 vseed = 3200208;

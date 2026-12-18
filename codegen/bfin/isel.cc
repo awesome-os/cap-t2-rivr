@@ -348,9 +348,9 @@ struct Sel : ISel {
       off += a->args[1]->imm;
     return a;
   }
-  static bool alignedLoad(Inst* v) { return v->op == ::Op::VLoad && v->aux == 3 && realUsers(v) == 1; }
+  static bool alignedLoad(Inst* v) { return v->op == ::Op::VLoad && v->aux == 3; }
   RIVR_NOINLINE void sadRows(Block* b) {
-    Vec<Inst*> c;
+    Vec<Inst*> c, lds;
     for (Inst* i : b->insts) {
       if (i->dead || i->op != ::Op::VAccW || accChain(i, false))
         continue;
@@ -384,9 +384,18 @@ struct Sel : ISel {
         rowAt[x->id] = x == i ? rowAt[i->id] : ~0u;
         for (u32 k = 1; k < x->args.n; k++) {
           folded[x->args[k]->id] = F_RAL;
-          folded[x->args[k]->args[0]->id] = folded[x->args[k]->args[1]->id] = F_RAL;
+          lds.push(x->args[k]->args[0]);
+          lds.push(x->args[k]->args[1]);
         }
       }
+    }
+    for (Inst* v : lds) {
+      bool all = true;
+      for (Inst* u : v->users)
+        if (!u->dead && u->op != ::Op::DbgValue && folded[u->id] != F_RAL)
+          all = false;
+      if (all)
+        folded[v->id] = F_RAL;
     }
   }
 
@@ -810,9 +819,17 @@ struct Sel : ISel {
     case ::Op::Ret: stdRet(i, P_RET); break;
     // --- 2x16-bit DSP SIMD (in R0-R7) ---
     case ::Op::VLoad: {
-      // (realigned words only in SAD rows: sadRows)
-      if (i->aux == 3)
-        fatal("internal: bfin realigns only SAD rows");
+      if (i->aux == 3) {
+        u32 m = newV(RC_INT), p = newV(RC_INT), pa = newV(RC_ADDR);
+        putU(LI, m, -4);
+        putR(AND, p, toR(a), m);
+        putI(P_MV, pa, p);
+        MInst ld = mI(LD32, v(i), pa, 0);
+        if (i->vol)
+          ld.flags |= MF_VOL;
+        put(ld);
+        break;
+      }
       Addr r = address(a, 4);
       emitLoad(v(i), r, 4, false, i->vol);
       break;
@@ -866,6 +883,21 @@ struct Sel : ISel {
     case ::Op::VAlignCtl:
       putI(P_MV, v(i), toR(a));
       break;
+    case ::Op::VRealign: {
+      u32 m3 = newV(RC_INT), sh = newV(RC_INT), c32 = newV(RC_INT), rsh = newV(RC_INT);
+      u32 lo = newV(RC_INT), hi = newV(RC_INT);
+      putU(LI, m3, 3);
+      putR(AND, sh, toR(i->args[2]), m3);
+      putI(SHLI, sh, sh, 3);
+      putU(LI, c32, 32);
+      putR(SUB, rsh, c32, sh);
+      putI(P_MV, lo, toR(a));
+      put2(SHRL, lo, sh);
+      putI(P_MV, hi, toR(b));
+      put2(SHL, hi, rsh);
+      putR(OR, v(i), lo, hi);
+      break;
+    }
     case ::Op::VRed: {
       u32 ra = toR(a), hi = newV(), sum = newV();
       putI(P_MV, hi, ra);
@@ -926,8 +958,8 @@ struct Sel : ISel {
 
   // the VAccW before or after i in its accumulator chain in the block (its only
   // user), with only loads, realignments and sums of no products between,
-  // which leave A0 and A1 alone (a chain of copies keeps each half below 2^15)
-  RIVR_NOINLINE Inst* accChain(Inst* i, bool next) {
+  // which leave A0 and A1 alone (capped at 64 so 16-bit SAX halves never saturate)
+  RIVR_NOINLINE Inst* accLink(Inst* i, bool next) {
     Inst* n = nullptr;
     Inst* u0 = next ? i : i->args[0];
     if (!next && u0->op != ::Op::VAccW)
@@ -953,6 +985,15 @@ struct Sel : ISel {
         return nullptr;
     }
     return nullptr;
+  }
+  RIVR_NOINLINE Inst* accChain(Inst* i, bool next) {
+    Inst* l = accLink(i, next);
+    if (!l)
+      return nullptr;
+    u32 pos = 0;
+    for (Inst* p = accLink(i, false); p; p = accLink(p, false))
+      pos++;
+    return (next ? (pos + 1) % 64 == 0 : pos % 64 == 0) ? nullptr : l;
   }
 
   u32 abiArgBit(const ArgLoc& l) override { return 1u << l.reg; }

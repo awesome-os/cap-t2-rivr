@@ -1155,7 +1155,7 @@ struct Vectorizer : VecBase {
     case Op::FDiv: return ft && ((c & VC_FDIV) || (M.fast && (c & VC_FAPPROX)));
     case Op::FSqrt: return ft && ((c & VC_FSQRT) || (M.fast && (c & VC_FAPPROX)));
     case Op::FMin: return ft && (c & VC_FMIN);
-    case Op::FRound: return ft && (U.fround[lane == IT_VF64] >> x->imm & 1);
+    case Op::FRound: return ft && (lane == IT_VF32 || lane == IT_VF64) && (U.fround[lane == IT_VF64] >> x->imm & 1);
     case Op::FMax: return f16Max ? (x->ty == IT_F16 && (c & VC_SMIN)) : (ft && (c & VC_FMIN));
     // Signed conversions between lanes of equal width.
     case Op::IToF: {
@@ -2147,12 +2147,12 @@ struct Vectorizer : VecBase {
       // them (fixed width: whole vectors only, the lanes' extreme to start)
       if (r.minMax()) {
         bool sg = r.mm == Op::SMin || r.mm == Op::SMax;
-        if ((!U.bytes && !U.redMax) || !(c & (sg ? VC_SMIN : VC_UMIN)) || bits >= M.wordBits || !fits(range(r.with), bits, sg))
+        if (isVecFloat(lane) || (!U.bytes && !U.redMax) || !(c & (sg ? VC_SMIN : VC_UMIN)) || bits >= M.wordBits || !fits(range(r.with), bits, sg))
           return false;
         continue;
       }
       // a sum of bytes into wider accumulator lanes (VAccW) adds no lanes itself
-      bool wide = r.op->op == Op::Add && S == 1 && U.accw && bits < M.wordBits;
+      bool wide = r.op->op == Op::Add && S == 1 && U.accw && U.accw <= M.wordBits / 8 && bits < M.wordBits;
       if (isVecFloat(lane) || (!(c & (add ? VC_ADD : VC_LOGIC)) && !wide) || (!U.bytes && !(c & VC_RED)))
         return false;
       if (r.dep != ~0u && !U.bytes && (!(c & VC_MUL) || !(c & VC_IOTA)))
@@ -3758,9 +3758,11 @@ struct Vectorizer : VecBase {
       if (!(U.caps[laneType(cur) - IT_V8] & VC_NARROW))
         return 1;
     for (u32 q = 0; q < mem.n; q++) {
+      if (q == j)
+        continue;
       const Mem& p = mem[q];
-      bool apart = (inVecLoop && noAliasPair) || !mayAliasBase(M, m.base, p.base, true) || p.sz != m.sz || p.st != 1;
-      if (p.op->op == Op::Load && (same(m, p) || !apart))
+      bool apart = (inVecLoop && (noAliasPair || p.sz != m.sz || p.st != 1)) || !mayAliasBase(M, m.base, p.base, true);
+      if ((p.op->op == Op::Load || p.op->op == Op::Store) && (sameBase(m, p) || !apart))
         return 1;
     }
     return S / m.sz;

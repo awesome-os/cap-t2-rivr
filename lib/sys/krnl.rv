@@ -117,7 +117,7 @@ const i64 KRNL_SHM_SMALL = 4096;
 const i64 KRNL_HALF_PAGE = KRNL_SHM_SMALL / 2;
 
 [KRNL_FDS]bool g_krnl_udp;
-[KRNL_FDS]i32 g_krnl_tcp;  // conversation number + 1
+[KRNL_FDS]i32 g_krnl_tcp;       // conversation number + 1
 [KRNL_FDS]u8 g_krnl_fd_append;  // 0 not asked, 1 no, 2 yes
 [KRNL_FDS]bool g_krnl_fd_sized;
 [KRNL_FDS]i64 g_krnl_fd_chunk;

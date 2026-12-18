@@ -3080,11 +3080,13 @@ struct Sel : ISel {
     if (fl && t == IT_VF64 && i->size == 4) {
       u32 n = M.vec.width(t) / 2;
       if (!st) {
-        vm(putAddrLd(CVTPS2PD, v(i), a, n)).msize = 4;
+        MInst& m = vm(putAddrLd(CVTPS2PD, v(i), a, n));
+        m.aux |= fpSize(i);
+        m.msize = 4;
         return;
       }
       u32 c = newV(RC_VEC);
-      vm(putRR(CVTPD2PS, c, reg(b)));
+      vm(putRR(CVTPD2PS, c, reg(b))).aux |= fpSize(i);
       if (n == 8)
         putAddrSt(MOVQ_ST, a, c, 8);
       else
