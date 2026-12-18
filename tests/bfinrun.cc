@@ -154,6 +154,7 @@ struct Cpu {
   uint32_t P[8] = {};  // P0-P5, SP, FP (register group 1, table C-4)
   static constexpr uint32_t SPR = 6, FPR = 7;
   uint32_t I[4] = {}, M[4] = {}, B[4] = {}, L[4] = {};
+  bool disalign = false;  // the 16-bit slots of a bundle with DISALGNEXCPT or SAA
   uint32_t A0X = 0, A0W = 0, A1X = 0, A1W = 0;
   uint32_t ASTAT = 0, RETS = 0;
   uint32_t LC[2] = {}, LT[2] = {}, LB[2] = {};
@@ -573,6 +574,9 @@ struct Cpu {
           return -32768;
         return (int16_t)v;
       };
+      // DISALGNEXCPT (0xC412 C000): its effect is the bundle's (run)
+      if (aopcde == 0x12 && hw0 == 0xC000)
+        return;
       // A1 = A0 = 0 (aopcde 8, 0xC408 803F)
       if (aopcde == 8 && hw0 == 0x803F) {
         A0X = A0W = A1X = A1W = 0;
@@ -1085,6 +1089,18 @@ struct Cpu {
       uint32_t sz = (op >> 10) & 3;
       uint32_t W = (op >> 9) & 1;
       uint32_t aop = (op >> 7) & 3;
+      // DspLdSt Dreg = [Ireg], [Ireg++], [Ireg--] (m 0: the whole word); in a
+      // bundle of DISALGNEXCPT or SAA a misaligned address rounds down
+      if (sz == 3 && !W && aop < 3 && !(op & 0x60)) {
+        uint32_t& ir = I[(op >> 3) & 3];
+        uint32_t addr = disalign ? ir & ~3u : ir;
+        if (misaligned(addr, 4, instPC))
+          return;
+        R[op & 7] = mem.r32(addr);
+        if (aop != 2)
+          ir += aop ? -4 : 4;
+        return;
+      }
       if (sz == 3 || aop == 3)
         break;
       uint32_t Z = (op >> 6) & 1;
@@ -1182,7 +1198,17 @@ struct Cpu {
         traceOp[traceIdx & 15] = ((uint32_t)hw1 << 16) | hw0;
         traceIdx++;
         nextPC = instPC + 4;
-        exec32(hw1, hw0, instPC, nextPC);
+        // multi-issue (M): two 16-bit instructions follow (chapter 20); a
+        // DISALGNEXCPT or an SAA among them keeps their loads from faulting
+        if ((hw1 & 0xF800) == 0xC800) {
+          nextPC = instPC + 8;
+          disalign = (hw1 & 0x1F) == 0x12 && (hw0 == 0xC000 || !(hw0 & 0xC000));
+          exec32((uint16_t)(hw1 & ~0x0800), hw0, instPC, nextPC);
+          exec16(mem.r16(instPC + 4), instPC, nextPC);
+          exec16(mem.r16(instPC + 6), instPC, nextPC);
+          disalign = false;
+        } else
+          exec32(hw1, hw0, instPC, nextPC);
       } else {
         tracePC[traceIdx & 15] = instPC;
         traceOp[traceIdx & 15] = hw1;

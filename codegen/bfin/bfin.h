@@ -159,15 +159,14 @@ enum Op : u16 {
   VSHRL16,
   VSHRA16,
   VPACKLL,
-  // R0, R2 = the sums of A1's and A0's halves after SAA (R1:0, R3:2) of cleared
-  // accumulators, I0 = I1 = 0: the 4 bytes' absolute differences of R0 and R2
-  // (r: R0, R2 defined, R0, R2 used)
-  SADQ,
-  // SADQ in parts for VAccW chains: SAQF the clears and the first SAA, SAQM
-  // an SAA (both: R0, R2 used), SAQL the last SAA and the sums (as SADQ)
-  SAQF,
-  SAQM,
-  SAQL,
+  // SAA (R1:0, R3:2) of aligned words in R0 and R2, aux 1: A1 = A0 = 0 and
+  // I0 = I1 = 0 first
+  SAA,
+  // R0 = A1.L + A1.H, R2 = A0.L + A0.H (each sum of halves below 2^15)
+  SAX,
+  // imm SAAs over streams after A1 = A0 = 0 (aux bit k: stream k, else zeros):
+  // r[] each stream's address and that of its last byte; R0-R3 defined
+  SADROW,
   // Pseudos
   P_MV,
   P_J,

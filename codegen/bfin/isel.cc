@@ -332,7 +332,68 @@ struct Sel : ISel {
     return x->zeroAbove ? lowOnes(x->zeroAbove) : 0x8000;
   }
 
+  // an SAA chain over streams (the Programming Reference's SAD loop, 18-39):
+  // each operand realigned from the aligned words at base + off + 4 j and that
+  // + 3 (VLoad aux 3), j the chain's index, or none
+  struct SadRow {
+    Inst* base[2];
+    i64 off[2];
+    u32 n;
+  };
+  Vec<SadRow> rows;
+  Vec<u32> rowAt;  // by VAccW id: 1 + its row at the chain's first, ~0u at the others
+
+  static Inst* addrOf(Inst* a, i64& off) {
+    for (off = 0; a->op == ::Op::Add && isC(a->args[1]); a = a->args[0])
+      off += a->args[1]->imm;
+    return a;
+  }
+  static bool alignedLoad(Inst* v) { return v->op == ::Op::VLoad && v->aux == 3 && realUsers(v) == 1; }
+  RIVR_NOINLINE void sadRows(Block* b) {
+    Vec<Inst*> c;
+    for (Inst* i : b->insts) {
+      if (i->dead || i->op != ::Op::VAccW || accChain(i, false))
+        continue;
+      c.clear();
+      for (Inst* x = i; x; x = accChain(x, true))
+        c.push(x);
+      SadRow r = {{nullptr, nullptr}, {0, 0}, c.n};
+      bool ok = true;
+      for (u32 k = 0; k < 2 && ok; k++)
+        for (u32 j = 0; j < c.n && ok; j++) {
+          Inst* x = k + 1 < c[j]->args.n ? c[j]->args[k + 1] : nullptr;
+          if (!x) {
+            ok = !r.base[k];
+            continue;
+          }
+          i64 lo = 0, hi = 0;
+          ok = x->op == ::Op::VRealign && realUsers(x) == 1 && alignedLoad(x->args[0]) && alignedLoad(x->args[1]);
+          Inst* lb = ok ? addrOf(x->args[0]->args[0], lo) : nullptr;
+          ok = ok && addrOf(x->args[1]->args[0], hi) == lb && hi == lo + 3 &&
+               (!j || (lb == r.base[k] && lo == r.off[k] + 4 * (i64)j));
+          if (ok && !j) {
+            r.base[k] = lb;
+            r.off[k] = lo;
+          }
+        }
+      if (!ok || !r.base[0])
+        continue;
+      rowAt[i->id] = 1 + rows.n;
+      rows.push(r);
+      for (Inst* x : c) {
+        rowAt[x->id] = x == i ? rowAt[i->id] : ~0u;
+        for (u32 k = 1; k < x->args.n; k++) {
+          folded[x->args[k]->id] = F_RAL;
+          folded[x->args[k]->args[0]->id] = folded[x->args[k]->args[1]->id] = F_RAL;
+        }
+      }
+    }
+  }
+
   void prepare(Block* b) override {
+    if (rowAt.n < f.nextId)
+      rowAt.resize(f.nextId);
+    sadRows(b);
     for (u32 k = b->insts.n; k--;) {
       Inst* i = b->insts[k];
       bool sgn;
@@ -749,6 +810,9 @@ struct Sel : ISel {
     case ::Op::Ret: stdRet(i, P_RET); break;
     // --- 2x16-bit DSP SIMD (in R0-R7) ---
     case ::Op::VLoad: {
+      // (realigned words only in SAD rows: sadRows)
+      if (i->aux == 3)
+        fatal("internal: bfin realigns only SAD rows");
       Addr r = address(a, 4);
       emitLoad(v(i), r, 4, false, i->vol);
       break;
@@ -775,31 +839,33 @@ struct Sel : ISel {
       putR(VPACKLL, v(i), s, s);
       break;
     }
-    // VAccW: the bytes and the second operand's (none: zero, the bytes themselves)
-    // in R0 and R2 for SADQ, both of its sums added to the accumulator; a
-    // chain of them in a block accumulates in A0 and A1, summed at its end
+    // VAccW: SAA of the bytes and the second operand's (none: zero, the bytes
+    // themselves), realigned ones as rows (sadRows); a chain of them in a block
+    // accumulates in A0 and A1, summed at its end and added to the accumulator
     case ::Op::VAccW: {
       Inst *pv = accChain(i, false), *nx = accChain(i, true), *root = i;
-      putI(P_MV, R0, toR(i->args[1]));
-      if (i->args.n > 2)
-        putI(P_MV, R2, toR(i->args[2]));
-      else
-        putU(LI, R2, 0);
-      MInst m = mI(pv ? (nx ? SAQM : SAQL) : (nx ? SAQF : SADQ), R0, R2, 0);
-      m.nd = nx ? 0 : 2;
-      m.nu = 2;
-      m.r[m.nd] = R0;
-      m.r[m.nd + 1] = R2;
-      put(m);
+      u32 ra = rowAt[i->id];
+      if (ra && ra != ~0u)
+        sadRow(rows[ra - 1]);
+      else if (!ra)
+        saa(i, pv);
       if (nx)
         break;
       while (Inst* p = accChain(root, false))
         root = p;
+      MInst e = mI(SAX, R0, R2, 0);
+      e.nd = 2;
+      e.nu = 0;
+      put(e);
       u32 t = newV(RC_INT);
       putR(ADD, t, R0, R2);
       putR(ADD, v(i), toR(root->args[0]), t);
       break;
     }
+    // the control of a realignment SAA takes: the address (its low two bits)
+    case ::Op::VAlignCtl:
+      putI(P_MV, v(i), toR(a));
+      break;
     case ::Op::VRed: {
       u32 ra = toR(a), hi = newV(), sum = newV();
       putI(P_MV, hi, ra);
@@ -819,9 +885,48 @@ struct Sel : ISel {
     }
   }
 
+  // a stream's address plus k in a new register
+  RIVR_NOINLINE u32 plus(Inst* a, i64 k) {
+    u32 d = newV(RC_INT);
+    putI(P_MV, d, toR(a));
+    if (fits7((i32)k)) {
+      if (k)
+        putI(ADDI, d, d, (i32)k);
+    } else {
+      u32 t = newV(RC_INT);
+      putU(LI, t, (i32)k);
+      putR(ADD, d, d, t);
+    }
+    return d;
+  }
+  // the chain of a SadRow as one SADROW: each stream's address and that of its last byte
+  void sadRow(const SadRow& r) {
+    MInst m = mI(SADROW, 0, 0, r.n);
+    m.nd = m.nu = 0;
+    for (u32 k = 0; k < 2; k++)
+      if (r.base[k]) {
+        m.r[m.nu++] = plus(r.base[k], r.off[k]);
+        m.r[m.nu++] = plus(r.base[k], r.off[k] + 4 * (i64)r.n - 1);
+        m.aux |= 1 << k;
+      }
+    put(m);
+  }
+  // one SAA of aligned words in R0 and R2 (pv: an SAA before it)
+  void saa(Inst* i, Inst* pv) {
+    putI(P_MV, R0, toR(i->args[1]));
+    if (i->args.n > 2)
+      putI(P_MV, R2, toR(i->args[2]));
+    else
+      putU(LI, R2, 0);
+    MInst m = mI(SAA, 0, 0, 0);
+    m.nd = m.nu = 0;
+    m.aux = !pv;
+    put(m);
+  }
+
   // the VAccW before or after i in its accumulator chain in the block (its only
-  // user), with only loads and sums of no products between, which leave A0
-  // and A1 alone (a chain of copies keeps each half below 2^15)
+  // user), with only loads, realignments and sums of no products between,
+  // which leave A0 and A1 alone (a chain of copies keeps each half below 2^15)
   RIVR_NOINLINE Inst* accChain(Inst* i, bool next) {
     Inst* n = nullptr;
     Inst* u0 = next ? i : i->args[0];
@@ -843,6 +948,7 @@ struct Sel : ISel {
       if (x == a)
         in = true;
       else if (in && !x->dead && x->op != ::Op::Load && x->op != ::Op::VLoad && x->op != ::Op::Const && x->op != ::Op::DbgValue &&
+               x->op != ::Op::VAlignCtl && x->op != ::Op::VRealign &&
                !((x->op == ::Op::Add || x->op == ::Op::Sub) && x->args[0]->op != ::Op::Mul && x->args[1]->op != ::Op::Mul))
         return nullptr;
     }

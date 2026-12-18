@@ -4,7 +4,7 @@
 // sums of absolute differences and of bytes on Blackfin (SAA into the cleared accumulators, their halves summed):
 // the differences need no byte lanes of their own (VAccW of both vectors)
 // ir-target: bfin
-// asm: sadq
+// asm: saa
 
 const isize N = 300;
 

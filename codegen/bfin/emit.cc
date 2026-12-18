@@ -77,10 +77,9 @@ static constexpr char names[] =
     "vshrl16\0"
     "vshra16\0"
     "vpackll\0"
-    "sadq\0"
-    "saqf\0"
-    "saqm\0"
-    "saql\0"
+    "saa\0"
+    "sax\0"
+    "sadrow\0"
     "mv\0"
     "j\0"
     "rts\0"
@@ -142,6 +141,8 @@ BFIN::BFIN() {
   vec.caps[IT_V8 - IT_V8] = VC_LOGIC;
   vec.accw = 4;
   vec.sad = true;
+  // misaligned bytes of the SAA pairs by I0 and I1 (Programming Reference 18-37)
+  vec.realign = vec.ralSad = true;
   // [Preg++]: loads and stores of 1, 2 and 4 bytes step by their size
   addr.post = 0x77;
 
@@ -186,6 +187,14 @@ void BFIN::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobbe
   static constexpr CallOps co = {P_ENTRY, CALL, CALLR, 0xffff, P_RET, countof(regs), regs, 0x7u, countof(rets), rets};
   if (stdOperands(m, co, uses, defs, clobber))
     return;
+  // fixed registers, implicit so copy forwarding leaves them
+  if (m.op == SADROW)
+    for (u32 k = 0; k < 4; k++)
+      defs.push(R0 + k);
+  if (m.op == SAA) {
+    uses.push(R0);
+    uses.push(R2);
+  }
   if (m.op == EXCPT) {
     uses.push(P0);
     for (u32 k = 0; k < m.aux && k < 6; k++)
@@ -1142,21 +1151,53 @@ struct BfinEmit : Emitter {
                         (m.r[1] & 7)));
       break;
     }
-    // A1 = A0 = 0; I0 = I1 = 0 (X), the operands aligned; SAA (R1:0, R3:2);
-    // R0 = A1.L + A1.H, R2 = A0.L + A0.H (each sum of halves below 2^15)
-    case SADQ:
-    case SAQF:
-    case SAQM:
-    case SAQL:
-      if (m.op == SADQ || m.op == SAQF) {
+    // [A1 = A0 = 0; I0 = I1 = 0 (X);] SAA (R1:0, R3:2); R0 = A1.L + A1.H, R2 = A0.L + A0.H
+    case SAA:
+      if (m.aux) {
         e32(0xC408, 0x803F);
         e32(0xE130, 0);
         e32(0xE131, 0);
       }
       e32(0xC412, 0x0002);
-      if (m.op == SADQ || m.op == SAQL)
-        e32(0xC40C, 0x443F);
       break;
+    case SAX:
+      e32(0xC40C, 0x443F);
+      break;
+    // the Programming Reference's SAD loop (18-39, 20-8): word j of a stream
+    // in R0 or R1 (R2, R3) as j is even or odd, by [I0++] ([I1++]), the last
+    // one that of the last byte by I2 (I3), so no word holds none of the
+    // stream's bytes; SAA j takes words j and j + 1, reversed (R) for odd j,
+    // and loads word j + 2 in parallel (it keeps those from faulting, 18-38)
+    case SADROW: {
+      u32 n = (u32)m.imm, s1 = m.aux >> 1 & 1;
+      regmv(2, 0, isP(m.r[0]) ? 1 : 0, m.r[0]);
+      regmv(2, 2, isP(m.r[1]) ? 1 : 0, m.r[1]);
+      if (s1) {
+        regmv(2, 1, isP(m.r[2]) ? 1 : 0, m.r[2]);
+        regmv(2, 3, isP(m.r[3]) ? 1 : 0, m.r[3]);
+      } else {
+        e32(0xE131, 0);
+        li(R2, 0);
+        li(R3, 0);
+      }
+      e32(0xC408, 0x803F);
+      // word w of both streams into R0 + (w & 1) and R2 + (w & 1), in a bundle with hw
+      auto words = [&](u32 hw, u32 w) {
+        bool last = w == n;
+        u32 r = w & 1, i = last ? 2 : 0;
+        e32(0xCC12, (u16)hw);
+        e16((u16)((last ? 0x9D00 : 0x9C00) | (i << 3) | r));
+        e16(s1 ? (u16)((last ? 0x9D00 : 0x9C00) | ((i + 1) << 3) | (r + 2)) : 0);
+      };
+      words(0xC000, 0);
+      words(0xC000, 1);
+      for (u32 j = 0; j < n; j++)
+        if (j + 2 <= n)
+          words(j & 1 ? 0x2002 : 0x0002, j + 2);
+        else
+          e32(0xC412, (u16)(j & 1 ? 0x2002 : 0x0002));
+      break;
+    }
     case VPACKLL:
       // PACK (r1.L, r2.L): the high half's source in the low field
       e32(0xC604, (u16)(((m.r[0] & 7) << 9) | ((m.r[2] & 7) << 3) | (m.r[1] & 7)));

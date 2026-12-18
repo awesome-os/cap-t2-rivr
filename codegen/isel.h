@@ -41,7 +41,8 @@ struct ISel {
               F_NOT = 8,
               F_INS = 9,
               F_BIT = 10,
-              F_MAC = 11 };
+              F_MAC = 11,
+              F_RAL = 12 };  // a realignment its user takes (Blackfin SAD rows)
   u32 newV(u8 cls = RC_INT) { return mf.newVreg(cls); }
   u32 line = 0;
   u32 file = 0;
