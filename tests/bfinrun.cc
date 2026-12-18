@@ -573,6 +573,38 @@ struct Cpu {
           return -32768;
         return (int16_t)v;
       };
+      // A1 = A0 = 0 (aopcde 8, 0xC408 803F)
+      if (aopcde == 8 && hw0 == 0x803F) {
+        A0X = A0W = A1X = A1W = 0;
+        return;
+      }
+      // SAA (pair, pair) (aopcde 0x12, s: (R)): the four bytes the low bits of I0
+      // and I1 select (table 18-29), their absolute differences added to
+      // A0.L, A0.H, A1.L and A1.H, each half saturating (table 18-28)
+      if (aopcde == 0x12 && aop == 0 && !x && !(hw0 & 0x0FC0)) {
+        auto pick = [&](uint32_t lo, uint32_t i) -> uint32_t {
+          uint64_t v = s ? (uint64_t)R[lo] << 32 | R[lo + 1] : (uint64_t)R[lo + 1] << 32 | R[lo];
+          return (uint32_t)(v >> 8 * (i & 3));
+        };
+        uint32_t va = pick(src0 & 6, I[0]), vb = pick(src1 & 6, I[1]);
+        for (uint32_t j = 0; j < 4; j++) {
+          int32_t d = (int32_t)(va >> 8 * j & 0xFF) - (int32_t)(vb >> 8 * j & 0xFF);
+          uint32_t &w = j < 2 ? A0W : A1W, sh = 16 * (j & 1);
+          uint32_t h = (w >> sh & 0xFFFF) + (uint32_t)(d < 0 ? -d : d);
+          w = (w & ~(0xFFFFu << sh)) | (h > 0xFFFF ? 0xFFFFu : h) << sh;
+        }
+        return;
+      }
+      // Dreg = A1.L + A1.H, Dreg = A0.L + A0.H (aopcde 0xC, aop 1): halves
+      // sign extended, A1's sum to the first field (manual 18-12; binutils
+      // assembles A0's there: rivr adds both)
+      if (aopcde == 0xC && aop == 1 && !s && !x && (hw0 & 0x3F) == 0x3F) {
+        auto sum = [](uint32_t w) { return (uint32_t)((int32_t)(int16_t)w + (int16_t)(w >> 16)); };
+        uint32_t a1 = sum(A1W), a0 = sum(A0W);
+        R[dst0] = a1;
+        R[(hw0 >> 6) & 7] = a0;
+        return;
+      }
       if (aopcde == 0 && !x) {
         // +|+, +|-, -|+, -|-: the high halves' operation first
         int32_t r1 = (aop & 2) ? (int32_t)a1 - b1 : (int32_t)a1 + b1;

@@ -158,6 +158,10 @@ enum Op : u16 {
   VSHRL16,
   VSHRA16,
   VPACKLL,
+  // R0, R2 = the sums of A1's and A0's halves after SAA (R1:0, R3:2) of cleared
+  // accumulators, I0 = I1 = 0: the 4 bytes' absolute differences of R0 and R2
+  // (r: R0, R2 defined, R0, R2 used)
+  SADQ,
   // Pseudos
   P_MV,
   P_J,

@@ -477,7 +477,7 @@ struct Vectorizer : VecBase {
   };
   Vec<Group> groups;
   Vec<u32> grp;                                  // by mem index: its group, ~0u none
-  Vec<u8> dotDead;                               // by id: consumed by a dotb group
+  Vec<u8> dotDead;                               // by id: consumed by a dotb group (1) or a fused VAccW (2)
   Inst* dotSign = nullptr;                       // preheader splat of 0x80 for biased VDotB
   u32 tail = 0;                                  // elements past each vector a group's loads read
   Inst* fieldMask[ELEM_SIZES][ELEM_SIZES] = {};  // by log2 lane bytes, log2 field bytes
@@ -1619,7 +1619,7 @@ struct Vectorizer : VecBase {
         }
       for (Inst* n : nodes)
         if (own)
-          dotDead[n->id] = 1;
+          dotDead[n->id] = 2;
     }
   }
   RIVR_NOINLINE bool groupsFit() {
@@ -3030,7 +3030,8 @@ struct Vectorizer : VecBase {
     Vec<Inst*> invs;
     inv.resize(f->nextId);
     u32 splatsNeeded = 0, peak = 0, live = 0;
-    bool zero = false;  // conditions of values: their compare with 0
+    bool anySad = false, ops = false;  // fused VAccW nodes; other lane operations
+    bool zero = false;                 // conditions of values: their compare with 0
     affine();
     // chain nodes of reductions are lane values (what their paths add)
     auto lv = [&](Inst* y) { return laneValue(y) || (inLoop(y) && role[y->id] == 5); };
@@ -3040,11 +3041,15 @@ struct Vectorizer : VecBase {
       if (!(role[x->id] == 1 || role[x->id] == 5 || x->op == Op::Store || br) || aff[x->id] ||
           (role[x->id] == 5 && reds[chain[x->id]].dep != ~0u))
         continue;
-      if ((x->op == Op::ZExt && !extIsLane(x)) || (x->op == Op::UAddSat && x->imm < 8 * S))
+      // a fused VAccW's consumed nodes hold no vectors: their inputs live to it
+      bool sad = dotDead.n && dotDead[x->id] == 2;
+      anySad |= sad;
+      ops |= role[x->id] == 1 && !sad && !(isExt(x) && extIsLane(x));
+      if (!sad && ((x->op == Op::ZExt && !extIsLane(x)) || (x->op == Op::UAddSat && x->imm < 8 * S)))
         splatsNeeded++;
-      if (x->op == Op::Abs && !(caps() & (VC_ABS | VC_SMIN | VC_SHRA)))
+      if (!sad && x->op == Op::Abs && !(caps() & (VC_ABS | VC_SMIN | VC_SHRA)))
         zero = true;
-      Inst* c = x->op == Op::CondBr || x->op == Op::Select ? x->args[0] : nullptr;
+      Inst* c = !sad && (x->op == Op::CondBr || x->op == Op::Select) ? x->args[0] : nullptr;
       if (c && !(anyCmp(c->op) && laneValue(c)))
         zero = true;
       bool count = x->op == Op::Shl || x->op == Op::ShrL || x->op == Op::ShrA || x->op == Op::RotL || x->op == Op::RotR ||
@@ -3054,7 +3059,7 @@ struct Vectorizer : VecBase {
         p = at[groups[grp[memIdx(x)]].last->id];
       for (u32 a = first; a < end; a++) {
         Inst* y = x->args[a];
-        if ((mulShift(x) >= 0 && y->op == Op::Const) || role[y->id] == 4)
+        if ((mulShift(x) >= 0 && y->op == Op::Const) || role[y->id] == 4 || (dotDead.n && dotDead[y->id] == 2))
           continue;
         if (lv(y))
           last[y->id] = last[y->id] == ~0u || p > last[y->id] ? p : last[y->id];
@@ -3178,7 +3183,9 @@ struct Vectorizer : VecBase {
     nsplats = splatsNeeded;
     // two for temporaries, an accumulator per reduction; units of dot
     // products only take the operands that die at VDot, accumulators are scalars
-    u32 need = dotOnly() ? peak + splatsNeeded + ones : peak + splatsNeeded + 2 + reds.n + (flushAt ? 1 : 0);
+    // no temporaries where every lane operation is a fused VAccW's
+    u32 temps = anySad && !ops ? 0 : 2;
+    u32 need = dotOnly() ? peak + splatsNeeded + ones : peak + splatsNeeded + temps + reds.n + (flushAt ? 1 : 0);
     // realignment: per stream its control, unpacked ones their whole vector,
     // as many as fit their carried vector (Stream)
     u32 ns = 0, nwhole = 0;

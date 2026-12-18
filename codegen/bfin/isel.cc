@@ -754,9 +754,41 @@ struct Sel : ISel {
       emitStore(r, b, 4, i->vol);
       break;
     }
+    // x in every lane: halves packed, a byte in both bytes of the halves first
     case ::Op::VSplat: {
+      if (i->ty == IT_V32) {
+        putI(P_MV, v(i), toR(a));
+        break;
+      }
       u32 s = toR(a);
+      if (i->ty == IT_V8) {
+        u32 z = newV(RC_INT), h = newV(RC_INT), o = newV(RC_INT);
+        putI(ZEXTB, z, s, 0);
+        putI(SHLI, h, z, 8);
+        putR(OR, o, h, z);
+        s = o;
+      }
       putR(VPACKLL, v(i), s, s);
+      break;
+    }
+    // VAccW: the bytes and the second operand's (none: zero, the bytes themselves)
+    // in R0 and R2 for SADQ, both of its sums added to the accumulator
+    case ::Op::VAccW: {
+      u32 x = toR(i->args[1]);
+      putI(P_MV, R0, x);
+      if (i->args.n > 2)
+        putI(P_MV, R2, toR(i->args[2]));
+      else
+        putU(LI, R2, 0);
+      MInst m = mI(SADQ, R0, R2, 0);
+      m.nd = 2;
+      m.nu = 2;
+      m.r[2] = R0;
+      m.r[3] = R2;
+      put(m);
+      u32 t = newV(RC_INT);
+      putR(ADD, t, R0, R2);
+      putR(ADD, v(i), toR(i->args[0]), t);
       break;
     }
     case ::Op::VRed: {

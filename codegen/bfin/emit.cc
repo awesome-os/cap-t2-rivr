@@ -76,6 +76,7 @@ static constexpr char names[] =
     "vshrl16\0"
     "vshra16\0"
     "vpackll\0"
+    "sadq\0"
     "mv\0"
     "j\0"
     "rts\0"
@@ -131,6 +132,10 @@ BFIN::BFIN() {
   vec.align = 4;
   vec.regs = 4;
   vec.caps[IT_V16 - IT_V8] = VC_ADD | VC_LOGIC | VC_ABS | VC_SMIN | VC_SHL | VC_SHRL | VC_SHRA;
+  // bytes: logic, and sums of their absolute differences in words (SAA)
+  vec.caps[IT_V8 - IT_V8] = VC_LOGIC;
+  vec.accw = 4;
+  vec.sad = true;
   // [Preg++]: loads and stores of 1, 2 and 4 bytes step by their size
   addr.post = 0x77;
 
@@ -1128,6 +1133,15 @@ struct BfinEmit : Emitter {
                         (m.r[1] & 7)));
       break;
     }
+    // A1 = A0 = 0; I0 = I1 = 0 (X), the operands aligned; SAA (R1:0, R3:2);
+    // R0 = A1.L + A1.H, R2 = A0.L + A0.H (each sum of halves below 2^15)
+    case SADQ:
+      e32(0xC408, 0x803F);
+      e32(0xE130, 0);
+      e32(0xE131, 0);
+      e32(0xC412, 0x0002);
+      e32(0xC40C, 0x443F);
+      break;
     case VPACKLL:
       // PACK (r1.L, r2.L): the high half's source in the low field
       e32(0xC604, (u16)(((m.r[0] & 7) << 9) | ((m.r[2] & 7) << 3) | (m.r[1] & 7)));
