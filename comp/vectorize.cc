@@ -2588,8 +2588,10 @@ struct Vectorizer : VecBase {
       if (t < 0)
         return false;
       // units of aligned accesses only: the alignment checks and their versions
-      // cost more than one vector step saves (the T4240: motion search)
-      if (U.align && !U.alignOpt && t < 2 * (i64)L)
+      // cost more than one vector step saves (the T4240: motion search); without
+      // realignment misaligned arrays take the scalar loop after them, in all
+      // the steps of a small count (a BF561: 4x the scalar code's cycles)
+      if (U.align && !U.alignOpt && t < (U.realign ? 2 : 64) * (i64)L)
         return false;
       u64 setup = 4 + 6 * (u64)nchecks + nsplats, steps = (u64)t / L;
       return setup + steps * vc + ((u64)t - steps * L) * sc < (u64)t * sc;
