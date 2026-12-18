@@ -599,6 +599,17 @@ Zvfh `vfwmacc.vv` fusion, LMUL caps for narrow strided and `f64` loops):
 - UTF-8 RVV `ascii` 6856 to **9205 MB/s** (4.2x gcc `-O3`), `count` 8583 to
   **10710** (14.6x), `valid-a` 6854 to **9217** (4.2x); Adler-32 `bytes` 1822
   to **1943 MB/s** (ahead of zlib 1846).
+- RVV `VSwap` pure-vector lowering (`vslidedown.vi` + `vslideup.vi` instead of
+  `vfmv.f.s` + `vfslide1up.vf`, removing the vector-to-scalar stall) lifted
+  SLP `FFT` from 199 to 257 MFLOPS (+29%) on X100; disabling narrow SLP on
+  `CT_VEC_INORDER` cores (`rva22`/`rva23`, where the 4-wide OoO scalar FP unit
+  outperforms serial 2-lane in-order vector chains) restored `FFT` to **676
+  MFLOPS** (3.40x, beating gcc `-O2` 634 and `-O3` 641) and SciMark composite
+  to **779 MFLOPS** (1.65x gcc `-O3` 473, 1.12x `-O2` 696; measured at 62%
+  cpufreq scaling, ~1.6 GHz), with SHA-256 **2.11x**, Dhrystone **5.06x**,
+  CoreMark **1.67x** `-O3` (**1.20x** `-O2`), Richards **1.32x** `-O3`
+  (**1.17x** `-O2`), and clean sweeps on UTF-8 (6/6), Adler-32 (2/2), image
+  (8/8), LINPACK (4/4), and nn16 (5/5).
 
 A HiFive Unmatched (SiFive U74, the in-order dual-issue core of the
 `generic` model, RV64GC, CPU 1 pinned, 16 GB), the model's first run on

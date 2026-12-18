@@ -350,6 +350,7 @@ enum Op : u16 {
   VFMV_F_S,
   VSLIDE1UP_VX,
   VFSLIDE1UP_VF,
+  VSLIDEUP_VI,
   VSLIDEDOWN_VI,
   // strided: d, base, stride / base, value, stride
   VLSE8,

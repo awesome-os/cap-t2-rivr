@@ -2086,13 +2086,12 @@ struct Sel : ISel {
       break;
     }
     case ::Op::VSwap: {
-      bool fl = isVecFloat(t);
       u32 L = lg(laneBytes(t));
       setSlpVl(L, 2);
-      u32 ra = reg(a), hi = newV(RC_VEC), s1 = newV(fl ? RC_FP : RC_INT);
-      putI(VSLIDEDOWN_VI, hi, ra, 1);
-      putI(fl ? VFMV_F_S : VMV_X_S, s1, hi, 0);
-      putR(fl ? VFSLIDE1UP_VF : VSLIDE1UP_VX, v(i), ra, s1);
+      u32 d = v(i), ra = reg(a);
+      putI(VSLIDEDOWN_VI, d, ra, 1);
+      MInst& m = putR(VSLIDEUP_VI, d, d, ra);
+      m.imm = 1;
       break;
     }
     default: fatal("internal: no RVV form of vector '%s'", opName(i->op));

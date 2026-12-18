@@ -310,6 +310,7 @@ static constexpr char opNames[] =
     "vfmv.f.s\0"
     "vslide1up.vx\0"
     "vfslide1up.vf\0"
+    "vslideup.vi\0"
     "vslidedown.vi\0"
     "vlse8.v\0"
     "vlse16.v\0"
@@ -645,6 +646,7 @@ const OpInfo info[] = {
     {F_VM, 0x57, 1, 0x10, 0},
     {F_V, 0x57, 6, 0x0E},
     {F_V, 0x57, 5, 0x0E},
+    {F_V, 0x57, 3, 0x0E},
     {F_V, 0x57, 3, 0x0F},
     {F_VLS, 0x07, 0, 0},
     {F_VLS, 0x07, 5, 0},
@@ -1803,6 +1805,8 @@ struct RvEmitter : Emitter {
       } else if (m.op == VMACC_VV || m.op == VMACC_VX || m.op == VNMSAC_VV || m.op == VNMSAC_VX ||
                  m.op == VWMACCU_VV || m.op == VWMACCU_VX || m.op == VWMACC_VV || m.op == VWMACC_VX) {
         vs2 = m.r[3] & 31;
+      } else if (m.op == VSLIDEUP_VI) {
+        vs2 = m.r[2] & 31;
       }
       b32(f6 << 26 | hi | vm | vs2 << 20 | src << 15 | (u32)in.f3 << 12 | (m.r[0] & 31) << 7 | 0x57);
       break;

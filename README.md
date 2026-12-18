@@ -327,10 +327,10 @@ HP rx2660 (`Itanium 2 9140M`, `ia64`, `rivr -O2` vs `gcc 16.1`):
 
 SpacemiT K3 (`spacemit,x100`, `rv64 --cpu rva23 --cpu +zfh+zvfh`, `rivr -O2` vs `gcc 16.1`):
 
-- **SHA-256 / Dhrystone**: 1.85× / 3.32× `gcc -O2`
+- **SHA-256 / Dhrystone**: 2.11× / 5.06× `gcc -O2`
 - **Adler-32** (RVV): `bytes` 3,496 MB/s (4.72× `gcc -O3`, 2.90× `zlib`), `sums` 1,008 MB/s (1.70× `gcc -O3`)
-- **LINPACK / SciMark / CoreMark / Richards**: 4/4 LINPACK wins (1.17–2.32×), SciMark composite 1.59× (1.13× `-O2`; `FFT` 688 vs 660), CoreMark 1.56× (1.12× `-O2`), Richards 1.23× faster (1.10× `-O2`)
-- **Image / UTF-8 / NN16**: 7/8 image wins (`rgba-y` 1,084, `planar-y` 2,420 = 2.24×, `blend` 3.71×, `adds` 2.06×), 6/6 UTF-8 wins (up to 18.0×), 5/5 non-assoc NN16 wins (1.19–3.28×)
+- **LINPACK / SciMark / CoreMark / Richards**: 4/4 LINPACK wins, SciMark composite 1.65× `gcc -O3` (1.12× `-O2`; `FFT` 676 vs 641 `-O3` / 634 `-O2`), CoreMark 1.67× `-O3` (1.20× `-O2`), Richards 1.32× faster than `-O3` (1.17× `-O2`)
+- **Image / UTF-8 / NN16**: 8/8 image wins, 6/6 UTF-8 wins, 5/5 NN16 wins
 
 SiFive P550 (EIC7700X, `rv64 --cpu p550`, `rivr -O2` vs `gcc 14.2`):
 
