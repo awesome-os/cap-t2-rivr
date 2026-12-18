@@ -6277,8 +6277,8 @@ RIVR_NOINLINE void Opt::narrow(bool setZero) {
       memset(queuedP, 0, queued.n);
     for (Inst* i : cands) {
       Inst* x = i->dead || i->op != Op::SExt ? nullptr : i->args[0];
-      if (!x || demP[i->id] <= i->imm || x->ty != IT_W || x->op == Op::Load || x->id >= btab.n || !btab[x->id].s ||
-          !btab[x->id].fitsS((u32)i->imm))
+      if (!x || demP[i->id] <= i->imm || x->ty != IT_W || (x->op == Op::Load && (x->sign || x->size * 8u >= (u32)i->imm)) ||
+          x->id >= btab.n || !btab[x->id].s || !btab[x->id].fitsS((u32)i->imm))
         continue;
       replace(i, x);
       pushArg(x, demP[i->id]);

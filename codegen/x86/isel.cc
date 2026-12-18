@@ -1124,7 +1124,8 @@ struct Sel : ISel {
       put(l);
       return;
     }
-    MInst m = mLd(ops[i->sign][k], v(i), 0, 0);
+    bool sgn = i->sign && !(i->lowBits && i->lowBits <= i->size * 8u);
+    MInst m = mLd(ops[sgn][k], v(i), 0, 0);
     if (isFloatTy(i->ty)) {
       m.op = LDF;
       m.aux = fprec(i->ty);
@@ -2051,6 +2052,10 @@ struct Sel : ISel {
 
   RIVR_NOINLINE void ext(Inst* i, bool sign) {
     u32 bits = (u32)i->imm, ra = reg(i->args[0]);
+    if (i->args[0]->zeroAbove && i->args[0]->zeroAbove <= (sign ? bits - 1 : bits)) {
+      putMv(v(i), ra);
+      return;
+    }
     u16 op = sign ? (bits == 8 ? MOVSX8R : bits == 16 ? MOVSX16R
                                                       : MOVSXDR)
                   : (bits == 8 ? MOVZX8R : bits == 16 ? MOVZX16R
