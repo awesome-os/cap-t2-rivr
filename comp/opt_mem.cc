@@ -117,6 +117,41 @@ void Opt::sroa() {
     for (u32 s = 0; s < ns; s++) {
       if (bad[s] || !acc[s].n)
         continue;
+      if (!M.bigEndian) {
+        // Narrow integer loads whose trailing bytes in an unescaped slot are never written (struct padding).
+        for (const Acc& x : acc[s]) {
+          Inst* u = x.u;
+          if (u->op != Op::Load || u->ty != IT_W || u->size <= 1)
+            continue;
+          i64 lo = x.off, hi = lo + u->size, maxEnd = lo;
+          bool hasSt = false, partialLo = false;
+          for (const Acc& y : acc[s]) {
+            if (y.u->op != Op::Store)
+              continue;
+            i64 slo = y.off, shi = slo + y.u->size;
+            if (shi <= lo || slo >= hi)
+              continue;
+            hasSt = true;
+            if (slo < lo) {
+              partialLo = true;
+              break;
+            }
+            if (shi > maxEnd)
+              maxEnd = shi;
+          }
+          if (!hasSt || partialLo || maxEnd >= hi)
+            continue;
+          i64 span = maxEnd - lo;
+          u32 nsz = span <= 1 ? 1 : span <= 2 ? 2
+                                              : 4;
+          if (nsz < u->size) {
+            u->size = (u8)nsz;
+            u->sign = false;
+            rerun = true;
+            irEpoch++;
+          }
+        }
+      }
       if (!offset[s]) {
         u32 sz0 = acc[s][0].u->size;
         bool uniform = true, hasNonCstore = false;
@@ -2758,6 +2793,7 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
   bool mis = (M.features & FT_MISALIGNED) != 0;
   u32 maxChunk = mis ? M.wordBits / 8 : 1;
   u32 maxCopy = mis ? 8 * maxChunk : 8;
+  u32 maxSet = mis && !M.size ? 16 * maxChunk : maxCopy;
   u32 maxMove = mis ? 4 * maxChunk : 8;
   ::Sym sMemcpy = strtab.intern("memcpy");
   ::Sym sMemset = strtab.intern("memset");
@@ -2808,7 +2844,7 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         if (!onlyEq0)
           continue;
       }
-      if ((isCopy && n > maxCopy) || (isMove && n > maxMove) || (isSet && (n > maxCopy || !isC(src))))
+      if ((isCopy && n > maxCopy) || (isMove && n > maxMove) || (isSet && (n > maxSet || !isC(src))))
         continue;
       u32 at = j;
       auto ptrAt = [&](Inst* base, u64 off) -> Inst* {

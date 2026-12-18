@@ -6102,6 +6102,10 @@ struct SLP {
           return false;
     }
     Addr a0 = decomposeScaledAddr(ls[0]->args[0]);
+    if (a0.base && a0.base->op == Op::Slot && curSeg && segStart[curSeg] && isCall(segStart[curSeg]->op))
+      for (Inst* ca : segStart[curSeg]->args)
+        if (ca == a0.base)
+          return false;
     for (u32 k = 1; k < w; k++)
       if (!adjacentAt(a0, decomposeScaledAddr(ls[k]->args[0]), (i64)(k * curElemBytes)))
         return false;

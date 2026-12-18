@@ -1299,6 +1299,7 @@ struct Inliner {
         // for small callees; zero-growth callees (<= SIZE_SMALL) are always
         // eligible because they do not increase caller size.
         u32 growthCap = costs[fi] + GROWTH / 2 > GROWTH ? costs[fi] + GROWTH / 2 : GROWTH;
+        u32 hintCap = costs[fi] + HINT_GROWTH > HINT_GROWTH ? costs[fi] + HINT_GROWTH : HINT_GROWTH;
         calls.clear();
         atEntry.clear();
         // not on a path that throws: cold, and throw's runtime keeps its frame
@@ -1388,7 +1389,7 @@ struct Inliner {
                 break;
               }
           bool zeroGrowth = gc <= lim && gc <= SIZE_SMALL;
-          bool want = g->inlineHint ? costs[fi] + gc <= HINT_GROWTH
+          bool want = g->inlineHint ? zeroGrowth || costs[fi] + gc <= hintCap
                                     : zeroGrowth || ((gc <= lim || once) && costs[fi] + gc <= growthCap);
           if (!want)
             continue;

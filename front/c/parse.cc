@@ -2436,6 +2436,39 @@ struct CParser {
     if (t.k != T_IDENT || key())
       cError(l, "expected an expression, found '%s'", at < toks.n ? S(t.s) : "end of file");
     std::string_view s = S(t.s);
+    if (k(1) == T_LPAREN &&
+        (s == "__isnan" || s == "__isnanf" || s == "__builtin_isnan" || s == "__isinf" || s == "__isinff" ||
+         s == "__builtin_isinf" || s == "__signbit" || s == "__signbitf" || s == "__builtin_signbit")) {
+      at++;
+      expect(T_LPAREN);
+      Expr* a = rv(assignment());
+      expect(T_RPAREN);
+      bool isF = s == "__isnanf" || s == "__isinff" || s == "__signbitf";
+      bool isGen = s.size() > 10 && s.substr(0, 10) == "__builtin_";
+      Type* ft = isGen && a->ty->plain()->isFloat() ? a->ty->plain() : (isF ? types.tf32 : types.tf64);
+      if (ft == tldouble) {
+        noLongDouble(ft, l);
+        ft = types.tf64;
+      }
+      a = convert(a, ft, "argument");
+      if (s == "__isnan" || s == "__isnanf" || s == "__builtin_isnan") {
+        Vec<Stmt*> ss;
+        Var* v = newVar(0, ft, l);
+        ss.push(let(v, a, l));
+        return seq(ss, cast(binary(T_NE, nameOf(v, l), nameOf(v, l), l), types.ti32));
+      }
+      Type* ut = ft->bits == 32 ? types.tu32 : types.tu64;
+      Vec<Expr*> ba;
+      ba.push(a);
+      Expr* bc = mk(EK::Call, ut, l);
+      bc->builtin = BI_BITCAST;
+      bc->args = A.slice(ba);
+      if (s == "__signbit" || s == "__signbitf" || s == "__builtin_signbit")
+        return cast(binary(T_SHR, bc, num(ft->bits - 1, ut, l), l), types.ti32);
+      u64 mask = ft->bits == 32 ? 0x7fffffffu : 0x7fffffffffffffffull;
+      u64 inf = ft->bits == 32 ? 0x7f800000u : 0x7ff0000000000000ull;
+      return cast(binary(T_EQ, binary(T_AMP, bc, num(mask, ut, l), l), num(inf, ut, l), l), types.ti32);
+    }
     if (Ent* e = get(names, t.s)) {
       at++;
       return use(e, t.s, l);
