@@ -681,7 +681,7 @@ static void buildErrors(IRModule& M, const Vec<u8>& done) {
 // (got): the words are the global part of the GOT, after its two reserved
 // words (the second the GNU marker), one for every exported datum in order;
 // returns the reserved words' global
-static i32 indirectExported(IRModule& M, bool got) {
+static i32 indirectExported(IRModule& M, bool exported, bool got) {
   Vec<u32> word;  // by global: its address word + 1
   word.assign(M.globals.n, 0);
   u32 W = M.wordBits / 8, n = M.globals.n;
@@ -719,9 +719,11 @@ static i32 indirectExported(IRModule& M, bool got) {
     for (Block* b : f->blocks)
       for (u32 k = 0; k < b->insts.n; k++) {
         Inst* i = b->insts[k];
-        if (i->dead || i->op != Op::Global || !M.globals[(u32)i->imm].exported)
+        if (i->dead || i->op != Op::Global)
           continue;
         u32 g = (u32)i->imm;
+        if (!(M.globals[g].undef || (exported && M.globals[g].exported)))
+          continue;
         if (!word[g])
           addGot(g);
         Inst* a = f->newInst(Op::Global, IT_W, b, i->loc);
@@ -1580,7 +1582,7 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
       const char* host = hostTarget();
       if (host && std::string_view(host) == T.name)
         dirs.push("/usr/include");
-      cCompile(cFiles, T, dirs, opt.defines, opt.includes, lib, m);
+      cCompile(cFiles, T, dirs, opt.defines, opt.includes, lib, m, opt.dynamic);
       exitOnErrors();
     }
 
@@ -1603,8 +1605,8 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
       return;
     }
   }
-  if (opt.shared && !T.pe)
-    o.got = indirectExported(M, T.mipsDynamic);
+  if ((opt.shared || opt.dynamic) && !T.pe)
+    o.got = indirectExported(M, opt.shared, opt.shared && T.mipsDynamic);
   verifyIR(M, opt, "lower");
   Vec<u8> live, done;
   if (!opt.dumpIr) {

@@ -45,6 +45,17 @@ void putULEB(Vec<u8>& b, u64 v);
 void mergeRodata(const Obj& o, Vec<u8>& ro, u64 relroOff);
 u32 putSymName(Vec<u8>& tab, const ObjTarget& T, const char* s);
 
+// options for dynamic ELF output: shared objects (-shared), PIE executables (-pie),
+// and dynamically linked executables (-l, --dynamic-linker)
+struct ElfDynOpts {
+  bool pie = false;                          // ET_DYN executable with PT_INTERP and DF_1_PIE
+  bool shared = false;                       // ET_DYN shared object
+  u64 base = 0;                              // ET_EXEC load address (0 for ET_DYN)
+  const char* soname = nullptr;              // DT_SONAME (-shared)
+  const char* interp = nullptr;              // PT_INTERP path (nullptr: target default)
+  const Vec<const char*>* needed = nullptr;  // DT_NEEDED library names
+};
+
 // a linked ELF image: executable with its _start stub, or a symbol file of
 // JIT code at its run time addresses
 void buildElf(Vec<u8>& img, Obj& o, ObjTarget& T, const Layout& L, bool debug);
@@ -52,9 +63,14 @@ bool writeElfExec(const char* path, Obj& o, ObjTarget& T, u64 base, bool debug);
 // a relocatable object of unlinked code, with RELA relocations
 void buildElfObject(Vec<u8>& img, Obj& o, ObjTarget& T, bool debug);
 bool writeElfObject(const char* path, Obj& o, ObjTarget& T, bool debug);
+// a dynamic ELF image: shared object, PIE executable, or dynamically linked executable
+void buildElfDynamic(Vec<u8>& img, Obj& o, ObjTarget& T, const ElfDynOpts& opt, bool debug);
+bool writeElfDynamic(const char* path, Obj& o, ObjTarget& T, const ElfDynOpts& opt, bool debug);
 // a shared object of position-independent code (ObjTarget::elfRelative), DT_SONAME soname if not null
-void buildElfShared(Vec<u8>& img, Obj& o, ObjTarget& T, const char* soname, bool debug);
-bool writeElfShared(const char* path, Obj& o, ObjTarget& T, const char* soname, bool debug);
+void buildElfShared(Vec<u8>& img, Obj& o, ObjTarget& T, const char* soname, bool debug,
+                    const Vec<const char*>* needed = nullptr);
+bool writeElfShared(const char* path, Obj& o, ObjTarget& T, const char* soname, bool debug,
+                    const Vec<const char*>* needed = nullptr);
 
 // Mach-O 64-bit output for macOS (arm64-macos): PIE executable with ad-hoc
 // code signature, relocatable object, and shared library (.dylib)

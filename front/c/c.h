@@ -44,7 +44,8 @@ void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>
 // functions and globals are visible to them; what the sources declare but
 // nothing defines is an error, for an object a symbol the linker finds
 void cCompile(const Vec<const char*>& paths, const Target& T, const Vec<const char*>& dirs,
-              const Vec<const char*>& defines, const Vec<const char*>& includes, bool object, Module& m);
+              const Vec<const char*>& defines, const Vec<const char*>& includes, bool object, Module& m,
+              bool allowUndef = false);
 // the macros defined before a source's first line
 void cPredefine(const Target& T, StrBuf& out);
 bool cUnsignedChar(const Target& T);

@@ -28,6 +28,11 @@ static void usage() {
           "                all functions are exported, main is optional\n"
           "  -shared       shared object of position-independent code (default FILE.so):\n"
           "                exports the pub functions and globals\n"
+          "  -pie          position-independent ELF executable (ET_DYN with PT_INTERP;\n"
+          "                implies --pic)\n"
+          "  --dynamic-linker PATH  ELF interpreter path (PT_INTERP) for -pie or -l\n"
+          "  -lNAME        add shared library (libNAME.so, or libc.so.6 for -lc) to\n"
+          "                DT_NEEDED (enables dynamic ELF mode)\n"
           "  --soname NAME its DT_SONAME (default: the output file name)\n"
           "  --pic         position-independent code also in executables and objects\n"
           "                where it differs (i386, ppc, sparc, m68k, sh4, hppa, i860,\n"
@@ -142,8 +147,9 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string_view(argv[1]) == "--format")
     return formatMain(argc - 2, argv + 2);
   struct Cli {
-    const char *out = nullptr, *soname = nullptr, *manifest = nullptr, *icon = nullptr, *target = nullptr;
-    bool jit = false, object = false, shared = false, pic = false, emitIr = false;
+    const char *out = nullptr, *soname = nullptr, *interp = nullptr, *manifest = nullptr, *icon = nullptr,
+               *target = nullptr;
+    bool jit = false, object = false, shared = false, pie = false, pic = false, emitIr = false;
     CompileOptions opt;
   } cli;
   const char* host = hostTarget();
@@ -155,13 +161,15 @@ int main(int argc, char** argv) {
   auto& jit = cli.jit;
   auto& object = cli.object;
   auto& shared = cli.shared;
+  auto& pie = cli.pie;
   auto& pic = cli.pic;
   auto& soname = cli.soname;
+  auto& interp = cli.interp;
   auto& manifest = cli.manifest;
   auto& icon = cli.icon;
   auto& opt = cli.opt;
   u64 callReach = 0;
-  Vec<const char*> inputs, mopts, cpuSpecs;
+  Vec<const char*> inputs, mopts, cpuSpecs, needed;
   int progArgs = argc;  // after --: the JIT program's arguments
   auto parseU64 = [](const char* s, int base, const char* flag) -> u64 {
     if (!*s || *s == '-' || *s == '+')
@@ -186,6 +194,7 @@ int main(int argc, char** argv) {
       {"--jit", CK_BOOL, 1, 0, (u16)offsetof(Cli, jit)},
       {"-c", CK_BOOL, 1, 0, (u16)offsetof(Cli, object)},
       {"-shared", CK_BOOL, 1, 0, (u16)offsetof(Cli, shared)},
+      {"-pie", CK_BOOL, 1, 0, (u16)offsetof(Cli, pie)},
       {"--pic", CK_BOOL, 1, 0, (u16)offsetof(Cli, pic)},
       {"--emit-ir", CK_BOOL, 1, 0, (u16)offsetof(Cli, emitIr)},
       {"-S", CK_BOOL, 1, 0, (u16)offsetof(Cli, opt.dumpAsm)},
@@ -204,6 +213,7 @@ int main(int argc, char** argv) {
       {"-fno-tree-slp-vectorize", CK_BOOL, 1, 0, (u16)offsetof(Cli, opt.noSlp)},
       {"-o", CK_STR, 0, 0, (u16)offsetof(Cli, out)},
       {"--soname", CK_STR, 0, 0, (u16)offsetof(Cli, soname)},
+      {"--dynamic-linker", CK_STR, 0, 0, (u16)offsetof(Cli, interp)},
       {"--win-manifest", CK_STR, 0, 0, (u16)offsetof(Cli, manifest)},
       {"--win-icon", CK_STR, 0, 0, (u16)offsetof(Cli, icon)},
       {"--target", CK_STR, 0, 0, (u16)offsetof(Cli, target)},
@@ -284,7 +294,44 @@ int main(int argc, char** argv) {
         fatal("unsupported C standard '%.*s'", (int)s.size(), s.data());
     } else if (a == "-fno-asynchronous-unwind-tables" || a == "-fno-signed-zeros" || a == "-fno-trapping-math")
       continue;
-    else if (a == "--image-base") {
+    else if (a == "-l" || (a.size() > 2 && a.substr(0, 2) == "-l")) {
+      std::string_view name = a.size() > 2 ? svSub(a, 2) : std::string_view(need("-l"));
+      if (name.empty())
+        fatal("option '-l' requires a library name");
+      if (name[0] == ':')
+        needed.push(S(strtab.intern(svSub(name, 1))));
+      else if (name == "c")
+        needed.push("libc.so.6");
+      else if (name == "m")
+        needed.push("libm.so.6");
+      else {
+        StrBuf lib;
+        lib.put("lib").put(name).put(".so");
+        needed.push(S(lib.intern()));
+      }
+    } else if (a.size() > 4 && a.substr(0, 4) == "-Wl,") {
+      std::string_view rest = svSub(a, 4);
+      while (!rest.empty()) {
+        size_t c = rest.find(',');
+        std::string_view tok = svSub(rest, 0, c);
+        rest = c == std::string_view::npos ? std::string_view() : svSub(rest, c + 1);
+        if (tok == "-pie" || tok == "--pie")
+          pie = true;
+        else if (tok == "-dynamic-linker" || tok == "--dynamic-linker") {
+          if (rest.empty())
+            fatal("option '%.*s' requires an argument", (int)tok.size(), tok.data());
+          size_t c2 = rest.find(',');
+          interp = S(strtab.intern(svSub(rest, 0, c2)));
+          rest = c2 == std::string_view::npos ? std::string_view() : svSub(rest, c2 + 1);
+        } else if (tok.size() > 16 && tok.substr(0, 16) == "-dynamic-linker=") {
+          interp = S(strtab.intern(svSub(tok, 16)));
+        } else if (tok.size() > 17 && tok.substr(0, 17) == "--dynamic-linker=") {
+          interp = S(strtab.intern(svSub(tok, 17)));
+        } else {
+          fatal("unsupported linker option '%.*s' in -Wl", (int)tok.size(), tok.data());
+        }
+      }
+    } else if (a == "--image-base") {
       base = parseU64(need("--image-base"), 0, "--image-base");
       haveBase = true;
     } else if (a == "--no-feature") {
@@ -413,6 +460,10 @@ int main(int argc, char** argv) {
     fatal("--image-base does not apply to objects, the linker places them");
   if (shared && (jit || object || haveBase))
     fatal("-shared writes a shared object at address 0, --jit, -c and --image-base do not apply");
+  if (pie && (jit || object || shared || haveBase))
+    fatal("-pie writes a position-independent executable at address 0, --jit, -c, -shared and --image-base do not apply");
+  if ((needed.n || interp) && (jit || object))
+    fatal("-l and --dynamic-linker do not apply to --jit or -c");
   if ((manifest || icon) && (!T->pe || object))
     fatal("--win-manifest and --win-icon are for the executables and DLLs of the Windows targets");
   u32 bytes = 0;
@@ -425,14 +476,16 @@ int main(int argc, char** argv) {
     const char* p = readFile(icon, bytes);
     T->peIcon = std::string_view(p, bytes);
   }
-  if (shared && T->syscallFn && !T->pe)
-    fatal("target '%s' is freestanding, its ABI has no dynamic loader: -shared is not supported", target);
-  if (shared && !T->elfRelative && !T->pe)
-    fatal("target '%s': no position-independent code yet, -shared is not supported", target);
+  if ((shared || pie) && T->syscallFn && !T->pe)
+    fatal("target '%s' is freestanding, its ABI has no dynamic loader: %s is not supported", target,
+          shared ? "-shared" : "-pie");
+  if ((shared || pie) && !T->elfRelative && !T->pe && !T->macho)
+    fatal("target '%s': no position-independent code yet, %s is not supported", target, shared ? "-shared" : "-pie");
   if (object && pic && !T->picObjects)
     fatal("target '%s': --pic objects are not supported yet (their code needs the system linker's GOT)", target);
+  bool dynElf = !T->macho && !T->pe && (pie || needed.n || interp);
   // a DLL's addresses are moved by the loader (base relocations)
-  T->pic = (shared && !T->pe) || pic;
+  T->pic = ((shared || pie) && !T->pe) || pic;
   T->object = object;
   if (callReach > 0xffffffffu)
     fatal("--call-reach %llu is too large", (unsigned long long)callReach);
@@ -465,6 +518,7 @@ int main(int argc, char** argv) {
   opt.startStub = !jit && !shared;
   opt.object = object;
   opt.shared = shared;
+  opt.dynamic = dynElf && !shared;
   StrBuf irPath;
   if (cli.emitIr) {
     if (out)
@@ -523,15 +577,20 @@ int main(int argc, char** argv) {
     bool ok = T->macho ? (shared ? writeMachoShared(path.c_str(), o, *T, so, opt.debug)
                                  : writeMachoObject(path.c_str(), o, *T, opt.debug))
               : T->pe  ? (shared ? writePeShared(path.c_str(), o, *T, opt.debug) : writePeObject(path.c_str(), o, *T, opt.debug))
-                       : (shared ? writeElfShared(path.c_str(), o, *T, so, opt.debug)
+                       : (shared ? writeElfShared(path.c_str(), o, *T, so, opt.debug, needed.n ? &needed : nullptr)
                                  : writeElfObject(path.c_str(), o, *T, opt.debug));
     if (!ok)
       fatal("cannot write '%s'", path.c_str());
   } else if (out || !(opt.dumpIr || opt.dumpMir || opt.dumpAsm)) {
     if (!out)
       out = "a.out";
-    bool ok = T->macho ? writeMachoExec(out, o, *T, base, opt.debug) : T->pe ? writePeExec(out, o, *T, base, opt.debug, haveBase)
-                                                                             : writeElfExec(out, o, *T, base, opt.debug);
+    bool ok = T->macho ? writeMachoExec(out, o, *T, base, opt.debug)
+              : T->pe  ? writePeExec(out, o, *T, base, opt.debug, haveBase)
+              : dynElf ? writeElfDynamic(out, o, *T,
+                                         ElfDynOpts{pie, false, pie ? 0 : base, nullptr, interp,
+                                                    needed.n ? &needed : nullptr},
+                                         opt.debug)
+                       : writeElfExec(out, o, *T, base, opt.debug);
     if (!ok)
       fatal("cannot write '%s'", out);
   }

@@ -126,7 +126,7 @@ struct CParser {
   const Target& T;
   Module& m;
   Arena& A;
-  bool object;
+  bool object, allowUndef;
   Vec<CTok> toks;
   u32 at = 0;
   Vec<u8> kw, bname;
@@ -182,7 +182,8 @@ struct CParser {
     ~Depth() { p.parseDepth--; }
   };
 
-  CParser(const Target& t, Module& mod, bool obj) : T(t), m(mod), A(mod.A), object(obj) {
+  CParser(const Target& t, Module& mod, bool obj, bool undef)
+      : T(t), m(mod), A(mod.A), object(obj), allowUndef(undef) {
     for (const KwName& k : kwNames)
       setAt(kw, strtab.intern(k.s), k.k);
     for (u32 k = 0; k < countof(builtinNames); k++)
@@ -4077,8 +4078,8 @@ struct CParser {
       if (!x)
         continue;
       finish(x);
-      // an executable has no other place for them
-      if (!object && x->used && !x->defined && !x->tentative)
+      // a static executable has no other place for them
+      if (!object && !allowUndef && x->used && !x->defined && !x->tentative)
         errorAt(x->useLoc, "'%s' is not defined in the files given", S(x->name));
     }
     if (!object) {
@@ -4095,8 +4096,9 @@ struct CParser {
 }  // namespace
 
 void cCompile(const Vec<const char*>& paths, const Target& T, const Vec<const char*>& dirs,
-              const Vec<const char*>& defines, const Vec<const char*>& includes, bool object, Module& m) {
-  CParser p(T, m, object);
+              const Vec<const char*>& defines, const Vec<const char*>& includes, bool object, Module& m,
+              bool allowUndef) {
+  CParser p(T, m, object, allowUndef);
   StrBuf d;
   cPredefine(T, d);
   for (std::string_view x : defines) {
