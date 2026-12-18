@@ -52,6 +52,7 @@ static constexpr char names[] =
     "dep\0"
     "mix2.r\0"
     "pack2.uss\0"
+    "psad1\0"
     "mux2\0"
     "pshl\0"
     "pshr\0"
@@ -208,6 +209,9 @@ IA64::IA64() {
   vec.caps[1] = VC_INT | VC_MUL | VC_WIDEN | VC_USAT;
   vec.caps[2] = VC_INT | VC_MUL | VC_WIDEN;
   vec.caps[4] = VC_FADD | VC_FMUL;
+  // psad1: a sum of the 8 bytes' absolute differences (not run on hardware yet)
+  vec.accw = 8;
+  vec.sad = true;
 }
 
 // division and square root: the operation itself, Intel's sequences
@@ -1196,6 +1200,8 @@ struct IaEmitter : Emitter {
         {PMPY2R, (u16)((5u << 6 | 0x1au) | 0x400), EF_I3MM},
         {MIX2R, (u16)(2u << 7 | 1u << 6 | 2u << 3), EF_I3MM},
         {PACK2USS, (u16)(2u << 7 | 1u << 6), EF_I3MM},
+        // psad1 (Itanium SDM vol. 3, 4.3.1.2): x2a 2, x2b 3, x2c 2
+        {PSAD1, (u16)(2u << 7 | 2u << 3 | 3u << 1), EF_I3MM},
         {FPACK, 0x28, EF_F3},
         {FMIN, 0x14, EF_F3},
         {FMAX, 0x15, EF_F3},
@@ -2410,6 +2416,7 @@ struct IaEmitter : Emitter {
     case DEP:
     case MIX2R:
     case PACK2USS:
+    case PSAD1:
     case MUX2:
     case PSHLI:
     case PSHRI:
@@ -2888,6 +2895,7 @@ struct IaEmitter : Emitter {
     case PMPY2R:
     case MIX2R:
     case PACK2USS:
+    case PSAD1:
     case MUX2:
     case PSHLI:
     case PSHRI:
@@ -2913,6 +2921,7 @@ struct IaEmitter : Emitter {
     case PMPY2R:
     case MIX2R:
     case PACK2USS:
+    case PSAD1:
     case MUX2:
     case PSHLI:
     case PSHRI:
@@ -2981,7 +2990,8 @@ struct IaEmitter : Emitter {
     case UNPACKL:
     case UNPACKH:
     case MIX2R:
-    case PACK2USS: return 3;
+    case PACK2USS:
+    case PSAD1: return 3;
     case P_LA: return useGpRel22(m.sym) ? 5 : 3;
     case P_LAF: return 3;
     case MOVI: return fits22(m.imm) ? 5 : 3;
@@ -3073,6 +3083,7 @@ struct IaEmitter : Emitter {
     case DEP:
     case MIX2R:
     case PACK2USS:
+    case PSAD1:
     case MUX2:
     case PSHLI:
     case PSHRI:

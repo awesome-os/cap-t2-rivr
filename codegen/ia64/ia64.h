@@ -86,6 +86,7 @@ enum Op : u16 {
   DEP,       // d, a, b, imm = pos | len << 8: a's low bits into b
   MIX2R,     // d, a, b: even 16-bit lanes of a above those of b
   PACK2USS,  // d, a, b: saturate 16-bit lanes to unsigned 8-bit (pack2.uss)
+  PSAD1,     // d, a, b: the 8 bytes' absolute differences summed (psad1)
   MUX2,      // d, a, imm: 16-bit lanes permuted (mux2)
   PSHLI,
   PSHRI,
