@@ -919,7 +919,7 @@ RIVR_NOINLINE bool Opt::foldRemZero(Inst* i) {
 // bit, extensions of values that fit, x == 1 and x != 0 of a 0 or 1
 RIVR_NOINLINE bool Opt::knownBits(Inst* i) {
   if (i->op == Op::IToF) {
-    if (!i->sign && i->args[0]->ty == IT_W && bounds(i->args[0]).nonNeg(M.wordBits)) {
+    if (!i->sign && i->args.n == 1 && i->args[0]->ty == IT_W && bounds(i->args[0]).nonNeg(M.wordBits)) {
       i->sign = true;
       changed = true;
       return true;
