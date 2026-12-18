@@ -513,13 +513,14 @@ struct Vectorizer : VecBase {
   Block* cleanup = nullptr;    // tail checks reached only when the unrolled loop leaves work
   bool noAliasPair = false;    // distinct bases in guarded vector loop are disjoint across unrolled copies
   bool halfPeelBaseInLoop = false;
-  Vec<Inst*> whole;    // by mem index: the unpacked load's whole vector of this step, a packed store's address
-  Vec<Inst*> packed;   // by mem index * S + part: a packed store's values
-  u32 nld = 0;         // the alignment checks of loads that may realign, from here on
-  Vec<u32> ldChk;      // their accesses
-  bool ral = false;    // the vector loops being emitted realign them
-  bool ralOk = false;  // registers for their streams
-  u32 ralCtl = 0;      // of them the first ralCtl keep their control, the others compute it each step
+  Vec<Inst*> whole;     // by mem index: the unpacked load's whole vector of this step, a packed store's address
+  Vec<Inst*> packed;    // by mem index * S + part: a packed store's values
+  u32 nld = 0;          // the alignment checks of loads that may realign, from here on
+  Vec<u32> ldChk;       // their accesses
+  bool ral = false;     // the vector loops being emitted realign them
+  bool ralAll = false;  // all loads realign, without a peel (VecUnit::ralSad)
+  bool ralOk = false;   // registers for their streams
+  u32 ralCtl = 0;       // of them the first ralCtl keep their control, the others compute it each step
   // realigned loads need no congruence (until registers for them lack); the
   // first ncarry streams carry their vector, the others load both each step
   bool ralFree = true;
@@ -2644,8 +2645,12 @@ struct Vectorizer : VecBase {
       // units of aligned accesses only: the alignment checks and their versions
       // cost more than one vector step saves (the T4240: motion search); without
       // realignment misaligned arrays take the scalar loop after them, in all
-      // the steps of a small count (a BF561: 4x the scalar code's cycles)
-      if (U.align && !U.alignOpt && t < (U.realign ? 2 : 64) * (i64)L)
+      // the steps of a small count (a BF561: 4x the scalar code's cycles); loads
+      // that all realign without checks (ralAll) need only a step
+      u32 min = U.realign && !U.ralSad ? 2 : 64;
+      if (ralAll)
+        min = 1;
+      if (U.align && !U.alignOpt && t < min * (i64)L)
         return false;
       u64 setup = 4 + 6 * (u64)nchecks + nsplats, steps = (u64)t / L;
       return setup + steps * vc + ((u64)t - steps * L) * sc < (u64)t * sc;
@@ -2950,10 +2955,13 @@ struct Vectorizer : VecBase {
       if (U.realign && peel != ~0u && mem[j].op->op == Op::Store && mem[peel].op->op != Op::Store)
         peel = j;
     nov = unsafe.n;
+    if (ralAll)
+      peel = ~0u;
     unal = peel == ~0u && U.alignOpt;
-    if (unal)
-      return true;
     ldChk.clear();
+    nld = unsafe.n;
+    if (unal || ralAll)
+      return true;
     for (u32 pass = 0; pass < 2; pass++) {
       nld = unsafe.n;
       for (u32 j : al) {
@@ -3261,6 +3269,10 @@ struct Vectorizer : VecBase {
     ralCtl = avail >= ns ? ns : avail ? avail - 1
                                       : 0;
     ralOk = ns && avail;
+    // ralSad: loads that all realign need no peel, checks or versions
+    ralAll = U.ralSad && ralOk;
+    for (u32 j = 0; ralAll && j < mem.n; j++)
+      ralAll = realignable(j);
     if (ralOk) {
       u32 rest = avail - ralCtl - (ralCtl < ns);
       ncarry = rest < ns ? rest : ns;
@@ -3713,6 +3725,9 @@ struct Vectorizer : VecBase {
   RIVR_NOINLINE bool realignable(u32 j) {
     if (!U.realign || mem[j].op->op != Op::Load || loadAfterStore(j))
       return false;
+    for (Inst* u : mem[j].op->users)
+      if (U.ralSad && !dbg(u) && !(dotDead.n && dotDead[u->id] == 2))
+        return false;
     if (grp[j] == ~0u)
       return mem[j].st == 1 && (mem[j].sz == S || parts(j) > 1);
     const Group& g = groups[grp[j]];
@@ -3724,13 +3739,13 @@ struct Vectorizer : VecBase {
     streams.clear();
     for (u32 j = 0; ral && j < mem.n; j++) {
       Mem m = streamOf(j);
-      bool dup = !realignable(j) || sameAt(m, streamOf(peel));
+      bool dup = !realignable(j) || (peel != ~0u && sameAt(m, streamOf(peel)));
       for (const Stream& s : streams)
         dup |= sameAt(s.m, m);
       if (!dup)
         streams.push(Stream{m, streams.n < ralCtl ? make(G, Op::VAlignCtl, IT_V8, addr(G, m, i)) : nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                             parts(j) > 1 || (grp[j] != ~0u && groups[grp[j]].dotb) ? laneType(m.sz) : vty(mem[j].op), parts(j),
-                            streams.n < ncarry});
+                            streams.n < ncarry && !U.ralSad});
     }
   }
   RIVR_NOINLINE u8 groupTc(u32 gi) {
@@ -4226,7 +4241,7 @@ struct Vectorizer : VecBase {
             v->sign = x->sign;
             v->tc = x->tc;
             // a narrow load the realigning loops do not stream: misaligned
-            v->aux = ral && np > 1 && !sameAt(m, streamOf(peel)) ? 0 : aligned(m);
+            v->aux = ral && np > 1 && (peel == ~0u || !sameAt(m, streamOf(peel))) ? 0 : aligned(m);
             if (inVecLoop && curCopies >= 2 && noAliasPair)
               v->ptr = true;
           }
@@ -4847,7 +4862,7 @@ struct Vectorizer : VecBase {
       bool peeled = false;
       auto emitStep = [&](u32 copies) {
         u32 step = copies * lanes;
-        if (knownTrips && !streams.n && !flushAt) {
+        if (knownTrips && (!streams.n || ralAll) && !flushAt) {
           if (remTrips < step)
             return;
           if (remTrips < 2 * (u64)step) {
@@ -5085,14 +5100,16 @@ struct Vectorizer : VecBase {
     // the scalar loop finishes fixed width loops, partial vectors / exact tails the others
     Block* after = (usePartial() && !tail) || (halfExact && !pl) ? X : H;
     Vec<Inst*> result;
+    ral = ralAll;
     Inst* i = vectors(cur, pl, after, result);
+    ral = false;
     // alignOpt: arrays not congruent run unaligned vector loops (from GU)
     // instead of the scalar loop; they need the scalar loop after them.
     // Realignment: peeled vector loops that realign the loads (ra)
     Block* GU = nullptr;
     Inst* ui = nullptr;
     Vec<Inst*> uresult;
-    bool ra = pl && ralOk && unsafe.n > nld && after == H;
+    bool ra = pl && ralOk && unsafe.n > nld && after == H && !U.ralSad;
     bool alt = ra || (pl && U.alignOpt && unsafe.n > nov && after == H);
     if (alt) {
       Block *GA = G, *us = block(), *uc = us;
