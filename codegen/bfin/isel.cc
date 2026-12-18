@@ -772,23 +772,28 @@ struct Sel : ISel {
       break;
     }
     // VAccW: the bytes and the second operand's (none: zero, the bytes themselves)
-    // in R0 and R2 for SADQ, both of its sums added to the accumulator
+    // in R0 and R2 for SADQ, both of its sums added to the accumulator; a
+    // chain of them in a block accumulates in A0 and A1, summed at its end
     case ::Op::VAccW: {
-      u32 x = toR(i->args[1]);
-      putI(P_MV, R0, x);
+      Inst *pv = accChain(i, false), *nx = accChain(i, true), *root = i;
+      putI(P_MV, R0, toR(i->args[1]));
       if (i->args.n > 2)
         putI(P_MV, R2, toR(i->args[2]));
       else
         putU(LI, R2, 0);
-      MInst m = mI(SADQ, R0, R2, 0);
-      m.nd = 2;
+      MInst m = mI(pv ? (nx ? SAQM : SAQL) : (nx ? SAQF : SADQ), R0, R2, 0);
+      m.nd = nx ? 0 : 2;
       m.nu = 2;
-      m.r[2] = R0;
-      m.r[3] = R2;
+      m.r[m.nd] = R0;
+      m.r[m.nd + 1] = R2;
       put(m);
+      if (nx)
+        break;
+      while (Inst* p = accChain(root, false))
+        root = p;
       u32 t = newV(RC_INT);
       putR(ADD, t, R0, R2);
-      putR(ADD, v(i), toR(i->args[0]), t);
+      putR(ADD, v(i), toR(root->args[0]), t);
       break;
     }
     case ::Op::VRed: {
@@ -808,6 +813,36 @@ struct Sel : ISel {
     default:
       fatal("internal: bfin cannot select op %d", (int)i->op);
     }
+  }
+
+  // the VAccW before or after i in its accumulator chain in the block (its only
+  // user), with only loads and sums of no products between, which leave A0
+  // and A1 alone (a chain of copies keeps each half below 2^15)
+  RIVR_NOINLINE Inst* accChain(Inst* i, bool next) {
+    Inst* n = nullptr;
+    Inst* u0 = next ? i : i->args[0];
+    if (!next && u0->op != ::Op::VAccW)
+      return nullptr;
+    for (Inst* u : u0->users)
+      if (!u->dead && u->op != ::Op::DbgValue) {
+        if (n)
+          return nullptr;
+        n = u;
+      }
+    if (!n || n->op != ::Op::VAccW || n->args[0] != u0 || u0->bb != n->bb)
+      return nullptr;
+    Inst *a = u0, *b = n;
+    bool in = false;
+    for (Inst* x : i->bb->insts) {
+      if (x == b)
+        return next ? n : u0;
+      if (x == a)
+        in = true;
+      else if (in && !x->dead && x->op != ::Op::Load && x->op != ::Op::VLoad && x->op != ::Op::Const && x->op != ::Op::DbgValue &&
+               !((x->op == ::Op::Add || x->op == ::Op::Sub) && x->args[0]->op != ::Op::Mul && x->args[1]->op != ::Op::Mul))
+        return nullptr;
+    }
+    return nullptr;
   }
 
   u32 abiArgBit(const ArgLoc& l) override { return 1u << l.reg; }

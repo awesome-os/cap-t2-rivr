@@ -162,6 +162,11 @@ enum Op : u16 {
   // accumulators, I0 = I1 = 0: the 4 bytes' absolute differences of R0 and R2
   // (r: R0, R2 defined, R0, R2 used)
   SADQ,
+  // SADQ in parts for VAccW chains: SAQF the clears and the first SAA, SAQM
+  // an SAA (both: R0, R2 used), SAQL the last SAA and the sums (as SADQ)
+  SAQF,
+  SAQM,
+  SAQL,
   // Pseudos
   P_MV,
   P_J,

@@ -77,6 +77,9 @@ static constexpr char names[] =
     "vshra16\0"
     "vpackll\0"
     "sadq\0"
+    "saqf\0"
+    "saqm\0"
+    "saql\0"
     "mv\0"
     "j\0"
     "rts\0"
@@ -1136,11 +1139,17 @@ struct BfinEmit : Emitter {
     // A1 = A0 = 0; I0 = I1 = 0 (X), the operands aligned; SAA (R1:0, R3:2);
     // R0 = A1.L + A1.H, R2 = A0.L + A0.H (each sum of halves below 2^15)
     case SADQ:
-      e32(0xC408, 0x803F);
-      e32(0xE130, 0);
-      e32(0xE131, 0);
+    case SAQF:
+    case SAQM:
+    case SAQL:
+      if (m.op == SADQ || m.op == SAQF) {
+        e32(0xC408, 0x803F);
+        e32(0xE130, 0);
+        e32(0xE131, 0);
+      }
       e32(0xC412, 0x0002);
-      e32(0xC40C, 0x443F);
+      if (m.op == SADQ || m.op == SAQL)
+        e32(0xC40C, 0x443F);
       break;
     case VPACKLL:
       // PACK (r1.L, r2.L): the high half's source in the low field
