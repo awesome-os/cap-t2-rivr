@@ -1227,6 +1227,7 @@ struct Vectorizer : VecBase {
       return false;
     if (!redsFit() || !groupsFit() || (dotOnly() && !reds.n))
       return false;
+    sadTerms();
     // counter lanes: a vector of i0 + j stepped by adds (fixed width), or VIota
     if (ivLane && (isVecFloat(lane) || !(caps() & VC_ADD) || (!U.bytes && !(caps() & VC_IOTA))))
       return false;
@@ -1255,7 +1256,7 @@ struct Vectorizer : VecBase {
     for (Inst* x : seq) {
       bool sel = (x->op == Op::CondBr || x->op == Op::Select) && role[x->id] != 1 && !mmBranch(x) &&
                  !(role[x->id] == 5 && reds[chain[x->id]].minMax());
-      if ((role[x->id] == 1 && !laneOp(x)) || (sel && !cond(x->args[0])))
+      if ((role[x->id] == 1 && !(dotDead.n && dotDead[x->id]) && !laneOp(x)) || (sel && !cond(x->args[0])))
         return false;
       // a switch's cases as equality masks of the value and the constants
       for (u32 k = 1; x->op == Op::Switch && k < x->args.n; k++) {
@@ -1582,6 +1583,44 @@ struct Vectorizer : VecBase {
       return true;
     }
     return false;
+  }
+  // a wide sum's single term, the absolute difference of byte lanes that only it
+  // adds: one fused VAccW of the two vectors (VecUnit::sad), its nodes consumed
+  RIVR_NOINLINE void sadTerms() {
+    for (Inst* x : seq) {
+      if (!U.sad || role[x->id] != 5 || x->op != Op::Add || !reds[chain[x->id]].accTy || x != reds[chain[x->id]].root ||
+          role[x->args[0]->id] + role[x->args[1]->id] != 4 + 1)
+        continue;
+      Inst *t = redX(x), *p, *q;
+      Vec<Inst*> nodes;
+      auto strip = [&](Inst* v) {
+        while (isExt(v)) {
+          nodes.push(v);
+          v = v->args[0];
+        }
+        nodes.push(v);
+      };
+      strip(t);
+      t = nodes.back();
+      if (!absDiff(t, p, q))
+        continue;
+      if (t->op == Op::Abs)
+        strip(t->args[0]);
+      else
+        for (u32 k = 0; k < 3; k++)
+          strip(t->args[k]);
+      bool own = true;
+      for (Inst* n : nodes)
+        for (Inst* u : n->users) {
+          bool in = u == x || dbg(u);
+          for (Inst* m : nodes)
+            in |= u == m;
+          own &= in;
+        }
+      for (Inst* n : nodes)
+        if (own)
+          dotDead[n->id] = 1;
+    }
   }
   RIVR_NOINLINE bool groupsFit() {
     u32 c = caps();
@@ -2019,7 +2058,9 @@ struct Vectorizer : VecBase {
           return false;
         continue;
       }
-      if (isVecFloat(lane) || !(c & (add ? VC_ADD : VC_LOGIC)) || (!U.bytes && !(c & VC_RED)))
+      // a sum of bytes into wider accumulator lanes (VAccW) adds no lanes itself
+      bool wide = r.op->op == Op::Add && S == 1 && U.accw && U.bytes && bits < M.wordBits;
+      if (isVecFloat(lane) || (!(c & (add ? VC_ADD : VC_LOGIC)) && !wide) || (!U.bytes && !(c & VC_RED)))
         return false;
       if (r.dep != ~0u && !U.bytes && (!(c & VC_MUL) || !(c & VC_IOTA)))
         return false;
@@ -2029,13 +2070,14 @@ struct Vectorizer : VecBase {
       u32 low = r.phi->lowBits;
       if (r.ext && (!low || r.ext->imm < low))
         low = (u32)r.ext->imm;
-      if (add && (!low || low > bits)) {
+      if (add && (!low || low > bits || !(c & VC_ADD))) {
         if (r.dep != ~0u || isDepBase(q))
           return false;
-        u32 at = narrowSteps(q, bits);
+        u32 at = !(c & VC_ADD) ? 0 : low && low <= bits ? ~0u
+                                                        : narrowSteps(q, bits);
         // bytes in wider accumulator lanes, flushed only where those do not
         // hold the bits the sum needs
-        if (!at && S == 1 && U.accw && U.bytes && r.op->op == Op::Add) {
+        if (!at && wide) {
           r.accTy = laneType(U.accw);
           at = (low ? low : M.wordBits) <= 8 * U.accw ? ~0u : narrowSteps(q, 8 * U.accw, U.accw);
         }
@@ -3172,6 +3214,10 @@ struct Vectorizer : VecBase {
     for (inter = U.bytes && !hasDep() ? 4 : (!U.bytes && U.exact && !hasDep() && !flushAt ? 2 : 1); inter > 1; inter /= 2)
       if (need + (inter - 1) * reds.n + steps * (inter - 1 + (inter < 4 ? inter - 1 : 1)) <= U.regs)
         break;
+    // wider accumulators whose lanes the unit cannot add: one, not combined copies
+    for (const Red& r : reds)
+      if (r.accTy && !(U.caps[r.accTy - IT_V8] & VC_ADD))
+        inter = 1;
     if (need <= U.regs) {
       regNeed = need;
       return true;
@@ -3457,6 +3503,14 @@ struct Vectorizer : VecBase {
     Red& r = reds[id];
     if (r.dep != ~0u || (r.minMax() && x != r.root))
       return;
+    // a fused absolute difference (sadTerms): the accumulator takes both vectors
+    Inst *p, *q, *t = r.accTy && x == r.root && x->op == Op::Add ? redX(x) : nullptr;
+    while (t && isExt(t))
+      t = t->args[0];
+    if (t && dotDead.n && dotDead[t->id] && absDiff(t, p, q)) {
+      r.acc = make(b, Op::VAccW, r.accTy, r.acc, vec(p), vec(q));
+      return;
+    }
     Op op = comb(r);
     if (op == Op::Add || op == Op::FAdd)
       op = r.op->op;
@@ -3501,13 +3555,9 @@ struct Vectorizer : VecBase {
       for (Red& d : reds)
         if (d.dep == id)
           d.acc = mkV(b, Op::Add, d.acc, r.acc);
-      // a wider accumulator adds the byte lanes, or their absolute differences
+      // a wider accumulator adds the byte lanes
       if (r.accTy) {
-        Inst *t = x->op == Op::Add ? redX(x) : nullptr, *p, *q;
-        while (t && isExt(t))
-          t = t->args[0];
-        bool sad = U.sad && t && v == vec(redX(x)) && absDiff(t, p, q);
-        r.acc = sad ? make(b, Op::VAccW, r.accTy, r.acc, vec(p), vec(q)) : make(b, Op::VAccW, r.accTy, r.acc, v);
+        r.acc = make(b, Op::VAccW, r.accTy, r.acc, v);
         return;
       }
       bool neg = op == Op::Add && v->op == Op::Neg && v->bb == b;

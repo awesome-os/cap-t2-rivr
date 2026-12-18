@@ -604,6 +604,13 @@ struct Sel : ISel {
       putR(ADDQ, v(i), rb, t2);
       break;
     }
+    // VAccW: the accumulator plus PERR of the bytes (and $31: the bytes)
+    case ::Op::VAccW: {
+      u32 t = newV();
+      putR(PERR, t, reg(i->args[1]), i->args.n > 2 ? reg(i->args[2]) : ZERO);
+      putR(ADDQ, v(i), reg(a), t);
+      break;
+    }
     // realignment control: address mod 8; when 0, lo is the previous quadword so take hi
     case ::Op::VAlignCtl: putI(AND, v(i), reg(a), 7); break;
     case ::Op::VRealign: {

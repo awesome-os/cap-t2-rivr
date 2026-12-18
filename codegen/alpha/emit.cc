@@ -74,6 +74,7 @@ static constexpr char opNames[] =
     "maxuw4\0"
     "maxsb8\0"
     "maxsw4\0"
+    "perr\0"
     "cmoveq\0"
     "cmovne\0"
     "cmovlt\0"
@@ -196,6 +197,7 @@ const OpInfo info[OP_COUNT] = {
     {F_OPR, 0x1C, 0x3D},
     {F_OPR, 0x1C, 0x3E},
     {F_OPR, 0x1C, 0x3F},
+    {F_OPR, 0x1C, 0x31},
     {F_CMOV, 0x11, 0x24},
     {F_CMOV, 0x11, 0x26},
     {F_CMOV, 0x11, 0x44},
@@ -283,6 +285,9 @@ bool Alpha::enableExt(std::string_view name) {
     vec.caps[0] = VC_LOGIC | VC_SMIN | VC_UMIN | VC_USAT;
     vec.caps[1] = VC_LOGIC | VC_SMIN | VC_UMIN | VC_USAT;
     vec.caps[2] = VC_LOGIC;
+    // PERR (Alpha Architecture Reference Manual 4.13.2): a sum of absolute differences
+    vec.accw = 8;
+    vec.sad = true;
   }
   return true;
 }
@@ -398,6 +403,7 @@ void Alpha::schedInfo(const MInst& m, SchedInfo& s) {
       {MAXUW4, scOp(OC_VALU)},
       {MAXSB8, scOp(OC_VALU)},
       {MAXSW4, scOp(OC_VALU)},
+      {PERR, scOp(OC_VALU)},
       {P_MV, scOp(OC_ALU)},
       {P_LA, scOp(OC_ALU)},
       {P_LAF, scOp(OC_ALU)},

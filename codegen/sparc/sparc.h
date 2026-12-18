@@ -142,6 +142,7 @@ enum Op : u16 {
   FEXPAND,  // d (double), a (single; imm: 1 odd half)
   FPACK16,  // d (single; imm: 1 odd half, merges into d), a (double)
   FPMERGE,  // d (double), a (single), b (single): interleave bytes of a and b
+  PDIST,    // d, d, a, b: d plus the 8 bytes' absolute differences of a and b
   // VIS 3 (UltraSPARC T4): lane shifts d, a by the counts in b's lanes;
   // MOVXTOD, MOVWTOS d (an FPR), x; MOVDTOX, MOVSTOUW d, f; LZCNT d, a;
   // UMULXHI d, a, b

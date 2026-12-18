@@ -87,7 +87,7 @@ enum Op : u16 {
   FTOIT,
   FTOIS,
   CTLZ,  // Ra $31 (FTOI: Rb $31, Ra the float)
-  // MVI: 8x8 and 4x16 integer vector min/max (opcode 0x1C)
+  // MVI: 8x8 and 4x16 integer vector min/max (opcode 0x1C), pixel error
   MINSB8,
   MINSW4,
   MINUB8,
@@ -96,6 +96,7 @@ enum Op : u16 {
   MAXUW4,
   MAXSB8,
   MAXSW4,
+  PERR,  // the 8 bytes' absolute differences summed (opcode 0x1C.31)
   // conditional moves: r[0] = Rc, r[1] = Ra (tested), r[2] = Rb or the
   // literal, Rc again as the last use (two-address); inverse pairs adjacent
   CMOVEQ,

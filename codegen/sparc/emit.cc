@@ -111,6 +111,7 @@ static constexpr char names[] =
     "fexpand\0"
     "fpack16\0"
     "fpmerge\0"
+    "pdist\0"
     "fsll16\0"
     "fsrl16\0"
     "fsra16\0"
@@ -210,6 +211,9 @@ void SPARC::visUnit() {
   vec.caps[0] = VC_LOGIC | VC_USAT;
   vec.caps[1] = vec.caps[2] = VC_ADD | VC_LOGIC | VC_CMP | VC_LT;
   vec.cmpCost = 10;  // fpcmp (FP->INT) + sllx + table lddf
+  // pdist: a double plus 8 bytes' absolute differences
+  vec.accw = 8;
+  vec.sad = true;
 }
 
 // 32-bit sparc: V8's multiply and divide (+v8); V8+ (+v8plus, implied
@@ -1347,6 +1351,8 @@ struct SparcEmitter : Emitter {
     }
     case P_ENTRY: break;
     case FPCMP: b32(fpop(0x36, (u32)m.imm, d, fr(a), fr(b))); break;
+    // pdist (UltraSPARC User's Manual 13.5.9): opf 0x03e, rd accumulates
+    case PDIST: b32(fpop(0x36, 0x03e, fr(d), fr(m.r[2]), fr(m.r[3]))); break;
     // fmovrdz / fmovrdnz (rcond 1 / 5, opf_low 6)
     case FMOVRZ: {
       u32 fd = fr(d), fx = fr(a), fy = fr(b), k = m.r[3];

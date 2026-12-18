@@ -1271,6 +1271,13 @@ struct Sel : ISel {
       break;
     }
     case ::Op::VSplat: splat(i); break;
+    // VAccW: pdist into a copy of the accumulator (from zero: the bytes)
+    case ::Op::VAccW: {
+      u32 d = v(i);
+      putI(P_FMV, d, reg(a), 0);
+      putR3(PDIST, d, d, reg(b), i->args.n > 2 ? reg(i->args[2]) : vecZero());
+      break;
+    }
     // the realignment control is the address modulo 8: alignaddr sets
     // GSR.align before each faligndata (streams differ), an aligned one takes hi
     case ::Op::VAlignCtl: putI(AND, v(i), reg(a), 7); break;
