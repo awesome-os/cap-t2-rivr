@@ -51,6 +51,47 @@ fn zero_bytes(*u8 dst, isize n) {
         dst[i] = 0;
 }
 
+fn sha_update<T>(*T h, *u8 buf, *isize len, *u64 total, isize blk, *u8 p, isize n,
+        fn (*T, *u8, isize) compress) {
+    *total += n as u64;
+    isize off = 0;
+    if *len > 0 {
+        isize need = blk - *len, take = if (n < need) n else need;
+        copy_bytes(&buf[*len], p, take);
+        *len += take;
+        off += take;
+        if *len == blk {
+            compress(h, buf, 1);
+            *len = 0;
+        }
+    }
+    isize blocks = (n - off) / blk;
+    if blocks > 0 {
+        compress(h, &p[off], blocks);
+        off += blocks * blk;
+    }
+    if off < n {
+        copy_bytes(buf, &p[off], n - off);
+        *len = n - off;
+    }
+}
+
+fn sha_pad<T>(*T h, *u8 buf, *isize len, u64 total, isize blk, isize lsz,
+        fn (*T, *u8, isize) compress) {
+    buf[*len] = 0x80;
+    *len += 1;
+    if *len > blk - lsz {
+        zero_bytes(&buf[*len], blk - *len);
+        compress(h, buf, 1);
+        *len = 0;
+    }
+    zero_bytes(&buf[*len], blk - lsz - *len);
+    if (lsz == 16)
+        store_be64(&buf[blk - 16], total >> 61);
+    store_be64(&buf[blk - 8], total << 3);
+    compress(h, buf, 1);
+}
+
 // compresses n BLOCK-byte blocks at p into the state h
 pub fn sha256_blocks(*u32 h, *u8 p, isize n) {
     [ROUNDS]u32 w;
@@ -136,41 +177,11 @@ pub struct Sha256 {
     }
 
     fn update(*u8 p, isize n) {
-        total += n as u64;
-        isize off = 0;
-        if len > 0 {
-            isize need = BLOCK - len, take = if (n < need) n else need;
-            copy_bytes(&buf[len], p, take);
-            len += take;
-            off += take;
-            if len == BLOCK {
-                sha256_blocks(&h[0], &buf[0], 1);
-                len = 0;
-            }
-        }
-        isize blocks = (n - off) / BLOCK;
-        if blocks > 0 {
-            sha256_blocks(&h[0], &p[off], blocks);
-            off += blocks * BLOCK;
-        }
-        if off < n {
-            copy_bytes(&buf[0], &p[off], n - off);
-            len = n - off;
-        }
+        sha_update(&h[0], &buf[0], &len, &total, BLOCK, p, n, sha256_blocks);
     }
 
     fn finish(*u8 out) {
-        u64 bits = total * 8;
-        buf[len] = 0x80;
-        len += 1;
-        if len > BLOCK - 8 {
-            zero_bytes(&buf[len], BLOCK - len);
-            sha256_blocks(&h[0], &buf[0], 1);
-            len = 0;
-        }
-        zero_bytes(&buf[len], BLOCK - 8 - len);
-        store_be64(&buf[BLOCK - 8], bits);
-        sha256_blocks(&h[0], &buf[0], 1);
+        sha_pad(&h[0], &buf[0], &len, total, BLOCK, 8, sha256_blocks);
         for (isize i = 0; i < countof(h); i += 1)
             store_be32(&out[i * sizeof(u32)], h[i]);
     }
@@ -273,41 +284,11 @@ pub struct Sha1 {
     }
 
     fn update(*u8 p, isize n) {
-        total += n as u64;
-        isize off = 0;
-        if len > 0 {
-            isize need = BLOCK - len, take = if (n < need) n else need;
-            copy_bytes(&buf[len], p, take);
-            len += take;
-            off += take;
-            if len == BLOCK {
-                sha1_blocks(&h[0], &buf[0], 1);
-                len = 0;
-            }
-        }
-        isize blocks = (n - off) / BLOCK;
-        if blocks > 0 {
-            sha1_blocks(&h[0], &p[off], blocks);
-            off += blocks * BLOCK;
-        }
-        if off < n {
-            copy_bytes(&buf[0], &p[off], n - off);
-            len = n - off;
-        }
+        sha_update(&h[0], &buf[0], &len, &total, BLOCK, p, n, sha1_blocks);
     }
 
     fn finish(*u8 out) {
-        u64 bits = total * 8;
-        buf[len] = 0x80;
-        len += 1;
-        if len > BLOCK - 8 {
-            zero_bytes(&buf[len], BLOCK - len);
-            sha1_blocks(&h[0], &buf[0], 1);
-            len = 0;
-        }
-        zero_bytes(&buf[len], BLOCK - 8 - len);
-        store_be64(&buf[BLOCK - 8], bits);
-        sha1_blocks(&h[0], &buf[0], 1);
+        sha_pad(&h[0], &buf[0], &len, total, BLOCK, 8, sha1_blocks);
         for (isize i = 0; i < countof(h); i += 1)
             store_be32(&out[i * sizeof(u32)], h[i]);
     }
@@ -464,61 +445,31 @@ pub struct Sha512 {
     }
 
     fn update(*u8 p, isize n) {
-        total += n as u64;
-        isize off = 0;
-        if len > 0 {
-            isize need = SHA512_BLOCK - len, take = if (n < need) n else need;
-            copy_bytes(&buf[len], p, take);
-            len += take;
-            off += take;
-            if len == SHA512_BLOCK {
-                sha512_blocks(&h[0], &buf[0], 1);
-                len = 0;
-            }
-        }
-        isize blocks = (n - off) / SHA512_BLOCK;
-        if blocks > 0 {
-            sha512_blocks(&h[0], &p[off], blocks);
-            off += blocks * SHA512_BLOCK;
-        }
-        if off < n {
-            copy_bytes(&buf[0], &p[off], n - off);
-            len = n - off;
-        }
+        sha_update(&h[0], &buf[0], &len, &total, SHA512_BLOCK, p, n, sha512_blocks);
     }
 
     fn finish(*u8 out) {
-        buf[len] = 0x80;
-        len += 1;
-        if len > SHA512_BLOCK - 16 {
-            zero_bytes(&buf[len], SHA512_BLOCK - len);
-            sha512_blocks(&h[0], &buf[0], 1);
-            len = 0;
-        }
-        zero_bytes(&buf[len], SHA512_BLOCK - 16 - len);
-        store_be64(&buf[SHA512_BLOCK - 16], total >> 61);
-        store_be64(&buf[SHA512_BLOCK - 8], total << 3);
-        sha512_blocks(&h[0], &buf[0], 1);
+        sha_pad(&h[0], &buf[0], &len, total, SHA512_BLOCK, 16, sha512_blocks);
         for (isize i = 0; i < countof(h); i += 1)
             store_be64(&out[i * sizeof(u64)], h[i]);
     }
 
-    fn finish_384(*u8 out) {
+    fn finish_trunc(*u8 out, isize n) {
         [SHA512_SIZE]u8 full;
         finish(&full[0]);
-        copy_bytes(out, &full[0], SHA384_SIZE);
+        copy_bytes(out, &full[0], n);
+    }
+
+    fn finish_384(*u8 out) {
+        finish_trunc(out, SHA384_SIZE);
     }
 
     fn finish_512_224(*u8 out) {
-        [SHA512_SIZE]u8 full;
-        finish(&full[0]);
-        copy_bytes(out, &full[0], SHA512_224_SIZE);
+        finish_trunc(out, SHA512_224_SIZE);
     }
 
     fn finish_512_256(*u8 out) {
-        [SHA512_SIZE]u8 full;
-        finish(&full[0]);
-        copy_bytes(out, &full[0], SHA512_256_SIZE);
+        finish_trunc(out, SHA512_256_SIZE);
     }
 }
 

@@ -505,152 +505,142 @@ pub inline fn bool float_conv(u8 c) {
     c == 'f' || c == 'e' || c == 'g' || c == 'F' || c == 'E' || c == 'G'
 }
 
-// the arguments by the conversions of format f into s; with a literal f
-// (inlined) the optimizer folds the parsing away (constant-driven loop
-// peeling), leaving the text's stores and the formatters' calls; fixed: s
-// has OUTCAP bytes of room (see Sink.text)
-pub inline fn format<>(*Sink s, bool fixed, *u8 f, ...args) {
-    Spec sp;
-    inline for (auto a : args) {
-        if sp.conv == 0 {
-            f = s.text(f, fixed);
-            if f[0] == 0 {
-                build_error(f[0], "printf: more arguments than conversions");
-                s.copy("%!(EXTRA)", 9, false);
-                continue;
-            }
-
-            isize k = 1;
-            sp.flags = 0;
-            while true {
-                u8 x = f[k];
-                if (x == '-')
-                    sp.flags |= Flag.Left;
-                else if (x == '0')
-                    sp.flags |= Flag.Zero;
-                else if (x == '+')
-                    sp.flags |= Flag.Plus;
-                else if (x == ' ')
-                    sp.flags |= Flag.Space;
-                else
-                    break;
-                k += 1;
-            }
-            sp.width = 0;
-            sp.prec = -1;
-            sp.star = 0;
-            if f[k] == '*' {
-                sp.star = Star.Width;
-                k += 1;
-            }
-            while f[k] >= '0' && f[k] <= '9' {
-                sp.width = sp.width * 10 + (f[k] - '0') as isize;
-                k += 1;
-            }
-            if f[k] == '.' {
-                k += 1;
-                sp.prec = 0;
-                if f[k] == '*' {
-                    sp.star |= Star.Prec;
-                    k += 1;
-                }
-                while f[k] >= '0' && f[k] <= '9' {
-                    sp.prec = sp.prec * 10 + (f[k] - '0') as isize;
-                    k += 1;
-                }
-            }
-
-            sp.conv = f[k];
-            if sp.conv == 'h' || sp.conv == 'l' || sp.conv == 'L' || sp.conv == 'j' ||
-                    sp.conv == 'z' || sp.conv == 't' || sp.conv == 'q' {
-                build_error(sp.conv,
-                    "printf: no length modifiers (h, l, ll, z), the arguments' types give their sizes");
-                s.bad(sp.conv);
-                sp.conv = 0;
-                f = &f[k + 1];
-                continue;
-            }
-            if (sp.conv != 0)
-                k += 1;
-            f = &f[k];
-            if sp.conv == 0 {
-                s.copy("%!(NOVERB)", 10, false);
-                continue;
-            }
+// parse the next conversion from f into sp (leaving sp.conv == 0 on error)
+pub inline fn *u8 parse_spec(*Sink s, bool fixed, *u8 f, *Spec sp) {
+    f = s.text(f, fixed);
+    if f[0] == 0 {
+        build_error(f[0], "printf: more arguments than conversions");
+        s.copy("%!(EXTRA)", 9, false);
+        return f;
+    }
+    isize k = 1;
+    sp.flags = 0;
+    while true {
+        u8 x = f[k];
+        if (x == '-')
+            sp.flags |= Flag.Left;
+        else if (x == '0')
+            sp.flags |= Flag.Zero;
+        else if (x == '+')
+            sp.flags |= Flag.Plus;
+        else if (x == ' ')
+            sp.flags |= Flag.Space;
+        else
+            break;
+        k += 1;
+    }
+    sp.width = 0;
+    sp.prec = -1;
+    sp.star = 0;
+    if f[k] == '*' {
+        sp.star = Star.Width;
+        k += 1;
+    }
+    while f[k] >= '0' && f[k] <= '9' {
+        sp.width = sp.width * 10 + (f[k] - '0') as isize;
+        k += 1;
+    }
+    if f[k] == '.' {
+        k += 1;
+        sp.prec = 0;
+        if f[k] == '*' {
+            sp.star |= Star.Prec;
+            k += 1;
         }
-
-        if sp.star {
-            isize v = 0;
-            inline switch a {
-            case i8, i16, i32, i64, isize, u8, u16, u32, u64, usize:
-                v = a as isize;
-            default:
-                build_error(sp.conv, "printf: '*' takes an integer argument");
-            }
-            if sp.star & Star.Width {
-                sp.star &= Star.Prec;
-                sp.width = v;
-                if v < 0 {
-                    sp.flags |= Flag.Left;
-                    sp.width = -v;
-                }
-            } else {
-                sp.star = 0;
-                sp.prec = if (v < 0) -1 else v;
-            }
-            continue;
+        while f[k] >= '0' && f[k] <= '9' {
+            sp.prec = sp.prec * 10 + (f[k] - '0') as isize;
+            k += 1;
         }
+    }
+    sp.conv = f[k];
+    if sp.conv == 'h' || sp.conv == 'l' || sp.conv == 'L' || sp.conv == 'j' || sp.conv == 'z' ||
+            sp.conv == 't' || sp.conv == 'q' {
+        build_error(sp.conv,
+            "printf: no length modifiers (h, l, ll, z), the arguments' types give their sizes");
+        s.bad(sp.conv);
+        sp.conv = 0;
+        return &f[k + 1];
+    }
+    if (sp.conv != 0)
+        k += 1;
+    f = &f[k];
+    if (sp.conv == 0)
+        s.copy("%!(NOVERB)", 10, false);
+    f
+}
 
-        u8 c = sp.conv;
-        inline switch a {
-        case i8, i16, i32, i64, isize:
-            // d i: signed, the others the bits of a's width
-            u64 v = a as i64 as u64;
-            if (c != 'd' && c != 'i' && sizeof(a) < 8)
-                v &= (1 << sizeof(a) * 8) - 1;
-            if int_conv(c) {
-                s.int_(v, c, sp.flags | Flag.Signed, sp.width, sp.prec);
-            } else {
-                build_error(c, "printf: an integer takes %d, %i, %u, %x, %X, %o or %c");
-                s.bad(c);
-            }
-        case u8, u16, u32, u64, usize:
-            if int_conv(c) {
-                s.int_(a as u64, c, sp.flags, sp.width, sp.prec);
-            } else {
-                build_error(c, "printf: an integer takes %d, %i, %u, %x, %X, %o or %c");
-                s.bad(c);
-            }
-        case f16, f32, f64:
-            if float_conv(c) {
-                s.float_(a as f64, c, sp.flags, sp.width, sp.prec);
-            } else {
-                build_error(c, "printf: a float takes %f, %e or %g");
-                s.bad(c);
-            }
-        case *u8:
-            if c == 's' {
-                s.str(a, sp.flags, sp.width, sp.prec);
-            } else if c == 'p' {
-                s.int_(a as usize as u64, c, sp.flags, sp.width, sp.prec);
-            } else {
-                build_error(c, "printf: a string takes %s or %p");
-                s.bad(c);
-            }
-        case *_:
-            if c == 'p' {
-                s.int_(a as usize as u64, c, sp.flags, sp.width, sp.prec);
-            } else {
-                build_error(c, "printf: a pointer takes %p");
-                s.bad(c);
-            }
-        default:
-            build_error(c, "printf: no conversion takes this argument's type");
+pub inline fn format_star<T>(*Spec sp, T a) {
+    isize v = 0;
+    inline switch a {
+    case i8, i16, i32, i64, isize, u8, u16, u32, u64, usize:
+        v = a as isize;
+    default:
+        build_error(sp.conv, "printf: '*' takes an integer argument");
+    }
+    if sp.star & Star.Width {
+        sp.star &= Star.Prec;
+        sp.width = v;
+        if v < 0 {
+            sp.flags |= Flag.Left;
+            sp.width = -v;
+        }
+    } else {
+        sp.star = 0;
+        sp.prec = if (v < 0) -1 else v;
+    }
+}
+
+pub inline fn format_std<T>(*Sink s, *Spec sp, T a) {
+    u8 c = sp.conv;
+    inline switch a {
+    case i8, i16, i32, i64, isize:
+        // d i: signed, the others the bits of a's width
+        u64 v = a as i64 as u64;
+        if (c != 'd' && c != 'i' && sizeof(a) < 8)
+            v &= (1 << sizeof(a) * 8) - 1;
+        if int_conv(c) {
+            s.int_(v, c, sp.flags | Flag.Signed, sp.width, sp.prec);
+        } else {
+            build_error(c, "printf: an integer takes %d, %i, %u, %x, %X, %o or %c");
             s.bad(c);
         }
-        sp.conv = 0;
+    case u8, u16, u32, u64, usize:
+        if int_conv(c) {
+            s.int_(a as u64, c, sp.flags, sp.width, sp.prec);
+        } else {
+            build_error(c, "printf: an integer takes %d, %i, %u, %x, %X, %o or %c");
+            s.bad(c);
+        }
+    case f16, f32, f64:
+        if float_conv(c) {
+            s.float_(a as f64, c, sp.flags, sp.width, sp.prec);
+        } else {
+            build_error(c, "printf: a float takes %f, %e or %g");
+            s.bad(c);
+        }
+    case *u8:
+        if c == 's' {
+            s.str(a, sp.flags, sp.width, sp.prec);
+        } else if c == 'p' {
+            s.int_(a as usize as u64, c, sp.flags, sp.width, sp.prec);
+        } else {
+            build_error(c, "printf: a string takes %s or %p");
+            s.bad(c);
+        }
+    case *_:
+        if c == 'p' {
+            s.int_(a as usize as u64, c, sp.flags, sp.width, sp.prec);
+        } else {
+            build_error(c, "printf: a pointer takes %p");
+            s.bad(c);
+        }
+    default:
+        build_error(c, "printf: no conversion takes this argument's type");
+        s.bad(c);
     }
+}
 
+pub inline fn format_end(*Sink s, bool fixed, *u8 f, *Spec sp) {
     if sp.conv != 0 {
         build_error(sp.conv, "printf: more conversions than arguments");
         s.missing(sp.conv);
@@ -660,6 +650,28 @@ pub inline fn format<>(*Sink s, bool fixed, *u8 f, ...args) {
         build_error(f[0], "printf: more conversions than arguments");
         s.rest(f);
     }
+}
+
+// the arguments by the conversions of format f into s; with a literal f
+// (inlined) the optimizer folds the parsing away (constant-driven loop
+// peeling), leaving the text's stores and the formatters' calls; fixed: s
+// has OUTCAP bytes of room (see Sink.text)
+pub inline fn format<>(*Sink s, bool fixed, *u8 f, ...args) {
+    Spec sp;
+    inline for (auto a : args) {
+        if sp.conv == 0 {
+            f = parse_spec(s, fixed, f, &sp);
+            if (sp.conv == 0)
+                continue;
+        }
+        if sp.star {
+            format_star(&sp, a);
+            continue;
+        }
+        format_std(s, &sp, a);
+        sp.conv = 0;
+    }
+    format_end(s, fixed, f, &sp);
 }
 
 // each call's own sink and buffer (reentrant), written at the end and when

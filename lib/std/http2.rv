@@ -229,9 +229,7 @@ pub fn bool hpack_decode_int(*u8 buf, isize len, *isize pos, u8 prefix_bits, *is
 
 fn hpack_encode_str(*Vec<u8> out, Str s) {
     hpack_encode_int(out, 7, 0x00, s.n);
-    out.reserve(out.len() + s.n);
-    for (isize i = 0; i < s.n; i += 1)
-        out.push(s.p[i]);
+    out.append(s.p, s.n);
 }
 
 fn bool hpack_decode_str(*u8 buf, isize len, *isize pos, *Vec<u8> out) {
@@ -248,9 +246,7 @@ fn bool hpack_decode_str(*u8 buf, isize len, *isize pos, *Vec<u8> out) {
         if (!hpack_huffman_decode(&buf[*pos], slen, out))
             return false;
     } else {
-        out.reserve(slen);
-        for (isize i = 0; i < slen; i += 1)
-            out.push(buf[*pos + i]);
+        out.append(&buf[*pos], slen);
     }
     *pos += slen;
     true
@@ -304,12 +300,9 @@ pub struct H2Response {
 
     fn add_header(*u8 name, isize nlen, *u8 val, isize vlen) {
         isize noff = raw.len();
-        raw.reserve(noff + nlen + vlen);
-        for (isize i = 0; i < nlen; i += 1)
-            raw.push(name[i]);
+        raw.append(name, nlen);
         isize voff = raw.len();
-        for (isize i = 0; i < vlen; i += 1)
-            raw.push(val[i]);
+        raw.append(val, vlen);
         H2HeaderOff h = { noff, nlen, voff, vlen };
         hdrs.push(h);
         if nlen == 7 && mem_eq(name, ":status", 7) {
@@ -426,32 +419,6 @@ pub struct HpackDecoder {
                 list_size += esz;
                 if (resp != null)
                     resp.add_header(np, nl, vp, vl);
-            } else if (b & 0xc0) == 0x40 {
-                // Literal Header Field with Incremental Indexing (Section 6.2.1)
-                isize idx = 0;
-                if (!hpack_decode_int(buf, len, &pos, 6, &idx))
-                    return false;
-                if idx > 0 {
-                    *u8 np = null, vp = null;
-                    isize nl = 0, vl = 0;
-                    if (!lookup(idx, &np, &nl, &vp, &vl))
-                        return false;
-                    nbuf.clear();
-                    nbuf.reserve(nl);
-                    for (isize i = 0; i < nl; i += 1)
-                        nbuf.push(np[i]);
-                } else if !hpack_decode_str(buf, len, &pos, &nbuf) {
-                    return false;
-                }
-                if (!hpack_decode_str(buf, len, &pos, &vbuf))
-                    return false;
-                isize esz = nbuf.len() + vbuf.len() + HPACK_ENTRY_OVERHEAD;
-                if (esz > H2_MAX_HEADER_LIST_SIZE - list_size)
-                    return false;
-                list_size += esz;
-                if (resp != null)
-                    resp.add_header(nbuf.data(), nbuf.len(), vbuf.data(), vbuf.len());
-                add(nbuf.data(), nbuf.len(), vbuf.data(), vbuf.len());
             } else if (b & 0xe0) == 0x20 {
                 // Dynamic Table Size Update (Section 6.3)
                 isize new_max = 0;
@@ -462,9 +429,10 @@ pub struct HpackDecoder {
                 dyn_max = new_max;
                 evict_to(dyn_max);
             } else {
-                // Literal Header Field without Indexing (0000xxxx) or Never Indexed (0001xxxx)
+                // Literal Header Field: incremental indexing (01xxxxxx) or without/never indexing
+                bool indexing = (b & 0xc0) == 0x40;
                 isize idx = 0;
-                if (!hpack_decode_int(buf, len, &pos, 4, &idx))
+                if (!hpack_decode_int(buf, len, &pos, if (indexing) 6 else 4, &idx))
                     return false;
                 if idx > 0 {
                     *u8 np = null, vp = null;
@@ -472,9 +440,7 @@ pub struct HpackDecoder {
                     if (!lookup(idx, &np, &nl, &vp, &vl))
                         return false;
                     nbuf.clear();
-                    nbuf.reserve(nl);
-                    for (isize i = 0; i < nl; i += 1)
-                        nbuf.push(np[i]);
+                    nbuf.append(np, nl);
                 } else if !hpack_decode_str(buf, len, &pos, &nbuf) {
                     return false;
                 }
@@ -486,6 +452,8 @@ pub struct HpackDecoder {
                 list_size += esz;
                 if (resp != null)
                     resp.add_header(nbuf.data(), nbuf.len(), vbuf.data(), vbuf.len());
+                if (indexing)
+                    add(nbuf.data(), nbuf.len(), vbuf.data(), vbuf.len());
             }
         }
         true
@@ -627,9 +595,7 @@ pub struct H2Conn {
 
     fn bool write_frame(u8 ftype, u8 flags, u32 sid, *u8 payload, isize len) {
         [H2_FRAME_HDR]u8 hdr;
-        hdr[0] = (len >> 16) as u8;
-        hdr[1] = (len >> 8) as u8;
-        hdr[2] = len as u8;
+        store_be24(&hdr[0], len as u32);
         hdr[3] = ftype;
         hdr[4] = flags;
         store_be32(&hdr[5], sid & 0x7fffffff);
@@ -644,7 +610,7 @@ pub struct H2Conn {
         [H2_FRAME_HDR]u8 hdr;
         if (!read_exact(&hdr[0], H2_FRAME_HDR))
             return false;
-        isize flen = hdr[0] as isize << 16 | hdr[1] as isize << 8 | hdr[2] as isize;
+        isize flen = load_be24(&hdr[0]) as isize;
         if flen > H2_MAX_RECV_FRAME {
             err = "HTTP/2 frame too large";
             return false;
@@ -661,8 +627,7 @@ pub struct H2Conn {
                 isize chunk = if (left > sizeof(tmp) as isize) sizeof(tmp) as isize else left;
                 if (!read_exact(&tmp[0], chunk))
                     return false;
-                for (isize i = 0; i < chunk; i += 1)
-                    payload.push(tmp[i]);
+                payload.append(&tmp[0], chunk);
                 left -= chunk;
             }
         }
@@ -879,9 +844,7 @@ pub struct H2Conn {
             return false;
         }
         hblock.clear();
-        hblock.reserve(end - off);
-        for (isize i = off; i < end; i += 1)
-            hblock.push(payload.data()[i]);
+        hblock.append(&payload.data()[off], end - off);
 
         while (flags & H2_FLAG_END_HEADERS) == 0 {
             u8 ctype = 0, cflags = 0;
@@ -896,9 +859,7 @@ pub struct H2Conn {
                 err = "header block too large";
                 return false;
             }
-            hblock.reserve(hblock.len() + payload.len());
-            for (isize i = 0; i < payload.len(); i += 1)
-                hblock.push(payload.data()[i]);
+            hblock.append(payload.data(), payload.len());
             flags = cflags;
         }
         true

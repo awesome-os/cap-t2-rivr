@@ -52,6 +52,8 @@ pub inline fn u64 from_le64(u64 x) return to_le64(x);
 // unaligned big-endian loads and stores (combine into wide accesses + bswap)
 pub inline fn u16 load_be16(*u8 p) return p[0] as u16 << 8 | p[1] as u16;
 
+pub inline fn u32 load_be24(*u8 p) return p[0] as u32 << 16 | p[1] as u32 << 8 | p[2] as u32;
+
 pub inline fn u32 load_be32(*u8 p) return p[0] as u32 << 24 | p[1] as u32 << 16 | p[2] as u32 << 8 |
     p[3] as u32;
 
@@ -63,6 +65,12 @@ pub inline fn u64 load_be64(*u8 p) {
 pub inline fn store_be16(*u8 p, u16 v) {
     p[0] = (v >> 8) as u8;
     p[1] = v as u8;
+}
+
+pub inline fn store_be24(*u8 p, u32 v) {
+    p[0] = (v >> 16) as u8;
+    p[1] = (v >> 8) as u8;
+    p[2] = v as u8;
 }
 
 pub inline fn store_be32(*u8 p, u32 v) {
@@ -115,4 +123,12 @@ pub inline fn store_le64(*u8 p, u64 v) {
     p[5] = (v >> 40) as u8;
     p[6] = (v >> 48) as u8;
     p[7] = (v >> 56) as u8;
+}
+
+// constant-time byte comparison
+pub fn bool ct_eq(*u8 a, *u8 b, isize n) {
+    u8 diff = 0;
+    for (isize i = 0; i < n; i += 1)
+        diff |= a[i] ^ b[i];
+    diff == 0
 }

@@ -4,6 +4,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 import std.int;
+import std.ip;
+import std.string;
+import std.vector;
 import std.crypto.sha;
 import std.crypto.chacha;
 
@@ -17,8 +20,7 @@ pub const u8 TLS_REC_ALERT = 21;
 pub fn hkdf_extract_sha256(*u8 salt, isize slen, *u8 ikm, isize ilen, *u8 prk32) {
     [32]u8 z;
     if slen == 0 {
-        for (isize i = 0; i < 32; i += 1)
-            z[i] = 0;
+        mem_set(&z[0], 0, 32);
         hmac_sha256(&z[0], 32, ikm, ilen, prk32);
     } else {
         hmac_sha256(salt, slen, ikm, ilen, prk32);
@@ -32,8 +34,7 @@ pub fn hkdf_expand_label_sha256(*u8 secret32, *u8 label, isize llen, *u8 ctx, is
     if (llen < 0 || llen > 249 || clen < 0 || clen > 255 || olen <= 0 || olen > 255 * 32)
         return;
     [3]u8 hdr;
-    hdr[0] = ((olen >> 8) & 0xff) as u8;
-    hdr[1] = (olen & 0xff) as u8;
+    store_be16(&hdr[0], olen as u16);
     hdr[2] = (6 + llen) as u8;
     u8 clen_b = clen as u8;
     HmacSha256 base;
@@ -55,8 +56,7 @@ pub fn hkdf_expand_label_sha256(*u8 secret32, *u8 label, isize llen, *u8 ctx, is
         hm.finish(&prev[0]);
 
         isize left = olen - pos, take = if (left < 32) left else 32;
-        for (isize i = 0; i < take; i += 1)
-            out[pos + i] = prev[i];
+        mem_copy(&out[pos], &prev[0], take);
         pos += take;
         ctr += 1;
     }
@@ -77,17 +77,15 @@ pub fn tls13_derive_traffic_keys(*u8 traffic_secret32, *u8 key32, *u8 iv12) {
 // RFC 8446 Section 7.1 Key Schedule: Early -> Handshake -> Master
 pub fn tls13_early_secret(*u8 early32) {
     [32]u8 z;
-    for (isize i = 0; i < 32; i += 1)
-        z[i] = 0;
+    mem_set(&z[0], 0, 32);
     hkdf_extract_sha256(&z[0], 32, &z[0], 32, early32);
 }
 
 pub fn tls13_handshake_secrets(*u8 early32, *u8 shared32, *u8 ch_sh_hash32, *u8 hs_secret32,
         *u8 c_hs32, *u8 s_hs32) {
-    [32]u8 empty_hash;
+    [32]u8 empty_hash, derived;
     [1]u8 empty;
     sha256(&empty[0], 0, &empty_hash[0]);
-    [32]u8 derived;
     tls13_derive_secret(early32, "derived", 7, &empty_hash[0], &derived[0]);
     hkdf_extract_sha256(&derived[0], 32, shared32, 32, hs_secret32);
     tls13_derive_secret(hs_secret32, "c hs traffic", 12, ch_sh_hash32, c_hs32);
@@ -95,14 +93,10 @@ pub fn tls13_handshake_secrets(*u8 early32, *u8 shared32, *u8 ch_sh_hash32, *u8 
 }
 
 pub fn tls13_app_secrets(*u8 hs_secret32, *u8 full_hs_hash32, *u8 c_app32, *u8 s_app32) {
-    [32]u8 empty_hash;
-    [32]u8 z;
+    [32]u8 empty_hash, z, derived, master;
     [1]u8 empty;
-    for (isize i = 0; i < 32; i += 1)
-        z[i] = 0;
+    mem_set(&z[0], 0, 32);
     sha256(&empty[0], 0, &empty_hash[0]);
-    [32]u8 derived;
-    [32]u8 master;
     tls13_derive_secret(hs_secret32, "derived", 7, &empty_hash[0], &derived[0]);
     hkdf_extract_sha256(&derived[0], 32, &z[0], 32, &master[0]);
     tls13_derive_secret(&master[0], "c ap traffic", 12, full_hs_hash32, c_app32);
@@ -111,12 +105,9 @@ pub fn tls13_app_secrets(*u8 hs_secret32, *u8 full_hs_hash32, *u8 c_app32, *u8 s
 
 // RFC 8446 Section 5.3: per-record nonce = iv XOR left-padded 64-bit big-endian seq
 pub fn tls13_record_nonce(*u8 iv12, u64 seq, *u8 nonce12) {
-    for (isize i = 0; i < 12; i += 1)
-        nonce12[i] = iv12[i];
-    for (isize i = 0; i < 8; i += 1) {
-        u8 sb = ((seq >> ((56 - i * 8) as u64)) & 0xff) as u8;
-        nonce12[4 + i] ^= sb;
-    }
+    mem_copy(nonce12, iv12, 12);
+    for (isize i = 0; i < 8; i += 1)
+        nonce12[4 + i] ^= ((seq >> ((56 - i * 8) as u64)) & 0xff) as u8;
 }
 
 // Encrypt a TLS 1.3 TLSCiphertext record (5-byte header + encrypted(pt || inner_type) + 16-byte tag)
@@ -127,13 +118,10 @@ pub fn isize tls13_seal_record(*u8 key32, *u8 iv12, u64 seq, u8 inner_type, *u8 
         return -1;
     isize ct_len = pt_len + 1 + 16;
     rec_out[0] = TLS_REC_APPDATA;
-    rec_out[1] = 0x03;
-    rec_out[2] = 0x03;
-    rec_out[3] = ((ct_len >> 8) & 0xff) as u8;
-    rec_out[4] = (ct_len & 0xff) as u8;
+    store_be16(&rec_out[1], 0x0303);
+    store_be16(&rec_out[3], ct_len as u16);
 
-    for (isize i = 0; i < pt_len; i += 1)
-        rec_out[5 + i] = pt[i];
+    mem_copy(&rec_out[5], pt, pt_len);
     rec_out[5 + pt_len] = inner_type;
 
     [12]u8 nonce;
@@ -149,7 +137,7 @@ pub fn isize tls13_open_record(*u8 key32, *u8 iv12, u64 seq, *u8 rec, isize rec_
         *u8 inner_type_out) {
     if (rec_len < 22 || rec[0] != TLS_REC_APPDATA)
         return -1;
-    isize body_len = ((rec[3] as isize) << 8) | (rec[4] as isize);
+    isize body_len = load_be16(&rec[3]) as isize;
     if (body_len < 17 || 5 + body_len > rec_len)
         return -1;
     isize inner_len = body_len - 16;
@@ -170,32 +158,46 @@ pub fn isize tls13_open_record(*u8 key32, *u8 iv12, u64 seq, *u8 rec, isize rec_
     end - 1
 }
 
-fn bool is_ip_literal(*u8 host, isize hlen) {
-    for (isize i = 0; i < hlen; i += 1)
-        if (host[i] == ':')
-            return true;
-    isize i = 0;
-    for (isize part = 0; part < 4; part += 1) {
-        if part > 0 {
-            if (i >= hlen || host[i] != '.')
-                return false;
-            i += 1;
-        }
-        if (i >= hlen || host[i] < '0' || host[i] > '9')
-            return false;
-        u32 v = 0;
-        isize digits = 0;
-        while i < hlen && host[i] >= '0' && host[i] <= '9' {
-            v = v * 10 + (host[i] - '0') as u32;
-            if (v > 255)
-                return false;
-            i += 1;
-            digits += 1;
-        }
-        if (digits > 3)
-            return false;
-    }
-    i == hlen
+pub fn bool tls_is_ip_literal(Str host) {
+    if (host.find_byte(':', 0) >= 0)
+        return true;
+    u32 ip = 0;
+    parse_ipv4(host, &ip)
+}
+
+pub fn tls_push_u16(*Vec<u8> v, u16 x) {
+    v.push((x >> 8) as u8);
+    v.push(x as u8);
+}
+
+pub fn tls_push_sni(*Vec<u8> exts, Str host) {
+    if (host.n <= 0 || tls_is_ip_literal(host))
+        return;
+    tls_push_u16(exts, 0x0000);
+    tls_push_u16(exts, (host.n + 5) as u16);
+    tls_push_u16(exts, (host.n + 3) as u16);
+    exts.push(0x00);
+    tls_push_u16(exts, host.n as u16);
+    exts.append(host.p, host.n);
+}
+
+pub fn tls_push_sig_algs(*Vec<u8> exts, *u16 algs, isize n) {
+    tls_push_u16(exts, 0x000d);
+    tls_push_u16(exts, (n * 2 + 2) as u16);
+    tls_push_u16(exts, (n * 2) as u16);
+    for (isize i = 0; i < n; i += 1)
+        tls_push_u16(exts, algs[i]);
+}
+
+pub fn tls_begin_ch(*Vec<u8> out, *u8 random32, u16 cipher) {
+    [4]u8 hdr = [0x01, 0, 0, 0];
+    out.append(&hdr[0], 4);
+    tls_push_u16(out, 0x0303);
+    out.append(random32, 32);
+    out.push(0);
+    tls_push_u16(out, 2);
+    tls_push_u16(out, cipher);
+    tls_push_u16(out, 0x0100);
 }
 
 // Build a TLS 1.3 ClientHello handshake message (without 5-byte record header)
@@ -204,160 +206,34 @@ pub fn isize tls13_build_client_hello(*u8 host, isize hlen, *u8 random32, *u8 x2
         *u8 out) {
     if (hlen < 0 || hlen > 255)
         return -1;
-    isize p = 4;  // reserve 4-byte Handshake header (type=1, uint24 len)
-    out[p] = 0x03;
-    p += 1;
-    out[p] = 0x03;
-    p += 1;  // legacy_version = TLS 1.2
-    for (isize i = 0; i < 32; i += 1) {
-        out[p] = random32[i];
-        p += 1;
-    }
-    out[p] = 0;
-    p += 1;  // legacy_session_id = empty
-    // cipher_suites: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x02;
-    p += 1;
-    out[p] = 0x13;
-    p += 1;
-    out[p] = 0x03;
-    p += 1;
-    // legacy_compression_methods: null (0)
-    out[p] = 0x01;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
+    Vec<u8> v, exts;
+    tls_begin_ch(&v, random32, TLS13_CHACHA20_POLY1305_SHA256);
 
-    isize ext_len_pos = p;
-    p += 2;  // reserve extensions length
+    tls_push_sni(&exts, Str(host, hlen));
+    // supported_versions (0x002b): TLS 1.3 (0x0304)
+    [7]u8 sup_ver = [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04];
+    exts.append(&sup_ver[0], sizeof(sup_ver));
+    // supported_groups (0x000a): x25519 (0x001d)
+    [8]u8 sup_grp = [0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d];
+    exts.append(&sup_grp[0], sizeof(sup_grp));
+    // signature_algorithms: ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pss_rsae_sha384
+    [3]u16 sigs = [0x0403, 0x0804, 0x0805];
+    tls_push_sig_algs(&exts, &sigs[0], countof(sigs));
+    // key_share (0x0033): x25519 (0x001d) + 32-byte public key
+    [10]u8 ks_hdr = [0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20];
+    exts.append(&ks_hdr[0], sizeof(ks_hdr));
+    exts.append(x25519_pub32, 32);
 
-    // 1. server_name (0x0000), omitted for IPv4/IPv6 literals (RFC 6066 Section 3)
-    if hlen > 0 && !is_ip_literal(host, hlen) {
-        out[p] = 0x00;
-        p += 1;
-        out[p] = 0x00;
-        p += 1;
-        isize el = hlen + 5;
-        out[p] = ((el >> 8) & 0xff) as u8;
-        p += 1;
-        out[p] = (el & 0xff) as u8;
-        p += 1;
-        isize ll = hlen + 3;
-        out[p] = ((ll >> 8) & 0xff) as u8;
-        p += 1;
-        out[p] = (ll & 0xff) as u8;
-        p += 1;
-        out[p] = 0x00;
-        p += 1;  // host_name
-        out[p] = ((hlen >> 8) & 0xff) as u8;
-        p += 1;
-        out[p] = (hlen & 0xff) as u8;
-        p += 1;
-        for (isize i = 0; i < hlen; i += 1) {
-            out[p] = host[i];
-            p += 1;
-        }
-    }
-    // 2. supported_versions (0x002b): TLS 1.3 (0x0304)
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x2b;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x03;
-    p += 1;
-    out[p] = 0x02;
-    p += 1;
-    out[p] = 0x03;
-    p += 1;
-    out[p] = 0x04;
-    p += 1;
-    // 3. supported_groups (0x000a): x25519 (0x001d)
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x0a;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x04;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x02;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x1d;
-    p += 1;
-    // 4. signature_algorithms (0x000d): ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pss_rsae_sha384
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x0d;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x08;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x06;
-    p += 1;
-    out[p] = 0x04;
-    p += 1;
-    out[p] = 0x03;
-    p += 1;
-    out[p] = 0x08;
-    p += 1;
-    out[p] = 0x04;
-    p += 1;
-    out[p] = 0x08;
-    p += 1;
-    out[p] = 0x05;
-    p += 1;
-    // 5. key_share (0x0033): x25519 (0x001d) + 32-byte public key
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x33;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x26;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x24;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x1d;
-    p += 1;
-    out[p] = 0x00;
-    p += 1;
-    out[p] = 0x20;
-    p += 1;
-    for (isize i = 0; i < 32; i += 1) {
-        out[p] = x25519_pub32[i];
-        p += 1;
-    }
-
-    isize ext_len = p - ext_len_pos - 2;
-    out[ext_len_pos] = ((ext_len >> 8) & 0xff) as u8;
-    out[ext_len_pos + 1] = (ext_len & 0xff) as u8;
-
-    isize body_len = p - 4;
-    out[0] = 0x01;  // HandshakeType::client_hello
-    out[1] = ((body_len >> 16) & 0xff) as u8;
-    out[2] = ((body_len >> 8) & 0xff) as u8;
-    out[3] = (body_len & 0xff) as u8;
-    p
+    tls_push_u16(&v, exts.len() as u16);
+    v.append(exts.data(), exts.len());
+    store_be24(&v.data()[1], (v.len() - 4) as u32);
+    mem_copy(out, v.data(), v.len());
+    v.len()
 }
 
 // Parse a TLS 1.3 ServerHello handshake message and extract the 32-byte X25519 key_share.
 pub fn bool tls13_parse_server_hello(*u8 msg, isize mlen, *u8 peer_pub32) {
-    if (mlen < 44 || msg[0] != 0x02 || msg[4] != 0x03 || msg[5] != 0x03)
+    if (mlen < 44 || msg[0] != 0x02 || load_be16(&msg[4]) != 0x0303)
         return false;
     // Reject HelloRetryRequest magic server_random (RFC 8446 Section 4.1.3)
     [32]u8 hrr = [
@@ -366,14 +242,7 @@ pub fn bool tls13_parse_server_hello(*u8 msg, isize mlen, *u8 peer_pub32) {
         0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
         0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
     ];
-    bool is_hrr = true;
-    for (isize i = 0; i < 32; i += 1) {
-        if msg[6 + i] != hrr[i] {
-            is_hrr = false;
-            break;
-        }
-    }
-    if (is_hrr)
+    if (mem_eq(&msg[6], &hrr[0], 32))
         return false;
     isize p = 4 + 2 + 32;  // hdr + version + random
     isize sid_len = msg[p] as isize;
@@ -382,32 +251,30 @@ pub fn bool tls13_parse_server_hello(*u8 msg, isize mlen, *u8 peer_pub32) {
     p += 1 + sid_len;
     if (p + 5 > mlen)
         return false;
-    u16 suite = ((msg[p] as u16) << 8) | (msg[p + 1] as u16);
-    if (suite != TLS13_CHACHA20_POLY1305_SHA256 || msg[p + 2] != 0)
+    if (load_be16(&msg[p]) != TLS13_CHACHA20_POLY1305_SHA256 || msg[p + 2] != 0)
         return false;
     p += 3;  // cipher_suite + compression
-    isize ext_total = ((msg[p] as isize) << 8) | (msg[p + 1] as isize);
+    isize ext_total = load_be16(&msg[p]) as isize;
     p += 2;
     isize ext_end = p + ext_total;
     if (ext_end != mlen)
         return false;
     bool got_ver = false, got_key = false;
     while p + 4 <= ext_end {
-        u16 etype = ((msg[p] as u16) << 8) | (msg[p + 1] as u16);
-        isize elen = ((msg[p + 2] as isize) << 8) | (msg[p + 3] as isize);
+        u16 etype = load_be16(&msg[p]);
+        isize elen = load_be16(&msg[p + 2]) as isize;
         p += 4;
         if (p + elen > ext_end)
             return false;
         if etype == 0x002b {
-            if (elen != 2 || msg[p] != 0x03 || msg[p + 1] != 0x04)
+            if (elen != 2 || load_be16(&msg[p]) != 0x0304)
                 return false;
             got_ver = true;
         } else if etype == 0x0033 && elen >= 36 {
-            u16 grp = ((msg[p] as u16) << 8) | (msg[p + 1] as u16);
-            isize klen = ((msg[p + 2] as isize) << 8) | (msg[p + 3] as isize);
+            u16 grp = load_be16(&msg[p]);
+            isize klen = load_be16(&msg[p + 2]) as isize;
             if grp == TLS13_GROUP_X25519 && klen == 32 && 4 + klen <= elen {
-                for (isize i = 0; i < 32; i += 1)
-                    peer_pub32[i] = msg[p + 4 + i];
+                mem_copy(peer_pub32, &msg[p + 4], 32);
                 got_key = true;
             }
         }

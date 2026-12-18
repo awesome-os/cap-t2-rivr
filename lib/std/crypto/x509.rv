@@ -443,6 +443,26 @@ fn isize rsa_mod_bits(DerSlice n) {
     bits
 }
 
+fn pss_hash(bool use_sha384, *u8 a, isize alen, *u8 b, isize blen, *u8 c, isize clen, *u8 out) {
+    if use_sha384 {
+        Sha512 st;
+        st.init_384();
+        st.update(a, alen);
+        st.update(b, blen);
+        if (clen > 0)
+            st.update(c, clen);
+        st.finish_384(out);
+    } else {
+        Sha256 st;
+        st.init();
+        st.update(a, alen);
+        st.update(b, blen);
+        if (clen > 0)
+            st.update(c, clen);
+        st.finish(out);
+    }
+}
+
 fn mgf1_xor(*u8 dst, isize dst_len, *u8 seed, isize seed_len, bool use_sha384) {
     isize hlen = if (use_sha384) SHA384_SIZE else SHA256_SIZE;
     [SHA384_SIZE]u8 blk;
@@ -451,19 +471,7 @@ fn mgf1_xor(*u8 dst, isize dst_len, *u8 seed, isize seed_len, bool use_sha384) {
     u32 ctr = 0;
     while off < dst_len {
         store_be32(&ctr_be[0], ctr);
-        if use_sha384 {
-            Sha512 st;
-            st.init_384();
-            st.update(seed, seed_len);
-            st.update(&ctr_be[0], 4);
-            st.finish_384(&blk[0]);
-        } else {
-            Sha256 st;
-            st.init();
-            st.update(seed, seed_len);
-            st.update(&ctr_be[0], 4);
-            st.finish(&blk[0]);
-        }
+        pss_hash(use_sha384, seed, seed_len, &ctr_be[0], 4, null, 0, &blk[0]);
         isize rem = dst_len - off, take = if (rem < hlen) rem else hlen;
         for (isize i = 0; i < take; i += 1)
             dst[off + i] ^= blk[i];
@@ -523,21 +531,7 @@ pub fn bool rsa_pss_verify(DerSlice n, DerSlice e, *u8 sig, isize sig_len, *u8 h
     [8]u8 zeros;
     mem_set(&zeros[0], 0, sizeof(zeros));
     [SHA384_SIZE]u8 h_prime;
-    if use_sha384 {
-        Sha512 st;
-        st.init_384();
-        st.update(&zeros[0], sizeof(zeros));
-        st.update(hash, hlen);
-        st.update(salt, hlen);
-        st.finish_384(&h_prime[0]);
-    } else {
-        Sha256 st;
-        st.init();
-        st.update(&zeros[0], sizeof(zeros));
-        st.update(hash, hlen);
-        st.update(salt, hlen);
-        st.finish(&h_prime[0]);
-    }
+    pss_hash(use_sha384, &zeros[0], sizeof(zeros), hash, hlen, salt, hlen, &h_prime[0]);
     ct_eq(&h_prime[0], h, hlen)
 }
 
@@ -998,50 +992,32 @@ pub fn bool x509_parse(*u8 der, isize len, *X509Cert c) {
 
 pub fn bool x509_verify_sig(*X509Cert issuer, u8 sig_alg, *u8 msg, isize msg_len, *u8 sig,
         isize sig_len) {
+    isize hlen = 0;
+    switch sig_alg {
+    case X509_SIG_RSA_SHA256, X509_SIG_RSA_PSS_SHA256, X509_SIG_ECDSA_SHA256:
+        hlen = SHA256_SIZE;
+    case X509_SIG_RSA_SHA384, X509_SIG_RSA_PSS_SHA384, X509_SIG_ECDSA_SHA384:
+        hlen = SHA384_SIZE;
+    case X509_SIG_RSA_SHA512:
+        hlen = SHA512_SIZE;
+    default:
+        return false;
+    }
+    bool is_ec = sig_alg == X509_SIG_ECDSA_SHA256 || sig_alg == X509_SIG_ECDSA_SHA384;
+    if (issuer.key_type != if (is_ec) X509_KEY_EC_P256 else X509_KEY_RSA)
+        return false;
     [SHA512_SIZE]u8 digest;
-    if sig_alg == X509_SIG_RSA_SHA256 {
-        if (issuer.key_type != X509_KEY_RSA)
-            return false;
+    if (hlen == SHA256_SIZE)
         sha256(msg, msg_len, &digest[0]);
-        return rsa_pkcs1_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA256_SIZE);
-    }
-    if sig_alg == X509_SIG_RSA_SHA384 {
-        if (issuer.key_type != X509_KEY_RSA)
-            return false;
+    else if (hlen == SHA384_SIZE)
         sha384(msg, msg_len, &digest[0]);
-        return rsa_pkcs1_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA384_SIZE);
-    }
-    if sig_alg == X509_SIG_RSA_SHA512 {
-        if (issuer.key_type != X509_KEY_RSA)
-            return false;
+    else
         sha512(msg, msg_len, &digest[0]);
-        return rsa_pkcs1_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA512_SIZE);
-    }
-    if sig_alg == X509_SIG_RSA_PSS_SHA256 {
-        if (issuer.key_type != X509_KEY_RSA)
-            return false;
-        sha256(msg, msg_len, &digest[0]);
-        return rsa_pss_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA256_SIZE);
-    }
-    if sig_alg == X509_SIG_RSA_PSS_SHA384 {
-        if (issuer.key_type != X509_KEY_RSA)
-            return false;
-        sha384(msg, msg_len, &digest[0]);
-        return rsa_pss_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], SHA384_SIZE);
-    }
-    if sig_alg == X509_SIG_ECDSA_SHA256 {
-        if (issuer.key_type != X509_KEY_EC_P256)
-            return false;
-        sha256(msg, msg_len, &digest[0]);
-        return ecdsa_p256_verify_der(issuer.ec_pub.p, &digest[0], SHA256_SIZE, sig, sig_len);
-    }
-    if sig_alg == X509_SIG_ECDSA_SHA384 {
-        if (issuer.key_type != X509_KEY_EC_P256)
-            return false;
-        sha384(msg, msg_len, &digest[0]);
-        return ecdsa_p256_verify_der(issuer.ec_pub.p, &digest[0], SHA384_SIZE, sig, sig_len);
-    }
-    false
+    if (is_ec)
+        return ecdsa_p256_verify_der(issuer.ec_pub.p, &digest[0], hlen, sig, sig_len);
+    if (sig_alg == X509_SIG_RSA_PSS_SHA256 || sig_alg == X509_SIG_RSA_PSS_SHA384)
+        return rsa_pss_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], hlen);
+    rsa_pkcs1_verify(issuer.rsa_n, issuer.rsa_e, sig, sig_len, &digest[0], hlen)
 }
 
 pub fn bool x509_verify_cert_sig(*X509Cert cert, *X509Cert issuer) {
@@ -1225,25 +1201,16 @@ fn bool parse_ipv6(Str s, *u8 out16) {
 pub fn bool x509_verify_hostname(*X509Cert c, Str host) {
     if (host.n <= 0)
         return false;
+    [16]u8 ip_bytes;
+    isize ip_len = 0;
     u32 ip = 0;
     if parse_ipv4(host, &ip) {
-        if (!c.has_san)
-            return false;
-        [4]u8 ip_be;
-        store_be32(&ip_be[0], ip);
-        DerReader r = der_sub(c.san_ext);
-        while !r.eof() {
-            u8 tag = 0;
-            DerSlice v;
-            if (!der_read_tlv(&r, &tag, &v, null))
-                return false;
-            if (tag == 0x87 && v.n == 4 && slice_eq_const(v, &ip_be[0], 4))
-                return true;
-        }
-        return false;
+        store_be32(&ip_bytes[0], ip);
+        ip_len = 4;
+    } else if parse_ipv6(host, &ip_bytes[0]) {
+        ip_len = 16;
     }
-    [16]u8 ip6;
-    if parse_ipv6(host, &ip6[0]) {
+    if ip_len > 0 {
         if (!c.has_san)
             return false;
         DerReader r = der_sub(c.san_ext);
@@ -1252,7 +1219,7 @@ pub fn bool x509_verify_hostname(*X509Cert c, Str host) {
             DerSlice v;
             if (!der_read_tlv(&r, &tag, &v, null))
                 return false;
-            if (tag == 0x87 && v.n == 16 && slice_eq_const(v, &ip6[0], 16))
+            if (tag == 0x87 && v.n == ip_len && slice_eq_const(v, &ip_bytes[0], ip_len))
                 return true;
         }
         return false;
@@ -1302,9 +1269,7 @@ pub struct X509TrustStore {
         if (len <= 0)
             return false;
         isize off = der_buf.len();
-        der_buf.reserve(off + len);
-        for (isize i = 0; i < len; i += 1)
-            der_buf.push(der[i]);
+        der_buf.append(der, len);
         X509Range rng = { .off = off, .len = len };
         certs.push(rng);
         true
@@ -1348,10 +1313,7 @@ pub struct X509TrustStore {
         while true {
             i64 r = read(fd, &chunk[0], sizeof(chunk) as i64);
             if r > 0 {
-                isize n = r as isize;
-                buf.reserve(buf.len() + n);
-                for (isize i = 0; i < n; i += 1)
-                    buf.push(chunk[i]);
+                buf.append(&chunk[0], r as isize);
             } else if r == 0 {
                 break;
             } else if r != -EINTR {

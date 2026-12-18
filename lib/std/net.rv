@@ -94,102 +94,13 @@ fn u16 next_dns_txid() {
 
 fn bool is_inprogress(i64 r) return r == -115 || r == -36 || r == -150 || r == -245 || r == -EINTR;
 
-// advance past a DNS wire-format name (RFC 1035), handling compression pointers
-fn isize skip_dns_name(*u8 b, isize n, isize off) {
-    while off < n {
-        u8 len = b[off];
-        if (len == 0)
-            return off + 1;
-        if (len & 0xc0) == 0xc0 {
-            if (off + 2 > n)
-                return -1;
-            return off + 2;
-        }
-        if ((len & 0xc0) != 0 || off + 1 + len as isize > n)
-            return -1;
-        off += 1 + len as isize;
-    }
-    -1
-}
-
 fn bool dns_query(Str host, u32 ns_ip, *u32 out) {
-    if (host.n == 0 || host.n > 253)
+    Vec<DnsRecord> recs;
+    if (dns_lookup(host, DNS_A, ns_ip, 53, 2000, &recs) != 0)
         return false;
-    if (host.n > 1 && host.p[host.n - 1] == '.')
-        host = host.slice(0, host.n - 1);
-    [512]u8 q;
-    mem_set(&q[0], 0, 12);
-    u16 txid = next_dns_txid();
-    store_be16(&q[0], txid);
-    q[2] = 0x01;  // RD = 1
-    q[5] = 0x01;  // QDCOUNT = 1
-
-    isize qn = 12, i = 0;
-    while i < host.n {
-        isize dot = host.find_byte('.', i);
-        isize end = if (dot < 0) host.n else dot, llen = end - i;
-        if (llen <= 0 || llen > 63 || qn + 1 + llen + 5 > sizeof(q) as isize)
-            return false;
-        q[qn] = llen as u8;
-        qn += 1;
-        mem_copy(&q[qn], &host.p[i], llen);
-        qn += llen;
-        i = if (dot < 0) host.n else dot + 1;
-    }
-    q[qn] = 0;
-    q[qn + 1] = 0;
-    q[qn + 2] = 1;  // QTYPE = A
-    q[qn + 3] = 0;
-    q[qn + 4] = 1;  // QCLASS = IN
-    qn += 5;
-
-    i64 fd = udp_socket();
-    if (fd < 0)
-        return false;
-    i64 sent = udp_sendto(fd, ns_ip, 53, &q[0], qn);
-    if sent < 0 {
-        close(fd);
-        return false;
-    }
-    PollFd pfd = { .fd = fd as i32, .events = POLLIN };
-    i64 pr = poll(&pfd, 1, 2000);
-    if pr <= 0 {
-        close(fd);
-        return false;
-    }
-    [512]u8 r;
-    u32 src_ip = 0;
-    u16 src_port = 0;
-    i64 rn = udp_recvfrom(fd, &r[0], sizeof(r) as isize, 0, &src_ip, &src_port);
-    close(fd);
-    if (rn < 12 || src_ip != ns_ip || src_port != 53 || load_be16(&r[0]) != txid ||
-            (r[2] & 0x80) == 0 || (r[3] & 0x0f) != 0)
-        return false;
-
-    isize qd = load_be16(&r[4]) as isize, an = load_be16(&r[6]) as isize, off = 12;
-    if (qd != 1)
-        return false;
-    String qname;
-    off = decode_dns_name(&r[0], rn as isize, off, &qname);
-    if (off < 0 || off + 4 > rn as isize || qname.view().cmp_icase(host) != 0 ||
-            load_be16(&r[off]) != DNS_A || load_be16(&r[off + 2]) != 1)
-        return false;
-    off += 4;
-    for (isize k = 0; k < an; k += 1) {
-        off = skip_dns_name(&r[0], rn as isize, off);
-        if (off < 0 || off + 10 > rn as isize)
-            return false;
-        u16 rtype = load_be16(&r[off]), rclass = load_be16(&r[off + 2]);
-        isize rdlen = load_be16(&r[off + 8]) as isize;
-        off += 10;
-        if (off + rdlen > rn as isize)
-            return false;
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            *out = load_be32(&r[off]);
+    for (isize i = 0; i < recs.len(); i += 1)
+        if (recs.data()[i].rtype == DNS_A && parse_ipv4(Str(&recs.data()[i].value[0]), out))
             return true;
-        }
-        off += rdlen;
-    }
     false
 }
 
