@@ -71,6 +71,7 @@ enum Op : u16 {
   EXTRU,    // d, a, imm = pos | len << 8: dep.z, extr, extr.u
   SHRP,     // d, a, b, imm: (a:b) >> imm
   MUX1REV,  // d, a: byte reversal
+  POPCNT,   // d, a: population count (I9)
   UNPACKL,  // d, a, b, imm: unpack{1,2,4}.l (k = 0, 1, 2)
   UNPACKH,  // d, a, b, imm: unpack{1,2,4}.h (k = 0, 1, 2)
   FMIN,

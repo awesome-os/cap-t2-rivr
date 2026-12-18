@@ -39,6 +39,7 @@ static constexpr char names[] =
     "extr.u\0"
     "shrp\0"
     "mux1.rev\0"
+    "popcnt\0"
     "unpack.l\0"
     "unpack.h\0"
     "fmin\0"
@@ -159,7 +160,7 @@ IA64::IA64() {
   mulDigits = 4;
   shAdd = 0x1e;  // shladd
   balance = true;
-  features = FT_ANDN | FT_MUL | FT_ROT32 | FT_ROT64 | FT_BSWAP | FT_SELECT | FT_FMA | FT_FMOVE | FT_CMP32 | FT_CLOOP | FT_FMINMAX | FT_PREFETCH;
+  features = FT_ANDN | FT_MUL | FT_ROT32 | FT_ROT64 | FT_BSWAP | FT_POPCNT | FT_SELECT | FT_FMA | FT_FMOVE | FT_CMP32 | FT_CLOOP | FT_FMINMAX | FT_PREFETCH;
   // no displacements; post-increments by 9 bits
   addr.dispLo = addr.dispHi = 0;
   addr.post = 0xff;
@@ -631,6 +632,7 @@ RIVR_NOINLINE static u64 depz(u32 d, u32 a, u32 pos, u32 len) {
 }
 static u64 shrp(u32 d, u32 a, u32 b, u32 n) { return opc(5) | fld(3, 34, 2) | fld(a, 13, 7) | fld(b, 20, 7) | fld(n, 27, 6) | fld(d, 6, 7); }
 static u64 mux1rev(u32 d, u32 a) { return opc(7) | fld(3, 34, 2) | fld(2, 28, 2) | fld(2, 30, 2) | fld(0xb, 20, 4) | fld(d, 6, 7) | fld(a, 13, 7); }
+static u64 popcnt(u32 d, u32 a) { return opc(7) | fld(1, 34, 2) | fld(1, 33, 1) | fld(2, 30, 2) | fld(1, 28, 2) | fld(a, 20, 7) | fld(d, 6, 7); }
 static u64 movToB(u32 b, u32 a) { return opc(0) | fld(7, 33, 3) | fld(1, 20, 2) | fld(b, 6, 3) | fld(a, 13, 7); }
 // M unit
 static u64 ldOp(u32 x6, u32 d, u32 a) { return opc(4) | fld(x6, 30, 6) | fld(d, 6, 7) | fld(a, 20, 7); }
@@ -1296,6 +1298,7 @@ struct IaEmitter : Emitter {
     }
     case SHRP: addRW(U_I, shrp(d, a, b, (u32)m.imm), d, a, b, 1); break;
     case MUX1REV: addRW(U_I, mux1rev(d, a), d, a, ~0u, 3); break;
+    case POPCNT: addRW(U_I, popcnt(d, a), d, a, ~0u, 3); break;
     case UNPACKL:
     case UNPACKH: {
       u32 k = (u32)m.imm;
@@ -2403,6 +2406,7 @@ struct IaEmitter : Emitter {
     case EXTRU:
     case SHRP:
     case MUX1REV:
+    case POPCNT:
     case UNPACKL:
     case UNPACKH:
     case FMIN:
@@ -2888,6 +2892,7 @@ struct IaEmitter : Emitter {
     case FPACK:
     case P_FMV: return 4;
     case MUX1REV:
+    case POPCNT:
     case UNPACKL:
     case UNPACKH:
     case PMPY2:
@@ -2914,6 +2919,7 @@ struct IaEmitter : Emitter {
   RIVR_NOINLINE static bool swpMM(const MInst& m) {
     switch (m.op) {
     case MUX1REV:
+    case POPCNT:
     case UNPACKL:
     case UNPACKH:
     case PMPY2:
@@ -2974,6 +2980,7 @@ struct IaEmitter : Emitter {
     case DEPZ:
     case SHRP:
     case MUX1REV:
+    case POPCNT:
     case PMPY2:
     case PMPYU16:
     case PMPY2R:
@@ -3070,6 +3077,7 @@ struct IaEmitter : Emitter {
     case EXTRU:
     case SHRP:
     case MUX1REV:
+    case POPCNT:
     case UNPACKL:
     case UNPACKH:
     case FMIN:

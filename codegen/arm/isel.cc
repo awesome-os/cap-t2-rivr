@@ -2821,6 +2821,21 @@ struct Sel : ISel {
       }
       break;
     }
+    case ::Op::Clz: {
+      u32 bits = (u32)i->imm, ra = reg(a);
+      if (bits == 64 || bits == 32) {
+        putIA(CLZ, v(i), ra, 0, bits == 32);
+      } else {
+        u32 src = ra, c = newV();
+        if (!a->zeroAbove || a->zeroAbove > bits) {
+          src = newV();
+          putIA(UBFM, src, ra, (bits - 1) << 8, 1);
+        }
+        putIA(CLZ, c, src, 0, 1);
+        putIA(SUBI, v(i), c, 32 - bits, 1);
+      }
+      break;
+    }
     case ::Op::Ctz: {
       u32 bits = (u32)i->imm, ra = reg(a);
       u32 src = ra;

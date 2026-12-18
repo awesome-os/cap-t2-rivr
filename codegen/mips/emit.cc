@@ -1036,7 +1036,7 @@ void MIPS::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
   // REL_PCHL: S - P (the addend makes it relative to the function or the bal)
   if (r.kind == REL_PCHL) {
     i64 v = (i64)(S - P);
-    if (v != (i32)v)
+    if (v < INT32_MIN || v > INT32_MAX - 0x8000)
       fatal("data out of the PC-relative range of 2 GB");
     for (u32 at = 0; at < 8; at += 4) {
       u32 x = (u32)getN(&o.text[r.off + at], 4, bigEndian);

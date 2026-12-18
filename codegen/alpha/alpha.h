@@ -87,6 +87,8 @@ enum Op : u16 {
   FTOIT,
   FTOIS,
   CTLZ,  // Ra $31 (FTOI: Rb $31, Ra the float)
+  CTTZ,
+  CTPOP,
   // MVI: 8x8 and 4x16 integer vector min/max (opcode 0x1C), pixel error
   MINSB8,
   MINSW4,

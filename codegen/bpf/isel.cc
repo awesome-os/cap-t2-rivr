@@ -90,9 +90,12 @@ struct Sel : ISel {
     u32 d = v(i);
     MInst m;
     if (i->sign && i->size < 8 && v4)
-      m.op = i->size == 1 ? LDXSB : i->size == 2 ? LDXSH : LDXSW;
+      m.op = i->size == 1 ? LDXSB : i->size == 2 ? LDXSH
+                                                 : LDXSW;
     else
-      m.op = i->size == 1 ? LDXB : i->size == 2 ? LDXH : i->size == 4 ? LDXW : LDXDW;
+      m.op = i->size == 1 ? LDXB : i->size == 2 ? LDXH
+                               : i->size == 4   ? LDXW
+                                                : LDXDW;
     m.nd = 1;
     m.r[0] = d;
     addBase(m, i->args[0], i->size);
@@ -108,7 +111,9 @@ struct Sel : ISel {
     Inst* val = i->args[1];
     MInst m;
     if (isC(val) && fits32w(val->imm, i->size < 8)) {
-      m.op = i->size == 1 ? STB : i->size == 2 ? STH : i->size == 4 ? STW : STDW;
+      m.op = i->size == 1 ? STB : i->size == 2 ? STH
+                              : i->size == 4   ? STW
+                                               : STDW;
       addBase(m, i->args[0], i->size);
       // Keep disp in imm (so patchFrame adjusts it for MF_FRAME) and store value in coff.
       m.coff = (i32)val->imm;
@@ -116,7 +121,9 @@ struct Sel : ISel {
       return;
     }
     u32 rv = reg(val);
-    m.op = i->size == 1 ? STXB : i->size == 2 ? STXH : i->size == 4 ? STXW : STXDW;
+    m.op = i->size == 1 ? STXB : i->size == 2 ? STXH
+                             : i->size == 4   ? STXW
+                                              : STXDW;
     addBase(m, i->args[0], i->size);
     m.r[m.nd + m.nu++] = rv;
     put(m);
@@ -454,8 +461,11 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Global:
     case ::Op::Func: break;
+    case ::Op::Global:
+      if (M.globals[(u32)i->imm].tls)
+        fatal("TLS is not supported on this target");
+      break;
     case ::Op::Sp: putI(P_MV, v(i), R10); break;
     case ::Op::Arg: {
       const ArgLoc& l = paramLoc(i);

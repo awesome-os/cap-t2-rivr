@@ -801,8 +801,11 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Global:
     case ::Op::Func: break;
+    case ::Op::Global:
+      if (M.globals[(u32)i->imm].tls)
+        fatal("TLS is not supported on this target");
+      break;
     case ::Op::Arg: {
       // split 64-bit parameters: aux 1 is the low, 2 the high word
       const ArgLoc& l = paramLoc(i);

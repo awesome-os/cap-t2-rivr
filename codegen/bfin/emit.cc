@@ -283,25 +283,34 @@ void BFIN::finalize(MFunc& f) {
   // largest frame, every register saved)
   i64 maxSave = (i64)(R7 - R4 + 1 + P5 - P3 + 1 + 1) * 4;
   bool p5 = !spShort(localSize) || !spShort(-localSize);
-  for (MBlock& b : f.blocks)
-    for (MInst& m : b.insts) {
+  Vec<u8> imp;
+  imp.resize(f.blocks.n);
+  imp.fill(0);
+  for (u32 bi = 0; bi < f.blocks.n; bi++)
+    for (MInst& m : f.blocks[bi].insts) {
       if (m.flags & MF_DBG)
         continue;
       for (u32 k = 0; k < (u32)m.nd + m.nu; k++)
         if (m.r[k] <= FP)
           f.usedRegs.set(m.r[k]);
+      bool bp5 = false;
       if (m.op == LC0_BR) {
         f.usedRegs.set(R7);
-        p5 |= !idxFits(0, localSize + maxSave + 4);  // its count and R7 in the home area
+        imp[bi] = 1;
+        bp5 |= !idxFits(0, localSize + maxSave + 4);  // its count and R7 in the home area
       }
       i64 off = m.imm + (m.flags & MF_FRAME ? f.slots[m.sym].offset : m.flags & MF_INARG ? localSize + maxSave
                                                                                          : 0);
       if (m.op >= LD8U && m.op <= ST32)
-        p5 |= !idxFits(accSize(m.op), off);
+        bp5 |= !idxFits(accSize(m.op), off);
       else if (m.op == LEA)
-        p5 |= isR(m.r[0]) && !fits7(off);
+        bp5 |= isR(m.r[0]) && !fits7(off);
       else if (m.op == SPADD)
-        p5 |= !spShort(off);
+        bp5 |= !spShort(off);
+      if (bp5) {
+        p5 = true;
+        imp[bi] = 1;
+      }
     }
   if (p5)
     f.usedRegs.set(P5);
@@ -325,9 +334,8 @@ void BFIN::finalize(MFunc& f) {
   if (frameSize > 0) {
     computeFrameNeedRegs(f, SP, saved, nullptr, need);
     for (u32 b = 0; b < f.blocks.n; b++)
-      for (const MInst& m : f.blocks[b].insts)
-        if (m.op == LC0_BR)
-          need[b] = 1;
+      if (imp[b])
+        need[b] = 1;
   }
 
   // Resolve MF_FRAME and MF_INARG offsets

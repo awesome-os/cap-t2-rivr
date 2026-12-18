@@ -117,7 +117,7 @@ bool X86::enableExt32(std::string_view name) {
     vec.caps[4] = VC_FLOAT | VC_FSQRT | VC_RED;
   } else if (name == "sse2" || all) {
     ext = (ext & ~(u32)(EXT_MMX | EXT_3DNOW | EXT_3DNOWEXT | EXT_SSSE3 | EXT_SSE41)) | EXT_SSE | EXT_SSE2;
-    features = (features | FT_FMOVE) & ~(u32)FT_MADD;
+    features = (features | FT_FMOVE) & ~(u64)FT_MADD;
     vec.avg = vec.mulhi16 = true;
     vec.bytes = 16;
     vec.regs = 8;

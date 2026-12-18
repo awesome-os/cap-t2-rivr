@@ -66,6 +66,8 @@ static constexpr char opNames[] =
     "ftoit\0"
     "ftois\0"
     "ctlz\0"
+    "cttz\0"
+    "ctpop\0"
     "minsb8\0"
     "minsw4\0"
     "minub8\0"
@@ -189,6 +191,8 @@ const OpInfo info[OP_COUNT] = {
     {F_OPR, 0x1C, 0x70},
     {F_OPR, 0x1C, 0x78},
     {F_OPR, 0x1C, 0x32},
+    {F_OPR, 0x1C, 0x33},
+    {F_OPR, 0x1C, 0x30},
     {F_OPR, 0x1C, 0x38},
     {F_OPR, 0x1C, 0x39},
     {F_OPR, 0x1C, 0x3A},
@@ -268,11 +272,11 @@ static constexpr char intNames[] =
 static_assert(countStrs(intNames) == 32, "intNames");
 
 bool Alpha::enableExt(std::string_view name) {
-  // FIX: square root, moves between the register files; CIX: ctlz;
+  // FIX: square root, moves between the register files; CIX: ctlz, cttz, ctpop;
   // MVI: byte/halfword vector min/max/usat; prefetch: loads to $31/$f31
   static const ExtEntry exts[] = {
       {"fix", EXT_FIX, FT_FSQRT | FT_FMOVE},
-      {"cix", EXT_CIX, FT_CLZ},
+      {"cix", EXT_CIX, FT_CLZ | FT_CTZ | FT_POPCNT},
       {"mvi", EXT_MVI, FT_VEC},
       {"prefetch", 0, FT_PREFETCH},
   };

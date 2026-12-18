@@ -63,7 +63,7 @@ struct Stackifier {
     uses.clear();
     defs.clear();
     bool clob;
-    T.operands(m, uses, defs, clob);
+    instOperands(T, f, m, uses, defs, clob);
     u = d = 0;
     for (u32 r : uses)
       if (isX87(r))

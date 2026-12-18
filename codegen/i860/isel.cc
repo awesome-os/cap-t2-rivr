@@ -505,8 +505,11 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Global:
     case ::Op::Func: break;
+    case ::Op::Global:
+      if (M.globals[(u32)i->imm].tls)
+        fatal("TLS is not supported on this target");
+      break;
     case ::Op::Arg: {
       const ArgLoc& l = paramLoc(i);
       if (!l.stack) {

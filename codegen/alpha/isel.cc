@@ -637,8 +637,11 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Global:
     case ::Op::Func: break;
+    case ::Op::Global:
+      if (M.globals[(u32)i->imm].tls)
+        fatal("TLS is not supported on this target");
+      break;
     case ::Op::CallRes: putMov(v(i), retReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putMov(v(i), SP); break;
     case ::Op::Arg: {
@@ -787,7 +790,7 @@ struct Sel : ISel {
       }
       break;
     }
-    // CIX: ctlz of the operand zero extended from imm bits, less the bits above them
+    // CIX: ctlz, cttz, ctpop
     case ::Op::Clz: {
       u32 n = (u32)i->imm, x = reg(a);
       if (n == 64) {
@@ -801,6 +804,31 @@ struct Sel : ISel {
         putI(ZAPNOT, z, x, n == 16 ? 3 : 15);
       putR(CTLZ, c, ZERO, z);
       putI(SUBQ, v(i), c, 64 - n);
+      break;
+    }
+    case ::Op::Ctz: {
+      u32 n = (u32)i->imm, x = reg(a);
+      if (n == 64 || i->sign) {
+        putR(CTTZ, v(i), ZERO, x);
+        break;
+      }
+      u32 bit = newV(), z = newV();
+      liv(bit, (i64)(1ull << n));
+      putR(BIS, z, x, bit);
+      putR(CTTZ, v(i), ZERO, z);
+      break;
+    }
+    case ::Op::Popcnt: {
+      u32 n = (u32)i->imm, x = reg(a);
+      if (n < 64 && (!a->zeroAbove || a->zeroAbove > n)) {
+        u32 z = newV();
+        if (n == 8)
+          putI(AND, z, x, 255);
+        else
+          putI(ZAPNOT, z, x, n == 16 ? 3 : 15);
+        x = z;
+      }
+      putR(CTPOP, v(i), ZERO, x);
       break;
     }
     case ::Op::Neg: putR(SUBQ, v(i), ZERO, reg(a)); break;

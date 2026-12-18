@@ -1360,7 +1360,7 @@ struct Sel : ISel {
           putI(SLLI, n, reg(i->args[1]), W);
           putI(VSETVLI, ZERO, n, vtype(0, (i32)(lmul + W - L)));
         }
-        putI((u16)(xthead() ? VLE8 : VLE8 + W), vw, reg(i->args[0]), 0);
+        putI((u16)(xthead() ? (u16)VLE8 : (u16)(VLE8 + W)), vw, reg(i->args[0]), 0);
         if (xthead())
           revtype(i, L, (i32)lmul);
         u32 bits = 8u * i->size, loadBits = 8u << W, half[2] = {}, inHalf[2] = {};

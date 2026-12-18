@@ -562,6 +562,8 @@ struct Sel : ISel {
       emitFrameAddr(v(i), (u32)i->imm, 0);
       break;
     case ::Op::Global: {
+      if (M.globals[(u32)i->imm].tls)
+        fatal("TLS is not supported on this target");
       MInst& m = putP(LA);
       m.nd = 1;
       m.r[0] = v(i);
