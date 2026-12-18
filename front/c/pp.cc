@@ -512,6 +512,7 @@ struct PP {
   Sym sDefined, sVaArgs, sVaOpt, sHasInclude, sHasNext;
   Sym sIf, sIfdef, sIfndef, sElif, sElse, sEndif;
   Sym sInclude, sIncludeNext, sImport, sDefine, sUndef, sPragma, sOnce, sError, sWarning, sLine, sIdent;
+  bool unsignedChar = false;
 
   explicit PP(const Vec<const char*>& d) : dirs(d) {
     for (const Punct& x : puncts)
@@ -974,6 +975,7 @@ struct PP {
     u32 at = 0;
     Loc loc;
     u32 depth = 0;
+    bool unsignedChar = false;
     struct Depth {
       Cond& c;
       Depth(Cond& x) : c(x) {
@@ -1026,10 +1028,13 @@ struct PP {
       }
       case C_CHAR: {
         const char* s = S(x.s);
+        bool wide = *s == 'L' || *s == 'u' || *s == 'U';
         while (*s != '\'')
           s++;
         s++;
-        r.v = (u64)(i64)(*s == '\\' ? cEscape(s) : *s);
+        u32 v = *s == '\\' ? cEscape(s) : (u8)*s;
+        r.v = wide ? (u64)v : unsignedChar ? (u64)(u8)v
+                                           : (u64)(i64)(i8)v;
         return r;
       }
       default: cError(x.loc, "'%s' is not valid in #if", S(x.s));
@@ -1135,7 +1140,7 @@ struct PP {
       w.push(mkTok(at, C_NUM, yes ? "1" : "0"));
     }
     expandAll(w, e);
-    Cond c{e, 0, l};
+    Cond c{e, 0, l, 0, unsignedChar};
     Val r = c.tern();
     if (c.at < e.n)
       cError(e[c.at].loc, "'%s' is not valid in #if", S(e[c.at].s));
@@ -1399,6 +1404,7 @@ void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>
     } else
       pp.defineLine(line, line[0].loc);
   }
+  pp.unsignedChar = pp.macro(strtab.intern("__CHAR_UNSIGNED__")) != nullptr;
   pp.include(path, Loc());
   // srcs is a stack: push -include headers in reverse so includes[0] runs first
   for (u32 k = includes.n; k-- > 0;) {

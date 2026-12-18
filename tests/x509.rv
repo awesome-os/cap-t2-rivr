@@ -323,8 +323,8 @@ fn isize main() {
     if (!x509_verify_tls_sig(&leaf1, TLS_SIG_ECDSA_SECP256R1_SHA256, MSG, MSG_LEN,
             &SIG_ECDSA_256[0], sizeof(SIG_ECDSA_256)))
         return 55;
-    if (!x509_verify_tls_sig(&leaf1, TLS_SIG_ECDSA_SECP384R1_SHA384, MSG, MSG_LEN,
-            &SIG_ECDSA_384[0], sizeof(SIG_ECDSA_384)))
+    if (x509_verify_tls_sig(&leaf1, TLS_SIG_ECDSA_SECP384R1_SHA384, MSG, MSG_LEN, &SIG_ECDSA_384[0],
+            sizeof(SIG_ECDSA_384)))
         return 56;
 
     // Tampered TLS signatures rejected
@@ -346,6 +346,27 @@ fn isize main() {
     if (x509_verify_tls_sig(&leaf2, TLS_SIG_RSA_PKCS1_SHA256, "rivr-x509-test-messagX", MSG_LEN,
             &SIG_PKCS1_256[0], sizeof(SIG_PKCS1_256)))
         return 59;
+
+    // IPv6 SAN iPAddress matching (2001:db8::1)
+    const [18]u8 san_ip6 = [
+        0x87, 0x10, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01,
+    ];
+    X509Cert ip6_cert;
+    mem_set(&ip6_cert as *u8, 0, sizeof(X509Cert));
+    ip6_cert.has_san = true;
+    ip6_cert.san_ext.p = &san_ip6[0];
+    ip6_cert.san_ext.n = sizeof(san_ip6);
+    if (!x509_verify_hostname(&ip6_cert, Str("2001:db8::1")))
+        return 60;
+    if (!x509_verify_hostname(&ip6_cert, Str("2001:0db8:0000:0000:0000:0000:0000:0001")))
+        return 61;
+    if (x509_verify_hostname(&ip6_cert, Str("2001:db8::2")))
+        return 62;
+
+    // Negative time rejected
+    if (x509_verify_chain(&chain1[0], 2, Str("api.example.com"), &root_store, -1, &err))
+        return 63;
 
     0
 }

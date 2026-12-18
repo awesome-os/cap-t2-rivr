@@ -618,11 +618,16 @@ struct CParser {
         }
         vol = true;
         continue;
-      case K__Thread_local:
+      case K__Thread_local: {
         if (sp.tls)
           cError(loc(), "duplicate '_Thread_local'");
+        std::string_view tn_ = T.name;
+        bool hasTls = !T.pe && !T.macho && (tn_ == "x86-64" || tn_ == "arm64" || tn_ == "rv64");
+        if (!hasTls)
+          cError(loc(), "'_Thread_local' is not supported on target '%s'", T.name);
         sp.tls = true;
         continue;
+      }
       case K__Complex: cError(loc(), "'%s' is not supported yet", S(peek().s));
       case K_struct:
       case K_union:
@@ -942,6 +947,8 @@ struct CParser {
           if (!w) {
             if (!d->isUnion)
               bit = alignUp(bit, x.ty->size() * 8);
+            if ((bit + 7) / 8 > size)
+              size = (bit + 7) / 8;
             x.isBit = true;
             d->members.push(x);
             continue;
@@ -1582,10 +1589,27 @@ struct CParser {
       if ((op == T_PLUS || op == T_MINUS) && isPtr(a->ty) && b->ty->isInt())
         return advance(a, b, op == T_MINUS, l);
       if (op == T_MINUS && isPtr(a->ty) && isPtr(b->ty)) {
-        if (a->ty->kind == Type::Ptr && isVla(a->ty->elem)) {
+        bool av = a->ty->kind == Type::Ptr && isVla(a->ty->elem);
+        bool bv = b->ty->kind == Type::Ptr && isVla(b->ty->elem);
+        if (av || bv) {
+          auto vlaCompat = [&](auto& self, Type* x, Type* y) -> bool {
+            x = x->plain();
+            y = y->plain();
+            if (x == y)
+              return true;
+            if ((isVla(x) || x->kind == Type::Array) && (isVla(y) || y->kind == Type::Array)) {
+              if (!isVla(x) && !isVla(y) && x->len != y->len)
+                return false;
+              return self(self, x->elem, y->elem);
+            }
+            return x->kind == y->kind && x->size() == y->size() && x->sd == y->sd;
+          };
+          if (a->ty->kind != Type::Ptr || b->ty->kind != Type::Ptr || !vlaCompat(vlaCompat, a->ty->elem, b->ty->elem))
+            cError(l, "the pointers point to different types");
           Type* t = tintptr();
           Expr* d = mkBin(T_MINUS, cast(a, t), cast(b, t), t, l);
-          return mkBin(T_SLASH, d, cast(vlaSize(a->ty->elem, l), t), t, l);
+          Type* vt = av ? a->ty->elem : b->ty->elem;
+          return mkBin(T_SLASH, d, cast(vlaSize(vt, l), t), t, l);
         }
         u64 es = stride(a->ty, l);
         if (es != stride(b->ty, l))
@@ -2233,7 +2257,7 @@ struct CParser {
     u64 ssize = st->sd->size;
     u32 n = (u32)x.ty->size();
     auto fits = [&](u32 u) {
-      return u * 8 >= x.bits && x.bit / (u * 8) == (x.bit + x.bits - 1) / (u * 8) &&
+      return u <= st->sd->align && u * 8 >= x.bits && x.bit / (u * 8) == (x.bit + x.bits - 1) / (u * 8) &&
              (x.bit / (u * 8)) * u + u <= ssize;
     };
     if (!fits(n)) {
@@ -2751,6 +2775,10 @@ struct CParser {
       u64 inf = ft->bits == 32 ? 0x7f800000u : 0x7ff0000000000000ull;
       return cast(binary(T_EQ, binary(T_AMP, bc, num(mask, ut, l), l), num(inf, ut, l), l), types.ti32);
     }
+    if (Ent* e = get(names, t.s)) {
+      at++;
+      return use(e, t.s, l);
+    }
     if (k(1) == T_LPAREN && (s == "__builtin_alloca" || s == "alloca")) {
       at++;
       expect(T_LPAREN);
@@ -2761,10 +2789,6 @@ struct CParser {
       e->builtin = BI_ALLOCA;
       e->args = A.slice(args);
       return e;
-    }
-    if (Ent* e = get(names, t.s)) {
-      at++;
-      return use(e, t.s, l);
     }
     if (t.s < bname.n && bname[t.s])
       return builtinCall(builtinNames[bname[t.s] - 1]);
@@ -3529,6 +3553,7 @@ struct CParser {
     labels.clear();
     hoisted.clear();
     bitRefs.clear();
+    vlaTypes.clear();
     u32 mark = enter();
     Vec<Param> ps;
     for (Param_& p : d.params) {
@@ -3687,6 +3712,8 @@ struct CParser {
     if (isVla(d.ty)) {
       if (sp.store == K_static)
         cError(d.loc, "variable-length array cannot be static");
+      if (sp.tls)
+        cError(d.loc, "variable-length array cannot be '_Thread_local'");
       if (k() == T_ASSIGN)
         cError(d.loc, "variable-length array cannot have an initializer");
       materializeVla(d.ty, out, d.loc);
@@ -3978,6 +4005,8 @@ struct CParser {
       isGoto |= key() == K_goto;
       at++;
     }
+    if (isGoto)
+      cError(l, "'asm goto' is not supported");
     expect(T_LPAREN);
     std::string_view tmpl = S(string()->sym);
     AsmStmt* a = A.make<AsmStmt>();
@@ -4056,15 +4085,13 @@ struct CParser {
         expect(T_LPAREN);
         op.e = assignment();
         expect(T_RPAREN);
-        if (!isOut)
-          op.e = rv(op.e);
         ops.push(op);
         if (isOut)
           nOuts++;
       } while (accept(T_COMMA));
     };
 
-    u64 clobMask = 0;
+    RegSet clobMask;
     if (accept(T_COLON)) {
       parseOpList(true);
       if (accept(T_COLON)) {
@@ -4083,16 +4110,9 @@ struct CParser {
                 clobs.push(AsmClob{nm, cl, 0});
               } else {
                 u32 phys = mapRegName(cs, cl);
-                if (phys < 64)
-                  clobMask |= 1ull << phys;
+                clobMask.set(phys);
                 clobs.push(AsmClob{nm, cl, phys});
               }
-            } while (accept(T_COMMA));
-          }
-          if (isGoto && accept(T_COLON) && k() != T_RPAREN) {
-            do {
-              if (k() == T_IDENT)
-                at++;
             } while (accept(T_COMMA));
           }
         }
@@ -4129,12 +4149,18 @@ struct CParser {
           gpPool.push(r);
     }
 
-    auto bitOf = [](u32 p) -> u64 { return p < 64 ? (1ull << p) : 0ull; };
-    u64 usedOut = 0, usedIn = 0, earlyClobMask = 0;
+    auto orSet = [](RegSet x, const RegSet& y) -> RegSet {
+      for (u32 i = 0; i < NPHYS / 64; i++)
+        x.w[i] |= y.w[i];
+      return x;
+    };
+    RegSet usedOut, usedIn, earlyClobMask;
 
     // Pass 1: parse constraint letters & assign fixed registers
     for (u32 idx = 0; idx < ops.n; idx++) {
       ParsedOp& op = ops[idx];
+      if (op.isOut && !isLval(op.e))
+        cError(op.loc, "inline assembly output operand is not an lvalue");
       std::string_view cs = op.constr;
       while (cs.size() && (cs[0] == '=' || cs[0] == '+' || cs[0] == '&' || cs[0] == '%')) {
         if (cs[0] == '+')
@@ -4146,9 +4172,16 @@ struct CParser {
       if (cs.empty())
         cError(op.loc, "empty inline assembly constraint");
       if (!op.isOut && cs[0] >= '0' && cs[0] <= '9') {
-        u32 ti = (u32)(cs[0] - '0');
+        u32 ti = 0;
+        while (cs.size() && cs[0] >= '0' && cs[0] <= '9') {
+          ti = ti * 10 + (u32)(cs[0] - '0');
+          cs.remove_prefix(1);
+        }
         if (ti >= nOuts)
           cError(op.loc, "tied operand %u out of range", ti);
+        if (ops[ti].isMem || ops[ti].isImm)
+          cError(op.loc, "cannot tie input operand to memory or immediate output %u", ti);
+        op.e = rv(op.e);
         op.tiedTo = (i32)ti;
         continue;
       }
@@ -4174,30 +4207,38 @@ struct CParser {
       if (fixed != ~0u) {
         op.phys = fixed;
         if (op.isOut) {
-          usedOut |= bitOf(fixed);
+          usedOut.set(fixed);
           if (op.isRW)
-            usedIn |= bitOf(fixed);
+            usedIn.set(fixed);
           if (op.earlyClob)
-            earlyClobMask |= bitOf(fixed);
+            earlyClobMask.set(fixed);
         } else {
-          usedIn |= bitOf(fixed);
+          op.e = rv(op.e);
+          usedIn.set(fixed);
         }
       } else if (!op.isOut && hasImm && evalInt(op.e, op.immVal)) {
         op.isImm = true;
       } else if (hasMem && !hasReg && !hasXmm) {
         op.isMem = true;
       } else if (hasXmm && !hasReg) {
+        if (!op.isOut)
+          op.e = rv(op.e);
         op.isXmm = true;
       } else if (hasQ) {
+        if (!op.isOut)
+          op.e = rv(op.e);
         op.isQ = true;
-      } else if (!hasReg && !hasMem && !hasImm && !hasXmm) {
+      } else if (hasReg) {
+        if (!op.isOut)
+          op.e = rv(op.e);
+      } else {
         cError(op.loc, "unsupported inline assembly constraint '%.*s'", (int)op.constr.size(), op.constr.data());
       }
     }
 
-    auto allocReg = [&](const Vec<u32>& pool, u64 forbid, Loc rl) -> u32 {
+    auto allocReg = [&](const Vec<u32>& pool, const RegSet& forbid, Loc rl) -> u32 {
       for (u32 r : pool)
-        if (!(forbid & bitOf(r)))
+        if (!forbid.has(r))
           return r;
       cError(rl, "no free register available for inline assembly operand");
       return 0;
@@ -4208,30 +4249,36 @@ struct CParser {
       ParsedOp& op = ops[idx];
       if (op.phys != ~0u)
         continue;
-      u64 forbid = clobMask | usedOut | (op.earlyClob || op.isRW ? usedIn : 0ull);
+      RegSet forbid = orSet(clobMask, usedOut);
+      if (op.earlyClob || op.isRW || op.isMem)
+        forbid = orSet(forbid, usedIn);
       const Vec<u32>& pool = op.isXmm ? xmmPool : (op.isQ && qPool.n ? qPool : gpPool);
       op.phys = allocReg(pool, forbid, op.loc);
-      usedOut |= bitOf(op.phys);
-      if (op.isRW)
-        usedIn |= bitOf(op.phys);
+      usedOut.set(op.phys);
+      if (op.isRW || op.isMem)
+        usedIn.set(op.phys);
       if (op.earlyClob)
-        earlyClobMask |= bitOf(op.phys);
+        earlyClobMask.set(op.phys);
     }
 
-    // Pass 3: assign registers to non-fixed inputs
+    // Pass 3a: assign tied inputs before free inputs so free inputs never collide with tied targets
+    for (u32 idx = nOuts; idx < ops.n; idx++) {
+      ParsedOp& op = ops[idx];
+      if (op.tiedTo >= 0) {
+        op.phys = ops[(u32)op.tiedTo].phys;
+        usedIn.set(op.phys);
+      }
+    }
+
+    // Pass 3b: assign registers to non-fixed, non-tied inputs
     for (u32 idx = nOuts; idx < ops.n; idx++) {
       ParsedOp& op = ops[idx];
       if (op.isImm || op.phys != ~0u)
         continue;
-      if (op.tiedTo >= 0) {
-        op.phys = ops[(u32)op.tiedTo].phys;
-        usedIn |= bitOf(op.phys);
-        continue;
-      }
-      u64 forbid = clobMask | usedIn | earlyClobMask;
+      RegSet forbid = orSet(orSet(clobMask, usedIn), earlyClobMask);
       const Vec<u32>& pool = op.isXmm ? xmmPool : (op.isQ && qPool.n ? qPool : gpPool);
       op.phys = allocReg(pool, forbid, op.loc);
-      usedIn |= bitOf(op.phys);
+      usedIn.set(op.phys);
     }
 
     // Build AsmOp lists for lowering
@@ -4242,6 +4289,7 @@ struct CParser {
       Sym cs = strtab.intern(op.constr);
       if (op.isOut) {
         if (op.isMem) {
+          a->clobMem = true;
           ins.push(AsmOp{cs, op.loc, addrOf(op.e, types.ptr(types.tu8)), op.phys});
         } else {
           outs.push(AsmOp{cs, op.loc, op.e, op.phys});
@@ -4307,7 +4355,11 @@ struct CParser {
                 }
             }
           } else if (tok.size() && tok[0] >= '0' && tok[0] <= '9') {
-            oi = tok[0] - '0';
+            oi = 0;
+            while (tok.size() && tok[0] >= '0' && tok[0] <= '9') {
+              oi = oi * 10 + (tok[0] - '0');
+              tok.remove_prefix(1);
+            }
           }
           if (oi < 0 || (u32)oi >= ops.n || !ops[(u32)oi].isImm)
             cError(l, "expected immediate operand in inline assembly");
@@ -4315,7 +4367,7 @@ struct CParser {
           r.imm = ops[(u32)oi].immVal;
           return r;
         }
-        i64 v = 0;
+        u64 uv = 0;
         bool neg = false;
         if (tok.size() && tok[0] == '-') {
           neg = true;
@@ -4326,27 +4378,37 @@ struct CParser {
           base = 16;
           tok.remove_prefix(2);
         }
+        if (tok.empty())
+          cError(l, "invalid immediate in inline assembly");
         for (char ch : tok) {
           int d = (ch >= '0' && ch <= '9') ? ch - '0' : (ch >= 'a' && ch <= 'f') ? ch - 'a' + 10
                                                     : (ch >= 'A' && ch <= 'F')   ? ch - 'A' + 10
                                                                                  : -1;
           if (d < 0 || d >= base)
             cError(l, "invalid immediate in inline assembly");
-          v = v * base + d;
+          uv = uv * (u64)base + (u64)d;
         }
         r.k = TmplOp::Imm;
-        r.imm = neg ? -v : v;
+        r.imm = (i64)(neg ? (0ull - uv) : uv);
         return r;
       }
       if (tok.size() >= 2 && tok[0] == '%' && tok[1] == '%') {
         std::string_view rn = tok.substr(2);
         r.reg = mapRegName(rn, l);
         r.k = parens ? TmplOp::Mem : TmplOp::Reg;
-        if (isX86) {
-          if (rn.size() && rn[0] == 'e')
+        if (isX86 && rn.size()) {
+          if (rn[0] == 'e')
             r.width = 4;
-          else if (rn.size() && rn[0] == 'r')
-            r.width = 8;
+          else if (rn[0] == 'r') {
+            if (rn.size() >= 3 && rn[1] >= '0' && rn[1] <= '9' && rn.back() == 'd')
+              r.width = 4;
+            else if (rn.size() >= 3 && rn[1] >= '0' && rn[1] <= '9' && rn.back() == 'w')
+              r.width = 2;
+            else if (rn.size() >= 3 && rn[1] >= '0' && rn[1] <= '9' && rn.back() == 'b')
+              r.width = 1;
+            else
+              r.width = 8;
+          }
         }
         return r;
       }
@@ -4433,11 +4495,12 @@ struct CParser {
         end++;
       std::string_view line = tmpl.substr(pos, end - pos);
       pos = end < tmpl.size() ? end + 1 : end;
-      // Strip line comments (# or //)
+      // Strip line comments (//, and # on non-ARM64 where # is not an immediate prefix)
       if (auto c = line.find("//"); c != std::string_view::npos)
         line = line.substr(0, c);
-      if (auto c = line.find('#'); c != std::string_view::npos)
-        line = line.substr(0, c);
+      if (!isArm64)
+        if (auto c = line.find('#'); c != std::string_view::npos)
+          line = line.substr(0, c);
       line = trim(line);
       if (line.empty())
         continue;
@@ -4555,6 +4618,12 @@ struct CParser {
               emitModRM(false, src.reg, dst.reg);
               continue;
             }
+            if (src.k == TmplOp::Mem) {
+              emitRex(w64, dst.reg, src.reg);
+              emitB(0x8B);
+              emitModRM(true, dst.reg, src.reg);
+              continue;
+            }
             if (src.k == TmplOp::Imm) {
               if (w64 && (src.imm < INT32_MIN || src.imm > INT32_MAX)) {
                 emitRex(true, 0, dst.reg);
@@ -4573,6 +4642,12 @@ struct CParser {
               continue;
             }
           }
+          if (baseMn == "mov" && src.k == TmplOp::Reg && dst.k == TmplOp::Mem) {
+            emitRex(w64, src.reg, dst.reg);
+            emitB(0x89);
+            emitModRM(true, src.reg, dst.reg);
+            continue;
+          }
           if (baseMn == "add" || baseMn == "or" || baseMn == "and" || baseMn == "sub" || baseMn == "xor") {
             u8 opR = baseMn == "add" ? 0x01 : baseMn == "or" ? 0x09
                                           : baseMn == "and"  ? 0x21
@@ -4589,6 +4664,8 @@ struct CParser {
               continue;
             }
             if (src.k == TmplOp::Imm && dst.k == TmplOp::Reg) {
+              if (w64 && (src.imm < INT32_MIN || src.imm > INT32_MAX))
+                cError(l, "immediate operand out of 32-bit signed range for x86-64 ALU instruction");
               emitRex(w64, 0, dst.reg);
               if (src.imm >= -128 && src.imm <= 127) {
                 emitB(0x83);

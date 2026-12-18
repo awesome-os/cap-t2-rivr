@@ -2670,15 +2670,70 @@ struct Lower {
       cur = b;
       break;
     }
-    case SK::Goto:
+    case SK::Goto: {
+      if (defers.n) {
+        u32 common = 0;
+        for (const LabelDefer& ld : labelDefers) {
+          if (ld.label == s->then_) {
+            while (common < defers.n && common < ld.n && defers[common] == labelDeferBuf[ld.off + common])
+              common++;
+            break;
+          }
+        }
+        runDefers(common);
+      }
       br(labelBlock(s->then_));
       deadBlock();
       break;
+    }
     case SK::TypeSwitch: break;  // a Block after sema
     }
   }
   // jumps may still come from anywhere: sealed at the function's end
   Vec<Pair<Stmt*, Block*>> labels;
+  struct LabelDefer {
+    Stmt* label;
+    u32 off, n;
+  };
+  Vec<LabelDefer> labelDefers;
+  Vec<Stmt*> labelDeferBuf;
+  void collectLabelDefers(Stmt* s, Vec<Stmt*>& curD) {
+    if (!s)
+      return;
+    switch (s->k) {
+    case SK::Block: {
+      u32 m = curD.n;
+      for (Stmt* b : s->body)
+        collectLabelDefers(b, curD);
+      curD.resize(m);
+      break;
+    }
+    case SK::If:
+    case SK::While:
+      collectLabelDefers(s->then_, curD);
+      collectLabelDefers(s->else_, curD);
+      break;
+    case SK::Switch:
+      for (const Case& c : s->cases)
+        collectLabelDefers(c.body, curD);
+      break;
+    case SK::Inline:
+      for (Stmt* b : s->body)
+        collectLabelDefers(b, curD);
+      break;
+    case SK::Defer:
+      curD.push(s->then_);
+      break;
+    case SK::Label: {
+      u32 off = labelDeferBuf.n;
+      for (Stmt* d : curD)
+        labelDeferBuf.push(d);
+      labelDefers.push(LabelDefer{s, off, curD.n});
+      break;
+    }
+    default: break;
+    }
+  }
   RIVR_NOINLINE Block* labelBlock(Stmt* s) {
     for (auto& l : labels)
       if (l.first == s)
@@ -2726,6 +2781,12 @@ struct Lower {
     loops.clear();
     defers.clear();
     tempDtors.clear();
+    labelDefers.clear();
+    labelDeferBuf.clear();
+    {
+      Vec<Stmt*> curD;
+      collectLabelDefers(fn->body, curD);
+    }
     vnReset();
     ssaReset();
     mem.clear();

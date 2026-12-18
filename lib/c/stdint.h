@@ -92,8 +92,28 @@ typedef uint64_t uint_fast64_t;
 #define INT_FAST64_MIN INT64_MIN
 #define INT_FAST64_MAX INT64_MAX
 #define UINT_FAST64_MAX UINT64_MAX
+#if defined(_WIN32)
+#define WCHAR_MIN 0U
+#define WCHAR_MAX 65535U
+#elif (defined(__arm__) || defined(__aarch64__)) && !defined(__APPLE__)
+#define WCHAR_MIN 0U
+#define WCHAR_MAX UINT32_MAX
+#else
 #define WCHAR_MIN INT32_MIN
 #define WCHAR_MAX INT32_MAX
+#endif
+#define SIG_ATOMIC_MIN INT32_MIN
+#define SIG_ATOMIC_MAX INT32_MAX
+#if defined(_WIN32)
+#define WINT_MIN 0U
+#define WINT_MAX 65535U
+#elif defined(__APPLE__)
+#define WINT_MIN INT32_MIN
+#define WINT_MAX INT32_MAX
+#else
+#define WINT_MIN 0U
+#define WINT_MAX UINT32_MAX
+#endif
 #define INT8_C(c) c
 #define UINT8_C(c) c
 #define INT16_C(c) c

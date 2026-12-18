@@ -506,33 +506,73 @@ fn fn_add(*Fe r, *Fe a, *Fe b) {
         c -= sub_n_once(r);
 }
 
-fn fn_mul(*Fe r, *Fe a, *Fe b) {
-    Fe acc;
-    fe_zero(&acc);
-    for (isize i = 7; i >= 0; i -= 1) {
-        u32 w = b.v[i];
-        for (isize bit = 31; bit >= 0; bit -= 1) {
-            fn_add(&acc, &acc, &acc);
-            if (((w >> bit as u32) & 1) != 0)
-                fn_add(&acc, &acc, a);
+const u32 P256_N_INV = 0xee00bc4f;
+
+const [8]u32 P256_N_R = [
+    0x039cdaaf, 0x0c46353d, 0x58e8617b, 0x43190552, 0x00000000, 0x00000000, 0xffffffff, 0x00000000,
+];
+
+const [8]u32 P256_N_R2 = [
+    0xbe79eea2, 0x83244c95, 0x49bd6fa6, 0x4699799c, 0x2b6bec59, 0x2845b239, 0xf3d95620, 0x66e12d94,
+];
+
+// CIOS Montgomery multiplication: r = a * b * R^-1 mod P256_N (Koc, Acar, Kaliski 1996)
+fn fn_mon_mul(*Fe r, *Fe a, *Fe b) {
+    [10]u32 t;
+    for (isize i = 0; i < 10; i += 1)
+        t[i] = 0;
+    for (isize i = 0; i < 8; i += 1) {
+        u64 carry = 0, ai = a.v[i] as u64;
+        for (isize j = 0; j < 8; j += 1) {
+            carry += t[j] as u64 + ai * b.v[j] as u64;
+            t[j] = carry as u32;
+            carry >>= 32;
         }
+        carry += t[8] as u64;
+        t[8] = carry as u32;
+        t[9] = (carry >> 32) as u32;
+
+        u32 m = t[0] * P256_N_INV;
+        u64 c2 = (t[0] as u64 + m as u64 * P256_N[0] as u64) >> 32;
+        for (isize j = 1; j < 8; j += 1) {
+            c2 += t[j] as u64 + m as u64 * P256_N[j] as u64;
+            t[j - 1] = c2 as u32;
+            c2 >>= 32;
+        }
+        c2 += t[8] as u64;
+        t[7] = c2 as u32;
+        t[8] = t[9] + (c2 >> 32) as u32;
+        t[9] = 0;
     }
-    *r = acc;
+    for (isize i = 0; i < 8; i += 1)
+        r.v[i] = t[i];
+    if (t[8] != 0 || limbs_ge(&r.v[0], &P256_N[0]))
+        sub_n_once(r);
 }
 
-// modular inverse a^(n-2) mod n
+fn fn_mul(*Fe r, *Fe a, *Fe b) {
+    Fe t, r2;
+    fe_from_const(&r2, &P256_N_R2[0]);
+    fn_mon_mul(&t, a, b);
+    fn_mon_mul(r, &t, &r2);
+}
+
+// modular inverse a^(n-2) mod n in Montgomery domain
 fn fn_inv(*Fe r, *Fe a) {
-    Fe res, base = *a;
-    fe_one(&res);
+    Fe res, base, r2, one;
+    fe_from_const(&r2, &P256_N_R2[0]);
+    fe_from_const(&res, &P256_N_R[0]);
+    fn_mon_mul(&base, a, &r2);
     for (isize i = 0; i < 8; i += 1) {
         u32 w = if (i == 0) P256_N[0] - 2 else P256_N[i];
         for (isize bit = 0; bit < 32; bit += 1) {
             if (((w >> bit as u32) & 1) != 0)
-                fn_mul(&res, &res, &base);
-            fn_mul(&base, &base, &base);
+                fn_mon_mul(&res, &res, &base);
+            fn_mon_mul(&base, &base, &base);
         }
     }
-    *r = res;
+    fe_one(&one);
+    fn_mon_mul(r, &res, &one);
 }
 
 // verify ECDSA P-256 signature (32-byte BE r, s) over hash using 65-byte uncompressed pubkey

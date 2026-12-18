@@ -1,9 +1,44 @@
 // only: x86-64 i386 arm64 rv64 ppc ppc64 ppc64be
 // modes: obj jit
 /* C99 variable-length arrays (1D, 2D, typedef, ptr-to-VLA, loop StackRestore) and __builtin_alloca */
+#include <float.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "rt.h"
+
+struct __attribute__((packed)) PackedBits {
+  uint8_t tag;
+  uint32_t a : 12;
+  uint32_t b : 12;
+};
+
+static long long test_goto_vla(int iters, int n) {
+  long long total = 0;
+  int k = 0;
+top:
+  if (k < iters) {
+    int buf[n];
+    buf[0] = k & 7;
+    buf[n - 1] = (k >> 3) & 7;
+    total += buf[0] + buf[n - 1];
+    k++;
+    goto top;
+  }
+  return total;
+}
+
+static int test_packed_and_headers(void) {
+  struct PackedBits pb = {0x5a, 0xabc, 0x321};
+  if (pb.tag != 0x5a || pb.a != 0xabc || pb.b != 0x321)
+    return 1;
+  pb.a = 0x123;
+  pb.b = 0xfed;
+  if (pb.tag != 0x5a || pb.a != 0x123 || pb.b != 0xfed)
+    return 2;
+  if (LDBL_MANT_DIG < 53 || SIG_ATOMIC_MAX <= 0 || WINT_MAX <= 0 || WCHAR_MAX <= 0)
+    return 3;
+  return 0;
+}
 
 static long long sum10(long long a, long long b, long long c, long long d, long long e,
                        long long f, long long g, long long h, long long i, long long j) {
@@ -74,6 +109,10 @@ static long long test_alloca(int n) {
 }
 
 int main(void) {
+  if (test_goto_vla(100000, 128) != test_loop(100000, 128))
+    return 1;
+  if (test_packed_and_headers() != 0)
+    return 2;
   I(test_1d(10));
   I(test_2d(3, 4));
   I(test_typedef(3, 5));

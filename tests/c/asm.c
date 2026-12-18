@@ -64,8 +64,28 @@ static uint32_t cpuid_maxleaf(void) {
   return eax;
 }
 
+static uint64_t mov_mem_asm(uint64_t *dst, const uint64_t *src) {
+  uint64_t tmp;
+  asm("movq %2, %0\n\t"
+      "movq %0, %1"
+      : "=&r"(tmp), "=m"(*dst)
+      : "m"(*src));
+  return tmp;
+}
+
+static uint64_t tied_free_asm(uint64_t a, uint64_t b) {
+  uint64_t out;
+  asm("addq %1, %0" : "=r"(out) : "r"(b), "0"(a) : "cc");
+  return out;
+}
+
 int main(void) {
   asm volatile("nop; pause; mfence; lfence; sfence" ::: "memory");
+  uint64_t s = 0x123456789abcdef0ull, d = 0;
+  if (mov_mem_asm(&d, &s) != s || d != s)
+    return 1;
+  if (tied_free_asm(100, 23) != 123)
+    return 2;
   I(barrier(42));
   I(bswap32_asm(0x12345678u));
   I(bswap64_asm(0x0102030405060708ull) == 0x0807060504030201ull);
