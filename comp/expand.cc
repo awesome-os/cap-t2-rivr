@@ -1153,7 +1153,7 @@ struct Expander {
     }
     // rounding to integral values: the prelude's integer code per mode
     case Op::FRound: {
-      if (has(FT_FROUND) && M.froundModes >> i->imm & 1)
+      if (isVecTy(i->ty) || (has(FT_FROUND) && M.froundModes >> i->imm & 1))
         return nullptr;
       static const char* const hs[][FR_COUNT] = {{"__rv_trunc", "__rv_floor", "__rv_ceil", "__rv_round", "__rv_rint"},
                                                  {"__rv_truncf", "__rv_floorf", "__rv_ceilf", "__rv_roundf", "__rv_rintf"}};
@@ -1410,7 +1410,7 @@ bool expandCalls(const IRModule& m, const Inst* i) {
   case Op::FSqrt: return !isVecTy(i->ty) && !(m.features & FT_FSQRT);
   case Op::FMA: return !isVecTy(i->ty) && !hasFMA(m.features, i->ty) && !(i->aux && (m.features & FT_MADD));
   case Op::FDiv: return !isVecTy(i->ty) && !(m.features & FT_FDIV);
-  case Op::FRound: return !(m.features & FT_FROUND) || !(m.froundModes >> i->imm & 1);
+  case Op::FRound: return !isVecTy(i->ty) && (!(m.features & FT_FROUND) || !(m.froundModes >> i->imm & 1));
   case Op::DivS:
   case Op::DivU:
   case Op::RemS:

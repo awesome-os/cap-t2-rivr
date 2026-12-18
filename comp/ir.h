@@ -786,6 +786,7 @@ struct VecUnit {
   bool splatAdd = false;     // a product plus a splat stays two operations: the sum takes the scalar
   bool realign = false;      // misaligned loads from aligned ones (VLoad aux 3, VAlignCtl, VRealign)
   bool ralSad = false;       // realigned only operands of fused VAccW (sad), all loads, no peel; lo the vector at a
+  u8 fround[2] = {};         // the FRoundMode bits of FRound in f32 and f64 lanes
   bool unpack = false;       // realigned whole vectors of narrower elements, unpacked (VUnpack)
   u8 xfer = 0;               // instructions' worth of a word from vector lanes (VAll, VFirst, VLoaded)
   u8 widenCost = 1;          // extra vector cost per halving of a widening load / narrowing store

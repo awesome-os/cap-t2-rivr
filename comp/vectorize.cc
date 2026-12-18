@@ -1155,6 +1155,7 @@ struct Vectorizer : VecBase {
     case Op::FDiv: return ft && ((c & VC_FDIV) || (M.fast && (c & VC_FAPPROX)));
     case Op::FSqrt: return ft && ((c & VC_FSQRT) || (M.fast && (c & VC_FAPPROX)));
     case Op::FMin: return ft && (c & VC_FMIN);
+    case Op::FRound: return ft && (U.fround[lane == IT_VF64] >> x->imm & 1);
     case Op::FMax: return f16Max ? (x->ty == IT_F16 && (c & VC_SMIN)) : (ft && (c & VC_FMIN));
     // Signed conversions between lanes of equal width.
     case Op::IToF: {
