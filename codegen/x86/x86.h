@@ -445,6 +445,7 @@ enum Op : u16 {
   MFENCE,      // lock orl $0, (%rsp)
   P_MV,
   P_LA,
+  P_TLS,
   P_J,
   P_CALL,
   P_RET,
@@ -534,7 +535,9 @@ enum Cond : u8 { CB = 2,
 inline u32 fprec(u8 ty) { return ty == IT_F64 ? 1 : 0; }  // f16 needs AVX512-FP16, f128 a library
 enum RelKind : u16 { REL_PC32,
                      REL_CALL32,
-                     REL_ABS32 };
+                     REL_ABS32,
+                     REL_TPOFF32,
+                     REL_GOTTPOFF };
 
 inline constexpr u32 argRegs[] = {RDI, RSI, RDX, RCX, R8, R9, RAX};  // RAX: al, of calls of '...'
 // the registers of integer results 0-6 (several results)

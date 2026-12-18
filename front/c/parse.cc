@@ -46,7 +46,8 @@ const KwName kwNames[] = {
     {"asm", K___asm__},
     {"typeof", K___typeof__},
     {"__typeof", K___typeof__},
-    {"__alignof__", K__Alignof}};
+    {"__alignof__", K__Alignof},
+    {"__thread", K__Thread_local}};
 
 struct BuiltinName {
   const char* s;
@@ -116,7 +117,8 @@ struct Declor {
 };
 struct Spec {
   Type* ty = nullptr;
-  bool cnst = false, inl = false, ctor = false, dtor = false, packed = false, isConst = false, isPure = false;
+  bool cnst = false, inl = false, ctor = false, dtor = false, packed = false, isConst = false, isPure = false,
+       tls = false;
   u32 align = 0;  // _Alignas / __attribute__((aligned))
   Sym section = 0;
   u8 store = K_NONE;
@@ -564,6 +566,10 @@ struct CParser {
         vol = true;
         continue;
       case K__Thread_local:
+        if (sp.tls)
+          cError(loc(), "duplicate '_Thread_local'");
+        sp.tls = true;
+        continue;
       case K__Complex: cError(loc(), "'%s' is not supported yet", S(peek().s));
       case K_struct:
       case K_union:
@@ -594,6 +600,8 @@ struct CParser {
       }
       break;
     }
+    if (sp.tls && sp.store && sp.store != K_static && sp.store != K_extern)
+      cError(l, "'_Thread_local' can only be combined with 'static' or 'extern'");
     u32 basic = nlong + nshort + nchar + nint + sign + uns + flt + dbl + boolean + vd;
     if (ty ? basic : !basic)
       cError(l, ty ? "conflicting types" : "expected a type, found '%s'", at < toks.n ? S(peek().s) : "end of file");
@@ -854,7 +862,7 @@ struct CParser {
         continue;
       Spec sp;
       specifiers(sp);
-      if (sp.store)
+      if (sp.store || sp.tls)
         cError(loc(), "a member has no storage class");
       if (accept(T_SEMI)) {
         if (sp.ty->kind == Type::Struct && std::string_view(S(sp.ty->sd->name)) == "anonymous") {
@@ -911,7 +919,7 @@ struct CParser {
   Type* typeName_() {
     Spec sp;
     specifiers(sp);
-    if (sp.store)
+    if (sp.store || sp.tls)
       cError(loc(), "a type name has no storage class");
     Declor d;
     declarator(sp.ty, sp.cnst, d);
@@ -1004,6 +1012,8 @@ struct CParser {
             cError(loc(), "expected a parameter's type, found '%s'", S(peek().s));
           Spec sp;
           specifiers(sp);
+          if (sp.tls)
+            cError(loc(), "'_Thread_local' is not allowed on a parameter");
           Declor d;
           paramDeclarator(sp.ty, sp.cnst, d);
           Type* p = d.ty;
@@ -1382,7 +1392,7 @@ struct CParser {
   static bool lvAddress(Expr* e, Address& a) {
     switch (e->k) {
     case EK::Name:
-      if (e->fn || !e->var->global)
+      if (e->fn || !e->var->global || e->var->tls)
         return false;
       a.var = e->var;
       return true;
@@ -3275,7 +3285,7 @@ struct CParser {
   }
   void addGlobal(Var* v, Expr* init) {
     // an initializer of only zeros needs no data
-    if (init && v->mut && allZero(init))
+    if (init && (v->mut || v->tls) && allZero(init))
       init = nullptr;
     Stmt* s = mkS(SK::Let, v->loc);
     s->var = v;
@@ -3478,6 +3488,8 @@ struct CParser {
         attributes();
         bind(d.name, Ent::Typedef, d.ty, d.loc)->cnst = d.cnst;
       } else if (isFnType(d.ty)) {
+        if (sp.tls)
+          cError(d.loc, "'_Thread_local' cannot be applied to a function");
         Spec lsp = sp;
         if (first && !out)
           attributes(&lsp);
@@ -3521,6 +3533,9 @@ struct CParser {
     if (!v) {
       v = global(link, d.ty, d.loc);
       v->pub = !stat;
+      v->tls = lsp.tls;
+    } else if (v->tls != lsp.tls) {
+      cError(d.loc, "conflicting '_Thread_local' declaration of '%s'", S(d.name));
     }
     if (!x) {
       x = A.make<Extern>();
@@ -3565,6 +3580,7 @@ struct CParser {
   void localVar(Declor& d, const Spec& sp, Vec<Stmt*>& out) {
     if (sp.store == K_static) {
       Var* v = global(strtab.internf("%s.%u", S(d.name), statics++), d.ty, d.loc);
+      v->tls = sp.tls;
       Ent* e = bind(d.name, Ent::Var_, d.ty, d.loc);
       e->var = v;
       Expr* init = nullptr;
@@ -3578,6 +3594,8 @@ struct CParser {
       addGlobal(v, init);
       return;
     }
+    if (sp.tls)
+      cError(d.loc, "block-scope '_Thread_local' variable must be 'static' or 'extern'");
     if (sp.align > d.ty->align())
       cError(d.loc, "_Alignas of automatic variables is not supported yet");
     Var* v = newVar(d.name, d.ty, d.loc);

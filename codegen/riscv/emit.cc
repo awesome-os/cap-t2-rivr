@@ -325,6 +325,7 @@ static constexpr char opNames[] =
     "csrr\0"
     "mv\0"
     "la\0"
+    "tls\0"
     "j\0"
     "call\0"
     "ret\0"
@@ -677,6 +678,7 @@ const OpInfo info[] = {
     {F_P, 0, 0, 0},
     {F_P, 0, 0, 0},
     {F_P, 0, 0, 0},
+    {F_P, 0, 0, 0},
 };
 static_assert(countof(info) == OP_COUNT, "a row per operation");
 
@@ -981,6 +983,7 @@ void RISCV::schedInfo(const MInst& m, SchedInfo& s) {
       {AUIPC, scOp(OC_ALU)},
       {P_MV, scOp(OC_ALU)},
       {P_LA, scOp(OC_ALU)},
+      {P_TLS, scOp(OC_ALU)},
       {P_LAF, scOp(OC_ALU)},
       {P_LAB, scOp(OC_ALU)},
       {MULW, scOp(OC_MUL)},
@@ -2150,6 +2153,12 @@ struct RvEmitter : Emitter {
         b32(encU(0x17, m.r[0], 0));
         b32(encI(0x13, 0, m.r[0], m.r[0], 0));
         break;
+      case P_TLS:
+        reloc(REL_TPREL, RS_DATA, m.sym);
+        b32(encU(0x37, m.r[0], 0));               // lui d, %tprel_hi(sym)
+        b32(encR(info[ADD], m.r[0], m.r[0], 4));  // add d, d, tp, %tprel_add(sym)
+        b32(encI(0x13, 0, m.r[0], m.r[0], 0));    // addi d, d, %tprel_lo(sym)
+        break;
       }
       break;
     }
@@ -2246,6 +2255,20 @@ void RISCV::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
     setN(&o.text[r.off], w | (r.kind == REL_GP_I ? lo << 20 : (lo & 0x1f) << 7 | (lo & 0xfe0) << 20), 4, bigEndian);
     return;
   }
+  if (r.kind == REL_TPREL) {
+    i64 td = (i64)(S - o.tdataVA);
+    if (td < INT32_MIN || td > INT32_MAX - 0x800)
+      fatal("TLS relocation out of range");
+    i64 hi, lo;
+    hiLo(td, hi, lo);
+    u32 a = (u32)getN(&o.text[r.off], 4, bigEndian);
+    u32 c = (u32)getN(&o.text[r.off + 8], 4, bigEndian);
+    a = (a & 0xfff) | ((u32)hi & 0xfffff) << 12;
+    c = (c & 0xfffff) | ((u32)lo & 0xfff) << 20;
+    setN(&o.text[r.off], a, 4, bigEndian);
+    setN(&o.text[r.off + 8], c, 4, bigEndian);
+    return;
+  }
   if (d < INT32_MIN || d > INT32_MAX - 0x800)
     fatal("relocation out of range");
   i64 hi, lo;
@@ -2282,7 +2305,7 @@ u8 RISCV::symKind(u16 op) {
     return SYM_BLOCK;
   if (op == P_CALL || op == P_LAF || op == P_TAIL)
     return SYM_FUNC;
-  if (op == P_LA)
+  if (op == P_LA || op == P_TLS)
     return SYM_DATA;
   return SYM_NONE;
 }
@@ -2304,6 +2327,12 @@ void riscv::RISCV::elfRelocs(const Reloc& r, Vec<ElfReloc>& out) {
   }  // R_RISCV_CALL
   if (r.kind == REL_ALIGN) {
     out.push(ElfReloc{r.off, 43, r.addend, false, true});  // R_RISCV_ALIGN
+    return;
+  }
+  if (r.kind == REL_TPREL) {
+    out.push(ElfReloc{r.off, 29, 0, false});      // R_RISCV_TPREL_HI20
+    out.push(ElfReloc{r.off + 4, 32, 0, false});  // R_RISCV_TPREL_ADD
+    out.push(ElfReloc{r.off + 8, 30, 0, false});  // R_RISCV_TPREL_LO12_I
     return;
   }
   bool sh = r.kind & REL_RELAX, st = (r.kind & ~REL_RELAX) == REL_PCREL_ST;

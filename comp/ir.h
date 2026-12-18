@@ -534,6 +534,8 @@ struct Global {
                    DATA,
                    BSS,
                    RELRO,
+                   TDATA,
+                   TBSS,
                    NONE };
   Sym name = 0;
   Sym section = 0;
@@ -545,6 +547,7 @@ struct Global {
   bool exported = false;
   bool undef = false;  // defined by another object
   bool near = false;   // in the window around gp (ObjTarget::gpWindow)
+  bool tls = false;    // thread-local storage (.tdata / .tbss)
 };
 struct DbgGlobal {
   Sym name;

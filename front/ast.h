@@ -393,6 +393,7 @@ struct Var {
   bool pub = false;       // global: exported, visible in every file
   u32 align = 0;          // at least this alignment (C's _Alignas)
   bool undef = false;     // global: declared only, a symbol another object defines
+  bool tls = false;       // global: thread-local storage (_Thread_local / __thread)
   Sym section = 0;        // custom ELF section name, 0 = default
   Var* nextSame = nullptr;
 };

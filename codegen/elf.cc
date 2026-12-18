@@ -16,6 +16,7 @@ enum { PT_LOAD = 1,
        PT_DYNAMIC = 2,
        PT_INTERP = 3,
        PT_PHDR = 6,
+       PT_TLS = 7,
        PT_GNU_STACK = 0x6474e551,
        PT_GNU_RELRO = 0x6474e552 };
 enum { PF_X = 1,
@@ -33,14 +34,16 @@ enum { SHT_PROGBITS = 1,
 enum { SHF_WRITE = 1,
        SHF_ALLOC = 2,
        SHF_EXECINSTR = 4,
-       SHF_INFO_LINK = 0x40 };
+       SHF_INFO_LINK = 0x40,
+       SHF_TLS = 0x400 };
 enum { STB_LOCAL = 0,
        STB_GLOBAL = 1,
        STB_WEAK = 2 };
 enum { STT_NOTYPE = 0,
        STT_OBJECT = 1,
        STT_FUNC = 2,
-       STT_SECTION = 3 };
+       STT_SECTION = 3,
+       STT_TLS = 6 };
 enum { STV_DEFAULT = 0,
        STV_PROTECTED = 3 };
 enum { DT_NULL = 0,
@@ -106,7 +109,7 @@ typedef Sym ElfSym;  // outside the namespace, Sym is an interned string
 // mem: memory size above size; pa: the load address where it differs (Harvard)
 struct Seg {
   u32 type, flags;
-  u64 off, va, size, mem = 0, pa = ~0ull;
+  u64 off, va, size, mem = 0, pa = ~0ull, align = 0;
 };
 
 // sections and symbols of one ELF file; locals precede globals in .symtab
@@ -176,9 +179,10 @@ struct ElfFile {
     o.word(s.mem > s.size ? s.mem : s.size);
     if (!is64)
       o.u32_(s.flags);
-    o.word(s.type == PT_LOAD ? T.pageSize : s.type == PT_INTERP ? 1
-                                        : s.type == PT_PHDR     ? (is64 ? 8 : 4)
-                                                                : 16);
+    o.word(s.align ? s.align : s.type == PT_LOAD ? T.pageSize
+                           : s.type == PT_INTERP ? 1
+                           : s.type == PT_PHDR   ? (is64 ? 8 : 4)
+                                                 : 16);
   }
 
   // mode: 0 = exec (fixed offs, relro RO before data), 1 = reloc object (relro RW after bss),
@@ -194,11 +198,13 @@ struct ElfFile {
         secs[idx].off = off;
       }
     };
-    u64 secAl[4] = {16, 16, 16, 16};
+    u64 secAl[Global::NONE];
+    for (u32 k = 0; k < Global::NONE; k++)
+      secAl[k] = (k == Global::TDATA || k == Global::TBSS) ? 1 : 16;
     if (o.ir)
       for (u32 g = 0; g < o.dataSec.n && g < o.ir->globals.n; g++) {
         u8 s = o.dataSec[g];
-        if (s < 4 && o.ir->globals[g].align > secAl[s])
+        if (s < Global::NONE && o.ir->globals[g].align > secAl[s])
           secAl[s] = o.ir->globals[g].align;
       }
     u16 textIdx = section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, L.textVA, o.text.n, textAlign, &o.text);
@@ -225,6 +231,14 @@ struct ElfFile {
     if (o.data.n) {
       secIdx[Global::DATA] = section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, L.dataVA, o.data.n, secAl[Global::DATA], &o.data);
       fix(secIdx[Global::DATA], dataOff);
+    }
+    if (o.tdata.n) {
+      secIdx[Global::TDATA] = section(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, L.tdataVA, o.tdata.n, secAl[Global::TDATA], &o.tdata);
+      fix(secIdx[Global::TDATA], dataOff + (L.tdataVA - L.dataVA));
+    }
+    if (o.tbss) {
+      secIdx[Global::TBSS] = section(".tbss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, L.tbssVA, o.tbss, secAl[Global::TBSS], nullptr);
+      fix(secIdx[Global::TBSS], dataOff + (L.tdataVA - L.dataVA) + o.tdata.n);
     }
     if (o.bss) {
       secIdx[Global::BSS] = section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, L.bssVA, o.bss, secAl[Global::BSS], nullptr);
@@ -323,7 +337,8 @@ void addSymbols(ElfFile& e, const Obj& o, u16 textIdx, const u16* secIdx, u64 te
     if (!o.dataExport[g] && o.dataSec[g] != Global::NONE) {
       u16 si = (dSecOv && (*dSecOv)[g]) ? (*dSecOv)[g] : secIdx[o.dataSec[g]];
       u64 va = (dSecOv && (*dSecOv)[g]) ? (*dOffOv)[g] : dataAddr(o, L, g);
-      dataSym[g] = e.localC(S(o.dataName[g]), STT_OBJECT, si, va, o.dataSize[g]);
+      u8 st = (g < o.dataTls.n && o.dataTls[g]) ? STT_TLS : STT_OBJECT;
+      dataSym[g] = e.localC(S(o.dataName[g]), st, si, va, o.dataSize[g]);
     }
   funcSym.resize(o.funcs.n);
   for (u32 i = 0; i < o.funcs.n; i++)
@@ -345,7 +360,8 @@ void addGlobals(ElfFile& e, const Obj& o, u16 textIdx, const u16* secIdx, u64 te
     if (o.dataExport[g] && o.dataSec[g] != Global::NONE) {
       u16 si = (dSecOv && (*dSecOv)[g]) ? (*dSecOv)[g] : secIdx[o.dataSec[g]];
       u64 va = (dSecOv && (*dSecOv)[g]) ? (*dOffOv)[g] : dataAddr(o, L, g);
-      u32 s = e.globalC(S(o.dataName[g]), STB_GLOBAL, STT_OBJECT, si, va, o.dataSize[g]);
+      u8 st = (g < o.dataTls.n && o.dataTls[g]) ? STT_TLS : STT_OBJECT;
+      u32 s = e.globalC(S(o.dataName[g]), STB_GLOBAL, st, si, va, o.dataSize[g]);
       if (dataSym)
         (*dataSym)[g] = e.globalIndex(s);
     }
@@ -413,7 +429,11 @@ Layout layoutFile(const Obj& o, u64 base, u64 page) {
   L.roVA = alignUp(L.textVA + o.text.n, page) + f.ro % page;
   L.relroVA = L.roVA + alignUp(o.rodata.n, 16);
   L.dataVA = alignUp(L.roVA + roBytes(o), page) + f.data % page;
-  L.bssVA = L.dataVA + alignUp(o.data.n, 16);
+  u32 tlsAl = o.tlsAlign ? o.tlsAlign : 1;
+  L.tdataVA = L.dataVA + alignUp(o.data.n, tlsAl > 16 ? tlsAl : 16);
+  L.tbssVA = L.tdataVA + alignUp(o.tdata.n, tlsAl);
+  L.bssVA = o.tdata.n ? L.tdataVA + alignUp(o.tdata.n, 16) : L.dataVA + alignUp(o.data.n, 16);
+  L.tlsMemsz = (o.tdata.n || o.tbss) ? (L.tbssVA - L.tdataVA) + o.tbss : 0;
   L.loadVA = L.roVA;
   return L;
 }
@@ -430,7 +450,7 @@ void buildElf(Vec<u8>& out, Obj& o, ObjTarget& T, const Layout& L, bool debug) {
     roOff = textOff + (L.loadVA - L.textVA);
     dataOff = roOff + (L.dataVA - L.roVA);
   }
-  bool hasRo = roBytes(o) > 0, hasData = o.data.n || o.bss;
+  bool hasRo = roBytes(o) > 0, hasData = o.data.n || o.tdata.n || o.bss, hasTls = o.tdata.n || o.tbss;
   Vec<DebugSection> dbg;
   if (debug)
     buildDwarf(o, T, L, dbg);
@@ -456,8 +476,13 @@ void buildElf(Vec<u8>& out, Obj& o, ObjTarget& T, const Layout& L, bool debug) {
   if (hasRo)
     segs.push(Seg{PT_LOAD, PF_R, roOff, L.roVA, roBytes(o)});
   // writable data and the zeroed rest in memory
-  if (hasData)
-    segs.push(Seg{PT_LOAD, PF_R | PF_W, dataOff, L.dataVA, o.data.n, (L.bssVA - L.dataVA) + o.bss});
+  if (hasData) {
+    u64 dataFileSz = o.tdata.n ? (L.tdataVA - L.dataVA) + o.tdata.n : o.data.n;
+    segs.push(Seg{PT_LOAD, PF_R | PF_W, dataOff, L.dataVA, dataFileSz, (L.bssVA - L.dataVA) + o.bss});
+  }
+  if (hasTls)
+    segs.push(Seg{PT_TLS, PF_R, o.tdata.n ? dataOff + (L.tdataVA - L.dataVA) : 0, L.tdataVA, o.tdata.n, L.tlsMemsz,
+                  ~0ull, o.tlsAlign ? o.tlsAlign : 1});
   segs.push(Seg{PT_GNU_STACK, PF_R | PF_W, 0, 0, 0});
   e.finish(out, ET_EXEC, o.startSize ? L.textVA + o.startOff : 0, segs);
 }
@@ -754,7 +779,7 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   enum { OWN_RELA_TEXT = 0,
          OWN_RELA_DBG = 1,
          OWN_RELA_DATA = 1 + DS_COUNT,
-         OWN_BASE = OWN_RELA_DATA + 2 };
+         OWN_BASE = OWN_RELA_DATA + 3 };
   bool emitBtf = T.elfMachine == 247;  // EM_BPF: emit .BTF + .BTF.ext for libbpf/kernel
   bool filterText = cCodeSyms.n != 0;
   u32 ownText = OWN_BASE;
@@ -1005,8 +1030,10 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     ::Sym name = fn ? o.funcs[sym].name : o.dataName[sym];
     if (undefs.n <= name)
       undefs.resize(name + 1);
-    if (!undefs[name])
-      undefs[name] = e.globalIndex(e.globalC(S(name), STB_GLOBAL, STT_NOTYPE, 0, 0, 0));
+    if (!undefs[name]) {
+      u8 st = (!fn && sym < o.dataTls.n && o.dataTls[sym]) ? STT_TLS : STT_NOTYPE;
+      undefs[name] = e.globalIndex(e.globalC(S(name), STB_GLOBAL, st, 0, 0, 0));
+    }
     (fn ? funcSym : dataSym)[sym] = undefs[name];
   };
   for (const Reloc& r : o.relocs)
@@ -1051,8 +1078,9 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
         continue;
       }
       bool fn = r.skind != RS_DATA;
+      bool tls = !fn && r.sym < o.dataTls.n && o.dataTls[r.sym];
       bool customD = !fn && (dSecOv[r.sym] != 0 || o.dataSec[r.sym] == Global::NONE);
-      bool own = !fn && (customD || (T.elfRel && dataSym[r.sym]));
+      bool own = !fn && (customD || tls || (T.elfRel && dataSym[r.sym]));
       i64 a = r.addend + x.addend + (fn || own ? 0 : (i64)o.dataOff[r.sym]);
       u32 s = r.skind == RS_LAYOUT ? gpSym : fn ? funcSym[r.sym]
                                          : own  ? dataSym[r.sym]
@@ -1071,8 +1099,9 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
   for (u32 c = 0; c < cCodeSyms.n; c++)
     relaSec(S(cCodeSyms[c]), cCodeIdx[c], e.owned[ownCRela + c]);
   // address words in data (sites inside custom-section globals go to .rela<sec>)
-  for (u32 k = 0; k < 2; k++) {
-    u8 sect = k ? Global::RELRO : Global::DATA;
+  for (u32 k = 0; k < 3; k++) {
+    u8 sect = k == 0 ? Global::DATA : k == 1 ? Global::RELRO
+                                             : Global::TDATA;
     Out rd{Vec<u8>(), e.be, e.is64};
     for (const DataReloc& r : o.dataRelocs) {
       if (r.sect != sect)
@@ -1091,10 +1120,14 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
         e.owned[ownCDataRela + (u32)sc] = std::move(cr.b);
         continue;
       }
-      rela(rd, T, r.off, s, type, a, k ? o.relro : o.data, T.wordBits() / 8);
+      Vec<u8>& secBuf = k == 0 ? o.data : k == 1 ? o.relro
+                                                 : o.tdata;
+      rela(rd, T, r.off, s, type, a, secBuf, T.wordBits() / 8);
     }
     e.owned[OWN_RELA_DATA + k] = std::move(rd.b);
-    relaSec(k ? ".data.rel.ro" : ".data", secIdx[sect], e.owned[OWN_RELA_DATA + k]);
+    relaSec(k == 0 ? ".data" : k == 1 ? ".data.rel.ro"
+                                      : ".tdata",
+            secIdx[sect], e.owned[OWN_RELA_DATA + k]);
   }
   for (u32 c = 0; c < cDataIdx.n; c++)
     relaSec(S(cDataSyms[c]), cDataIdx[c], e.owned[ownCDataRela + c]);

@@ -254,6 +254,7 @@ static constexpr char names[] =
     "laf\0"
     "mov\0"
     "la\0"
+    "tls\0"
     "adrp\0"
     "b\0"
     "bl\0"
@@ -459,6 +460,7 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {ADRB, scOp(OC_ALU)},
       {P_MV, scOp(OC_ALU)},
       {P_LA, scOp(OC_ALU)},
+      {P_TLS, scOp(OC_ALU)},
       {P_ADRP, scOp(OC_ALU)},
       {P_LAF, scOp(OC_ALU)},
       {BFM, scOp(OC_SHIFT)},
@@ -2035,6 +2037,12 @@ struct A64Emitter : Emitter {
       b32(0x90000000 | E(m.r[0]));
       b32(0x91000000 | E(m.r[0]) << 5 | E(m.r[0]));
       break;
+    case P_TLS:
+      b32(0xD53BD040 | E(m.r[0]));  // mrs xD, tpidr_el0
+      reloc(REL_TLSLE, RS_DATA, m.sym);
+      b32(0x91400000 | E(m.r[0]) << 5 | E(m.r[0]));  // add xD, xD, #:tprel_hi12:sym
+      b32(0x91000000 | E(m.r[0]) << 5 | E(m.r[0]));  // add xD, xD, #:tprel_lo12_nc:sym
+      break;
     case P_J: b32(0x14000000 | (u32)(((dest(m) - here) >> 2) & 0x3ffffff)); break;
     case ADRB: {
       i64 d = dest(m) - here;
@@ -2144,6 +2152,14 @@ void ARM::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
     if (!fits26(d))
       fatal("call relocation out of range");
     a |= (u32)((d >> 2) & 0x3ffffff);
+  } else if (r.kind == REL_TLSLE) {
+    u64 d = alignUp(16, o.tlsAlign ? o.tlsAlign : 1) + (S - o.tdataVA);
+    if (d >= (1ull << 24))
+      fatal("TLS relocation out of range");
+    a |= (u32)((d >> 12) & 0xfff) << 10;
+    u32 b = (u32)getN(&o.text[r.off + 4], 4, bigEndian);
+    b |= (u32)(d & 0xfff) << 10;
+    setN(&o.text[r.off + 4], b, 4, bigEndian);
   } else if (r.kind >= REL_LO12) {
     u32 s = r.kind - REL_LO12;
     if (S & ((1u << s) - 1))
@@ -2184,7 +2200,7 @@ u8 ARM::symKind(u16 op) {
     return SYM_BLOCK;
   if (op == P_CALL || op == P_LAF || op == P_TAIL)
     return SYM_FUNC;
-  if (op == P_LA || op == P_ADRP)
+  if (op == P_LA || op == P_ADRP || op == P_TLS)
     return SYM_DATA;
   return SYM_NONE;
 }
@@ -2199,6 +2215,11 @@ void arm::ARM::elfRelocs(const Reloc& r, Vec<ElfReloc>& out) {
   // R_AARCH64_CALL26, JUMP26
   if (r.kind == REL_CALL26 || r.kind == REL_JUMP26) {
     out.push(ElfReloc{r.off, r.kind == REL_CALL26 ? 283u : 282u, 0, false});
+    return;
+  }
+  if (r.kind == REL_TLSLE) {
+    out.push(ElfReloc{r.off, 549, 0, false});      // R_AARCH64_TLSLE_ADD_TPREL_HI12
+    out.push(ElfReloc{r.off + 4, 551, 0, false});  // R_AARCH64_TLSLE_ADD_TPREL_LO12_NC
     return;
   }
   static const u32 lo[] = {278, 284, 285, 286, 299};  // R_AARCH64_LDST8, 16, 32, 64, 128_ABS_LO12_NC

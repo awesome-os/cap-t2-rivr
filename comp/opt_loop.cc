@@ -669,8 +669,8 @@ RIVR_NOINLINE bool Opt::memoryAt(KnownMem& km) {
   if (mainEntry) {
     const Global& gl = M.globals[km.obj];
     for (u32 k = 0; k < (u32)size; k++)
-      init[k] = gl.sect == Global::BSS ? 0 : k < gl.data.n ? gl.data[k]
-                                                           : 0;
+      init[k] = (gl.sect == Global::BSS || gl.sect == Global::TBSS) ? 0 : k < gl.data.n ? gl.data[k]
+                                                                                        : 0;
     // addresses are known after linking
     for (const GlobalRef& r : gl.refs)
       for (u32 k = 0; k < M.wordBits / 8; k++)
@@ -4522,7 +4522,8 @@ bool Opt::sinkLoopStores() {
         bool writable = false;
         if (base->op == Op::Global) {
           const Global& gl = M.globals[(u32)base->imm];
-          writable = (gl.sect == Global::DATA || gl.sect == Global::BSS) && off >= 0 && (u64)off + s->size <= gl.size;
+          writable = (gl.sect == Global::DATA || gl.sect == Global::BSS || gl.sect == Global::TDATA || gl.sect == Global::TBSS) &&
+                     off >= 0 && (u64)off + s->size <= gl.size;
         } else if (base->op == Op::Slot) {
           writable = off >= 0 && (u64)off + s->size <= f->slots[(u32)base->imm].size;
         }

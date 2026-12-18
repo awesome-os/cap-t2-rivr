@@ -503,6 +503,7 @@ RIVR_NOINLINE void codecBody(Codec& c, IRModule& M, bool hasDbg, bool keepDbg, c
     g.section = c.sym(g.section);
     g.sect = c.u8b(g.sect);
     g.exported = c.flag(g.exported);
+    g.tls = c.flag(g.tls);
     g.align = c.u32v(g.align);
     g.size = c.uvar(g.size);
     c.byteVec(g.data);

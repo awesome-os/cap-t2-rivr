@@ -1187,13 +1187,17 @@ struct Lower {
         g.align = v->align > v->ty->align() ? v->align : v->ty->align();
         g.exported = v->pub;
         g.undef = v->undef;
+        g.tls = v->tls;
         g.size = sz;
-        g.sect = !v->mut ? (s->e && hasAddr(s->e) ? Global::RELRO : Global::RODATA) : s->e ? Global::DATA
-                                                                                           : Global::BSS;
-        if (g.sect != Global::BSS)
+        if (v->tls)
+          g.sect = s->e ? Global::TDATA : Global::TBSS;
+        else
+          g.sect = !v->mut ? (s->e && hasAddr(s->e) ? Global::RELRO : Global::RODATA) : s->e ? Global::DATA
+                                                                                             : Global::BSS;
+        if (g.sect != Global::BSS && g.sect != Global::TBSS)
           g.data.assign((u32)sz, 0);
       }
-      if (M.globals[id].sect != Global::BSS && s->e)
+      if (M.globals[id].sect != Global::BSS && M.globals[id].sect != Global::TBSS && s->e)
         encode(s->e, v->ty, id, 0);
       if (M.debug) {
         DbgGlobal d{v->name, dbgType(v->ty), v->loc, id};

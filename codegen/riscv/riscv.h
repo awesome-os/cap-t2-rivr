@@ -368,6 +368,7 @@ enum Op : u16 {
   // pseudo instructions
   P_MV,
   P_LA,
+  P_TLS,
   P_J,
   P_CALL,
   P_RET,
@@ -481,7 +482,8 @@ enum RelKind : u16 { REL_PCREL_PAIR,
                      REL_JAL,
                      REL_ALIGN,
                      REL_GP_I,
-                     REL_GP_S };
+                     REL_GP_S,
+                     REL_TPREL };
 // byte d of global g is in reach of gp
 inline bool nearGp(const Global& g, i64 d) { return g.near && d >= 0 && (u64)d < g.size; }
 // a pair the linker may shorten to an access from gp

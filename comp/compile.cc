@@ -712,7 +712,7 @@ static i32 indirectExported(IRModule& M, bool exported, bool got) {
     h.data[W + (M.bigEndian ? 0 : W - 1)] = 0x80;
     hdr = (i32)M.globals.n - 1;
     for (u32 g = 0; g < n; g++)
-      if (M.globals[g].exported)
+      if (M.globals[g].exported && !M.globals[g].tls)
         addGot(g);
   }
   for (IRFunc* f : M.funcs)
@@ -722,7 +722,7 @@ static i32 indirectExported(IRModule& M, bool exported, bool got) {
         if (i->dead || i->op != Op::Global)
           continue;
         u32 g = (u32)i->imm;
-        if (!(M.globals[g].undef || (exported && M.globals[g].exported)))
+        if (M.globals[g].tls || !(M.globals[g].undef || (exported && M.globals[g].exported)))
           continue;
         if (!word[g])
           addGot(g);
@@ -1229,17 +1229,18 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
     g.size = g.data.n;
   }
   for (Global& g : M.globals)
-    if (g.sect == Global::DATA && !g.section && !g.refs.n && g.data.n == g.size) {
+    if ((g.sect == Global::DATA || g.sect == Global::TDATA) && !g.section && !g.refs.n && g.data.n == g.size) {
       bool zero = true;
       for (u32 k = 0; zero && k < g.data.n; k++)
         zero = !g.data[k];
       if (zero)
-        g.sect = Global::BSS;
+        g.sect = g.sect == Global::TDATA ? Global::TBSS : Global::BSS;
     }
   o.dataSec.resize(M.globals.n);
   o.dataName.resize(M.globals.n);
   o.dataSection.resize(M.globals.n);
   o.dataExport.resize(M.globals.n);
+  o.dataTls.assign(M.globals.n, 0);
   o.dataOff.assign(M.globals.n, 0);
   o.dataSize.assign(M.globals.n, 0);
   Vec<u32> order;
@@ -1257,8 +1258,11 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
     bool small = opt.object && keep[gi] && !g.section && (g.sect == Global::BSS || g.sect == Global::DATA) && g.size <= T.smallData;
     o.dataSection[gi] = !small ? g.section : strtab.intern(g.sect == Global::BSS ? ".sbss" : ".sdata");
     o.dataExport[gi] = g.exported;
+    o.dataTls[gi] = g.tls;
     if (!keep[gi])
       continue;
+    if (g.tls && g.align > o.tlsAlign)
+      o.tlsAlign = g.align;
     if (g.sect == Global::BSS) {
       o.bss = alignUp(o.bss, g.align);
       o.dataOff[gi] = o.bss;
@@ -1266,7 +1270,15 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
       o.bss += g.size;
       continue;
     }
+    if (g.sect == Global::TBSS) {
+      o.tbss = alignUp(o.tbss, g.align);
+      o.dataOff[gi] = o.tbss;
+      o.dataSize[gi] = g.size;
+      o.tbss += g.size;
+      continue;
+    }
     Vec<u8>& sec = g.sect == Global::RODATA ? o.rodata : g.sect == Global::RELRO ? o.relro
+                                                     : g.sect == Global::TDATA   ? o.tdata
                                                                                  : o.data;
     padTo(sec, alignUp(sec.n, g.align));
     o.dataOff[gi] = sec.n;

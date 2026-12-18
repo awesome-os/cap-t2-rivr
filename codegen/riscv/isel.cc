@@ -485,7 +485,8 @@ struct Sel : ISel {
         return s;
       u32 t = newV();
       MInst m;
-      m.op = i->op == ::Op::Func ? P_LAF : P_LA;
+      m.op = i->op == ::Op::Func ? P_LAF : M.globals[(u32)i->imm].tls ? P_TLS
+                                                                      : P_LA;
       m.nd = 1;
       m.r[0] = t;
       m.sym = (u32)i->imm;

@@ -1693,7 +1693,7 @@ void irPrint(IRModule& m, FILE* out, const Vec<u8>* only) {
           break;
         case Op::Slot:
         case Op::SlotEnd: fprintf(out, " slot%lld", (long long)i->imm); break;
-        case Op::Global: fprintf(out, " %s", S(m.globals[i->imm].name)); break;
+        case Op::Global: fprintf(out, " %s%s", m.globals[i->imm].tls ? "tls:" : "", S(m.globals[i->imm].name)); break;
         case Op::SExt:
         case Op::ZExt:
         case Op::RotL:

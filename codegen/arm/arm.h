@@ -292,6 +292,7 @@ enum Op : u16 {
   P_LAF,  // blr n / d = address of function sym
   P_MV,
   P_LA,
+  P_TLS,
   P_ADRP,
   P_J,
   P_CALL,
@@ -328,6 +329,7 @@ enum RelKind : u16 { REL_CALL26,
                      REL_JUMP26,
                      REL_ADRP,
                      REL_ADRP_ADD,
+                     REL_TLSLE,
                      REL_LO12 };
 
 inline MInst mMV(u32 rd, u32 rs) { return mI(P_MV, rd, rs, 0); }

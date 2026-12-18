@@ -10,7 +10,11 @@ Layout layoutAt(const Obj& o, u64 textVA, u64 page) {
   L.roVA = textVA + alignUp(o.text.n, page);
   L.relroVA = L.roVA + alignUp(o.rodata.n, 16);
   L.dataVA = L.roVA + alignUp(roBytes(o), page);
-  L.bssVA = L.dataVA + alignUp(o.data.n, SECT_ALIGN);
+  u32 tlsAl = o.tlsAlign ? o.tlsAlign : 1;
+  L.tdataVA = L.dataVA + alignUp(o.data.n, tlsAl > 16 ? tlsAl : 16);
+  L.tbssVA = L.tdataVA + alignUp(o.tdata.n, tlsAl);
+  L.bssVA = o.tdata.n ? L.tdataVA + alignUp(o.tdata.n, SECT_ALIGN) : L.dataVA + alignUp(o.data.n, SECT_ALIGN);
+  L.tlsMemsz = (o.tdata.n || o.tbss) ? (L.tbssVA - L.tdataVA) + o.tbss : 0;
   L.loadVA = L.roVA;
   return L;
 }
@@ -31,6 +35,8 @@ void link(Obj& o, ObjTarget& T, const Layout& L) {
   // symbol (an induction variable's bias) and is still an address
   u64 wrap = T.wordBits() == 32 ? 0xffffffffull : ~0ull;
   o.gpVA = layoutAddr(o, L, LS_GP);
+  o.tdataVA = L.tdataVA;
+  o.tlsMemsz = L.tlsMemsz;
   for (const Reloc& r : o.relocs) {
     u64 P = L.textVA + r.off;
     u64 S = (symAddr(o, L, r.skind, r.sym) + r.addend) & wrap;
@@ -38,7 +44,8 @@ void link(Obj& o, ObjTarget& T, const Layout& L) {
   }
   for (const DataReloc& r : o.dataRelocs) {
     u64 S = symAddr(o, L, r.skind, r.sym) + r.addend;
-    Vec<u8>& sec = r.sect == Global::RELRO ? o.relro : o.data;
+    Vec<u8>& sec = r.sect == Global::RELRO ? o.relro : r.sect == Global::TDATA ? o.tdata
+                                                                               : o.data;
     setN(sec.p + r.off, T.addrWord(S, r.skind), T.wordBits() / 8, T.bigEndian);
   }
 }

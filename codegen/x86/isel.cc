@@ -485,7 +485,8 @@ struct Sel : ISel {
         laBlock = cb;
         laCache.clear();
       }
-      u16 op = i->op == ::Op::Func ? P_LAF : P_LA;
+      u16 op = i->op == ::Op::Func ? P_LAF : M.globals[(u32)i->imm].tls ? P_TLS
+                                                                        : P_LA;
       bool here = op == P_LAF && (u32)i->imm == FUNC_HERE;
       if (!here)
         for (const LaEntry& e : laCache)
@@ -794,7 +795,7 @@ struct Sel : ISel {
     if (pcb)
       return false;
     Addr r = address(a, size);
-    if ((r.index && (!m32 || !idx)) || !r.base || r.base->op != ::Op::Global)
+    if ((r.index && (!m32 || !idx)) || !r.base || r.base->op != ::Op::Global || M.globals[(u32)r.base->imm].tls)
       return false;
     m.flags = MF_DATA;
     m.sym = (u32)r.base->imm;
@@ -820,7 +821,7 @@ struct Sel : ISel {
       m.r[baseIdx] = RSP;
       m.flags = MF_FRAME;
       m.sym = (u32)r.slot;
-    } else if (pcb && r.base && r.base->op == ::Op::Global) {
+    } else if (pcb && r.base && r.base->op == ::Op::Global && !M.globals[(u32)r.base->imm].tls) {
       m.r[baseIdx] = pcb;
       m.flags |= MF_PCREL;
       m.sym = (u32)r.base->imm;

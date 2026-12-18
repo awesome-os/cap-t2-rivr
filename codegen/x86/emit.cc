@@ -332,6 +332,7 @@ static constexpr char names[] =
     "mfence\0"
     "mov\0"
     "la\0"
+    "tls\0"
     "jmp\0"
     "call\0"
     "ret\0"
@@ -754,6 +755,7 @@ void X86::schedInfo(const MInst& m, SchedInfo& s) {
       {P_MV, scOp(OC_ALU)},
       {LEAB, scOp(OC_ALU)},
       {P_LA, scOp(OC_ALU)},
+      {P_TLS, scOp(OC_ALU)},
       {P_LAF, scOp(OC_ALU)},
       {MOVQ_ST, scSt(OC_STORE, 4)},
       {FADD, scOp(OC_FADD)},
@@ -1576,6 +1578,8 @@ RIVR_NOINLINE u8 X86::flagsRW(const MInst& m) {
     return 0;
   if (m.op == OP_ASM)
     return 2;
+  if (m.op == P_TLS)
+    return pic ? 2 : 0;
   if (m.op == MOVZX8R || m.op == MOVSX8R)
     return m32 && m.r[1] >= 4 ? 2 : 0;
   if (m.op == XCMP)
@@ -2293,7 +2297,7 @@ struct X64Emitter : Emitter {
   // base); ps: SSE without SSE2's packed doubles
   bool m32, ps, macos, krnl;
   // FMA4 in place of FMA3 (AMD's Family 15h before the Piledriver)
-  bool fma4 = false;
+  bool fma4 = false, pic = false;
   const MInst* cur = nullptr;
   X64Emitter(MFunc& fn, Obj& ob, bool v, bool i386 = false, bool p = false, bool m = false, bool k = false)
       : Emitter(fn, ob), vexAll(v), m32(i386), ps(p), macos(m), krnl(k) {}
@@ -3789,6 +3793,29 @@ struct X64Emitter : Emitter {
       reloc(REL_PC32, m.op == P_LAF ? RS_FUNC : RS_DATA, m.sym, -4);
       b32(0);
       break;
+    case P_TLS:
+      b8(0x64);  // mov %fs:0, %reg
+      rex(true, r0, 0);
+      b8(0x8B);
+      b8(0x04 | (r0 & 7) << 3);
+      b8(0x25);
+      b32(0);
+      if (pic) {
+        rex(true, r0, 0);  // add sym@GOTTPOFF(%rip), %reg
+        b8(0x03);
+        b8(0x05 | (r0 & 7) << 3);
+        reloc(REL_GOTTPOFF, RS_DATA, m.sym, -4);
+        b32(0);
+      } else {
+        rex(true, r0, r0);  // lea sym@TPOFF(%reg), %reg
+        b8(0x8D);
+        b8(0x80 | (r0 & 7) << 3 | (r0 & 7));
+        if ((r0 & 7) == 4)
+          b8(0x24);
+        reloc(REL_TPOFF32, RS_DATA, m.sym, 0);
+        b32(0);
+      }
+      break;
     case P_CALLR:
       if (m.msize)
         rm(0, false, 0xFF, 2, r0, m.imm);
@@ -3819,6 +3846,7 @@ struct X64Emitter : Emitter {
 void X86::emit(MFunc& f, Obj& o) {
   X64Emitter e(f, o, ext & (EXT_AVX | EXT_AVX2 | EXT_AVX512), m32, m32 && !(ext & EXT_SSE2), macho, krnl);
   e.fma4 = ext & EXT_FMA4;
+  e.pic = pic;
   // the thunk of the PC base (the anchor of the code that precedes it in
   // the layout is the previous sizing round's, unchanged in the last one)
   bool base = false;
@@ -4065,6 +4093,13 @@ void X86::applyReloc(Obj& o, const Reloc& r, u64 P, u64 S) {
     setN(&o.text[r.off], S, 4, bigEndian);
     return;
   }
+  if (r.kind == REL_TPOFF32) {
+    i64 d = (i64)(S - o.tdataVA) - (i64)alignUp(o.tlsMemsz, o.tlsAlign ? o.tlsAlign : 1);
+    if (!fits32(d))
+      fatal("TLS relocation out of range");
+    setN(&o.text[r.off], (u32)d, 4, bigEndian);
+    return;
+  }
   i64 d = (i64)(S - P);
   if (!fits32(d) && !m32)
     fatal("relocation out of range");
@@ -4113,7 +4148,7 @@ u8 X86::symKind(u16 op) {
     return SYM_BLOCK;
   if (op == P_CALL || op == P_LAF || op == P_TAIL)
     return SYM_FUNC;
-  if (op == P_LA)
+  if (op == P_LA || op == P_TLS)
     return SYM_DATA;
   return SYM_NONE;
 }
@@ -4132,5 +4167,8 @@ void x86::X86::elfRelocs(const Reloc& r, Vec<ElfReloc>& out) {
     out.push(ElfReloc{r.off, r.kind == REL_ABS32 ? 1u : 2u, 0, false});
     return;
   }
-  out.push(ElfReloc{r.off, r.kind == REL_CALL32 ? 4u : 2u, 0, false});
+  u32 type = r.kind == REL_CALL32 ? 4u : r.kind == REL_TPOFF32 ? 23u
+                                     : r.kind == REL_GOTTPOFF  ? 22u
+                                                               : 2u;
+  out.push(ElfReloc{r.off, type, 0, false});
 }

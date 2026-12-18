@@ -11,6 +11,7 @@
 // loaded at loadVA after the text)
 struct Layout {
   u64 textVA = 0, roVA = 0, relroVA = 0, dataVA = 0, bssVA = 0, loadVA = 0;
+  u64 tdataVA = 0, tbssVA = 0, tlsMemsz = 0;
   u64 iatVA = 0;  // PE: the import address table
 };
 
@@ -28,6 +29,8 @@ inline u64 funcAddr(const Obj& o, const Layout& L, u32 idx) { return L.textVA + 
 inline u64 sectAddr(const Layout& L, u8 sect) {
   return sect == Global::RODATA ? L.roVA : sect == Global::DATA ? L.dataVA
                                        : sect == Global::RELRO  ? L.relroVA
+                                       : sect == Global::TDATA  ? L.tdataVA
+                                       : sect == Global::TBSS   ? L.tbssVA
                                                                 : L.bssVA;
 }
 inline u64 dataAddr(const Obj& o, const Layout& L, u32 g) { return sectAddr(L, o.dataSec[g]) + o.dataOff[g]; }

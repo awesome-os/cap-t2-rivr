@@ -657,7 +657,9 @@ struct Sel : ISel {
       if (u32 s = dataReg(i))
         return s;
       u32 t = newV();
-      putSym(i->op == ::Op::Func ? P_LAF : P_LA, t, (u32)i->imm);
+      putSym(i->op == ::Op::Func ? P_LAF : M.globals[(u32)i->imm].tls ? P_TLS
+                                                                      : P_LA,
+             t, (u32)i->imm);
       dataDef(i, t);
       return t;
     }

@@ -148,22 +148,27 @@ struct Obj {
   Vec<CfiEvent> startCfi;
   Vec<u8> rodata, data;  // read-only and writable data
   Vec<u8> relro;         // read-only data with addresses, after rodata
+  Vec<u8> tdata;         // initialized thread-local data (.tdata)
   u64 bss = 0;           // zeroed bytes after the writable data
+  u64 tbss = 0;          // zeroed thread-local bytes (.tbss)
+  u32 tlsAlign = 1;      // max alignment of TLS globals
   // per global: Global::Sect, offset in that section, size, exported
   Vec<u8> dataSec;
   Vec<u64> dataOff, dataSize;
   Vec<u8> dataExport;
+  Vec<u8> dataTls;
   Vec<Sym> dataName;
   Vec<Sym> dataSection;
   Vec<LineRow> lines;
-  Vec<i64> fdesc;                // per function: its descriptor in relro, -1 none
-  i32 got = -1;                  // ObjTarget::mipsDynamic: the global of the GOT's reserved words, its entries after
-  u32 usedAlign = 4;             // the largest alignment the code placed relies on
-  bool shrinks = false;          // the linker may shorten the text so far (ObjTarget::linkRelax)
-  bool nearGp = false;           // gp points into the writable data, nearOff bytes from its start
-  u64 nearOff = 0, gpVA = 0;     // gpVA: its address once linked
-  i64 ehSyms = -1;               // relro offset of the frame table's word of the symbols' image, -1 none
-  const IRModule* ir = nullptr;  // debug descriptions
+  Vec<i64> fdesc;                 // per function: its descriptor in relro, -1 none
+  i32 got = -1;                   // ObjTarget::mipsDynamic: the global of the GOT's reserved words, its entries after
+  u32 usedAlign = 4;              // the largest alignment the code placed relies on
+  bool shrinks = false;           // the linker may shorten the text so far (ObjTarget::linkRelax)
+  bool nearGp = false;            // gp points into the writable data, nearOff bytes from its start
+  u64 nearOff = 0, gpVA = 0;      // gpVA: its address once linked
+  u64 tdataVA = 0, tlsMemsz = 0;  // linked TLS image base and total memory size
+  i64 ehSyms = -1;                // relro offset of the frame table's word of the symbols' image, -1 none
+  const IRModule* ir = nullptr;   // debug descriptions
 };
 
 // Object-format, relocation, DWARF and linking view of a target (inherited by Target).
