@@ -34,6 +34,9 @@ struct Sel : ISel {
     vec = vecForms;
     nvec = countof(vecForms);
     foldsData = true;
+    zeroReg = R0;
+    spReg = SP;
+    slotOp = LDO;
     findLoops();
   }
   HPPA& T;
@@ -105,48 +108,10 @@ struct Sel : ISel {
     putI(single ? FLDW : FLDD, d, t, 0);
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u32 d = newV(RC_FP);
-        fconst(d, (u64)i->imm, i->ty == IT_F32);
-        return d;
-      }
-      if (!cval(i))
-        return R0;
-      u32 t = newV();
-      li(t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      MInst& m = putI(LDO, t, SP, 0);
-      m.flags = MF_FRAME;
-      m.sym = (u32)i->imm;
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      if (u32 s = dataReg(i))
-        return s;
-      u32 t = newV();
-      la(t, (u32)i->imm, i->op == ::Op::Func);
-      dataDef(i, t);
-      return t;
-    }
-    default: return v(i);
-    }
-  }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a) && isFloatTy(a->ty))
-      fconst(dst, (u64)a->imm, a->ty == IT_F32);
-    else if (isC(a))
-      li(dst, a->imm);
-    else
-      putMov(dst, reg(a));
-  }
+  void selImm(u32 d, i64 v) override { li(d, v); }
+  void selFConst(u32 d, Inst* i) override { fconst(d, (u64)i->imm, i->ty == IT_F32); }
+  void selLa(u32 d, Inst* i) override { la(d, (u32)i->imm, i->op == ::Op::Func); }
+  void selMov(u32 d, u32 s, u8) override { putMov(d, s); }
 
   RIVR_NOINLINE void rr(u16 op, Inst* d, Inst* a, Inst* b) {
     u32 ra = reg(a), rb = reg(b);
@@ -205,30 +170,7 @@ struct Sel : ISel {
   bool dataFold(Inst*, i64, u32 size) override { return !curInLoop() && size <= 4; }
 
   RIVR_NOINLINE void addrMode(Inst* a, MInst& m, u32 baseIdx, u32 size) {
-    Addr r = address(a, size);
-    if (r.index) {
-      m.r[baseIdx] = reg(r.base);
-      u32 x = m.nd + m.nu++;
-      m.r[x] = reg(r.index);
-      m.base = (u8)baseIdx;
-      m.index = (u8)x;
-      m.shift = (u8)r.shift;
-      return;
-    }
-    if (r.slot >= 0) {
-      m.r[baseIdx] = SP;
-      m.flags = MF_FRAME;
-      m.sym = (u32)r.slot;
-    } else if (!fpMem && r.base->op == ::Op::Global && dataFolded(r.base, r.disp, size)) {
-      // a global plus a displacement: ldil (hppa64 mfia, addil) into r1
-      // and the access at R'
-      m.r[baseIdx] = R0;
-      m.flags = MF_DATA;
-      m.sym = (u32)r.base->imm;
-    } else {
-      m.r[baseIdx] = reg(r.base);
-    }
-    m.imm = r.disp;
+    placeAddr(address(a, size), m, baseIdx, size, R0, !fpMem);
   }
 
   // a post-increment (aux 1) by the step of an update form
@@ -296,7 +238,6 @@ struct Sel : ISel {
   i64 callBlock = 0;
   bool callStack = false;
   u32 abiArgBit(const ArgLoc& l) override { return mask(argReg(l)); }
-  u32 abiReg(Inst* a) override { return reg(a); }
   void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool tail) override {
     callStack = true;
     if (tail)
@@ -670,23 +611,6 @@ struct Sel : ISel {
 
   // the table's address PC-relative, its entries the targets' offsets from
   // it (negative ones sign extended on hppa64)
-  RIVR_NOINLINE void jumpTable(Inst* i) {
-    u32 t = newV(), a = newV(), e = newV(), q = newV();
-    auto _h0 = table(i->bb);
-    MInst& l = putP(P_LAB);
-    l.nd = 1;
-    l.r[0] = t;
-    l.sym = _h0;
-    putR(SH2ADD, a, reg(i->args[0]), t);
-    putI(LDW, e, a, 0);
-    if (w64)
-      putI(EXTRS, e, e, 63 | 32 << 8);
-    putR(ADD, q, t, e);
-    MInst& j = putP(P_JR);
-    j.nu = 1;
-    j.r[0] = q;
-  }
-
   // x << 1..3 used only by the sum
   Inst* shAdd(Inst* x, u32& n) {
     if (x->op != ::Op::Shl || !isC(x->args[1]) || x->args[1]->imm < 1 || x->args[1]->imm > 3 || realUsers(x) != 1)
@@ -801,11 +725,8 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Func: break;
-    case ::Op::Global:
-      if (M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      break;
+    case ::Op::Func:
+    case ::Op::Global: break;
     case ::Op::Arg: {
       // split 64-bit parameters: aux 1 is the low, 2 the high word
       const ArgLoc& l = paramLoc(i);
@@ -1041,7 +962,7 @@ struct Sel : ISel {
       putBr(P_J, i->tgt[1]->id);
       break;
     }
-    case ::Op::JumpTable: jumpTable(i); break;
+    case ::Op::JumpTable: stdJumpTable(i, {P_LAB, LDW, ADD, P_JR, 0, SH2ADD, w64 ? (u16)EXTRS : (u16)0, 0, 0, 63 | 32 << 8}); break;
     case ::Op::Ret: stdRet(i, P_RET); break;
     default: fatal("internal: unexpected '%s' for this target", opName(i->op));
     }

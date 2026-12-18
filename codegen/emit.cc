@@ -200,6 +200,18 @@ void Emitter::fallthrough() {
 // jump), innermost loops first, and chains join again. From the entry's
 // chain on, the next is the one the placed blocks reach by the heaviest
 // edge; jump tables stay last.
+static double edgeBranchCost(const Vec<u32>& to, i32 nx, double w0, double w1) {
+  if (to.n == 1)
+    return (i32)to[0] == nx ? 0.0 : 2 * w0;
+  if (to.n != 2 || to[0] == to[1])
+    return 0.0;
+  if ((i32)to[0] == nx)
+    return w1;
+  if ((i32)to[1] == nx)
+    return w0;
+  return w0 + w1 + (w0 < w1 ? w0 : w1);
+}
+
 void placeBlocks(MFunc& f, Target& T) {
   u32 nb = f.blocks.n;
   bool known = false;
@@ -297,17 +309,7 @@ void placeBlocks(MFunc& f, Target& T) {
         }
       }
     }
-    if (n == 1)
-      return (i32)S[0] == nx ? 0.0 : 2 * w((u32)b, 0);
-    if (n != 2 || S[0] == S[1])
-      return 0.0;
-    double a = w((u32)b, 0), c = w((u32)b, 1);
-    if ((i32)S[0] == nx)
-      return c;
-    if ((i32)S[1] == nx)
-      return a;
-    // a conditional branch to the likelier, a jump to the other
-    return a + c + (a < c ? a : c);
+    return edgeBranchCost(S, nx, n ? w((u32)b, 0) : 0, n > 1 ? w((u32)b, 1) : 0);
   };
   Vec<u32> byLoopSize, run;
   for (u32 l = 0; l < loops.n; l++)
@@ -493,16 +495,7 @@ void placeBlocks(MFunc& f, Target& T) {
 static double branchCost(const MBlock& B, const Vec<u32>& to, u32 nx, double scale) {
   if (B.weight.n != B.succs.n || !to.n)
     return 0;
-  if (to.n == 1)
-    return to[0] == nx ? 0 : 2 * B.weight[0] * scale;
-  if (to.n != 2 || to[0] == to[1])
-    return 0;
-  double a = B.weight[0] * scale, c = B.weight[1] * scale;
-  if (to[0] == nx)
-    return c;
-  if (to[1] == nx)
-    return a;
-  return a + c + (a < c ? a : c);
+  return edgeBranchCost(to, (i32)nx, B.weight[0] * scale, to.n > 1 ? B.weight[1] * scale : 0);
 }
 
 // Tail duplication after the placement (Mueller and Whalley, "Avoiding
@@ -1556,4 +1549,25 @@ void callIslands(Target& T, Obj& o, bool last, bool now) {
   }
   o.farSeen = o.relocs.n;
   farWait.clear();
+}
+
+i64 placeSlots(MFunc& f, i64 off, u32 smallFirst) {
+  u32 passes = smallFirst + 1;
+  for (u32 pass = 0; pass < passes; pass++)
+    for (MSlot& s : f.slots) {
+      u32 p = !smallFirst ? 0 : s.size <= 8                    ? 0
+                            : (smallFirst > 1 && s.size <= 16) ? 1
+                                                               : smallFirst;
+      if (p != pass)
+        continue;
+      off = alignUp(off, s.align);
+      s.offset = off;
+      off += s.size;
+    }
+  return off;
+}
+
+void checkFrameSize(const MFunc& f, i64 F, i64 maxFrame) {
+  if (F > maxFrame)
+    fatal("stack frame of '%s' too large", S(f.name));
 }

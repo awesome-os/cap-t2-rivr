@@ -160,27 +160,12 @@ void BPF::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobber
 }
 
 MInst BPF::spillLoad(u32 reg, u32 slot, u8) {
-  MInst m = mI(LDXDW, reg, R10, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
+  MInst m = mFrameLd(LDXDW, reg, R10, slot);
   m.base = 1;
   return m;
 }
-
-MInst BPF::spillStore(u32 reg, u32 slot, u8) {
-  MInst m = mS(STXDW, R10, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
-}
-
-bool BPF::isCopy(const MInst& m, u32& d, u32& s) {
-  if (m.op != P_MV)
-    return false;
-  d = m.r[0];
-  s = m.r[1];
-  return true;
-}
+MInst BPF::spillStore(u32 reg, u32 slot, u8) { return mFrameSt(STXDW, R10, reg, slot); }
+bool BPF::isCopy(const MInst& m, u32& d, u32& s) { return isCopyOp(m, d, s, P_MV); }
 
 // eBPF frames live at negative offsets below the VM's read-only frame pointer r10,
 // and the VM automatically saves/restores r6..r9 across local calls: no prologue/epilogue.
@@ -677,18 +662,7 @@ const char* BPF::regName(u32 r, char* buf) {
   return buf;
 }
 
-u8 BPF::symKind(u16 op) {
-  switch (op) {
-  case P_J:
-  case JCC:
-  case JCCI: return SYM_BLOCK;
-  case P_CALL:
-  case P_TAIL:
-  case LAF: return SYM_FUNC;
-  case LA: return SYM_DATA;
-  default: return SYM_NONE;
-  }
-}
+u8 BPF::symKind(u16 op) { return stdSymKind(op, op == P_J || op == JCC || op == JCCI, P_CALL, P_TAIL, LAF, LA); }
 
 }  // namespace bpf
 

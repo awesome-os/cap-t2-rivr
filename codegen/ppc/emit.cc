@@ -849,23 +849,16 @@ void PPC::afterAlloc(MFunc& f) {
 }
 
 MInst PPC::spillLoad(u32 reg, u32 slot, u8 cls) {
-  MInst m = mI(cls == RC_VEC ? (ext & EXT_ISA3 ? LXV : LVX) : cls == RC_FP ? LFD
-                                                          : w32            ? LWZ
-                                                                           : LD,
-               reg, R1, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameLd(cls == RC_VEC ? (ext & EXT_ISA3 ? LXV : LVX) : cls == RC_FP ? LFD
+                                                             : w32            ? LWZ
+                                                                              : LD,
+                  reg, R1, slot);
 }
-
 MInst PPC::spillStore(u32 reg, u32 slot, u8 cls) {
-  MInst m = mS(cls == RC_VEC ? (ext & EXT_ISA3 ? STXV : STVX) : cls == RC_FP ? STFD
-                                                            : w32            ? STW
-                                                                             : STD,
-               R1, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameSt(cls == RC_VEC ? (ext & EXT_ISA3 ? STXV : STVX) : cls == RC_FP ? STFD
+                                                               : w32            ? STW
+                                                                                : STD,
+                  R1, reg, slot);
 }
 
 // indexed forms take no shift
@@ -2015,15 +2008,7 @@ const char* PPC::regName(u32 r, char* buf) {
   return buf;
 }
 
-u8 PPC::symKind(u16 op) {
-  if (op == P_J || op == BC || op == P_LAB)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA)
-    return SYM_DATA;
-  return SYM_NONE;
-}
+u8 PPC::symKind(u16 op) { return stdSymKind(op, op == P_J || op == BC || op == P_LAB, P_CALL, P_TAIL, P_LAF, P_LA); }
 
 }  // namespace ppc
 

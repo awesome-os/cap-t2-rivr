@@ -14,6 +14,18 @@ struct Sel : ISel {
   Sel(IRModule& m, IRFunc& fn, MFunc& out, bool i, bool p) : ISel(m, fn, out), ieee(i), pic(p) {
     rmw = rmwForms;
     nrmw = countof(rmwForms);
+    spReg = SP;
+    slotOp = LEA;
+    laOp = P_LA;
+    lafOp = P_LAF;
+    addrCls = RC_ADDR;
+    inargOff = 4;
+    stLdW = LD32;
+    stStW = ST32;
+    stLdF32 = FLDS;
+    stStF32 = FSTS;
+    stLdF64 = FLDD;
+    stStF64 = FSTD;
   }
   bool ieee;         // -mieee
   bool pic;          // globals PC-relative, never written through such operands
@@ -158,38 +170,9 @@ struct Sel : ISel {
       m.imm = (i64)bits;
     put(m);
   }
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u32 d = newV(RC_FP);
-        fconst(d, i);
-        return d;
-      }
-      u32 t = newV();
-      putU(MOVEI, t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV(RC_ADDR);
-      MInst m = mLd(LEA, t, SP, 0);
-      m.flags = MF_FRAME;
-      m.sym = (u32)i->imm;
-      put(m);
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      u32 t = newV(RC_ADDR);
-      MInst& m = putP(i->op == ::Op::Func ? P_LAF : P_LA);
-      m.nd = 1;
-      m.r[0] = t;
-      m.sym = (u32)i->imm;
-      return t;
-    }
-    default: return v(i);
-    }
-  }
+  void selImm(u32 d, i64 v) override { putU(MOVEI, d, v); }
+  void selFConst(u32 d, Inst* i) override { fconst(d, i); }
+  void selMov(u32 d, u32 s, u8) override { putMov(d, s); }
   // the value in a register of class c, copied where it is in the other
   RIVR_NOINLINE u32 regc(Inst* i, u8 c) {
     if (isC(i) && !isFloatTy(i->ty)) {
@@ -206,15 +189,6 @@ struct Sel : ISel {
   }
   u32 dr(Inst* i) { return regc(i, RC_INT); }
   u32 ar(Inst* i) { return regc(i, RC_ADDR); }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a) && isFloatTy(a->ty))
-      fconst(dst, a);
-    else if (isC(a))
-      putU(MOVEI, dst, a->imm);
-    else
-      putMov(dst, reg(a));
-  }
 
   // --- memory operands: (d, An), (d, An, Dn.l * 1/2/4/8), absolute
   // globals with an optional index; any 32-bit displacement (the 68020's
@@ -605,13 +579,9 @@ struct Sel : ISel {
   // precision (_start) every result is rounded once to 53 bits, then to its
   // format through memory, which also gives the format's exponent range ---
   RIVR_NOINLINE void round(u32 d, u8 ty) {
-    if (rndSlot < 0) {
-      mf.slots.push(MSlot{8, 4, 0});
-      rndSlot = (i32)mf.slots.n - 1;
-    }
     MInst& m = put2(FRND, d, SP);
     m.flags = MF_FRAME;
-    m.sym = (u32)rndSlot;
+    m.sym = cachedSlot(rndSlot, 8, 4);
     m.aux = ty == IT_F32 ? 4 : 8;
   }
   // -mieee: a double product or quotient rounds to 53 bits in the extended
@@ -634,11 +604,7 @@ struct Sel : ISel {
         std::swap(a, b);
       if (fixed(i)) {
         u32 ra = reg(a), rb = reg(b);
-        if (fixSlot < 0) {
-          mf.slots.push(MSlot{16, 8, 0});
-          fixSlot = (i32)mf.slots.n - 1;
-        }
-        auto _h0 = (u32)fixSlot;
+        auto _h0 = cachedSlot(fixSlot, 16, 8);
         MInst& st = putS(FSTD, SP, ra, 8);
         st.flags = MF_FRAME;
         st.sym = _h0;
@@ -719,15 +685,8 @@ struct Sel : ISel {
                                                           : B_FP1; }
 
   u32 abiArgBit(const ArgLoc&) override { return B_A1; }
-  u32 abiReg(Inst* x) override { return reg(x); }
-  void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool tail) override {
-    u16 op = isFloatTy(ty) ? (ty == IT_F32 ? FSTS : FSTD) : ST32;
-    MInst& s = putS(op, SP, val, (tail ? 4 : 0) + l.off);
-    if (tail)
-      s.flags = MF_INARG;
-  }
-  void abiMoveArg(const ArgLoc&, u32 val, u8, bool) override { putI(P_MV, A1, val); }
-  void abiMoveRet(u32 dst, const ArgLoc& l, u8) override { putMov(dst, retReg(l)); }
+  u32 abiArgReg(const ArgLoc&) override { return A1; }
+  u32 abiRetReg(const ArgLoc& l) override { return retReg(l); }
   void abiCallInd(MInst& c, u32 tgt) override {
     if (rc(tgt) != RC_ADDR) {
       u32 t = newV(RC_ADDR);
@@ -791,11 +750,8 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Func: break;
-    case ::Op::Global:
-      if (M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      break;
+    case ::Op::Func:
+    case ::Op::Global: break;
     case ::Op::Arg: {
       const ArgLoc& l = paramLoc(i);
       if (!l.stack) {

@@ -447,21 +447,14 @@ void SPARC::schedInfo(const MInst& m, SchedInfo& s) {
 }
 
 MInst SPARC::spillLoad(u32 reg, u32 slot, u8 cls) {
-  MInst m = mI(cls == RC_FP ? LDDF : isa9() ? LDX
-                                            : LDUW,
-               reg, SP, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameLd(cls == RC_FP ? LDDF : isa9() ? LDX
+                                               : LDUW,
+                  reg, SP, slot);
 }
-
 MInst SPARC::spillStore(u32 reg, u32 slot, u8 cls) {
-  MInst m = mS(cls == RC_FP ? STDF : isa9() ? STX
-                                            : STW,
-               SP, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameSt(cls == RC_FP ? STDF : isa9() ? STX
+                                               : STW,
+                  SP, reg, slot);
 }
 
 bool SPARC::isCopy(const MInst& m, u32& d, u32& s) {
@@ -584,8 +577,7 @@ void SPARC::finalize(MFunc& f) {
       off += s.size;
     }
     F = alignUp(off, v9 ? 16 : 8);
-    if (F > INT32_MAX / 2)
-      fatal("stack frame of '%s' too large", S(f.name));
+    checkFrameSize(f, F, INT32_MAX / 2);
   }
   f.frameSize = F;
   for (MBlock& b : f.blocks)
@@ -1526,13 +1518,7 @@ const char* SPARC::regName(u32 r, char* buf) {
 }
 
 u8 SPARC::symKind(u16 op) {
-  if (op == P_J || op == BICC || op == BPR || op == CBCOND || op == P_LAB)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == BICC || op == BPR || op == CBCOND || op == P_LAB, P_CALL, P_TAIL, P_LAF, P_LA);
 }
 
 }  // namespace sparc

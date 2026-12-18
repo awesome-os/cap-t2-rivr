@@ -108,6 +108,8 @@ struct Sel : ISel {
   Sel(IRModule& m, IRFunc& fn, MFunc& out, PPC& t, bool p)
       : ISel(m, fn, out), w32(t.w32), be(t.bigEndian), pic(p), ext(t.ext), T(t), sx(t.slowSextLoad), sr(t.slowRecord) {
     tgt = &t;
+    spReg = R1;
+    slotOp = ADDI;
     vec = vsx() ? vecForms : vecForms + NVSXF;
     nvec = vsx() ? NVEC - NVMXF : NVEC - NVSXF;
     foldsData = true;
@@ -427,23 +429,6 @@ struct Sel : ISel {
 
   // the table holds the targets' offsets from its start; its address is
   // TOC-relative (64-bit) or comes from LR, saved like for calls
-  RIVR_NOINLINE void jumpTable(Inst* i) {
-    u32 t = newV(), s = newV(), e = newV(), q = newV();
-    putSym(P_LAB, t, table(i->bb));
-    mf.hasCalls |= w32;
-    putI(w32 ? SLWI : SLDI, s, reg(i->args[0]), 2);
-    MInst& ld = putI(w32 || sx ? LWZ : LWA, e, t, 0);
-    ld.nu = 2;
-    ld.r[2] = s;
-    ld.base = 1;
-    ld.index = 2;
-    if (sx && !w32)
-      putI(EXTSW, e, e, 0);
-    putR(ADD, q, t, e);
-    MInst& j = putP(P_JR);
-    j.nu = 1;
-    j.r[0] = q;
-  }
   // address of data: TOC-relative (64-bit), absolute or PC-relative (32-bit
   // pic, its bcl uses LR, saved like for calls)
   RIVR_NOINLINE void la(u32 d, u32 sym, bool func = false) {
@@ -484,50 +469,14 @@ struct Sel : ISel {
     putI(MTVSRD, d, t, 0);
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u32 d = newV(RC_FP);
-        fconst(d, i);
-        return d;
-      }
-      u32 t = newV();
-      li(cb->insts, t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      putFrame(ADDI, t, R1, (u32)i->imm);
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      if (i->op == ::Op::Global && M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      if (u32 s = dataReg(i))
-        return s;
-      u32 t = newV();
-      la(t, (u32)i->imm, i->op == ::Op::Func);
-      dataDef(i, t);
-      return t;
-    }
-    default: return v(i);
-    }
-  }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isVecTy(a->ty)) {
-      u32 s = reg(a);
-      putR(VOR, dst, s, s);
-      return;
-    }
-    if (isC(a) && isFloatTy(a->ty))
-      fconst(dst, a);
-    else if (isC(a))
-      li(cb->insts, dst, a->imm);
+  void selImm(u32 d, i64 v) override { li(cb->insts, d, v); }
+  void selFConst(u32 d, Inst* i) override { fconst(d, i); }
+  void selLa(u32 d, Inst* i) override { la(d, (u32)i->imm, i->op == ::Op::Func); }
+  void selMov(u32 d, u32 s, u8 ty) override {
+    if (isVecTy(ty))
+      putR(VOR, d, s, s);
     else
-      putMov(dst, reg(a));
+      putMov(d, s);
   }
 
   RIVR_NOINLINE void rr(u16 op, Inst* d, Inst* a, Inst* b) {
@@ -759,26 +708,8 @@ struct Sel : ISel {
   RIVR_NOINLINE void addrMode(Inst* a, MInst& m, u32 baseIdx, u32 size) {
     Addr r = address(a, size);
     bool ds = m.op == LWA || m.op == LD || m.op == STD;
-    if (r.slot >= 0) {
-      m.r[baseIdx] = R1;
-      m.flags = MF_FRAME;
-      m.sym = (u32)r.slot;
-    } else if (foldsData && !r.index && r.base->op == ::Op::Global &&
-               (!ds || (M.globals[(u32)r.base->imm].align >= 4 && !(r.disp & 3))) &&
-               dataFolded(r.base, r.disp, size)) {
-      m.r[baseIdx] = R2;
-      m.flags = MF_DATA;
-      m.sym = (u32)r.base->imm;
-    } else {
-      m.r[baseIdx] = reg(r.base);
-    }
-    m.imm = r.disp;
-    if (!r.index)
-      return;
-    u32 x = m.nd + m.nu++;
-    m.r[x] = reg(r.index);
-    m.base = (u8)baseIdx;
-    m.index = (u8)x;
+    bool ok = foldsData && (!ds || (r.base && r.base->op == ::Op::Global && M.globals[(u32)r.base->imm].align >= 4 && !(r.disp & 3)));
+    placeAddr(r, m, baseIdx, size, R2, ok);
   }
 
   // update forms (pre: lwzu, stfdu): not lwa (no D form), not byte-reversed
@@ -857,7 +788,7 @@ struct Sel : ISel {
 
   // a stack argument word: 32-bit words, singles and doubles, 64-bit
   // doublewords and doubles (singles of aggregate images)
-  RIVR_NOINLINE u16 stackOp(const ArgLoc& l, u8 ty, bool load) {
+  RIVR_NOINLINE u16 abiStackOp(const ArgLoc& l, u8 ty, bool load) override {
     if (w32)
       return load ? ldOp(ty) : stOp(ty);
     if (!isFloatTy(ty))
@@ -867,15 +798,7 @@ struct Sel : ISel {
   // the locations are the callee's: a 32-bit pair's low word in r4 comes
   // first, CallRes takes the high word from r3
   u32 abiArgBit(const ArgLoc& l) override { return argBit(argReg(l)); }
-  u32 abiReg(Inst* a) override { return reg(a); }
-  void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool inarg) override {
-    MInst& s = putS(stackOp(l, ty, false), R1, val, l.off);
-    if (inarg)
-      s.flags = MF_INARG;
-  }
-  void abiMoveArg(const ArgLoc& l, u32 val, u8, bool) override { putMov(argReg(l), val); }
-  void abiMoveRet(u32 dst, const ArgLoc& l, u8) override { putMov(dst, argReg(l)); }
-  u32 abiRetReg(const ArgLoc& l) override { return argReg(l); }
+  u32 abiArgReg(const ArgLoc& l) override { return argReg(l); }
   void call(Inst* i) { stdCall(i, P_CALL, P_CALLR); }
 
   // ELFv2: not to a function another module may provide (a call stub
@@ -2383,17 +2306,7 @@ struct Sel : ISel {
     case ::Op::Slot:
     case ::Op::Global:
     case ::Op::Func: break;
-    case ::Op::Arg: {
-      // split 64-bit parameters: aux 1 is the low, 2 the high word
-      const ArgLoc& l = paramLoc(i);
-      if (!l.stack) {
-        putMov(v(i), argReg(l));
-        break;
-      }
-      MInst& m = putI(stackOp(l, i->ty, true), v(i), R1, l.off);
-      m.flags = MF_INARG;
-      break;
-    }
+    case ::Op::Arg: stdArg(i); break;
     case ::Op::CallRes: putMov(v(i), argReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putMov(v(i), R1); break;
     case ::Op::Alloca: {
@@ -2833,7 +2746,11 @@ struct Sel : ISel {
       break;
     }
     case ::Op::CondBr: branch(i); break;
-    case ::Op::JumpTable: jumpTable(i); break;
+    case ::Op::JumpTable:
+      mf.hasCalls |= w32;
+      stdJumpTable(i, {P_LAB, w32 || sx ? (u16)LWZ : (u16)LWA, ADD, P_JR, w32 ? (u16)SLWI : (u16)SLDI, 0,
+                       sx && !w32 ? (u16)EXTSW : (u16)0, JT_IDX});
+      break;
     // counted loops: mtctr of the count plus one (CL_DEC), bdnz
     case ::Op::CountSet: {
       auto _h0 = reg(a);

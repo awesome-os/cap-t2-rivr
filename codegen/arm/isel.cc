@@ -121,6 +121,16 @@ struct Sel : ISel {
     vec = sve ? sveForms : neonForms;
     nvec = sve ? countof(sveForms) : countof(neonForms);
     foldsData = true;
+    zeroReg = XZR;
+    spReg = SP;
+    slotOp = ADDI;
+    laOp = P_LA;
+    lafOp = P_LAF;
+    tlsOp = P_TLS;
+    stLdW = LDRX;
+    stStW = STRX;
+    stLdF32 = stLdF64 = LDRD;
+    stStF32 = stStF64 = STRD;
     findLoops();
   }
 
@@ -665,40 +675,13 @@ struct Sel : ISel {
     }
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u32 d = newV(RC_FP);
-        fconst(d, i);
-        return d;
-      }
-      if (!i->imm)
-        return XZR;
-      u32 t = newV();
-      li(cb->insts, t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      putFrame(ADDI, t, SP, (u32)i->imm);
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      if (i->op == ::Op::Global && M.globals[(u32)i->imm].tls && tgt->macho)
-        fatal("TLS is not supported on this target");
-      if (u32 s = dataReg(i))
-        return s;
-      u32 t = newV();
-      putSym(i->op == ::Op::Func ? P_LAF : M.globals[(u32)i->imm].tls ? P_TLS
-                                                                      : P_LA,
-             t, (u32)i->imm);
-      dataDef(i, t);
-      return t;
-    }
-    default: return v(i);
-    }
+  void selImm(u32 d, i64 v) override { li(cb->insts, d, v); }
+  void selFConst(u32 d, Inst* i) override { fconst(d, i); }
+  void selMov(u32 d, u32 s, u8 ty) override {
+    if (isVecTy(ty))
+      vmove(d, s);
+    else
+      putMov(d, s);
   }
 
   // operand positions where encoding 31 means SP must not get XZR
@@ -709,19 +692,6 @@ struct Sel : ISel {
     u32 t = newV();
     li(cb->insts, t, 0);
     return t;
-  }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isVecTy(a->ty)) {
-      vmove(dst, reg(a));
-      return;
-    }
-    if (isC(a) && isFloatTy(a->ty))
-      fconst(dst, a);
-    else if (isC(a))
-      li(cb->insts, dst, a->imm);
-    else
-      putMov(dst, reg(a));
   }
 
   // only the low 32 bits of i are read: W forms of multiplications (faster)
@@ -1397,15 +1367,7 @@ struct Sel : ISel {
   }
 
   u32 abiArgBit(const ArgLoc& l) override { return argBit(argReg(l)); }
-  u32 abiReg(Inst* a) override { return reg(a); }
-  void abiStoreArg(const ArgLoc& l, u32 val, u8, bool inarg) override {
-    MInst& s = putS(fp(val) ? STRD : STRX, SP, val, l.off);
-    if (inarg)
-      s.flags = MF_INARG;
-  }
-  void abiMoveArg(const ArgLoc& l, u32 val, u8, bool) override { putMov(argReg(l), val); }
-  void abiMoveRet(u32 dst, const ArgLoc& l, u8) override { putMov(dst, argReg(l)); }
-  u32 abiRetReg(const ArgLoc& l) override { return argReg(l); }
+  u32 abiArgReg(const ArgLoc& l) override { return argReg(l); }
   void call(Inst* i) { stdCall(i, P_CALL, P_CALLR); }
 
   bool tailOk(Inst* i) override { return true; }
@@ -2592,16 +2554,7 @@ struct Sel : ISel {
       putS(STRW, ap, vo, 28);
       break;
     }
-    case ::Op::Arg: {
-      const ArgLoc& l = paramLoc(i);
-      if (!l.stack)
-        putMov(v(i), argReg(l));
-      else {
-        MInst& m = putI(isFloatTy(i->ty) ? LDRD : LDRX, v(i), SP, l.off);
-        m.flags = MF_INARG;
-      }
-      break;
-    }
+    case ::Op::Arg: stdArg(i); break;
     case ::Op::FAdd:
     case ::Op::FSub:
     case ::Op::FMul:
@@ -3059,22 +3012,7 @@ struct Sel : ISel {
     }
     case ::Op::CondBr: branch(i); break;
     // the table holds the targets' offsets from its start
-    case ::Op::JumpTable: {
-      u32 t = newV(), e = newV();
-      putSym(ADRB, t, table(i->bb));
-      u32 ra = reg(a);
-      MInst& ld = putI(LDRSW, e, t, 0);
-      ld.nu = 2;
-      ld.r[2] = ra;
-      ld.base = 1;
-      ld.index = 2;
-      ld.shift = 2;
-      putR(ADD, e, t, e);
-      MInst& j = putP(BRR);
-      j.nu = 1;
-      j.r[0] = e;
-      break;
-    }
+    case ::Op::JumpTable: stdJumpTable(i, {ADRB, LDRSW, ADD, BRR, 0, 0, 0, JT_IDX}); break;
     case ::Op::Ret: stdRet(i, P_RET); break;
     default: fatal("internal: unexpected '%s' for this target", opName(i->op));
     }
@@ -3140,6 +3078,7 @@ void ARM::isel(IRModule& m, IRFunc& f, MFunc& mf) {
   }
   Sel s(m, f, mf, ext);
   s.tgt = this;
+  s.supportsTls = !macho;
   if (vec) {
     if (ext & EXT_SVE)
       s.analyzeSve();

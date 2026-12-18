@@ -2324,13 +2324,7 @@ const char* RISCV::regName(u32 r, char* buf) {
 }
 
 u8 RISCV::symKind(u16 op) {
-  if (op == P_J || op == P_LAB || info[op].fmt == F_B)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA || op == P_TLS)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == P_LAB || info[op].fmt == F_B, P_CALL, P_TAIL, P_LAF, P_LA, op == P_TLS);
 }
 
 }  // namespace riscv

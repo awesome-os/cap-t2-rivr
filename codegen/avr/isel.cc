@@ -9,7 +9,12 @@ namespace avr {
 namespace {
 
 struct Sel : ISel {
-  Sel(IRModule& m, IRFunc& fn, MFunc& out) : ISel(m, fn, out) {}
+  Sel(IRModule& m, IRFunc& fn, MFunc& out) : ISel(m, fn, out) {
+    spReg = Y;
+    slotOp = LASLOT;
+    laOp = LA;
+    lafOp = LAF;
+  }
 
   u8 cls(Inst* i) override {
     if (isFloatTy(i->ty) || isVecTy(i->ty))
@@ -17,39 +22,8 @@ struct Sel : ISel {
     return RC_INT;
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      u32 t = newV();
-      putU(LI, t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      MInst m = mLd(LASLOT, t, Y, 0);
-      m.flags = MF_FRAME;
-      m.sym = (u32)i->imm;
-      put(m);
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      u32 t = newV();
-      MInst& m = putP(i->op == ::Op::Func ? LAF : LA);
-      m.nd = 1;
-      m.r[0] = t;
-      m.sym = (u32)i->imm;
-      return t;
-    }
-    default: return v(i);
-    }
-  }
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a))
-      putU(LI, dst, a->imm);
-    else
-      putI(P_MV, dst, reg(a));
-  }
+  void selImm(u32 d, i64 v) override { putU(LI, d, v); }
+  void selMov(u32 d, u32 s, u8) override { putI(P_MV, d, s); }
 
   // --- memory: a register base plus a displacement (Z, Y), a frame slot
   // (Y), or an absolute global ---
@@ -211,7 +185,6 @@ struct Sel : ISel {
   // Y + 1 (the outgoing area at the frame's bottom, SP + 1 at the call) ---
   static u32 bit(u32 p) { return 1u << p; }
   u32 abiArgBit(const ArgLoc& l) override { return bit(l.reg); }
-  u32 abiReg(Inst* a) override { return reg(a); }
   void abiStoreArg(const ArgLoc& l, u32 val, u8, bool) override { putS(l.byte ? ST8 : ST16, Y, val, 1 + l.off); }
   void abiMoveArg(const ArgLoc& l, u32 val, u8, bool) override { putI(P_MV, l.reg, val); }
   void abiMoveRet(u32 dst, const ArgLoc& l, u8) override { putI(P_MV, dst, l.reg); }
@@ -233,11 +206,8 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Func: break;
-    case ::Op::Global:
-      if (M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      break;
+    case ::Op::Func:
+    case ::Op::Global: break;
     case ::Op::Arg: {
       const ArgLoc& l = paramLoc(i);
       if (!l.stack) {

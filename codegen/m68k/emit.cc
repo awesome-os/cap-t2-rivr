@@ -323,13 +323,7 @@ bool M68K::isCopy(const MInst& m, u32& d, u32& s) {
 // each); the return address above, the CFA 4 bytes higher
 void M68K::finalize(MFunc& f) {
   markCalleeSavedDefs(f);
-  i64 off = alignUp(f.outArgs, 4);
-  for (MSlot& s : f.slots) {
-    off = alignUp(off, s.align);
-    s.offset = off;
-    off += s.size;
-  }
-  off = alignUp(off, 4);
+  i64 off = alignUp(placeSlots(f, alignUp(f.outArgs, 4)), 4);
   u32 imask = 0, fmask = 0;
   i64 ioff = off;
   Vec<u32> isaved, fsaved;
@@ -347,8 +341,7 @@ void M68K::finalize(MFunc& f) {
       off += 12;
     }
   i64 F = off;
-  if (F > INT32_MAX - 0x1000)
-    fatal("stack frame of '%s' too large", S(f.name));
+  checkFrameSize(f, F);
   f.frameSize = F;
   Vec<u8> need;
   if (F)
@@ -1262,13 +1255,7 @@ const char* M68K::regName(u32 r, char* buf) {
 }
 
 u8 M68K::symKind(u16 op) {
-  if (op == P_J || op == BCC || op == FBCC || op == LEAB)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_TAIL || op == P_LAF)
-    return SYM_FUNC;
-  if (op == P_LA)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == BCC || op == FBCC || op == LEAB, P_CALL, P_TAIL, P_LAF, P_LA);
 }
 
 }  // namespace m68k

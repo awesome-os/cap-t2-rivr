@@ -2412,6 +2412,8 @@ void ISel::run() {
       site = i->loc.site;
       if (i == t && b->succs.n)
         phiCopies(b);
+      if (i->op == Op::Global && M.globals[(u32)i->imm].tls && !supportsTls)
+        fatal("TLS is not supported on this target");
       if (i->op == Op::Phi)
         continue;
       if (i->op == Op::DbgValue) {
@@ -2491,6 +2493,163 @@ void ISel::run() {
               setDbgKind(m, k, DK_NONE);
           }
       }
+}
+
+u32 ISel::selSlot(u32 slot) {
+  u32 t = newV(addrCls);
+  putFrame(slotOp, t, spReg, slot);
+  return t;
+}
+
+void ISel::selLa(u32 d, Inst* i) {
+  u16 op = i->op == Op::Func ? lafOp : M.globals[(u32)i->imm].tls ? tlsOp
+                                                                  : laOp;
+  putSym(op, d, (u32)i->imm);
+}
+
+u32 ISel::selSym(Inst* i) {
+  if (u32 s = dataReg(i))
+    return s;
+  u32 t = newV(addrCls);
+  selLa(t, i);
+  dataDef(i, t);
+  return t;
+}
+
+RIVR_NOINLINE u32 ISel::reg(Inst* i) {
+  switch (i->op) {
+  case Op::Const:
+    if (isFloatTy(i->ty)) {
+      if (u32 r = fconstReg(i); r != ~0u)
+        return r;
+      u32 d = newV(cls(i));
+      selFConst(d, i);
+      return d;
+    }
+    if (zeroReg != ~0u && !(M.wordBits == 32 ? (u32)i->imm : (u64)i->imm))
+      return zeroReg;
+    {
+      u32 t = newV();
+      selImm(t, i->imm);
+      return t;
+    }
+  case Op::Slot: return selSlot((u32)i->imm);
+  case Op::Global:
+    if (M.globals[(u32)i->imm].tls && !supportsTls)
+      fatal("TLS is not supported on this target");
+    [[fallthrough]];
+  case Op::Func: return selSym(i);
+  default: return v(i);
+  }
+}
+
+void ISel::copyTo(u32 dst, Inst* a) {
+  if (isC(a) && isFloatTy(a->ty))
+    if (u32 r = fconstReg(a); r != ~0u)
+      selMov(dst, r, a->ty);
+    else
+      selFConst(dst, a);
+  else if (isC(a))
+    selImm(dst, a->imm);
+  else
+    selMov(dst, reg(a), a->ty);
+}
+
+bool ISel::placeAddr(const Addr& r, MInst& m, u32 bi, u32 size, u32 dataBase, bool allowData) {
+  m.imm = r.disp;
+  if (r.slot >= 0) {
+    m.r[bi] = spReg;
+    m.flags |= MF_FRAME;
+    m.sym = (u32)r.slot;
+    return false;
+  }
+  if (allowData && !r.index && r.base->op == Op::Global && dataFolded(r.base, r.disp, size)) {
+    m.r[bi] = dataBase;
+    m.flags |= MF_DATA;
+    m.sym = (u32)r.base->imm;
+    return true;
+  }
+  m.r[bi] = reg(r.base);
+  if (!r.index)
+    return false;
+  u32 x = m.nd + m.nu++;
+  m.r[x] = reg(r.index);
+  m.base = (u8)bi;
+  m.index = (u8)x;
+  m.shift = (u8)r.shift;
+  return false;
+}
+
+void ISel::stdJumpTable(Inst* i, const JumpTableOps& jt) {
+  u32 t = newV(), e = newV(), tb = table(i->bb);
+  MInst& l = putSym(jt.lab, t, tb);
+  if (jt.flags & JT_LAB_TEMP)
+    l.r[l.nd++] = newV();
+  if (jt.labBase)
+    l.r[l.nd + l.nu++] = jt.labBase;
+  u32 idx = 0;
+  if (jt.shl) {
+    idx = newV();
+    if (jt.flags & JT_2ADDR_SHL) {
+      copyTo(idx, i->args[0]);
+      put2i(jt.shl, idx, 2);
+    } else
+      putI(jt.shl, idx, reg(i->args[0]), 2);
+  } else
+    idx = reg(i->args[0]);
+  if (jt.flags & JT_RAW_IDX) {
+    putR(jt.ld, e, t, idx);
+  } else if (jt.flags & JT_IDX) {
+    MInst& ld = putR(jt.ld, e, t, idx);
+    ld.base = 1;
+    ld.index = 2;
+    if (!jt.shl)
+      ld.shift = 2;
+  } else {
+    u32 p = newV();
+    if (jt.sh2add) {
+      MInst& sa = (jt.flags & JT_SH2_BASE) ? putR(jt.sh2add, p, t, idx) : putR(jt.sh2add, p, idx, t);
+      sa.imm = jt.sh2imm;
+    } else
+      putR(jt.add, p, t, idx);
+    putI(jt.ld, e, p, 0);
+  }
+  if (jt.sext)
+    putI(jt.sext, e, e, jt.sextImm);
+  u32 q = e;
+  if (jt.flags & JT_2ADDR_ADD)
+    put2(jt.add, e, t);
+  else {
+    q = newV();
+    putR(jt.add, q, t, e);
+  }
+  MInst& j = putP(jt.jr);
+  j.nu = 1;
+  j.r[0] = q;
+}
+
+u16 ISel::abiStackOp(const ArgLoc&, u8 ty, bool load) {
+  if (ty == IT_F32 || ty == IT_F16)
+    return load ? stLdF32 : stStF32;
+  if (isFloatTy(ty))
+    return load ? stLdF64 : stStF64;
+  return load ? stLdW : stStW;
+}
+
+void ISel::abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool inarg) {
+  MInst& s = putS(abiStackOp(l, ty, false), spReg, val, (inarg ? inargOff : 0) + l.off);
+  if (inarg)
+    s.flags = MF_INARG;
+}
+
+void ISel::stdArg(Inst* i) {
+  const ArgLoc& l = paramLoc(i);
+  if (!l.stack) {
+    selMov(v(i), abiArgReg(l), i->ty);
+    return;
+  }
+  MInst& m = putI(abiStackOp(l, i->ty, true), v(i), spReg, inargOff + l.off);
+  m.flags = MF_INARG;
 }
 
 u32 ISel::abiMoveArgs(Inst* i, u32 first, const Vec<u32>& av, const Vec<ArgLoc>& al, bool tail) {

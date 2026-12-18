@@ -836,21 +836,15 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
 }
 
 MInst ARM::spillLoad(u32 reg, u32 slot, u8 cls) {
-  u16 op = cls == RC_VEC ? (ext & EXT_SVE ? ZLDR : LDRQ) : cls == RC_FP ? LDRD
-                                                                        : LDRX;
-  MInst m = mI(op, reg, SP, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameLd(cls == RC_VEC ? (ext & EXT_SVE ? ZLDR : LDRQ) : cls == RC_FP ? LDRD
+                                                                               : LDRX,
+                  reg, SP, slot);
 }
 
 MInst ARM::spillStore(u32 reg, u32 slot, u8 cls) {
-  u16 op = cls == RC_VEC ? (ext & EXT_SVE ? ZSTR : STRQ) : cls == RC_FP ? STRD
-                                                                        : STRX;
-  MInst m = mS(op, SP, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameSt(cls == RC_VEC ? (ext & EXT_SVE ? ZSTR : STRQ) : cls == RC_FP ? STRD
+                                                                               : STRX,
+                  SP, reg, slot);
 }
 
 bool ARM::reloadCopy(u32 d, u32 s, MInst& m) {
@@ -2365,13 +2359,8 @@ const char* ARM::regName(u32 r, char* buf) {
 }
 
 u8 ARM::symKind(u16 op) {
-  if (op == P_J || op == BCC || op == CBNZ || op == CBZ || op == TBZ || op == TBNZ || op == ADRB)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA || op == P_ADRP || op == P_TLS)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == BCC || op == CBNZ || op == CBZ || op == TBZ || op == TBNZ || op == ADRB, P_CALL, P_TAIL, P_LAF, P_LA,
+                    op == P_ADRP || op == P_TLS);
 }
 
 }  // namespace arm

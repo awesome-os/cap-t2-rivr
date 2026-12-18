@@ -102,6 +102,8 @@ struct Sel : ISel {
   Sel(IRModule& m, IRFunc& fn, MFunc& out) : ISel(m, fn, out) {
     rmw = rmwForms;
     nrmw = countof(rmwForms);
+    spReg = RSP;
+    slotOp = LEA;
     blkDone.resize(fn.nextId);
   }
 
@@ -460,72 +462,42 @@ struct Sel : ISel {
     }
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u32 d = newV(cls(i));
-        fconst(d, i);
-        return d;
-      }
-      u32 t = newV();
-      putU(MOVRI, t, i->imm);
-      return t;
+  void selImm(u32 d, i64 v) override { putU(MOVRI, d, v); }
+  void selFConst(u32 d, Inst* i) override { fconst(d, i); }
+  u32 selSym(Inst* i) override {
+    if (laBlock != cb) {
+      laBlock = cb;
+      laCache.clear();
     }
-    case ::Op::Slot: {
-      u32 t = newV();
-      MInst& m = putI(LEA, t, RSP, 0);
-      m.flags = MF_FRAME;
-      m.sym = (u32)i->imm;
-      return t;
+    u16 op = i->op == ::Op::Func ? P_LAF : M.globals[(u32)i->imm].tls ? P_TLS
+                                                                      : P_LA;
+    bool here = op == P_LAF && (u32)i->imm == FUNC_HERE;
+    if (!here)
+      for (const LaEntry& e : laCache)
+        if (e.op == op && e.sym == (u32)i->imm)
+          return e.vreg;
+    u32 t = newV();
+    MInst m;
+    m.op = op;
+    m.nd = 1;
+    m.r[0] = t;
+    m.sym = (u32)i->imm;
+    if (pcb) {
+      m.nu = 1;
+      m.r[1] = pcb;
     }
-    case ::Op::Global:
-    case ::Op::Func: {
-      if (i->op == ::Op::Global && M.globals[(u32)i->imm].tls && (m32 || tgt->pe || tgt->macho))
-        fatal("TLS is only supported on x86-64 Linux ELF");
-      if (laBlock != cb) {
-        laBlock = cb;
-        laCache.clear();
-      }
-      u16 op = i->op == ::Op::Func ? P_LAF : M.globals[(u32)i->imm].tls ? P_TLS
-                                                                        : P_LA;
-      bool here = op == P_LAF && (u32)i->imm == FUNC_HERE;
-      if (!here)
-        for (const LaEntry& e : laCache)
-          if (e.op == op && e.sym == (u32)i->imm)
-            return e.vreg;
-      u32 t = newV();
-      MInst m;
-      m.op = op;
-      m.nd = 1;
-      m.r[0] = t;
-      m.sym = (u32)i->imm;
-      if (pcb) {
-        m.nu = 1;
-        m.r[1] = pcb;
-      }
-      put(m);
-      if (!here)
-        laCache.push(LaEntry{op, (u32)i->imm, t});
-      return t;
-    }
-    default: return v(i);
-    }
+    put(m);
+    if (!here)
+      laCache.push(LaEntry{op, (u32)i->imm, t});
+    return t;
   }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isVecTy(a->ty)) {
-      vfl = isVecFloat(a->ty);
-      lane = lgBytes(laneBytes(a->ty));
-      vcopy(dst, reg(a));
-      return;
-    }
-    if (isC(a) && isFloatTy(a->ty))
-      fconst(dst, a);
-    else if (isC(a))
-      putU(MOVRI, dst, a->imm);
-    else
-      putMov(dst, reg(a));
+  void selMov(u32 d, u32 s, u8 ty) override {
+    if (isVecTy(ty)) {
+      vfl = isVecFloat(ty);
+      lane = lgBytes(laneBytes(ty));
+      vcopy(d, s);
+    } else
+      putMov(d, s);
   }
 
   static bool cImm(Inst* i) { return isC(i) && !isFloatTy(i->ty) && fits32(i->imm); }
@@ -1376,7 +1348,6 @@ struct Sel : ISel {
     return !T->pic && !x87;
   }
   u32 abiArgBit(const ArgLoc& l) override { return argBit(argReg(l)); }
-  u32 abiReg(Inst* x) override { return reg(x); }
   void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool tail) override {
     MInst& s = putSt(m32 ? ST32 : ST64, RSP, val, (tail ? (m32 ? 4 : 8) : 0) + l.off);
     if (fp(val)) {
@@ -4482,27 +4453,7 @@ struct Sel : ISel {
         j.sym = t;
         break;
       }
-      u32 t = newV(), e = newV();
-      MInst l = mP(LEAB);
-      l.nd = 1;
-      l.r[0] = t;
-      l.sym = table(i->bb);
-      if (pcb) {
-        l.nu = 1;
-        l.r[1] = pcb;
-      }
-      put(l);
-      auto _h0 = reg(a);
-      MInst& ld = putI(LD32S, e, t, 0);
-      ld.nu = 2;
-      ld.r[2] = _h0;
-      ld.base = 1;
-      ld.index = 2;
-      ld.shift = 2;
-      put2(ADD, e, t);
-      MInst& j = putP(JMPR);
-      j.nu = 1;
-      j.r[0] = e;
+      stdJumpTable(i, {LEAB, LD32S, ADD, JMPR, 0, 0, 0, JT_IDX | JT_2ADDR_ADD, 0, 0, pcb});
       break;
     }
     case ::Op::Ret: {
@@ -5465,6 +5416,7 @@ void X86::isel(IRModule& m, IRFunc& f, MFunc& mf) {
     s.cw = s.pc || conv;
   }
   s.vecUsed = vec;
+  s.supportsTls = !m32 && !pe && !macho;
   bool mm = ext & (EXT_MMX | EXT_3DNOW);
   s.vec = mm ? vecForms : vecForms + N3DNOW;
   s.nvec = mm ? NVEC - NSSEF : NVEC - N3DNOW;

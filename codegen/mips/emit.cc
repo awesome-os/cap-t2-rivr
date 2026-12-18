@@ -336,30 +336,16 @@ void MIPS::schedInfo(const MInst& m, SchedInfo& s) {
 }
 
 MInst MIPS::spillLoad(u32 reg, u32 slot, u8 cls) {
-  MInst m = mI(cls == RC_FP ? LDC1 : w64 ? LD
-                                         : LW,
-               reg, SP, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameLd(cls == RC_FP ? LDC1 : w64 ? LD
+                                            : LW,
+                  reg, SP, slot);
 }
-
 MInst MIPS::spillStore(u32 reg, u32 slot, u8 cls) {
-  MInst m = mS(cls == RC_FP ? SDC1 : w64 ? SD
-                                         : SW,
-               SP, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameSt(cls == RC_FP ? SDC1 : w64 ? SD
+                                            : SW,
+                  SP, reg, slot);
 }
-
-bool MIPS::isCopy(const MInst& m, u32& d, u32& s) {
-  if (m.op != P_MV && m.op != P_FMV)
-    return false;
-  d = m.r[0];
-  s = m.r[1];
-  return true;
-}
+bool MIPS::isCopy(const MInst& m, u32& d, u32& s) { return isCopyOp(m, d, s, P_MV, P_FMV); }
 
 // r0..r31 are 0..31, f0..f31 32..63, hi and lo 64 and 65 (as GCC)
 u32 MIPS::dwarfReg(u32 r) { return r >= F0 ? 32 + r - F0 : r == HI || r == LO ? 64 + r - HI
@@ -1112,13 +1098,7 @@ const char* MIPS::regName(u32 r, char* buf) {
 }
 
 u8 MIPS::symKind(u16 op) {
-  if (op == P_J || op == P_LAB || (op >= BEQ && op <= BC1F))
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == P_LAB || (op >= BEQ && op <= BC1F), P_CALL, P_TAIL, P_LAF, P_LA);
 }
 
 }  // namespace mips

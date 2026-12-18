@@ -4263,13 +4263,7 @@ const char* X86::regName(u32 r, char* buf) {
 }
 
 u8 X86::symKind(u16 op) {
-  if (op == P_J || op == JCC || op == LEAB || op == JMPT)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA || op == P_TLS)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == JCC || op == LEAB || op == JMPT, P_CALL, P_TAIL, P_LAF, P_LA, op == P_TLS);
 }
 
 }  // namespace x86

@@ -396,34 +396,22 @@ void SH4::schedInfo(const MInst& m, SchedInfo& s) {
 // FP spill slots hold a pair in memory order: a single (in fr2k, the
 // high word) at offset 4; quads their lanes in order
 MInst SH4::spillLoad(u32 reg, u32 slot, u8 cls) {
-  MInst m = mI(isFV(reg) ? VLD : isFO(reg)  ? FLDS
-                             : cls == RC_FP ? FLDD
-                                            : LDL,
-               reg, SP, isFO(reg) ? 4 : 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
+  MInst m = mFrameLd(isFV(reg) ? VLD : isFO(reg)  ? FLDS
+                                   : cls == RC_FP ? FLDD
+                                                  : LDL,
+                     reg, SP, slot);
+  m.imm = isFO(reg) ? 4 : 0;
   return m;
 }
-
 MInst SH4::spillStore(u32 reg, u32 slot, u8 cls) {
-  MInst m = mS(isFV(reg) ? VST : isFO(reg)  ? FSTS
-                             : cls == RC_FP ? FSTD
-                                            : STL,
-               SP, reg, isFO(reg) ? 4 : 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
+  MInst m = mFrameSt(isFV(reg) ? VST : isFO(reg)  ? FSTS
+                                   : cls == RC_FP ? FSTD
+                                                  : STL,
+                     SP, reg, slot);
+  m.imm = isFO(reg) ? 4 : 0;
   return m;
 }
-
-// a copy from r0 is no copy for the allocator: a spilled destination takes
-// a scratch register, a store of r0 itself could not take r0 for its offset
-bool SH4::isCopy(const MInst& m, u32& d, u32& s) {
-  if ((m.op != P_MV && m.op != P_FMV && m.op != VMV) || m.r[1] == R0)
-    return false;
-  d = m.r[0];
-  s = m.r[1];
-  return true;
-}
+bool SH4::isCopy(const MInst& m, u32& d, u32& s) { return m.r[1] != R0 && isCopyOp(m, d, s, P_MV, P_FMV, VMV); }
 
 // r0..r15 are 0..15, pr 17, fr0..fr15 25..40 (gcc's numbering)
 u32 SH4::dwarfReg(u32 r) { return isFP(r) ? DWARF_FR0 + frOf(r) : r; }
@@ -436,15 +424,7 @@ u32 SH4::dwarfReg(u32 r) { return isFP(r) ? DWARF_FR0 + frOf(r) : r; }
 void SH4::finalize(MFunc& f) {
   markCalleeSavedDefs(f);
   // slots of up to 8 bytes first, near sp, within the displacements of mov.l
-  i64 off = f.outArgs;
-  for (u32 pass = 0; pass < 2; pass++)
-    for (MSlot& s : f.slots) {
-      if ((s.size <= 8) != !pass)
-        continue;
-      off = alignUp(off, s.align);
-      s.offset = off;
-      off += s.size;
-    }
+  i64 off = placeSlots(f, f.outArgs, 1);
   Vec<u32> saved, fsaved;
   for (u32 r = R8; r <= R14; r++)
     if (f.usedRegs.has(r))
@@ -454,8 +434,7 @@ void SH4::finalize(MFunc& f) {
       fsaved.push(r);
   bool pr = f.hasCalls;
   i64 P = 4 * ((i64)pr + saved.n) + 8 * (i64)fsaved.n, L = alignUp(off, 4), F = P + L;
-  if (F > INT32_MAX - 0x10000)
-    fatal("stack frame of '%s' too large", S(f.name));
+  checkFrameSize(f, F);
   f.frameSize = F;
   Vec<u8> need;
   if (F)
@@ -1785,15 +1764,7 @@ const char* SH4::regName(u32 r, char* buf) {
   return buf;
 }
 
-u8 SH4::symKind(u16 op) {
-  if (op == P_J || op == BCC || op == P_LAB)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_TAIL || op == P_LAF)
-    return SYM_FUNC;
-  if (op == P_LA)
-    return SYM_DATA;
-  return SYM_NONE;
-}
+u8 SH4::symKind(u16 op) { return stdSymKind(op, op == P_J || op == BCC || op == P_LAB, P_CALL, P_TAIL, P_LAF, P_LA); }
 
 }  // namespace sh4
 

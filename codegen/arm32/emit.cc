@@ -545,30 +545,16 @@ void ARM32::schedInfo(const MInst& m, SchedInfo& s) {
 }
 
 MInst ARM32::spillLoad(u32 reg, u32 slot, u8 cls) {
-  MInst m = mI(cls == RC_INT ? LDR : isSOdd(reg) ? VLDRS
-                                                 : VLDRD,
-               reg, SP, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameLd(cls == RC_INT ? LDR : isSOdd(reg) ? VLDRS
+                                                    : VLDRD,
+                  reg, SP, slot);
 }
-
 MInst ARM32::spillStore(u32 reg, u32 slot, u8 cls) {
-  MInst m = mS(cls == RC_INT ? STR : isSOdd(reg) ? VSTRS
-                                                 : VSTRD,
-               SP, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameSt(cls == RC_INT ? STR : isSOdd(reg) ? VSTRS
+                                                    : VSTRD,
+                  SP, reg, slot);
 }
-
-bool ARM32::isCopy(const MInst& m, u32& d, u32& s) {
-  if (m.pred || (m.op != P_MV && m.op != P_FMV))
-    return false;
-  d = m.r[0];
-  s = m.r[1];
-  return true;
-}
+bool ARM32::isCopy(const MInst& m, u32& d, u32& s) { return !m.pred && isCopyOp(m, d, s, P_MV, P_FMV); }
 
 // A32 instruction count if m can be predicated safely, 0 if not
 static u32 predCost(const MInst& m) {
@@ -993,17 +979,7 @@ void ARM32::finalize(MFunc& f) {
   bool lrUsed = false;
   markCalleeSavedDefs(f, LR, &lrUsed);
   // slots of up to 8 bytes first (within ldrh), then 16-byte vector spills (within vldr), then arrays
-  i64 off = alignUp(f.outArgs, 8);
-  for (u32 pass = 0; pass < 3; pass++)
-    for (MSlot& s : f.slots) {
-      u32 p = s.size <= 8 ? 0 : s.size <= 16 ? 1
-                                             : 2;
-      if (p != pass)
-        continue;
-      off = alignUp(off, s.align);
-      s.offset = off;
-      off += s.size;
-    }
+  i64 off = placeSlots(f, alignUp(f.outArgs, 8), 2);
   u32 mask = 0;
   Vec<u32> dregs;
   for (u32 r = 4; r <= 11; r++)
@@ -1028,8 +1004,7 @@ void ARM32::finalize(MFunc& f) {
       }
   }
   i64 F = P + V + L;
-  if (F > INT32_MAX - 0x10000)
-    fatal("stack frame of '%s' too large", S(f.name));
+  checkFrameSize(f, F);
   f.frameSize = F;
   Vec<u8> need;
   if (F) {
@@ -1906,15 +1881,7 @@ const char* ARM32::regName(u32 r, char* buf) {
   return buf;
 }
 
-u8 ARM32::symKind(u16 op) {
-  if (op == P_J || op == BCC || op == P_LAB)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_TAIL || op == P_LAF)
-    return SYM_FUNC;
-  if (op == P_LA)
-    return SYM_DATA;
-  return SYM_NONE;
-}
+u8 ARM32::symKind(u16 op) { return stdSymKind(op, op == P_J || op == BCC || op == P_LAB, P_CALL, P_TAIL, P_LAF, P_LA); }
 
 }  // namespace arm32
 

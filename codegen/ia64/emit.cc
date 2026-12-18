@@ -293,28 +293,16 @@ void IA64::operands(const MInst& m, Vec<u32>& uses, Vec<u32>& defs, bool& clobbe
 }
 
 MInst IA64::spillLoad(u32 reg, u32 slot, u8 cls) {
-  MInst m = mI(cls == RC_FP ? LDFF : LD8, reg, SP, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
+  MInst m = mFrameLd(cls == RC_FP ? LDFF : LD8, reg, SP, slot);
   m.aux = 2;
   return m;
 }
-
 MInst IA64::spillStore(u32 reg, u32 slot, u8 cls) {
-  MInst m = mS(cls == RC_FP ? STFSP : ST8, SP, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
+  MInst m = mFrameSt(cls == RC_FP ? STFSP : ST8, SP, reg, slot);
   m.aux = 2;
   return m;
 }
-
-bool IA64::isCopy(const MInst& m, u32& d, u32& s) {
-  if (m.op != P_MV && m.op != P_FMV)
-    return false;
-  d = m.r[0];
-  s = m.r[1];
-  return true;
-}
+bool IA64::isCopy(const MInst& m, u32& d, u32& s) { return isCopyOp(m, d, s, P_MV, P_FMV); }
 
 // The register frame: inputs, locals (with ar.pfs and b0 saved by
 // functions that call), outputs, renamed to r32 and up; alloc sizes it
@@ -5720,13 +5708,7 @@ const char* IA64::regName(u32 r, char* buf) {
 }
 
 u8 IA64::symKind(u16 op) {
-  if (op == P_J || op == BRC || op == P_LAB || op == CLOOP || op == CTOP || op == WTOP)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == BRC || op == P_LAB || op == CLOOP || op == CTOP || op == WTOP, P_CALL, P_TAIL, P_LAF, P_LA);
 }
 
 }  // namespace ia64

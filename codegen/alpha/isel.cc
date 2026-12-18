@@ -55,6 +55,15 @@ struct Sel : ISel {
     vec = vecForms;
     nvec = countof(vecForms);
     foldsData = true;
+    zeroReg = ZERO;
+    spReg = SP;
+    slotOp = LDA;
+    stLdW = LDQ;
+    stStW = STQ;
+    stLdF32 = LDS;
+    stStF32 = STS;
+    stLdF64 = LDT;
+    stStF64 = STT;
     findLoops();
   }
 
@@ -90,12 +99,8 @@ struct Sel : ISel {
 
   // the stack slot of moves between integer and float registers
   RIVR_NOINLINE void atSlot(MInst& m) {
-    if (xslot < 0) {
-      mf.slots.push(MSlot{8, 8, 0});
-      xslot = (i32)mf.slots.n - 1;
-    }
     m.flags = MF_FRAME;
-    m.sym = (u32)xslot;
+    m.sym = cachedSlot(xslot);
   }
   RIVR_NOINLINE u32 toFloat(u32 x) {
     u32 t = newV(RC_FP);
@@ -126,55 +131,14 @@ struct Sel : ISel {
     m.sym = _h0;
   }
 
-  // constants and addresses are rematerialized at each use
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        if (!i->imm)
-          return FZERO;
-        u32 d = newV(RC_FP);
-        fconst(d, i);
-        return d;
-      }
-      if (!i->imm)
-        return ZERO;
-      u32 t = newV();
-      liv(t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      MInst& m = putI(LDA, t, SP, 0);
-      m.flags = MF_FRAME;
-      m.sym = (u32)i->imm;
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      if (u32 s = dataReg(i))
-        return s;
-      u32 t = newV();
-      MInst& m = putI(i->op == ::Op::Func ? P_LAF : P_LA, t, gp(), 0);
-      m.sym = (u32)i->imm;
-      dataDef(i, t);
-      return t;
-    }
-    default: return v(i);
-    }
+  u32 fconstReg(Inst* i) override { return !i->imm ? FZERO : ~0u; }
+  void selImm(u32 d, i64 v) override { liv(d, v); }
+  void selFConst(u32 d, Inst* i) override { fconst(d, i); }
+  void selLa(u32 d, Inst* i) override {
+    MInst& m = putI(i->op == ::Op::Func ? P_LAF : P_LA, d, gp(), 0);
+    m.sym = (u32)i->imm;
   }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a) && isFloatTy(a->ty))
-      if (a->imm)
-        fconst(dst, a);
-      else
-        putMov(dst, FZERO);
-    else if (isC(a))
-      liv(dst, a->imm);
-    else
-      putMov(dst, reg(a));
-  }
+  void selMov(u32 d, u32 s, u8) override { putMov(d, s); }
 
   // arguments in slots k = 0..5: $16+k or $f16+k; results in $0, $f0, $f1,
   // rivr's further ones in a0-a5, $f16-$f21; mask bits by maskBit
@@ -423,19 +387,8 @@ struct Sel : ISel {
 
   // a global's data plus a constant from gp in one ldah and the access (MF_DATA)
   RIVR_NOINLINE void addrMode(Inst* a, MInst& m, u32 bi, u32 size) {
-    Addr r = address(a, size);
-    if (r.slot >= 0) {
-      m.r[bi] = SP;
-      m.flags = MF_FRAME;
-      m.sym = (u32)r.slot;
-    } else if (r.base->op == ::Op::Global && dataFolded(r.base, r.disp, size)) {
+    if (placeAddr(address(a, size), m, bi, size, 0, true))
       m.r[bi] = gp();
-      m.flags = MF_DATA;
-      m.sym = (u32)r.base->imm;
-    } else {
-      m.r[bi] = reg(r.base);
-    }
-    m.imm = r.disp;
   }
 
   // BWX: ldbu and ldwu zero extend, sextb and sextw sign extend; ldl sign extends
@@ -473,14 +426,7 @@ struct Sel : ISel {
   // calls: bsr, or jsr through $27 (the procedure value of the Alpha
   // calling standard)
   u32 abiArgBit(const ArgLoc& l) override { return 1u << maskBit(argReg(l)); }
-  u32 abiReg(Inst* a) override { return reg(a); }
-  void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool) override {
-    putS(ty == IT_F32 ? STS : isFloatTy(ty) ? STT
-                                            : STQ,
-         SP, val, l.off);
-  }
-  void abiMoveArg(const ArgLoc& l, u32 val, u8, bool) override { putMov(argReg(l), val); }
-  void abiMoveRet(u32 dst, const ArgLoc& l, u8) override { putMov(dst, retReg(l)); }
+  u32 abiArgReg(const ArgLoc& l) override { return argReg(l); }
   u32 abiRetReg(const ArgLoc& l) override { return retReg(l); }
   u32 abiRetBit(const ArgLoc& l) override { return 1u << maskBit(retReg(l)); }
   void abiCallInd(MInst& c, u32 tgt) override {
@@ -637,26 +583,11 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Func: break;
-    case ::Op::Global:
-      if (M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      break;
+    case ::Op::Func:
+    case ::Op::Global: break;
     case ::Op::CallRes: putMov(v(i), retReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putMov(v(i), SP); break;
-    case ::Op::Arg: {
-      const ArgLoc& l = paramLoc(i);
-      if (!l.stack) {
-        putMov(v(i), argReg(l));
-        break;
-      }
-      MInst m = mI(i->ty == IT_F32 ? LDS : isFloatTy(i->ty) ? LDT
-                                                            : LDQ,
-                   v(i), SP, l.off);
-      m.flags = MF_INARG;
-      put(m);
-      break;
-    }
+    case ::Op::Arg: stdArg(i); break;
     case ::Op::FEq:
     case ::Op::FNe:
     case ::Op::FLt:
@@ -925,21 +856,7 @@ struct Sel : ISel {
     }
     case ::Op::CondBr: branch(i); break;
     // the table holds the targets' offsets from its start
-    case ::Op::JumpTable: {
-      u32 t = newV(), p = newV(), e = newV(), q = newV();
-      auto _h0 = table(i->bb);
-      MInst& l = putP(P_LAB);
-      l.nd = 1;
-      l.r[0] = t;
-      l.sym = _h0;
-      putR(S4ADDQ, p, reg(a), t);
-      putI(LDL, e, p, 0);
-      putR(ADDQ, q, t, e);
-      MInst& j = putP(P_JR);
-      j.nu = 1;
-      j.r[0] = q;
-      break;
-    }
+    case ::Op::JumpTable: stdJumpTable(i, {P_LAB, LDL, ADDQ, P_JR, 0, S4ADDQ}); break;
     case ::Op::Ret: stdRet(i, P_RET); break;
     default: fatal("internal: unexpected '%s' for this target", opName(i->op));
     }

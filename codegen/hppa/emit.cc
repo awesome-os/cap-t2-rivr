@@ -547,30 +547,16 @@ const char* HPPA::helpers() {
 }
 
 MInst HPPA::spillLoad(u32 reg, u32 slot, u8 cls) {
-  MInst m = mI(cls == RC_FP ? FLDD : w64 ? LDD
-                                         : LDW,
-               reg, SP, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameLd(cls == RC_FP ? FLDD : w64 ? LDD
+                                            : LDW,
+                  reg, SP, slot);
 }
-
 MInst HPPA::spillStore(u32 reg, u32 slot, u8 cls) {
-  MInst m = mS(cls == RC_FP ? FSTD : w64 ? STD
-                                         : STW,
-               SP, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameSt(cls == RC_FP ? FSTD : w64 ? STD
+                                            : STW,
+                  SP, reg, slot);
 }
-
-bool HPPA::isCopy(const MInst& m, u32& d, u32& s) {
-  if (m.op != P_MV && m.op != P_FMV)
-    return false;
-  d = m.r[0];
-  s = m.r[1];
-  return true;
-}
+bool HPPA::isCopy(const MInst& m, u32& d, u32& s) { return isCopyOp(m, d, s, P_MV, P_FMV); }
 
 MInst HPPA::addIndex(u32 d, u32 base, u32 index, u32 shift) {
   return shift ? mR((u16)(SH1ADD + shift - 1), d, index, base) : mR(ADD, d, base, index);
@@ -597,11 +583,7 @@ void HPPA::finalize(MFunc& f) {
       saved.push(makePair(r, x));
       x += word;
     }
-  for (MSlot& s : f.slots) {
-    x = alignUp(x, s.align);
-    s.offset = x;
-    x += s.size;
-  }
+  x = placeSlots(f, x);
   // the frame marker holds rp for callees and the scratch area
   i64 sa = scratchAt(w64), se = sa + (w64 ? 32 : 8);
   bool scratch = false;
@@ -615,8 +597,7 @@ void HPPA::finalize(MFunc& f) {
   if (f.hasCalls || (scratch && x))
     x = alignUp(x, 8) + 48 + alignUp(f.outArgs, w64 ? 16 : 8);
   i64 F = alignUp(x, w64 ? 16 : 64);
-  if (F > INT32_MAX - 0x10000)
-    fatal("stack frame of '%s' too large", S(f.name));
+  checkFrameSize(f, F);
   f.frameSize = F;
   for (MSlot& s : f.slots)
     s.offset -= F;
@@ -1672,13 +1653,7 @@ const char* HPPA::regName(u32 r, char* buf) {
 }
 
 u8 HPPA::symKind(u16 op) {
-  if (op == P_J || op == CMPB || op == CMPIB || op == ADDIB || op == FBR || op == P_LAB)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == CMPB || op == CMPIB || op == ADDIB || op == FBR || op == P_LAB, P_CALL, P_TAIL, P_LAF, P_LA);
 }
 
 }  // namespace hppa

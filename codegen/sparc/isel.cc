@@ -5,21 +5,43 @@
 #include "codegen/isel.h"
 
 namespace sparc {
-// the instructions of Sel::li for v
-RIVR_NOINLINE static u32 liCost(i64 v, bool v9) {
-  if (fits13(v))
-    return 1;
+// V8 words as their 32 bits; V9 sethi zero extends, xor with a negative
+// simm13 sets the upper half for negative words; others from the halves
+static void emitLi(Vec<MInst>& out, u32 d, i64 v, bool v9, u32 tmp) {
+  if (fits13(v)) {
+    pushU(out, MOVI, d, v);
+    return;
+  }
   if (!v9)
     v = (i64)(u32)v;
-  if (v >= 0 && v <= 0xffffffffll)
-    return 1 + ((v & 0x3ff) != 0);
-  if (v >= INT32_MIN && v < 0)
-    return 2;
+  if (v >= 0 && v <= 0xffffffffll) {
+    pushU(out, SETHI, d, (i64)(((u64)v >> 10) & 0x3fffff));
+    if (v & 0x3ff)
+      pushI(out, OR, d, d, v & 0x3ff);
+    return;
+  }
+  if (v >= INT32_MIN && v < 0) {
+    pushU(out, SETHI, d, (i64)((~(u64)v >> 10) & 0x3fffff));
+    pushI(out, XOR, d, d, (v & 0x3ff) - 1024);
+    return;
+  }
+  emitLi(out, d, v >> 32, v9, tmp);
+  pushI(out, SLLX, d, d, 32);
   u32 lo = (u32)v;
-  return liCost(v >> 32, v9) + 1 + (!lo ? 0 : lo < 4096 ? 1
-                                                        : liCost(lo, v9) + 1);
+  if (!lo)
+    return;
+  if (lo < 4096) {
+    pushI(out, OR, d, d, lo);
+    return;
+  }
+  emitLi(out, tmp, lo, v9, tmp);
+  pushR(out, OR, d, d, tmp);
 }
-u32 SPARC::constCost(i64 v) const { return liCost(v, v9); }
+u32 SPARC::constCost(i64 v) const {
+  Vec<MInst> tmp;
+  emitLi(tmp, 1, v, v9, 2);
+  return tmp.n;
+}
 
 // VIS lane operations (doubles, d = a op b)
 static const VecForm vecForms[] = {
@@ -51,6 +73,9 @@ struct Sel : ISel {
   Sel(IRModule& m, IRFunc& fn, MFunc& out, SPARC& t) : ISel(m, fn, out), T(t), v9(t.v9), isa9(t.isa9()), bias(t.v9 ? BIAS64 : 0) {
     tgt = &t;
     foldsData = !t.pic && t.addrModel() == AM_LOW;
+    zeroReg = G0;
+    spReg = SP;
+    slotOp = ADD;
     vec = vecForms;
     nvec = countof(vecForms);
   }
@@ -110,13 +135,7 @@ struct Sel : ISel {
 
   // moves between the register files go through memory
   i32 cvtSlot = -1;
-  u32 slot() {
-    if (cvtSlot < 0) {
-      mf.slots.push(MSlot{8, 8, 0});
-      cvtSlot = (i32)mf.slots.n - 1;
-    }
-    return (u32)cvtSlot;
-  }
+  u32 slot() { return cachedSlot(cvtSlot); }
   void atSlot(MInst& m, i64 off) {
     m.flags = MF_FRAME;
     m.sym = slot();
@@ -131,41 +150,12 @@ struct Sel : ISel {
     m.r[0] = d;
     m.imm = (i64)((v >> 10) & 0x3fffff);
   }
-  // V8 words as their 32 bits; V9 sethi zero extends, xor with a negative
-  // simm13 sets the upper half for negative words; others from the halves
   RIVR_NOINLINE void li(u32 d, i64 v) {
-    if (fits13(v)) {
-      MInst& m = putP(MOVI);
-      m.nd = 1;
-      m.r[0] = d;
-      m.imm = v;
-      return;
-    }
-    if (!v9)
-      v = (i64)(u32)v;
-    if (v >= 0 && v <= 0xffffffffll) {
-      sethi(d, (u64)v);
-      if (v & 0x3ff)
-        putI(OR, d, d, v & 0x3ff);
-      return;
-    }
-    if (v >= INT32_MIN && v < 0) {
-      sethi(d, ~(u64)v);
-      putI(XOR, d, d, (v & 0x3ff) - 1024);
-      return;
-    }
-    li(d, v >> 32);
-    putI(SLLX, d, d, 32);
-    u32 lo = (u32)v;
-    if (!lo)
-      return;
-    if (lo < 4096) {
-      putI(OR, d, d, lo);
-      return;
-    }
-    u32 t = newV();
-    li(t, lo);
-    putR(OR, d, d, t);
+    u32 from = cb->insts.n;
+    u32 tmp = !fits13(v) && v9 && (v < INT32_MIN || v > 0xffffffffll) && (u32)v >= 4096 ? newV() : 0;
+    emitLi(cb->insts, d, v, v9, tmp);
+    for (u32 k = from; k < cb->insts.n; k++)
+      finish(cb->insts[k]);
   }
 
   bool fp(u32 r) { return isVreg(r) ? mf.vregClass(r) == RC_FP : r >= F0; }
@@ -207,48 +197,10 @@ struct Sel : ISel {
     poolLoad(d, (u64)c->imm, c->ty == IT_F32);
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u32 d = newV(RC_FP);
-        fconst(d, i);
-        return d;
-      }
-      if (!i->imm)
-        return G0;
-      u32 t = newV();
-      li(t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      MInst& m = putI(ADD, t, SP, 0);
-      m.flags = MF_FRAME;
-      m.sym = (u32)i->imm;
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      if (u32 s = dataReg(i))
-        return s;
-      u32 t = newV();
-      la(t, (u32)i->imm, i->op == ::Op::Func);
-      dataDef(i, t);
-      return t;
-    }
-    default: return v(i);
-    }
-  }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a) && isFloatTy(a->ty))
-      fconst(dst, a);
-    else if (isC(a))
-      li(dst, a->imm);
-    else
-      putMov(dst, reg(a), a->ty);
-  }
+  void selImm(u32 d, i64 v) override { li(d, v); }
+  void selFConst(u32 d, Inst* i) override { fconst(d, i); }
+  void selLa(u32 d, Inst* i) override { la(d, (u32)i->imm, i->op == ::Op::Func); }
+  void selMov(u32 d, u32 s, u8 ty) override { putMov(d, s, ty); }
 
   // d = a op b, a constant b as simm13; vol keeps an addcc or subcc whose
   // carry only the addx or subx after it reads
@@ -442,25 +394,7 @@ struct Sel : ISel {
   bool foldsSelect(Inst* c) override { return isa9 && (isCmp(c->op) || isFCmp(c->op)); }
 
   RIVR_NOINLINE void addrMode(Inst* a, MInst& m, u32 baseIdx, u32 size) {
-    Addr r = address(a, size);
-    if (r.slot >= 0) {
-      m.r[baseIdx] = SP;
-      m.flags = MF_FRAME;
-      m.sym = (u32)r.slot;
-    } else if (!r.index && r.base->op == ::Op::Global && dataFolded(r.base, r.disp, size)) {
-      m.r[baseIdx] = G0;
-      m.flags = MF_DATA;
-      m.sym = (u32)r.base->imm;
-    } else {
-      m.r[baseIdx] = reg(r.base);
-    }
-    m.imm = r.disp;
-    if (!r.index)
-      return;
-    u32 x = m.nd + m.nu++;
-    m.r[x] = reg(r.index);
-    m.base = (u8)baseIdx;
-    m.index = (u8)x;
+    placeAddr(address(a, size), m, baseIdx, size, G0, true);
   }
 
   RIVR_NOINLINE void asiAddr(Inst* a, MInst& m, u32 baseIdx, u32 size) {
@@ -782,7 +716,6 @@ struct Sel : ISel {
     }
   }
 
-  u32 abiReg(Inst* a) override { return reg(a); }
   RIVR_NOINLINE void syscall(Inst* i) { stdSyscall(i, TA, P_MV, G1, O0, nullptr, 6); }
 
   RIVR_NOINLINE void branch(Inst* t) {
@@ -816,28 +749,6 @@ struct Sel : ISel {
       put(b);
     }
     putBr(P_J, t->tgt[1]->id);
-  }
-
-  // the table holds the targets' offsets from its start
-  RIVR_NOINLINE void jumpTable(Inst* i) {
-    u32 t = newV(), s = newV(), e = newV(), q = newV();
-    MInst l = mP(P_LAB);
-    l.nd = T.laTemp() ? 2 : 1;
-    l.r[0] = t;
-    if (T.laTemp())
-      l.r[1] = newV();
-    l.sym = table(i->bb);
-    put(l);
-    putI(v9 ? SLLX : SLL, s, reg(i->args[0]), 2);
-    MInst& ld = putI(v9 ? LDSW : LDUW, e, t, 0);
-    ld.nu = 2;
-    ld.r[2] = s;
-    ld.base = 1;
-    ld.index = 2;
-    putR(ADD, q, t, e);
-    MInst& j = putP(P_JR);
-    j.nu = 1;
-    j.r[0] = q;
   }
 
   // n for a constant of n low ones (2^n - 1), else 0
@@ -1305,11 +1216,8 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Func: break;
-    case ::Op::Global:
-      if (M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      break;
+    case ::Op::Func:
+    case ::Op::Global: break;
     case ::Op::Arg: {
       const ArgLoc& l = paramLoc(i);
       if (!l.stack) {
@@ -1628,7 +1536,10 @@ struct Sel : ISel {
       break;
     }
     case ::Op::CondBr: branch(i); break;
-    case ::Op::JumpTable: jumpTable(i); break;
+    case ::Op::JumpTable:
+      stdJumpTable(i, {P_LAB, v9 ? (u16)LDSW : (u16)LDUW, ADD, P_JR, v9 ? (u16)SLLX : (u16)SLL, 0, 0,
+                       (u8)(JT_IDX | (T.laTemp() ? JT_LAB_TEMP : 0))});
+      break;
     case ::Op::Ret: {
       MInst r = mP(P_RET);
       u32 written = 0;

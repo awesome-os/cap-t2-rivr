@@ -326,8 +326,7 @@ void BFIN::finalize(MFunc& f) {
 
   i64 saveBytes = (i64)(saved.n + (f.hasCalls ? 1 : 0)) * 4;
   i64 frameSize = saveBytes + localSize;
-  if (frameSize > INT32_MAX - 0x1000)
-    fatal("stack frame of '%s' too large", S(f.name));
+  checkFrameSize(f, frameSize);
   f.frameSize = frameSize;
   f.cfaFromSP = frameSize;
 
@@ -1328,13 +1327,7 @@ const char* BFIN::regName(u32 r, char* buf) {
 }
 
 u8 BFIN::symKind(u16 op) {
-  if (op == P_J || op == BRCC || op == LAB || op == LC0_BR)
-    return SYM_BLOCK;
-  if (op == CALL || op == P_TAIL || op == LAF)
-    return SYM_FUNC;
-  if (op == LA)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == BRCC || op == LAB || op == LC0_BR, CALL, P_TAIL, LAF, LA);
 }
 
 u32 BFIN::dwarfReg(u32 r) { return r; }

@@ -9,7 +9,18 @@ namespace sh4 {
 namespace {
 
 struct Sel : ISel {
-  Sel(IRModule& m, IRFunc& fn, MFunc& out, SH4& t) : ISel(m, fn, out) { tgt = &t; }
+  Sel(IRModule& m, IRFunc& fn, MFunc& out, SH4& t) : ISel(m, fn, out) {
+    tgt = &t;
+    spReg = SP;
+    laOp = P_LA;
+    lafOp = P_LAF;
+    stLdW = LDL;
+    stStW = STL;
+    stLdF32 = FLDS;
+    stStF32 = FSTS;
+    stLdF64 = FLDD;
+    stStF64 = FSTD;
+  }
 
   Vec<u8> argDone;  // by instruction: a register parameter copied at the entry
   Vec<u32> dotQ;    // by VDot: the quad of its fipr, which its one FAdd reads
@@ -33,47 +44,17 @@ struct Sel : ISel {
     m.nu = 0;
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u32 d = newV(RC_FP);
-        fconst(d, i);
-        return d;
-      }
-      u32 t = newV();
-      li(t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      putI(P_MV, t, SP, 0);
-      MInst& m = put2i(ADDI, t, 0);
-      m.flags = MF_FRAME;
-      m.sym = (u32)i->imm;
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      u32 t = newV();
-      MInst& m = putP(i->op == ::Op::Func ? P_LAF : P_LA);
-      m.nd = 1;
-      m.r[0] = t;
-      m.sym = (u32)i->imm;
-      return t;
-    }
-    default: return v(i);
-    }
+  void selImm(u32 d, i64 v) override { li(d, v); }
+  void selFConst(u32 d, Inst* i) override { fconst(d, i); }
+  u32 selSlot(u32 slot) override {
+    u32 t = newV();
+    putI(P_MV, t, SP, 0);
+    MInst& m = put2i(ADDI, t, 0);
+    m.flags = MF_FRAME;
+    m.sym = slot;
+    return t;
   }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a) && isFloatTy(a->ty))
-      fconst(dst, a);
-    else if (isC(a))
-      li(dst, a->imm);
-    else
-      putMov(dst, reg(a), a->ty == IT_F32);
-  }
+  void selMov(u32 d, u32 s, u8 ty) override { putMov(d, s, ty == IT_F32); }
 
   // d = a op b in two-address form: a copy of a, then the operation; of a
   // commutative one, the operand that dies here is copied
@@ -218,22 +199,7 @@ struct Sel : ISel {
   // other displacements in r0 ---
   bool dispOk(i64 d) override { return d >= INT32_MIN && d <= INT32_MAX; }
   RIVR_NOINLINE void addrMode(Inst* a, MInst& m, u32 bi, u32 size) {
-    Addr r = address(a, size);
-    if (r.slot >= 0) {
-      m.r[bi] = SP;
-      m.flags = MF_FRAME;
-      m.sym = (u32)r.slot;
-      m.imm = r.disp;
-      return;
-    }
-    m.r[bi] = reg(r.base);
-    m.imm = r.disp;
-    if (!r.index)
-      return;
-    u32 k = m.nd + m.nu++;
-    m.r[k] = reg(r.index);
-    m.base = (u8)bi;
-    m.index = (u8)k;
+    placeAddr(address(a, size), m, bi, size);
   }
   // mov.l @rm+, rn and mov.l rm, @-rn (fmov.s alike, doubles in two)
   RIVR_NOINLINE bool updateForm(MInst& m, Inst* i, bool store) {
@@ -278,25 +244,15 @@ struct Sel : ISel {
     return single || l.single ? regOfFR(l.reg) : D0 + l.reg / 2;
   }
   static u32 argBit(const ArgLoc& l) { return l.fp ? frBit(l.reg) : 1u << l.reg; }
-  RIVR_NOINLINE static u16 stackOp(u8 ty, bool load) {
-    return ty == IT_F32 ? (load ? FLDS : FSTS) : ty == IT_F64 ? (load ? FLDD : FSTD)
-                                             : load           ? LDL
-                                                              : STL;
-  }
   // register arguments by register: a single reloaded into fr2k loads the
   // pair, before fr2k+1 takes its own
   static u32 order(const ArgLoc& l) { return l.fp ? 16 + l.reg : l.reg; }
 
-  u32 abiReg(Inst* a) override { return reg(a); }
-  void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool tail) override {
-    MInst& s = putS(stackOp(ty, false), SP, val, l.off);
-    if (tail)
-      s.flags = MF_INARG;
-  }
   void abiMoveArg(const ArgLoc& l, u32 val, u8 ty, bool) override {
     bool single = ty == IT_F32;
     putMov(argReg(l, single), val, single);
   }
+  void abiMoveRet(u32, const ArgLoc&, u8) override {}
   bool abiSortArgs() override { return true; }
   u32 abiArgOrder(const ArgLoc& l) override { return order(l); }
 
@@ -335,24 +291,6 @@ struct Sel : ISel {
   }
 
   // the table holds the targets' offsets from its start
-  RIVR_NOINLINE void jumpTable(Inst* i) {
-    u32 t = newV(), s = newV(), e = newV(), q = newV();
-    auto _h0 = table(i->bb);
-    MInst& l = putP(P_LAB);
-    l.nd = 1;
-    l.r[0] = t;
-    l.sym = _h0;
-    copyTo(s, i->args[0]);
-    put2i(SHLI, s, 2);
-    MInst& ld = putR(LDL, e, t, s);
-    ld.base = 1;
-    ld.index = 2;
-    putR(ADD, q, t, e);
-    MInst& j = putP(P_JR);
-    j.nu = 1;
-    j.r[0] = q;
-  }
-
   bool dot(Inst* x) { return x->op == ::Op::VDot && x->id < dotQ.n && dotQ[x->id]; }
   RIVR_NOINLINE void fop(Inst* i) {
     Inst* a = i->args[0];
@@ -478,16 +416,13 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Func: break;
-    case ::Op::Global:
-      if (M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      break;
+    case ::Op::Func:
+    case ::Op::Global: break;
     case ::Op::Arg: {
       if (argDone[i->id])
         break;
       const ArgLoc& l = paramLoc(i);
-      MInst& m = putI(stackOp(i->ty, true), v(i), SP, l.off);
+      MInst& m = putI(abiStackOp(l, i->ty, true), v(i), SP, l.off);
       m.flags = MF_INARG;
       break;
     }
@@ -683,7 +618,7 @@ struct Sel : ISel {
       break;
     }
     case ::Op::CondBr: branch(i); break;
-    case ::Op::JumpTable: jumpTable(i); break;
+    case ::Op::JumpTable: stdJumpTable(i, {P_LAB, LDL, ADD, P_JR, SHLI, 0, 0, JT_IDX | JT_2ADDR_SHL}); break;
     case ::Op::Ret: {
       // the floats first, r0 last: loading another may take r0
       MInst r = mP(P_RET);

@@ -164,28 +164,14 @@ bool X86::machineOption(std::string_view name) {
 }
 
 u32 X86::poolEntry(IRModule& M, u64 bits, u32 size, u16 top) {
+  if (size <= 8)
+    return Target::poolEntry(M, bits, size);
   u8 d[sizeof bits + sizeof top];
   for (u32 k = 0; k < sizeof bits; k++)
     d[k] = (u8)(bits >> (8 * k));
   d[sizeof bits] = (u8)top;
   d[sizeof bits + 1] = (u8)(top >> 8);
-  for (u32 g : pool) {
-    const Vec<u8>& x = M.globals[g].data;
-    bool same = x.n == size;
-    for (u32 k = 0; k < size && same; k++)
-      same = x.p[k] == d[k];
-    if (same)
-      return g;
-  }
-  Global& g = M.globals.add();
-  char nm[32];
-  snprintf(nm, sizeof nm, ".Lfp%u", M.globals.n - 1);
-  g.name = strtab.intern(nm);
-  g.align = size > 8 ? 16 : size;
-  for (u32 k = 0; k < size; k++)
-    g.data.push(d[k]);
-  pool.push(M.globals.n - 1);
-  return M.globals.n - 1;
+  return vecPoolEntry(M, d, size);
 }
 
 u32 X86::vecPoolEntry(IRModule& M, const u8* d, u32 size) {

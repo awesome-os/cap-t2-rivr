@@ -27,6 +27,17 @@ struct Sel : ISel {
     vec = vecForms;
     nvec = countof(vecForms);
     foldsData = !pic;
+    zeroReg = R0;
+    spReg = SP;
+    slotOp = ADDI;
+    laOp = P_LA;
+    lafOp = P_LAF;
+    stLdW = LDL;
+    stStW = STL;
+    stLdF32 = FLDL;
+    stStF32 = FSTL;
+    stLdF64 = FLDD;
+    stStF64 = FSTD;
     findLoops();
   }
   u32 cnt = 0, step = 0;  // bla's registers of the counted loops (CountSet, CountBr)
@@ -61,47 +72,9 @@ struct Sel : ISel {
     putR(IXFRH, d, word((u32)(bits >> 32)), d);
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u32 d = newV(RC_FP);
-        fconst(d, i);
-        return d;
-      }
-      return word((u32)i->imm);
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      MInst& m = putI(ADDI, t, SP, 0);
-      m.flags = MF_FRAME;
-      m.sym = (u32)i->imm;
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      if (u32 s = dataReg(i))
-        return s;
-      u32 t = newV();
-      MInst& m = putP(i->op == ::Op::Func ? P_LAF : P_LA);
-      m.nd = 1;
-      m.r[0] = t;
-      m.sym = (u32)i->imm;
-      dataDef(i, t);
-      return t;
-    }
-    default: return v(i);
-    }
-  }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a) && isFloatTy(a->ty))
-      fconst(dst, a);
-    else if (isC(a))
-      li(dst, a->imm);
-    else
-      putMov(dst, reg(a), a->ty == IT_F32);
-  }
+  void selImm(u32 d, i64 v) override { li(d, v); }
+  void selFConst(u32 d, Inst* i) override { fconst(d, i); }
+  void selMov(u32 d, u32 s, u8 ty) override { putMov(d, s, ty == IT_F32); }
 
   // --- compares: the CC of a compare instruction, branches on its state ---
 
@@ -218,30 +191,10 @@ struct Sel : ISel {
   u32 indexShifts(u32 size) override { return intStore ? 0 : ISel::indexShifts(size); }
   RIVR_NOINLINE void addrMode(Inst* a, MInst& m, u32 bi, u32 size) {
     Addr r = address(a, size);
-    if (r.index) {
-      m.r[bi] = reg(r.base);
-      u32 x = m.nd + m.nu++;
-      m.r[x] = reg(r.index);
-      m.base = (u8)bi;
-      m.index = (u8)x;
-      return;
-    }
-    if (r.slot >= 0) {
-      m.r[bi] = SP;
-      m.flags = MF_FRAME;
-      m.sym = (u32)r.slot;
-    } else if (r.base->op == ::Op::Global && dataFolded(r.base, r.disp, size)) {
-      MInst& h = putP(P_HA);
-      h.nd = 1;
-      h.r[0] = m.r[bi] = newV();
-      h.sym = (u32)r.base->imm;
+    if (placeAddr(r, m, bi, size, 0, true)) {
+      MInst& h = putSym(P_HA, m.r[bi] = newV(), m.sym);
       h.imm = r.disp;
-      m.flags = MF_DATA;
-      m.sym = h.sym;
-    } else {
-      m.r[bi] = reg(r.base);
     }
-    m.imm = r.disp;
   }
   bool updateOk(Inst* m, Inst* u, i64 c, bool pre) override {
     bool st = m->op == ::Op::Store;
@@ -292,16 +245,8 @@ struct Sel : ISel {
   // results: r16.., f8, f10, ...
   static u32 resReg(const ArgLoc& l) { return l.fp ? F8 + 2 * l.reg : R16 + l.reg; }
   static u32 resBit(const ArgLoc& l) { return l.fp ? 1u << (12 + 2 * l.reg) : 1u << l.reg; }
-  static u16 stackOp(u8 ty, bool load) {
-    return ty == IT_F32 ? (load ? FLDL : FSTL) : ty == IT_F64 ? (load ? FLDD : FSTD)
-                                             : load           ? LDL
-                                                              : STL;
-  }
   u32 abiArgBit(const ArgLoc& l) override { return argBit(l); }
-  u32 abiReg(Inst* a) override { return reg(a); }
-  void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool) override { putS(stackOp(ty, false), SP, val, l.off); }
-  void abiMoveArg(const ArgLoc& l, u32 val, u8 ty, bool) override { putMov(argReg(l), val, ty == IT_F32); }
-  void abiMoveRet(u32 dst, const ArgLoc& l, u8 ty) override { putMov(dst, resReg(l), ty == IT_F32); }
+  u32 abiArgReg(const ArgLoc& l) override { return argReg(l); }
   u32 abiRetReg(const ArgLoc& l) override { return resReg(l); }
   u32 abiRetBit(const ArgLoc& l) override { return resBit(l); }
   void call(Inst* i) { stdCall(i, P_CALL, P_CALLR); }
@@ -311,21 +256,6 @@ struct Sel : ISel {
   // trap with the number in r28, arguments in r16-r21, the result in r16;
   // the number goes in last (r28 is a spill scratch register)
   RIVR_NOINLINE void syscall(Inst* i) { stdSyscall(i, SYSCALL, P_MV, R28, R16, nullptr, 6); }
-
-  RIVR_NOINLINE void jumpTable(Inst* i) {
-    u32 t = newV(), s = newV(), e = newV(), q = newV();
-    auto _h0 = table(i->bb);
-    MInst& l = putP(P_LAB);
-    l.nd = 1;
-    l.r[0] = t;
-    l.sym = _h0;
-    putI(SHLI, s, reg(i->args[0]), 2);
-    putR(LDLX, e, t, s);
-    putR(ADDU, q, t, e);
-    MInst& j = putP(P_JR);
-    j.nu = 1;
-    j.r[0] = q;
-  }
 
   // --- integer multiplication in the FP multiplier: fmlow.dd gives the low
   // word of the product of the low words ---
@@ -505,21 +435,9 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Func: break;
-    case ::Op::Global:
-      if (M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      break;
-    case ::Op::Arg: {
-      const ArgLoc& l = paramLoc(i);
-      if (!l.stack) {
-        putMov(v(i), argReg(l), i->ty == IT_F32);
-        break;
-      }
-      MInst& m = putI(stackOp(i->ty, true), v(i), SP, l.off);
-      m.flags = MF_INARG;
-      break;
-    }
+    case ::Op::Func:
+    case ::Op::Global: break;
+    case ::Op::Arg: stdArg(i); break;
     case ::Op::CallRes: putMov(v(i), resReg(callSig(i->args[0]).rets[(u32)i->imm]), i->ty == IT_F32); break;
     case ::Op::Sp: putMov(v(i), SP, false); break;
     case ::Op::FAdd:
@@ -667,7 +585,7 @@ struct Sel : ISel {
       break;
     }
     case ::Op::CondBr: branch(i); break;
-    case ::Op::JumpTable: jumpTable(i); break;
+    case ::Op::JumpTable: stdJumpTable(i, {P_LAB, LDLX, ADDU, P_JR, SHLI, 0, 0, JT_RAW_IDX}); break;
     // a count of n branches back: LCC primed from it after the phi copies,
     // which may fill the slot
     case ::Op::CountSet:

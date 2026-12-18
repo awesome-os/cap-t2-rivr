@@ -279,30 +279,16 @@ void I860::schedInfo(const MInst& m, SchedInfo& s) {
 }
 
 MInst I860::spillLoad(u32 reg, u32 slot, u8 cls) {
-  MInst m = mI(cls == RC_INT ? LDL : isFOdd(reg) ? FLDL
-                                                 : FLDD,
-               reg, SP, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameLd(cls == RC_INT ? LDL : isFOdd(reg) ? FLDL
+                                                    : FLDD,
+                  reg, SP, slot);
 }
-
 MInst I860::spillStore(u32 reg, u32 slot, u8 cls) {
-  MInst m = mS(cls == RC_INT ? STL : isFOdd(reg) ? FSTL
-                                                 : FSTD,
-               SP, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
+  return mFrameSt(cls == RC_INT ? STL : isFOdd(reg) ? FSTL
+                                                    : FSTD,
+                  SP, reg, slot);
 }
-
-bool I860::isCopy(const MInst& m, u32& d, u32& s) {
-  if (m.op != P_MV && m.op != P_FMV)
-    return false;
-  d = m.r[0];
-  s = m.r[1];
-  return true;
-}
+bool I860::isCopy(const MInst& m, u32& d, u32& s) { return isCopyOp(m, d, s, P_MV, P_FMV); }
 
 // r0..r31 are 0..31, f0..f31 32..63 (gcc's numbers)
 u32 I860::dwarfReg(u32 r) { return r; }
@@ -311,11 +297,7 @@ u32 I860::dwarfReg(u32 r) { return r; }
 // (pairs with fst.d), r1; 16-byte aligned. The CFA is the incoming sp.
 void I860::finalize(MFunc& f) {
   i64 off = alignUp(f.outArgs, 8);
-  for (MSlot& s : f.slots) {
-    off = alignUp(off, s.align);
-    s.offset = off;
-    off += s.size;
-  }
+  off = placeSlots(f, off);
   Vec<Pair<u32, i64>> saved;
   bool fpQuad = f.usedRegs.has(F0 + 4) && f.usedRegs.has(F0 + 6);
   for (u32 r = 0; r < NPHYS; r++) {
@@ -333,8 +315,7 @@ void I860::finalize(MFunc& f) {
     off += 4;
   }
   i64 F = alignUp(off, 16);
-  if (F > INT32_MAX - 0x10000)
-    fatal("stack frame of '%s' too large", S(f.name));
+  checkFrameSize(f, F);
   f.frameSize = F;
   Vec<u8> need;
   if (F)
@@ -1327,13 +1308,7 @@ const char* I860::regName(u32 r, char* buf) {
 }
 
 u8 I860::symKind(u16 op) {
-  if (op == P_J || op == P_LAB || op == CMPBR || op == BLA)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA || op == P_HA)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == P_LAB || op == CMPBR || op == BLA, P_CALL, P_TAIL, P_LAF, P_LA, op == P_HA);
 }
 
 }  // namespace i860

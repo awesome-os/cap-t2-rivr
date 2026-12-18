@@ -43,6 +43,9 @@ struct Sel : ISel {
   Sel(IRModule& m, IRFunc& fn, MFunc& out, bool gp) : ISel(m, fn, out), saveGp(gp) {
     vec = vecForms;
     nvec = countof(vecForms);
+    zeroReg = R0;
+    spReg = SP;
+    slotOp = ADDS;
   }
 
   bool fp(u32 r) { return isVreg(r) ? mf.vregClass(r) == RC_FP : r >= F0; }
@@ -92,59 +95,35 @@ struct Sel : ISel {
   }
   void remember(u8 kind, u32 id, i64 disp, u32 r) { cache.push(Cached{kind, id, disp, r}); }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u64 bits = (u64)i->imm;
-        bool s = i->ty == IT_F32;
-        if (!bits)
-          return F0;
-        if (bits == (s ? 0x3f800000ull : 0x3ff0000000000000ull))
-          return F1;
-        u32 d = newV(RC_FP);
-        fconst(d, i);
-        return d;
-      }
-      if (!i->imm)
-        return R0;
-      u32 t = newV();
-      li(t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      mf.slots[(u32)i->imm].taken = true;
-      putFrame(ADDS, t, SP, (u32)i->imm);
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      if (i->op == ::Op::Global && M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      u8 kind = i->op == ::Op::Func;
-      bool here = kind && (u32)i->imm == FUNC_HERE;
-      if (!here)
-        if (u32 r = cached(kind, (u32)i->imm, 0))
-          return r;
-      u32 r = newV();
-      putSym(i->op == ::Op::Func ? P_LAF : P_LA, r, (u32)i->imm);
-      if (!here)
-        remember(kind, (u32)i->imm, 0, r);
-      return r;
-    }
-    default: return v(i);
-    }
+  u32 fconstReg(Inst* i) override {
+    u64 b = (u64)i->imm;
+    return !b ? F0 : b == (i->ty == IT_F32 ? 0x3f800000ull : 0x3ff0000000000000ull) ? F1
+                                                                                    : ~0u;
   }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a) && isFloatTy(a->ty))
-      fconst(dst, a);
-    else if (isC(a) && a->imm)
-      li(dst, a->imm);
+  void selImm(u32 d, i64 v) override {
+    if (v)
+      li(d, v);
     else
-      putMov(dst, reg(a));
+      putMov(d, R0);
   }
+  void selFConst(u32 d, Inst* i) override { fconst(d, i); }
+  u32 selSlot(u32 slot) override {
+    mf.slots[slot].taken = true;
+    return ISel::selSlot(slot);
+  }
+  u32 selSym(Inst* i) override {
+    u8 kind = i->op == ::Op::Func;
+    bool here = kind && (u32)i->imm == FUNC_HERE;
+    if (!here)
+      if (u32 r = cached(kind, (u32)i->imm, 0))
+        return r;
+    u32 r = newV();
+    putSym(kind ? P_LAF : P_LA, r, (u32)i->imm);
+    if (!here)
+      remember(kind, (u32)i->imm, 0, r);
+    return r;
+  }
+  void selMov(u32 d, u32 s, u8) override { putMov(d, s); }
 
   // memory operands are an address register, frame accesses add their
   // offset (the emitter computes the address in r2 or r3)
@@ -312,7 +291,6 @@ struct Sel : ISel {
   u32 abiArgBit(const ArgLoc& l) override { return argBit(l); }
   u32 abiRetReg(const ArgLoc& l) override { return retReg(l); }
   u32 abiRetBit(const ArgLoc& l) override { return retBit(l); }
-  u32 abiReg(Inst* a) override { return reg(a); }
   void abiMoveArg(const ArgLoc& l, u32 val, u8, bool tail) override { putMov(argReg(l, !tail), val); }
   // direct sibling branch: same gp (static image or local function),
   // arguments in in0..in7 (r32..), f8..f15, r8
@@ -574,22 +552,6 @@ struct Sel : ISel {
   }
 
   // the table holds the targets' offsets from its start
-  RIVR_NOINLINE void jumpTable(Inst* i) {
-    u32 t = newV(), e = newV(), x = newV(), q = newV();
-    auto _h0 = table(i->bb);
-    MInst& l = putP(P_LAB);
-    l.nd = 1;
-    l.r[0] = t;
-    l.sym = _h0;
-    putRI(SHLADD, e, reg(i->args[0]), t, 2);
-    putI(LD4, x, e, 0);
-    putI(EXTR, x, x, 32 << 8);
-    putR(ADD, q, t, x);
-    MInst& j = putP(P_JR);
-    j.nu = 1;
-    j.r[0] = q;
-  }
-
   RIVR_NOINLINE void syscall(Inst* i) {
     Vec<u32> av;
     for (Inst* a : i->args)
@@ -1505,7 +1467,7 @@ struct Sel : ISel {
       break;
     }
     case ::Op::CondBr: branch(i); break;
-    case ::Op::JumpTable: jumpTable(i); break;
+    case ::Op::JumpTable: stdJumpTable(i, {P_LAB, LD4, ADD, P_JR, 0, SHLADD, EXTR, 0, 2, 32 << 8}); break;
     case ::Op::CountSet: {
       auto _h0 = reg(a);
       MInst& m = putP(MOVTLC);

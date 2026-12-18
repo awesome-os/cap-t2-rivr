@@ -44,6 +44,13 @@ struct ISel {
               F_MAC = 11,
               F_RAL = 12 };  // a realignment its user takes (Blackfin SAD rows)
   u32 newV(u8 cls = RC_INT) { return mf.newVreg(cls); }
+  u32 cachedSlot(i32& slot, u32 size = 8, u32 align = 8) {
+    if (slot < 0) {
+      mf.slots.push(MSlot{size, align, 0});
+      slot = (i32)mf.slots.n - 1;
+    }
+    return (u32)slot;
+  }
   u32 line = 0;
   u32 file = 0;
   u32 site = 0;
@@ -140,6 +147,8 @@ struct ISel {
   // its own, so no address takes it as the index
   virtual bool absorbed(Inst*) { return false; }
   Addr address(Inst* a, u32 size, bool self = false);
+  // fill base/index/disp/flags/sym of m from r; returns true when MF_DATA folded
+  bool placeAddr(const Addr& r, MInst& m, u32 bi, u32 size, u32 dataBase = 0, bool allowData = false);
 
   // --- update forms (pre- and post-indexed accesses; LLVM's DAGCombiner
   // CombineToPreIndexedLoadStore and CombineToPostIndexedLoadStore): an
@@ -423,17 +432,37 @@ struct ISel {
   // through a phi: the returns merged, as inlining leaves them)
   Inst* sibling(Block* b);
 
-  virtual void entry() = 0;                   // start of the entry block
-  virtual void copyTo(u32 dst, Inst* a) = 0;  // dst = value of a
-  virtual void inst(Inst* i) = 0;             // includes terminators
-  // standard ABI hooks for stdEntry/stdCall/stdTailCall/stdRet (opt-in per backend)
+  virtual void entry() = 0;  // start of the entry block
+  // shared value materialization (reg/copyTo) and TLS check; backends set
+  // the opcodes/regs below and override only the hooks they need
+  bool supportsTls = false;
+  u32 zeroReg = ~0u;
+  u32 spReg = 0;
+  u16 slotOp = 0, laOp = 0, lafOp = 0, tlsOp = 0;
+  u8 addrCls = RC_INT;
+  virtual u32 fconstReg(Inst*) { return ~0u; }
+  virtual void selImm(u32 d, i64 val) { fatal("internal: no selImm"); }
+  virtual void selFConst(u32 d, Inst* i) { fatal("internal: no selFConst"); }
+  virtual u32 selSlot(u32 slot);
+  virtual void selLa(u32 d, Inst* i);
+  virtual u32 selSym(Inst* i);
+  virtual void selMov(u32 d, u32 s, u8 ty) { fatal("internal: no selMov"); }
+  RIVR_NOINLINE u32 reg(Inst* i);
+  virtual void copyTo(u32 dst, Inst* a);  // dst = value of a
+  virtual void inst(Inst* i) = 0;         // includes terminators
+  // standard ABI hooks for stdEntry/stdCall/stdTailCall/stdRet/stdArg (opt-in per backend)
+  u16 stLdW = 0, stStW = 0, stLdF32 = 0, stStF32 = 0, stLdF64 = 0, stStF64 = 0;
+  i64 inargOff = 0;
   virtual u32 abiArgBit(const ArgLoc&) { return 0; }
-  virtual u32 abiReg(Inst*) { fatal("internal: no abiReg"); }
-  virtual void abiStoreArg(const ArgLoc&, u32 val, u8 ty, bool inarg) {}
-  virtual void abiMoveArg(const ArgLoc&, u32 val, u8 ty, bool tail) {}
-  virtual void abiMoveRet(u32 dst, const ArgLoc&, u8 ty) {}
-  virtual u32 abiRetReg(const ArgLoc&) { fatal("internal: no abiRetReg"); }
+  virtual u32 abiReg(Inst* i) { return reg(i); }
+  virtual u32 abiArgReg(const ArgLoc&) { fatal("internal: no abiArgReg"); }
+  virtual u16 abiStackOp(const ArgLoc&, u8 ty, bool load);
+  virtual void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool inarg);
+  virtual void abiMoveArg(const ArgLoc& l, u32 val, u8 ty, bool) { selMov(abiArgReg(l), val, ty); }
+  virtual void abiMoveRet(u32 dst, const ArgLoc& l, u8 ty) { selMov(dst, abiRetReg(l), ty); }
+  virtual u32 abiRetReg(const ArgLoc& l) { return abiArgReg(l); }
   virtual u32 abiRetBit(const ArgLoc& l) { return abiArgBit(l); }
+  void stdArg(Inst* i);
   virtual void abiCallInd(MInst& c, u32 tgt) {
     c.nu = 1;
     c.r[0] = tgt;
@@ -483,6 +512,21 @@ struct ISel {
   static bool vecFusedMaskAcc(Inst* e);
   // the block of b's jump table, its entries the successors' offsets
   u32 table(Block* b);
+  enum : u8 { JT_IDX = 1,         // indexed load: ld e, [t + idx/s (<< 2)] with base/index/shift
+              JT_RAW_IDX = 2,     // indexed load as putR(ld, e, t, s) without base/index fields
+              JT_SH2_BASE = 4,    // sh2add(p, t, idx) instead of sh2add(p, idx, t)
+              JT_2ADDR_SHL = 8,   // 2-address shift: copyTo(s, a); put2i(shl, s, 2)
+              JT_2ADDR_ADD = 16,  // 2-address add: put2(add, e, t)
+              JT_LAB_TEMP = 32    // lab needs a second temp def (SPARC PIC)
+  };
+  struct JumpTableOps {
+    u16 lab = 0, ld = 0, add = 0, jr = 0;
+    u16 shl = 0, sh2add = 0, sext = 0;
+    u8 flags = 0;
+    i64 sh2imm = 0, sextImm = 0;
+    u32 labBase = 0;
+  };
+  void stdJumpTable(Inst* i, const JumpTableOps& jt);
   void phiCopies(Block* b);
 
   // a variable location marker; constants and addresses need no code

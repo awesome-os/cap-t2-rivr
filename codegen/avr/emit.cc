@@ -123,13 +123,7 @@ MInst AVR::spillStore(u32 reg, u32 slot, u8 cls) {
   return m;
 }
 
-bool AVR::isCopy(const MInst& m, u32& d, u32& s) {
-  if (m.op != P_MV)
-    return false;
-  d = m.r[0];
-  s = m.r[1];
-  return true;
-}
+bool AVR::isCopy(const MInst& m, u32& d, u32& s) { return isCopyOp(m, d, s, P_MV); }
 
 // The frame from the return address (3 bytes) down: the callee saved pairs
 // used (push), Y when the function has slots, stack arguments or the
@@ -150,14 +144,8 @@ void AVR::finalize(MFunc& f) {
         if (ri.calleeSaved.has(r))
           f.usedRegs.set(r);
     }
-  i64 off = f.outArgs;
-  for (MSlot& s : f.slots) {
-    s.offset = off;
-    off += s.size;
-  }
-  i64 F = off;
-  if (F > 0x7fff)
-    fatal("stack frame of '%s' too large", S(f.name));
+  i64 F = placeSlots(f, f.outArgs);
+  checkFrameSize(f, F, 0x7fff);
   bool fp = F || inArgs;
   Vec<u32> saved;
   for (u32 p = 1; p <= 8; p++)
@@ -811,15 +799,7 @@ const char* AVR::regName(u32 r, char* buf) {
   return buf;
 }
 
-u8 AVR::symKind(u16 op) {
-  if (op == P_J || op == BCC || op == JTAB)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_TAIL || op == LAF)
-    return SYM_FUNC;
-  if (op == LA)
-    return SYM_DATA;
-  return SYM_NONE;
-}
+u8 AVR::symKind(u16 op) { return stdSymKind(op, op == P_J || op == BCC || op == JTAB, P_CALL, P_TAIL, LAF, LA); }
 
 }  // namespace avr
 

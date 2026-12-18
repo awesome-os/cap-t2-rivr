@@ -166,6 +166,30 @@ inline MInst& push2i(Vec<MInst>& out, u16 op, u32 d, i64 imm) { return pushI(out
 inline MInst& pushLd(Vec<MInst>& out, u16 op, u32 d, u32 base, i64 disp = 0) { return pushI(out, op, d, base, disp); }
 inline MInst& pushSt(Vec<MInst>& out, u16 op, u32 base, u32 val, i64 disp = 0) { return pushS(out, op, base, val, disp); }
 inline MInst& pushRR(Vec<MInst>& out, u16 op, u32 d, u32 s) { return pushI(out, op, d, s, 0); }
+inline MInst mFrameLd(u16 op, u32 reg, u32 sp, u32 slot) {
+  MInst m = mI(op, reg, sp, 0);
+  m.flags = MF_FRAME;
+  m.sym = slot;
+  return m;
+}
+inline MInst mFrameSt(u16 op, u32 sp, u32 reg, u32 slot) {
+  MInst m = mS(op, sp, reg, 0);
+  m.flags = MF_FRAME;
+  m.sym = slot;
+  return m;
+}
+inline bool isCopyOp(const MInst& m, u32& d, u32& s, u16 op0, u16 op1 = 0xffff, u16 op2 = 0xffff) {
+  if (m.op != op0 && m.op != op1 && m.op != op2)
+    return false;
+  d = m.r[0];
+  s = m.r[1];
+  return true;
+}
+inline u8 stdSymKind(u16 op, bool blk, u16 call, u16 tail, u16 laf, u16 la, bool extraData = false) {
+  return blk ? SYM_BLOCK : (op == call || op == tail || op == laf) ? SYM_FUNC
+                       : (op == la || extraData)                   ? SYM_DATA
+                                                                   : SYM_NONE;
+}
 
 inline u32 dbgKind(u32 aux, u32 k) { return (aux >> (4 * k)) & 15; }
 inline u32 dbgPieces(u32 aux) { return (aux >> 8) & 3; }

@@ -100,6 +100,16 @@ struct Sel : ISel {
   Vec<u32> npostReg;
   Sel(IRModule& m, IRFunc& fn, MFunc& out, ARM32& t) : ISel(m, fn, out), T(t) {
     tgt = &t;
+    spReg = SP;
+    slotOp = ADDI;
+    laOp = P_LA;
+    lafOp = P_LAF;
+    stLdW = LDR;
+    stStW = STR;
+    stLdF32 = VLDRS;
+    stStF32 = VSTRS;
+    stLdF64 = VLDRD;
+    stStF64 = VSTRD;
     vec = neonForms;
     nvec = countof(neonForms);
     if (T.ext & EXT_NEON)
@@ -446,43 +456,14 @@ struct Sel : ISel {
     putR(VMOVDRR, d, lo, hi);
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      if (isFloatTy(i->ty)) {
-        u32 d = newV(RC_FP);
-        fconst(d, i);
-        return d;
-      }
-      u32 t = newV();
-      li(t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      putFrame(ADDI, t, SP, (u32)i->imm);
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      if (i->op == ::Op::Global && M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      u32 t = newV();
-      putSym(i->op == ::Op::Func ? P_LAF : P_LA, t, (u32)i->imm);
-      return t;
-    }
-    default: return v(i);
-    }
-  }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a) && isFloatTy(a->ty) && isVreg(dst))
-      fconst(dst, a);
-    else if (isC(a) && !isFloatTy(a->ty))
-      li(dst, a->imm);
+  void selImm(u32 d, i64 v) override { li(d, v); }
+  void selFConst(u32 d, Inst* i) override {
+    if (!isVreg(d))
+      putMov(d, reg(i), i->ty != IT_F64);
     else
-      putMov(dst, reg(a), a->ty != IT_F64);
+      fconst(d, i);
   }
+  void selMov(u32 d, u32 s, u8 ty) override { putMov(d, s, ty != IT_F64); }
 
   // the product of a sum or difference that mla or mls takes: a
   // multiplication only it uses, in its block, not beside an immediate
@@ -853,17 +834,8 @@ struct Sel : ISel {
       return R0 + l.reg;
     return l.single && (l.reg & 1) ? S0 + l.reg : D0 + l.reg / 2;
   }
-  static u16 stackOp(u8 ty, bool load) {
-    return ty == IT_F32 || ty == IT_F16 ? (load ? VLDRS : VSTRS) : ty == IT_F64 ? (load ? VLDRD : VSTRD)
-                                                               : load           ? LDR
-                                                                                : STR;
-  }
   u32 abiArgBit(const ArgLoc& l) override { return argBit(l); }
-  u32 abiReg(Inst* a) override { return reg(a); }
-  void abiStoreArg(const ArgLoc& l, u32 val, u8 ty, bool) override { putS(stackOp(ty, false), SP, val, l.off); }
-  void abiMoveArg(const ArgLoc& l, u32 val, u8 ty, bool) override { putMov(argReg(l), val, ty != IT_F64); }
-  void abiMoveRet(u32 dst, const ArgLoc& l, u8 ty) override { putMov(dst, argReg(l), ty != IT_F64); }
-  u32 abiRetReg(const ArgLoc& l) override { return argReg(l); }
+  u32 abiArgReg(const ArgLoc& l) override { return argReg(l); }
   void call(Inst* i) { stdCall(i, P_CALL, P_CALLR); }
 
   bool tailOk(Inst* i) override { return true; }
@@ -950,19 +922,6 @@ struct Sel : ISel {
   }
 
   // the table holds the targets' offsets from its start
-  RIVR_NOINLINE void jumpTable(Inst* i) {
-    u32 t = newV(), e = newV(), q = newV();
-    putSym(P_LAB, t, table(i->bb));
-    MInst& ld = putR(LDR, e, t, reg(i->args[0]));
-    ld.base = 1;
-    ld.index = 2;
-    ld.shift = 2;
-    putR(ADDR, q, t, e);
-    MInst& j = putP(P_JR);
-    j.nu = 1;
-    j.r[0] = q;
-  }
-
   RIVR_NOINLINE void fop(Inst* i) {
     Inst* a = i->args[0];
     Inst* b = i->args.n > 1 ? i->args[1] : nullptr;
@@ -1371,16 +1330,7 @@ struct Sel : ISel {
     case ::Op::Slot:
     case ::Op::Global:
     case ::Op::Func: break;
-    case ::Op::Arg: {
-      const ArgLoc& l = paramLoc(i);
-      if (!l.stack) {
-        putMov(v(i), argReg(l), i->ty != IT_F64);
-        break;
-      }
-      MInst& m = putI(stackOp(i->ty, true), v(i), SP, l.off);
-      m.flags = MF_INARG;
-      break;
-    }
+    case ::Op::Arg: stdArg(i); break;
     case ::Op::CallRes: putMov(v(i), argReg(callSig(i->args[0]).rets[(u32)i->imm]), i->ty != IT_F64); break;
     case ::Op::Sp: putMov(v(i), SP, false); break;
     case ::Op::FAdd:
@@ -1684,7 +1634,7 @@ struct Sel : ISel {
       break;
     }
     case ::Op::CondBr: branch(i); break;
-    case ::Op::JumpTable: jumpTable(i); break;
+    case ::Op::JumpTable: stdJumpTable(i, {P_LAB, LDR, ADDR, P_JR, 0, 0, 0, JT_IDX}); break;
     case ::Op::Ret: stdRet(i, P_RET); break;
     default: fatal("internal: unexpected '%s' for this target", opName(i->op));
     }

@@ -426,27 +426,9 @@ void Alpha::schedInfo(const MInst& m, SchedInfo& s) {
     s.cls = OC_FADD;
 }
 
-MInst Alpha::spillLoad(u32 reg, u32 slot, u8 cls) {
-  MInst m = mI(cls == RC_FP ? LDT : LDQ, reg, SP, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
-}
-
-MInst Alpha::spillStore(u32 reg, u32 slot, u8 cls) {
-  MInst m = mS(cls == RC_FP ? STT : STQ, SP, reg, 0);
-  m.flags = MF_FRAME;
-  m.sym = slot;
-  return m;
-}
-
-bool Alpha::isCopy(const MInst& m, u32& d, u32& s) {
-  if (m.op != P_MV && m.op != P_FMV)
-    return false;
-  d = m.r[0];
-  s = m.r[1];
-  return true;
-}
+MInst Alpha::spillLoad(u32 reg, u32 slot, u8 cls) { return mFrameLd(cls == RC_FP ? LDT : LDQ, reg, SP, slot); }
+MInst Alpha::spillStore(u32 reg, u32 slot, u8 cls) { return mFrameSt(cls == RC_FP ? STT : STQ, SP, reg, slot); }
+bool Alpha::isCopy(const MInst& m, u32& d, u32& s) { return isCopyOp(m, d, s, P_MV, P_FMV); }
 
 static bool isStore(u16 op) { return op >= STB && op <= STT; }
 static bool isLoad(u16 op) { return op >= LDBU && op <= LDT; }
@@ -813,13 +795,7 @@ const char* Alpha::regName(u32 r, char* buf) {
 }
 
 u8 Alpha::symKind(u16 op) {
-  if (op == P_J || op == P_LAB || info[op].fmt == F_BR)
-    return SYM_BLOCK;
-  if (op == P_CALL || op == P_LAF || op == P_TAIL)
-    return SYM_FUNC;
-  if (op == P_LA)
-    return SYM_DATA;
-  return SYM_NONE;
+  return stdSymKind(op, op == P_J || op == P_LAB || info[op].fmt == F_BR, P_CALL, P_TAIL, P_LAF, P_LA);
 }
 
 // BRADDR for bsr; GPDISP from the ldah to its lda 4 bytes on; the gp

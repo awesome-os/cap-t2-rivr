@@ -16,7 +16,12 @@ struct Sel : ISel {
     Vec<u32> targets;
   };
   Vec<JtFix> jtFixes;
-  Sel(IRModule& m, IRFunc& fn, MFunc& out, u32 ext) : ISel(m, fn, out), exts(ext) {}
+  Sel(IRModule& m, IRFunc& fn, MFunc& out, u32 ext) : ISel(m, fn, out), exts(ext) {
+    spReg = R10;
+    slotOp = LASLOT;
+    laOp = LA;
+    lafOp = LAF;
+  }
 
   bool foldsSelect(Inst* c) override { return isCmp(c->op); }
   bool testsAnd(Inst*) override { return true; }
@@ -36,53 +41,21 @@ struct Sel : ISel {
       putU(LDDW, dst, imm);
   }
 
-  RIVR_NOINLINE u32 reg(Inst* i) {
-    switch (i->op) {
-    case ::Op::Const: {
-      u32 t = newV();
-      emitImm(t, i->imm);
-      return t;
-    }
-    case ::Op::Slot: {
-      u32 t = newV();
-      MInst m = mI(LASLOT, t, R10, 0);
-      m.flags = MF_FRAME;
-      m.sym = (u32)i->imm;
-      m.base = 1;
-      put(m);
-      return t;
-    }
-    case ::Op::Global:
-    case ::Op::Func: {
-      u32 t = newV();
-      MInst& m = putP(i->op == ::Op::Func ? LAF : LA);
-      m.nd = 1;
-      m.r[0] = t;
-      m.sym = (u32)i->imm;
-      return t;
-    }
-    default: return v(i);
-    }
+  void selImm(u32 d, i64 v) override { emitImm(d, v); }
+  u32 selSlot(u32 slot) override {
+    u32 t = newV();
+    MInst& m = putFrame(LASLOT, t, R10, slot);
+    m.base = 1;
+    return t;
   }
-
-  void copyTo(u32 dst, Inst* a) override {
-    if (isC(a))
-      emitImm(dst, a->imm);
-    else
-      putI(P_MV, dst, reg(a));
-  }
+  void selMov(u32 d, u32 s, u8) override { putI(P_MV, d, s); }
 
   bool dispOk(i64 d) override { return fits16(d); }
 
   RIVR_NOINLINE void addBase(MInst& m, Inst* a, u32 size) {
-    Addr r = address(a, size);
-    m.imm = r.disp;
-    if (r.slot >= 0) {
-      m.flags |= MF_FRAME;
-      m.sym = (u32)r.slot;
-    }
-    m.base = (u8)(m.nd + m.nu);
-    m.r[m.nd + m.nu++] = r.slot >= 0 ? R10 : reg(r.base);
+    u32 bi = m.nd + m.nu++;
+    placeAddr(address(a, size), m, bi, size);
+    m.base = (u8)bi;
   }
 
   RIVR_NOINLINE void load(Inst* i) {
@@ -418,7 +391,6 @@ struct Sel : ISel {
 
   static u32 bit(u32 p) { return 1u << p; }
   u32 abiArgBit(const ArgLoc& l) override { return bit(R1 + l.reg); }
-  u32 abiReg(Inst* a) override { return reg(a); }
   void abiStoreArg(const ArgLoc& l, u32 val, u8, bool) override {
     if (exts & EXT_KERNEL)
       fatal("bpf(+kernel): function call with more than 5 arguments not allowed by verifier");
@@ -461,11 +433,8 @@ struct Sel : ISel {
     switch (i->op) {
     case ::Op::Const:
     case ::Op::Slot:
-    case ::Op::Func: break;
-    case ::Op::Global:
-      if (M.globals[(u32)i->imm].tls)
-        fatal("TLS is not supported on this target");
-      break;
+    case ::Op::Func:
+    case ::Op::Global: break;
     case ::Op::Sp: putI(P_MV, v(i), R10); break;
     case ::Op::Arg: {
       const ArgLoc& l = paramLoc(i);
