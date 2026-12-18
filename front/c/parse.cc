@@ -182,10 +182,10 @@ struct CParser {
     tldouble = types.A.make<Type>();
     tldouble->kind = Type::Float;
     tldouble->bits = 128;
-    if (T.cc == CC_SYSV_X64) {
+    if (T.cc == CC_SYSV_X64 || T.cc == CC_AAPCS64) {
       CStruct* vs = A.make<CStruct>();
       vs->name = strtab.intern("__rivr_va_tag");
-      vs->size = 24;
+      vs->size = T.cc == CC_AAPCS64 ? 32 : 24;
       vs->align = 8;
       vs->state = 2;
       Vec<Field> fs;
@@ -202,16 +202,24 @@ struct CParser {
         mb.field = (i32)fs.n - 1;
         vs->members.push(mb);
       };
-      addF("gp_offset", types.tu32, 0);
-      addF("fp_offset", types.tu32, 4);
-      addF("overflow_arg_area", types.ptr(types.tu8), 8);
-      addF("reg_save_area", types.ptr(types.tu8), 16);
+      if (T.cc == CC_SYSV_X64) {
+        addF("gp_offset", types.tu32, 0);
+        addF("fp_offset", types.tu32, 4);
+        addF("overflow_arg_area", types.ptr(types.tu8), 8);
+        addF("reg_save_area", types.ptr(types.tu8), 16);
+      } else {
+        addF("__stack", types.ptr(types.tu8), 0);
+        addF("__gr_top", types.ptr(types.tu8), 8);
+        addF("__vr_top", types.ptr(types.tu8), 16);
+        addF("__gr_offs", types.ti32, 24);
+        addF("__vr_offs", types.ti32, 28);
+      }
       vs->fields = A.slice(fs);
       tvaTag = types.A.make<Type>();
       tvaTag->kind = Type::Struct;
       tvaTag->sd = vs;
       vs->ty = tvaTag;
-      tvalist = types.array(tvaTag, 1);
+      tvalist = T.cc == CC_AAPCS64 ? tvaTag : types.array(tvaTag, 1);
     } else {
       tvalist = types.ptr(types.tvoid);
     }
@@ -2189,9 +2197,15 @@ struct CParser {
       u8 bk = key();
       at++;
       expect(T_LPAREN);
-      if (T.cc != CC_SYSV_X64)
+      if (T.cc != CC_SYSV_X64 && T.cc != CC_AAPCS64)
         cError(l, "stdarg builtins are not supported on this target yet");
       auto vaPtr = [&](Expr* e) -> Expr* {
+        if (T.cc == CC_AAPCS64 && e->ty->plain() == tvaTag) {
+          taken(e);
+          Expr* a = mk(EK::AddrOf, types.ptr(tvaTag), e->loc);
+          a->a = e;
+          return a;
+        }
         e = rv(e);
         if (e->ty->plain() != types.ptr(tvaTag))
           cError(e->loc, "expected va_list");
@@ -2238,33 +2252,64 @@ struct CParser {
       expect(T_RPAREN);
       needComplete(ty, l);
       if (ty->plain() == tldouble) {
-        // System V AMD64 ABI 3.5.7: long double is passed in overflow_arg_area
-        // aligned to 16 bytes (16-byte slot).
+        // System V AMD64 ABI 3.5.7 / AAPCS64: long double is 16-byte aligned on stack.
         Type* pu8 = types.ptr(types.tu8);
+        u32 stkField = T.cc == CC_AAPCS64 ? 0u : 2u;
         Vec<Stmt*> ss;
         Var* pv = newVar(0, types.ptr(tvaTag), l);
         ss.push(let(pv, ap, l));
-        Expr* addr = cast(vaField(pv, 2), tintptr());
+        Expr* addr = cast(vaField(pv, stkField), tintptr());
         Expr* aligned = binary(T_AMP, binary(T_PLUS, addr, num(15, tintptr(), l), l), num(~15ull, tintptr(), l), l);
         Expr* next = cast(binary(T_PLUS, aligned, num(16, tintptr(), l), l), pu8);
-        ss.push(exprStmt(assign(vaField(pv, 2), next, l)));
+        ss.push(exprStmt(assign(vaField(pv, stkField), next, l)));
         return seq(ss, fnum(0, types.tf64, l));
       }
       noLongDouble(ty, l);
       if (ty->kind == Type::Struct || ty->kind == Type::Array)
         cError(l, "va_arg of aggregate type is not supported yet");
       bool isFp = ty->isFloat();
-      u32 offField = isFp ? 1 : 0;
-      i64 limit = isFp ? 160 : 40;
-      i64 step = isFp ? 16 : 8;
       Type* pu8 = types.ptr(types.tu8);
       Vec<Stmt*> ss;
       Var* pv = newVar(0, types.ptr(tvaTag), l);
       ss.push(let(pv, ap, l));
-      Var* ov = newVar(0, types.tu32, l);
-      ss.push(let(ov, vaField(pv, offField), l));
       Var* av = newVar(0, pu8, l);
       ss.push(let(av, nullptr, l));
+      if (T.cc == CC_AAPCS64) {
+        u32 offField = isFp ? 4 : 3;
+        u32 topField = isFp ? 2 : 1;
+        i64 step = isFp ? 16 : 8;
+        Var* ov = newVar(0, types.ti32, l);
+        ss.push(let(ov, vaField(pv, offField), l));
+        // then: a = p->top + (isize)o; p->offs = o + step;
+        Vec<Stmt*> th;
+        Expr* ptrAdd = mk(EK::Binary, pu8, l);
+        ptrAdd->op = T_PLUS;
+        ptrAdd->a = vaField(pv, topField);
+        ptrAdd->b = cast(nameOf(ov, l), tintptr());
+        th.push(exprStmt(assign(nameOf(av, l), ptrAdd, l)));
+        th.push(exprStmt(assign(vaField(pv, offField), binary(T_PLUS, nameOf(ov, l), num(step, types.ti32, l), l), l)));
+        // else: a = p->__stack; p->__stack = a + 8;
+        Vec<Stmt*> el;
+        el.push(exprStmt(assign(nameOf(av, l), vaField(pv, 0), l)));
+        Expr* ovAdd = mk(EK::Binary, pu8, l);
+        ovAdd->op = T_PLUS;
+        ovAdd->a = nameOf(av, l);
+        ovAdd->b = num(8, tintptr(), l);
+        el.push(exprStmt(assign(vaField(pv, 0), ovAdd, l)));
+        Stmt* ifs = mkS(SK::If, l);
+        ifs->e = binary(T_LT, nameOf(ov, l), num(0, types.ti32, l), l);
+        ifs->then_ = mkS(SK::Block, l);
+        ifs->then_->body = A.slice(th);
+        ifs->else_ = mkS(SK::Block, l);
+        ifs->else_->body = A.slice(el);
+        ss.push(ifs);
+        return seq(ss, deref(retype(nameOf(av, l), types.ptr(ty)), l));
+      }
+      u32 offField = isFp ? 1 : 0;
+      i64 limit = isFp ? 160 : 40;
+      i64 step = isFp ? 16 : 8;
+      Var* ov = newVar(0, types.tu32, l);
+      ss.push(let(ov, vaField(pv, offField), l));
       // then: a = p->reg_save_area + o; p->offset = o + step;
       Vec<Stmt*> th;
       Expr* ptrAdd = mk(EK::Binary, pu8, l);
@@ -2796,7 +2841,7 @@ struct CParser {
       x->defined = true;
     Type* ft = d.ty->elem;
     if (variadic(ft)) {
-      if (T.cc != CC_SYSV_X64)
+      if (T.cc != CC_SYSV_X64 && T.cc != CC_AAPCS64)
         cError(d.loc, "definitions of functions with '...' are not supported yet");
       f->variadic = true;
       Vec<Type*> fixed;

@@ -2714,7 +2714,7 @@ struct Lower {
     vaSave = nullptr;
     if (f->variadic) {
       u32 id = f->slots.n;
-      f->slots.push(Slot{176, 16});
+      f->slots.push(Slot{M.cc == CC_AAPCS64 ? 192u : 176u, 16});
       f->vaSaveSlot = id;
       vaSave = slotAt(id);
     }

@@ -2396,6 +2396,34 @@ struct Sel : ISel {
     case ::Op::Func: break;
     case ::Op::CallRes: putMov(v(i), argReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putI(ADDI, v(i), SP, 0); break;
+    case ::Op::VaStart: {
+      u32 ap = reg(i->args[0]), save = reg(i->args[1]);
+      u32 nInt = 0, nFp = 0;
+      for (const ArgLoc& l : f.abi.locs)
+        if (!l.stack) {
+          if (l.fp)
+            nFp = std::max(nFp, (u32)l.reg + 1);
+          else
+            nInt = std::max(nInt, (u32)l.reg + 1);
+        }
+      u32 ov = newV();
+      MInst& stk = putI(ADDI, ov, SP, f.abi.argStack);
+      stk.flags = MF_INARG;
+      putS(STRX, ap, ov, 0);
+      u32 gt = newV();
+      putI(ADDI, gt, save, 64);
+      putS(STRX, ap, gt, 8);
+      u32 vt = newV();
+      putI(ADDI, vt, save, 192);
+      putS(STRX, ap, vt, 16);
+      u32 go = newV();
+      li(cb->insts, go, -(i64)((8 - nInt) * 8));
+      putS(STRW, ap, go, 24);
+      u32 vo = newV();
+      li(cb->insts, vo, -(i64)((8 - nFp) * 16));
+      putS(STRW, ap, vo, 28);
+      break;
+    }
     case ::Op::Arg: {
       const ArgLoc& l = paramLoc(i);
       if (!l.stack)
@@ -2869,7 +2897,31 @@ struct Sel : ISel {
     }
   }
 
-  void entry() override { stdEntry(P_ENTRY); }
+  void entry() override {
+    u32 aux = 0;
+    for (ArgLoc& l : f.abi.locs)
+      if (!l.stack)
+        aux |= abiArgBit(l);
+    if (f.variadic && f.vaSaveSlot != ~0u) {
+      for (u32 k = 0; k < 8; k++) {
+        aux |= argBit(X0 + k);
+        aux |= argBit(V0 + k);
+      }
+    }
+    putP(P_ENTRY).aux = aux;
+    if (f.variadic && f.vaSaveSlot != ~0u) {
+      for (u32 k = 0; k < 8; k++) {
+        MInst& m = putS(STRX, SP, X0 + k, (i64)k * 8);
+        m.flags = MF_FRAME;
+        m.sym = f.vaSaveSlot;
+      }
+      for (u32 k = 0; k < 8; k++) {
+        MInst& m = putS(STRD, SP, V0 + k, 64 + (i64)k * 16);
+        m.flags = MF_FRAME;
+        m.sym = f.vaSaveSlot;
+      }
+    }
+  }
 };
 
 }  // namespace

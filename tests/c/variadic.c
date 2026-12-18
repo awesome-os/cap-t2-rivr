@@ -1,4 +1,4 @@
-// only: x86-64
+// only: x86-64 arm64
 // modes: obj jit
 /* variadic C definitions (stdarg.h), const-ptr array param, braced concat string, long double alignment */
 #include <float.h>
