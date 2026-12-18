@@ -124,6 +124,9 @@ struct Unroller {
         case Op::Pc:
         case Op::Fp:
         case Op::Bsp:
+        case Op::Alloca:
+        case Op::StackSave:
+        case Op::StackRestore:
         case Op::BuildError: return false;
         default: break;
         }

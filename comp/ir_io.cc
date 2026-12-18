@@ -250,7 +250,7 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
   f->nparams = c.u32v(f->nparams);
   f->retTy = c.u8b(f->retTy);
   u8 ffl = c.u8b((f->retVal ? 1 : 0) | (f->inlineHint ? 2 : 0) | (f->exported ? 4 : 0) |
-                 (f->cConv ? 8 : 0) | (f->sret ? 16 : 0));
+                 (f->cConv ? 8 : 0) | (f->sret ? 16 : 0) | (f->hasAlloca ? 32 : 0));
   if (!c.write) {
     c.chk(f->index == fi && f->retTy <= IT_VF16);
     f->retVal = (ffl & 1) != 0;
@@ -258,6 +258,7 @@ RIVR_NOINLINE void codecFunc(Codec& c, IRModule& M, u32 fi, u32 nfuncs, u32 ndbg
     f->exported = (ffl & 4) != 0;
     f->cConv = (ffl & 8) != 0;
     f->sret = (ffl & 16) != 0;
+    f->hasAlloca = (ffl & 32) != 0;
   }
   f->dbgRet = (i32)c.svar(f->dbgRet);
   if (!c.write && hasDbg)

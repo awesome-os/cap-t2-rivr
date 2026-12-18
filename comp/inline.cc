@@ -790,12 +790,12 @@ struct Inliner {
       if (gc <= SMALL || gc > SPEC_MAX)
         continue;
       u64 mask = 0, branches = 0, forwarded = 0, repeated = 0;
-      bool bsp = g->variadic;
+      bool bsp = g->variadic || g->hasAlloca;
       for (Block* b : g->blocks)
         for (Inst* i : b->insts) {
           if (i->dead)
             continue;
-          if (i->op == Op::Bsp)
+          if (i->op == Op::Bsp || i->op == Op::Alloca || i->op == Op::StackSave || i->op == Op::StackRestore)
             bsp = true;
           if (i->op == Op::CallInd && i->args.n && i->args[0]->op == Op::Arg && (u64)i->args[0]->imm < 64)
             mask |= 1ull << (u32)i->args[0]->imm;
@@ -966,12 +966,12 @@ struct Inliner {
     for (u32 gi = 0; gi < origN; gi++) {
       IRFunc* g = M.funcs[gi];
       if (rec[gi] || !internalCalls[gi] || inlineable[gi] || g->inlineHint || (M.hasMain && gi == M.mainIdx) ||
-          g->sret || g->variadic || g->abi.pop || g->abi.retTy.n > 1 || g->blocks.n < 3 || gCost[gi] <= SMALL)
+          g->sret || g->variadic || g->hasAlloca || g->abi.pop || g->abi.retTy.n > 1 || g->blocks.n < 3 || gCost[gi] <= SMALL)
         continue;
       bool hasBsp = false;
       for (Block* b : g->blocks)
         for (Inst* i : b->insts)
-          hasBsp |= !i->dead && i->op == Op::Bsp;
+          hasBsp |= !i->dead && (i->op == Op::Bsp || i->op == Op::Alloca || i->op == Op::StackSave || i->op == Op::StackRestore);
       if (hasBsp)
         continue;
       Block* b0 = g->blocks[0];
@@ -1004,7 +1004,8 @@ struct Inliner {
           if (i->dead)
             continue;
           if (i != ft && (i->op == Op::Call || i->op == Op::CallInd || i->op == Op::Syscall || i->op == Op::Slot ||
-                          i->op == Op::SlotEnd || i->op == Op::Phi || i->op == Op::Bsp || i->op == Op::Asm || isMemOp(i->op)))
+                          i->op == Op::SlotEnd || i->op == Op::Phi || i->op == Op::Bsp || i->op == Op::Asm ||
+                          i->op == Op::Alloca || i->op == Op::StackSave || i->op == Op::StackRestore || isMemOp(i->op)))
             return false;
           fc += instCost(M, i);
         }
@@ -1287,10 +1288,10 @@ struct Inliner {
     // functions that read their register stack frame (Op::Bsp) keep it
     Vec<u8> own;
     for (IRFunc* f : M.funcs) {
-      bool b = f->variadic;
+      bool b = f->variadic || f->hasAlloca;
       for (Block* x : f->blocks)
         for (Inst* i : x->insts)
-          b |= !i->dead && i->op == Op::Bsp;
+          b |= !i->dead && (i->op == Op::Bsp || i->op == Op::Alloca || i->op == Op::StackSave || i->op == Op::StackRestore);
       own.push(b);
     }
     Vec<u8> isLeaf;

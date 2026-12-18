@@ -132,7 +132,10 @@ static constexpr char opNames[] =
     "fp\0"
     "atomic_rmw\0"
     "atomic_cmpxchg\0"
-    "vastart\0";
+    "vastart\0"
+    "alloca\0"
+    "stacksave\0"
+    "stackrestore\0";
 static_assert(countStrs(opNames) == (u32)Op::COUNT, "opNames out of sync");
 
 const char* opName(Op o) { return nthStr(opNames, (int)o); }
@@ -504,7 +507,8 @@ Inst* IRFunc::newInst(Op op, u8 ty, Block* bb, const Loc& loc) {
   i->ty = ty;
   i->id = nextId++;
   realIds += op != Op::DbgValue;
-  writerGen += isCall(op) || op == Op::Syscall || op == Op::Asm || isMemOp(op) || op == Op::Slot || op == Op::Global;
+  writerGen += isCall(op) || op == Op::Syscall || op == Op::Asm || isMemOp(op) || op == Op::Slot || op == Op::Global ||
+               op == Op::Alloca || op == Op::StackSave || op == Op::StackRestore;
   i->bb = bb;
   i->loc = loc;
   return i;

@@ -2213,6 +2213,25 @@ struct Sel : ISel {
     }
     case ::Op::CallRes: putMov(v(i), argReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putMov(v(i), R1); break;
+    case ::Op::Alloca: {
+      i64 hdr = alignUp((i64)(w32 ? 8 : 32) + mf.outArgs, 16);
+      u32 t = newV(), sz = newV(), bc = newV();
+      putI(ADDI, t, reg(a), 15 + hdr);
+      putMaskRot(sz, t, 4, (w32 ? 32 : 64) - 4);
+      putI(w32 ? LWZ : LD, bc, R1, 0);
+      putR(SUBF, R1, sz, R1);
+      putS(w32 ? STW : STD, R1, bc, 0);
+      putI(ADDI, v(i), R1, hdr);
+      break;
+    }
+    case ::Op::StackSave: putMov(v(i), R1); break;
+    case ::Op::StackRestore: {
+      u32 bc = newV();
+      putI(w32 ? LWZ : LD, bc, R1, 0);
+      putMov(R1, reg(a));
+      putS(w32 ? STW : STD, R1, bc, 0);
+      break;
+    }
     case ::Op::AtomicRmw: {
       if (i->imm == 0xf0) {
         MInst& m = putP(ATOMIC_RMW);
@@ -2660,6 +2679,17 @@ struct Sel : ISel {
 }  // namespace
 
 void PPC::isel(IRModule& m, IRFunc& f, MFunc& mf) {
+  if (f.hasAlloca) {
+    Vec<u32>& o = mf.order[RC_INT];
+    if (!o.n)
+      for (u32 r : ri.order[RC_INT])
+        o.push(r);
+    u32 k = 0;
+    for (u32 r : o)
+      if (r != R31)
+        o[k++] = r;
+    o.resize(k);
+  }
   Sel s(m, f, mf, *this, w32 && this->pic);
   s.run();
 }

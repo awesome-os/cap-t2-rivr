@@ -350,7 +350,7 @@ ARM::ARM(bool macos, bool krnl) {
                                  19, 20, 21, 22, 23, 24, 25, 26, 27, 28};
   initRegs(RC_INT, order, countof(order), 0, X16, X17, 3);
   setRange(ri.callerSaved, 0, 17);
-  setRange(ri.calleeSaved, 19, 28);
+  setRange(ri.calleeSaved, 19, 29);
   // v16..v29 temporaries, v0..v7 arguments, d8..d15 callee saved
   static constexpr u8 forder[] = {16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
                                   7, 6, 5, 4, 3, 2, 1, 0, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -1154,6 +1154,16 @@ void ARM::finalize(MFunc& f) {
   for (MSlot& s : f.slots)
     if (!s.size && s.align >= 16)
       s.offset = nVec++;
+  if (f.hasAlloca) {
+    f.usedRegs.set(X29);
+    for (MBlock& b : f.blocks)
+      for (MInst& m : b.insts)
+        if ((m.flags & (MF_FRAME | MF_INARG)) && !(m.flags & MF_DBG)) {
+          u32 base = m.nd == 0 ? 0u : (u32)m.nd;
+          if (base < (u32)m.nd + m.nu && m.r[base] == SP)
+            m.r[base] = X29;
+        }
+  }
   FrameSpec spec;
   spec.sp = SP;
   spec.nPhys = NPHYS;
@@ -1263,6 +1273,15 @@ void ARM::finalize(MFunc& f) {
     b.insts = std::move(out);
   }
   if (!nVec) {
+    if (f.hasAlloca) {
+      if (fr.need.n)
+        fr.need[0] = 1;
+      Vec<MInst> pro, epi;
+      markCfiCfaReg(pushI(pro, ADDI, X29, SP, 0), dwarfReg(X29), fr.F);
+      markCfiCfaReg(pushI(epi, ADDI, SP, X29, 0), dwarfReg(SP), fr.F);
+      emitStandardFrame(f, fr, StdFrameOps{ADDI, STRX, LDRX, STRD, LDRD, STRX, LDRX, P_RET, P_TAIL, SP, X30, true}, &pro, &epi);
+      return;
+    }
     emitStandardFrame(f, fr, StdFrameOps{ADDI, STRX, LDRX, STRD, LDRD, STRX, LDRX, P_RET, P_TAIL, SP, X30, true});
     return;
   }

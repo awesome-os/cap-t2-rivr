@@ -2199,6 +2199,15 @@ void ISel::run() {
   mf.nparams = f.nparams;
   mf.line = f.loc.line;
   mf.file = f.loc.file;
+  mf.hasAlloca = f.hasAlloca;
+  if (mf.hasAlloca)
+    for (Block* b : f.blocks)
+      for (Inst* i : b->insts)
+        if (!i->dead && (i->op == Op::Call || i->op == Op::CallInd)) {
+          u32 st = callSig(i).argStack;
+          if (st > mf.outArgs)
+            mf.outArgs = st;
+        }
   // jump tables follow the code
   tables.resize(f.blocks.n);
   u32 nb = f.blocks.n;

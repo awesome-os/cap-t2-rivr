@@ -3918,6 +3918,20 @@ struct Sel : ISel {
     case ::Op::Func: break;
     case ::Op::CallRes: retCopy(v(i), callSig(i->args[0]).rets[(u32)i->imm], i->ty); break;
     case ::Op::Sp: putMov(v(i), RSP); break;
+    case ::Op::Alloca: {
+      u32 out = (mf.outArgs + 15) & ~15u;
+      u32 sz = newV();
+      putMov(sz, reg(a));
+      put2i(ADDI, sz, 15 + (i64)out);
+      put2i(ANDI, sz, -16);
+      put2(SUB, RSP, sz);
+      putMov(v(i), RSP);
+      if (out)
+        put2i(ADDI, v(i), out);
+      break;
+    }
+    case ::Op::StackSave: putMov(v(i), RSP); break;
+    case ::Op::StackRestore: putMov(RSP, reg(a)); break;
     case ::Op::AtomicRmw: {
       if (i->imm == 0xf0) {
         putP(MFENCE);
@@ -5388,6 +5402,17 @@ void X86::isel(IRModule& m, IRFunc& f, MFunc& mf) {
   s.nvec = mm ? NVEC - NSSEF : NVEC - N3DNOW;
   s.initMuxFold();
   s.findLoops();
+  if (f.hasAlloca) {
+    Vec<u32>& o = mf.order[RC_INT];
+    if (!o.n)
+      for (u32 r : ri.order[RC_INT])
+        o.push(r);
+    u32 k = 0;
+    for (u32 r : o)
+      if (r != RBP)
+        o[k++] = r;
+    o.resize(k);
+  }
   s.run();
   if (s.pcb)
     placePcBase(f, mf, s.pcb);

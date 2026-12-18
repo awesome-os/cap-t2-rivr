@@ -2179,6 +2179,21 @@ void X86::finalize(MFunc& f) {
       maxSlotAlign = s.align;
   }
   off = alignUp(off, W);
+  if (f.hasAlloca) {
+    f.usedRegs.set(RBP);
+    for (MBlock& b : f.blocks)
+      for (MInst& m : b.insts)
+        if ((m.flags & (MF_FRAME | MF_INARG)) && !(m.flags & MF_DBG)) {
+          if (m.op == ST64 || m.op == ST32 || m.op == ST16 || m.op == ST8) {
+            if (m.nu && m.r[0] == RSP)
+              m.r[0] = RBP;
+          } else {
+            for (u32 j = m.nd; j < (u32)m.nd + m.nu; j++)
+              if (m.r[j] == RSP)
+                m.r[j] = RBP;
+          }
+        }
+  }
   Vec<Pair<u32, i64>> saved;
   for (u32 r = 0; r < 16; r++)
     if (ri.calleeSaved.has(r) && f.usedRegs.has(r)) {
@@ -2207,6 +2222,8 @@ void X86::finalize(MFunc& f) {
     for (auto& s : savedX)
       regs.set(s.first);
     frameNeed(f, *this, regs, need);
+    if (f.hasAlloca && need.n)
+      need[0] = 1;
   }
 
   patchFrame(f, F, MF_HERE | MF_DBG | MF_DATA | MF_PCREL);
@@ -2240,10 +2257,24 @@ void X86::finalize(MFunc& f) {
       p.coff = cfa;
     }
     probe(local);
-    if (local) {
+    if (local)
       markCfiDef(push2i(pro, SUBI, RSP, local), F + W);
-      markCfiDef(push2i(epi, ADDI, RSP, local), W + (i64)saved.n * W);
+    if (f.hasAlloca) {
+      MInst& mv = pushP(pro, P_MV);
+      mv.nd = 1;
+      mv.nu = 1;
+      mv.r[0] = RBP;
+      mv.r[1] = RSP;
+      markCfiCfaReg(mv, dwarfReg(RBP), F + W);
+      MInst& rmv = pushP(epi, P_MV);
+      rmv.nd = 1;
+      rmv.nu = 1;
+      rmv.r[0] = RSP;
+      rmv.r[1] = RBP;
+      markCfiCfaReg(rmv, dwarfReg(RSP), F + W);
     }
+    if (local)
+      markCfiDef(push2i(epi, ADDI, RSP, local), W + (i64)saved.n * W);
     for (u32 k = saved.n; k-- > 0;) {
       MInst& p = pushP(epi, POP);
       p.nd = 1;
@@ -2264,6 +2295,20 @@ void X86::finalize(MFunc& f) {
     MInst& m = pushSt(pro, MOVDQU_ST, RSP, s.first, s.second);
     m.aux = xaux;
     markCfiSave(m, dwarfReg(s.first), s.second - F - W);
+  }
+  if (f.hasAlloca) {
+    MInst& mv = pushP(pro, P_MV);
+    mv.nd = 1;
+    mv.nu = 1;
+    mv.r[0] = RBP;
+    mv.r[1] = RSP;
+    markCfiCfaReg(mv, dwarfReg(RBP), F + W);
+    MInst& rmv = pushP(epi, P_MV);
+    rmv.nd = 1;
+    rmv.nu = 1;
+    rmv.r[0] = RSP;
+    rmv.r[1] = RBP;
+    markCfiCfaReg(rmv, dwarfReg(RSP), F + W);
   }
   for (auto& s : savedX) {
     MInst& m = pushLd(epi, MOVDQU_LD, s.first, RSP, s.second);

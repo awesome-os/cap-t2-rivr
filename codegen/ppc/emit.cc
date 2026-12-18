@@ -919,6 +919,16 @@ void PPC::finalize(MFunc& f) {
       for (u32 j = 0; j < (u32)m.nd + m.nu; j++)
         if (m.r[j] == F31)
           f.usedRegs.set(F31);
+  if (f.hasAlloca) {
+    f.usedRegs.set(R31);
+    for (MBlock& b : f.blocks)
+      for (MInst& m : b.insts)
+        if ((m.flags & (MF_FRAME | MF_INARG)) && !(m.flags & MF_DBG)) {
+          u32 base = m.nd == 0 ? 0u : (u32)m.nd;
+          if (base < (u32)m.nd + m.nu && m.r[base] == R1)
+            m.r[base] = R31;
+        }
+  }
   FrameSpec spec;
   spec.sp = R1;
   spec.nPhys = NPHYS;
@@ -950,6 +960,8 @@ void PPC::finalize(MFunc& f) {
   }
   if (!F)
     return;
+  if (f.hasAlloca && fr.need.n)
+    fr.need[0] = 1;
   i64 lrOff = w32 ? 4 : 16;
   Vec<MInst> pro, epi;
   if (f.hasCalls) {
@@ -962,6 +974,10 @@ void PPC::finalize(MFunc& f) {
   markCfiDef(pushS(pro, w32 ? STWU : STDU, R1, R1, -F), F);
   for (auto& s : fr.saved)
     saveReg(pro, s.first, s.second, F, false);
+  if (f.hasAlloca) {
+    markCfiCfaReg(pushI(pro, P_MV, R31, R1, 0), dwarfReg(R31), F);
+    markCfiCfaReg(pushI(epi, P_MV, R1, R31, 0), dwarfReg(R1), F);
+  }
   for (auto& s : fr.saved)
     saveReg(epi, s.first, s.second, F, true);
   markCfiDef(pushI(epi, ADDI, R1, R1, F), 0);

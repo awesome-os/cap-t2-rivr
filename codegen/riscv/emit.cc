@@ -1351,28 +1351,35 @@ void RISCV::finalize(MFunc& f) {
       if (f.slots[s].scalable && used[s])
         f.slots[s].offset = units += regs;
   }
-  if (units) {
+  if (units || f.hasAlloca) {
     f.usedRegs.set(S0);
     for (MBlock& b : f.blocks)
       for (MInst& m : b.insts)
-        if ((m.flags & (MF_FRAME | MF_INARG)) && !(m.flags & MF_DBG))
-          for (u32 j = 0; j < (u32)m.nd + m.nu; j++)
-            if (m.r[j] == SP)
-              m.r[j] = S0;
+        if ((m.flags & (MF_FRAME | MF_INARG)) && !(m.flags & MF_DBG)) {
+          u32 base = m.nd == 0 ? 0u : (u32)m.nd;
+          if (base < (u32)m.nd + m.nu && m.r[base] == SP)
+            m.r[base] = S0;
+        }
   }
   FrameResult fr;
   layoutFrame(f, spec, fr);
+  if (f.hasAlloca && fr.need.n)
+    fr.need[0] = 1;
   Vec<MInst> pro, epi;
-  if (units) {
+  if (units || f.hasAlloca) {
     // s0 = the stack pointer of the fixed frame, then units * vlenb and the outgoing arguments below it
     markCfiCfaReg(pushI(pro, ADDI, S0, SP, 0), dwarfReg(S0), fr.F);
-    pushI(pro, CSRR_VLENB, T6, ZERO, (i64)0xC22 - 4096);
-    pushI(pro, ADDI, T2, ZERO, units);
-    pushR(pro, MUL, T6, T6, T2);
-    pushR(pro, SUB, SP, SP, T6);
-    if (u32 out = (f.outArgs + 15) & ~15u)
-      pushI(pro, ADDI, SP, SP, -(i64)out);
+    if (units) {
+      pushI(pro, CSRR_VLENB, T6, ZERO, (i64)0xC22 - 4096);
+      pushI(pro, ADDI, T2, ZERO, units);
+      pushR(pro, MUL, T6, T6, T2);
+      pushR(pro, SUB, SP, SP, T6);
+      if (u32 out = (f.outArgs + 15) & ~15u)
+        pushI(pro, ADDI, SP, SP, -(i64)out);
+    }
     markCfiCfaReg(pushI(epi, ADDI, SP, S0, 0), dwarfReg(SP), fr.F);
+  }
+  if (units) {
     for (MBlock& b : f.blocks) {
       Vec<MInst> out;
       for (MInst& m : b.insts) {

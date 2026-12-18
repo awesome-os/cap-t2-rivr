@@ -2398,6 +2398,22 @@ struct Sel : ISel {
     case ::Op::Func: break;
     case ::Op::CallRes: putMov(v(i), argReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putI(ADDI, v(i), SP, 0); break;
+    case ::Op::Alloca: {
+      u32 out = (mf.outArgs + 15) & ~15u;
+      u32 t = newV(), sz = newV(), sp = newV();
+      putI(ADDI, t, reg(a), 15 + (i64)out);
+      putI(ANDI, sz, t, logImm(~15ull, false));
+      putI(ADDI, sp, SP, 0);
+      putR(SUB, sp, sp, sz);
+      putI(ADDI, SP, sp, 0);
+      if (out)
+        putI(ADDI, v(i), sp, out);
+      else
+        putMov(v(i), sp);
+      break;
+    }
+    case ::Op::StackSave: putI(ADDI, v(i), SP, 0); break;
+    case ::Op::StackRestore: putI(ADDI, SP, reg(a), 0); break;
     case ::Op::AtomicRmw: {
       if (i->imm == 0xf0) {
         MInst& m = putP(ATOMIC_RMW);
@@ -2972,6 +2988,17 @@ void ARM::isel(IRModule& m, IRFunc& f, MFunc& mf) {
       mf.order[RC_FP].push(V0 + r);
     for (u32 r = 8; r < 16; r++)
       mf.order[RC_FP].push(V0 + r);
+  }
+  if (f.hasAlloca) {
+    Vec<u32>& o = mf.order[RC_INT];
+    if (!o.n)
+      for (u32 r : ri.order[RC_INT])
+        o.push(r);
+    u32 k = 0;
+    for (u32 r : o)
+      if (r != X29)
+        o[k++] = r;
+    o.resize(k);
   }
   Sel s(m, f, mf, ext);
   s.tgt = this;

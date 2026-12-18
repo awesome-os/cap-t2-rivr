@@ -213,6 +213,7 @@ struct MFunc {
   Vec<MSlot> slots;
   u32 outArgs = 0;
   bool hasCalls = false;
+  bool hasAlloca = false;         // dynamic stack allocation (Op::Alloca): forces a frame pointer
   bool scalableSlots = false;     // spill slots sized at run time (Target::reserveScalable done)
   RegSet window;                  // registers whose first use saves a register window for all (SPARC leaf functions)
   u8 size = 0;                    // 1: -Os, 2: -Oz: no alignment padding

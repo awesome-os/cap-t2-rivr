@@ -2122,6 +2122,20 @@ struct Sel : ISel {
     case ::Op::Func: break;
     case ::Op::CallRes: putMov(v(i), argReg(callSig(i->args[0]).rets[(u32)i->imm])); break;
     case ::Op::Sp: putMov(v(i), SP); break;
+    case ::Op::Alloca: {
+      u32 out = (mf.outArgs + 15) & ~15u;
+      u32 t = newV(), sz = newV();
+      putI(ADDI, t, reg(a), 15 + (i64)out);
+      putI(ANDI, sz, t, -16);
+      putR(SUB, SP, SP, sz);
+      if (out)
+        putI(ADDI, v(i), SP, out);
+      else
+        putMov(v(i), SP);
+      break;
+    }
+    case ::Op::StackSave: putMov(v(i), SP); break;
+    case ::Op::StackRestore: putMov(SP, reg(a)); break;
     case ::Op::AtomicRmw: {
       if (i->imm == 0xf0) {
         MInst& m = putP(ATOMIC_RMW);
@@ -3110,6 +3124,17 @@ void RISCV::isel(IRModule& m, IRFunc& f, MFunc& mf) {
     for (u32 r = step; r < 32; r += step)
       if (r != 16 && r != 24)  // the scratch registers
         mf.order[RC_VEC].push(V0 + r);
+  }
+  if (f.hasAlloca) {
+    Vec<u32>& o = mf.order[RC_INT];
+    if (!o.n)
+      for (u32 r : ri.order[RC_INT])
+        o.push(r);
+    u32 k = 0;
+    for (u32 r : o)
+      if (r != S0)
+        o[k++] = r;
+    o.resize(k);
   }
   s.run();
   if (s.usesVxrm && mf.blocks.n) {

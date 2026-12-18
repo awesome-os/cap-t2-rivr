@@ -396,6 +396,27 @@ struct Lower {
     }
     if (e->builtin == BI_STACK_POINTER || e->builtin == BI_PROGRAM_COUNTER)
       return emit(e->builtin == BI_STACK_POINTER ? Op::Sp : Op::Pc);
+    if (e->builtin == BI_ALLOCA) {
+      Inst* n = rval(e->args[0]);
+      if (n->ty == IT_I64)
+        n = emit(Op::Trunc64, n);
+      f->hasAlloca = true;
+      memSync();
+      return emit(Op::Alloca, n);
+    }
+    if (e->builtin == BI_STACK_SAVE) {
+      f->hasAlloca = true;
+      return emit(Op::StackSave);
+    }
+    if (e->builtin == BI_STACK_RESTORE) {
+      Inst* sp = rval(e->args[0]);
+      f->hasAlloca = true;
+      memSync();
+      mem.clear();
+      Inst* s = emit(Op::StackRestore, sp);
+      s->ty = IT_VOID;
+      return nullptr;
+    }
     // flushes the register stack or windows; the backing store (IA-64) or 0
     if (e->builtin == BI_REGISTER_STACK)
       return M.regStack ? emit(Op::Bsp) : cnst(0);
