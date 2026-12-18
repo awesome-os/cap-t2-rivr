@@ -1,0 +1,11 @@
+// inlining's devirtualization step simplified the caller and left the dead
+// instructions in their blocks (printf's sink calls, --verify-ir)
+// flags: -O3 --verify-ir
+fn u32 f(u16 a) return (a as u32) >> 3;
+
+fn main() {
+    u64 h = 0;
+    for (isize i = 0; i < 100; i += 1)
+        h = (h ^ (f(i as u16) as u64)) * 1099511628211;
+    printf("%u\n", h);
+}

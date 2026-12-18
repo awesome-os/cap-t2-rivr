@@ -1353,6 +1353,7 @@ struct Inliner {
               opt.changed = false;
               opt.simplify();
             }
+            cleanup = true;
             costs[fi] = cost(M, f);
             for (Inst* ic : indCalls)
               if (!ic->dead && ic->bb->reachable && ic->op == Op::Call && comp[(u32)ic->imm] != comp[fi] &&
