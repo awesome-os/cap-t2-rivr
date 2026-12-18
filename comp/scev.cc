@@ -35,10 +35,16 @@ bool constScale(const Inst* e, Inst*& inner, i64& fac, u32 maxSh, bool commMul, 
 RIVR_NOINLINE Inst* peelConst(Inst* x, i64& off) {
   for (u32 d = 0; d < 8 && x->op == Op::Add; d++)
     if (isConst(x->args[1])) {
-      off += x->args[1]->imm;
+      i64 n;
+      if (__builtin_add_overflow(off, x->args[1]->imm, &n))
+        break;
+      off = n;
       x = x->args[0];
     } else if (isConst(x->args[0])) {
-      off += x->args[0]->imm;
+      i64 n;
+      if (__builtin_add_overflow(off, x->args[0]->imm, &n))
+        break;
+      off = n;
       x = x->args[1];
     } else
       break;
@@ -63,23 +69,29 @@ RIVR_NOINLINE ScaledAddr decomposeScaledAddr(Inst* a, bool allowUnscaled) {
           ok = false;
           break;
         }
-        extra += (i64)((u64)c << sh);
+        i64 term = (i64)((u64)c << sh), nextExtra;
+        if (__builtin_add_overflow(extra, term, &nextExtra)) {
+          ok = false;
+          break;
+        }
+        extra = nextExtra;
       } else
         break;
     if (ok && !sh && allowUnscaled) {
       i64 c = 0;
       ix = peelConst(ix, c);
-      if (c < -(1ll << 20) || c > (1ll << 20))
+      if (c < -(1ll << 20) || c > (1ll << 20) || __builtin_add_overflow(extra, c, &extra))
         ok = false;
-      else
-        extra += c;
     }
     if (ok && (sh || allowUnscaled)) {
-      r.base = b;
-      r.idx = ix;
-      r.sh = sh;
-      r.off += extra;
-      return r;
+      i64 totalOff;
+      if (!__builtin_add_overflow(r.off, extra, &totalOff)) {
+        r.base = b;
+        r.idx = ix;
+        r.sh = sh;
+        r.off = totalOff;
+        return r;
+      }
     }
   }
   r.base = a;

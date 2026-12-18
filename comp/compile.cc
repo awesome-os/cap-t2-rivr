@@ -1299,6 +1299,225 @@ RIVR_NOINLINE static void emitDataSections(IRModule& M, Target& T, const Compile
     desc(r.skind, r.sym);
 }
 
+// Bottom-up interprocedural isConst / isPure inference over private functions
+// using Tarjan's SCC algorithm (callees before callers).
+RIVR_NOINLINE static void inferPureConst(IRModule& M, const Vec<u8>& done) {
+  u32 nf = M.funcs.n;
+  if (!nf)
+    return;
+  Vec<Vec<u32>> adj;
+  adj.resize(nf);
+  for (u32 fi = 0; fi < nf; fi++) {
+    IRFunc* f = M.funcs[fi];
+    if (!done[fi] || f->exported || !f->blocks.n)
+      continue;
+    for (Block* b : f->blocks)
+      for (Inst* i : b->insts)
+        if (!i->dead && i->op == Op::Call && (u64)i->imm < nf)
+          adj[fi].push((u32)i->imm);
+  }
+  Vec<u32> idx, low, st, sccId;
+  Vec<u8> onSt;
+  idx.assign(nf, 0);
+  low.assign(nf, 0);
+  onSt.assign(nf, 0);
+  sccId.assign(nf, ~0u);
+  u32 nextIdx = 1, curScc = 0;
+  Vec<u32> comp;
+  Vec<u8> bcolor;
+  auto hasCycle = [&](IRFunc* f) -> bool {
+    u32 nb = f->blocks.n;
+    for (u32 k = 0; k < nb; k++)
+      f->blocks[k]->id = k;
+    bcolor.assign(nb, 0);
+    auto dfsB = [&](auto& self, Block* b) -> bool {
+      bcolor[b->id] = 1;
+      for (Block* s : b->succs) {
+        if (bcolor[s->id] == 1)
+          return true;
+        if (!bcolor[s->id] && self(self, s))
+          return true;
+      }
+      bcolor[b->id] = 2;
+      return false;
+    };
+    return dfsB(dfsB, f->blocks[0]);
+  };
+  auto safeInBounds = [&](IRFunc* f, Inst* ad, u32 sz, bool allowRO) -> bool {
+    if (!sz)
+      return false;
+    i64 off = 0;
+    Inst* base = addrBase(ad, off);
+    if (off < 0)
+      return false;
+    if (base->op == Op::Slot)
+      return (u64)off + sz <= f->slots[(u32)base->imm].size;
+    if (allowRO && readOnlyObject(M, base))
+      return (u64)off + sz <= M.globals[(u32)base->imm].size;
+    return false;
+  };
+  auto processScc = [&]() {
+    u32 sid = curScc++;
+    for (u32 fi : comp)
+      sccId[fi] = sid;
+    bool rec = comp.n > 1;
+    if (!rec) {
+      u32 fi = comp[0];
+      for (u32 cal : adj[fi])
+        if (cal == fi) {
+          rec = true;
+          break;
+        }
+    }
+    bool allPure = true, allConst = !rec;
+    for (u32 fi : comp) {
+      IRFunc* f = M.funcs[fi];
+      if (!done[fi] || f->exported || !f->blocks.n) {
+        allPure = false;
+        allConst = false;
+        break;
+      }
+      if (allConst && hasCycle(f))
+        allConst = false;
+      for (Block* b : f->blocks) {
+        for (Inst* i : b->insts) {
+          if (i->dead || i->op == Op::DbgValue || i->op == Op::SlotEnd || i->op == Op::Prefetch)
+            continue;
+          if (i->vol) {
+            allPure = false;
+            allConst = false;
+            break;
+          }
+          Op o = i->op;
+          if (o == Op::Ret) {
+            if (i->imm == RET_NEVER) {
+              allPure = false;
+              allConst = false;
+              break;
+            }
+            continue;
+          }
+          if (o == Op::Br || o == Op::CondBr || o == Op::Switch || o == Op::JumpTable || o == Op::CountSet ||
+              o == Op::CountBr || o == Op::Phi || o == Op::Arg || o == Op::Const || o == Op::Slot ||
+              o == Op::Global || o == Op::Func || o == Op::CallRes)
+            continue;
+          if (o == Op::Load) {
+            if (allConst && !safeInBounds(f, i->args[0], i->size, true))
+              allConst = false;
+            continue;
+          }
+          if (o == Op::VLoad) {
+            allConst = false;
+            continue;
+          }
+          if (o == Op::Store) {
+            Inst* obj = addrObject(i->args[0]);
+            if (!obj || obj->op != Op::Slot) {
+              allPure = false;
+              allConst = false;
+              break;
+            }
+            if (allConst && !safeInBounds(f, i->args[0], i->size, false))
+              allConst = false;
+            continue;
+          }
+          if (o == Op::VStore || o == Op::MemCopy || o == Op::MemSet) {
+            Inst* obj = addrObject(i->args[0]);
+            if (!obj || obj->op != Op::Slot) {
+              allPure = false;
+              allConst = false;
+              break;
+            }
+            allConst = false;
+            continue;
+          }
+          if (o == Op::Call) {
+            if ((u64)i->imm >= nf) {
+              allPure = false;
+              allConst = false;
+              break;
+            }
+            u32 gi = (u32)i->imm;
+            if (sccId[gi] == sid) {
+              allConst = false;
+              continue;
+            }
+            IRFunc* g = M.funcs[gi];
+            if (!g->isPure && !g->isConst) {
+              allPure = false;
+              allConst = false;
+              break;
+            }
+            if (!g->isConst)
+              allConst = false;
+            continue;
+          }
+          if (o >= Op::DivS && o <= Op::RemU) {
+            if (allConst) {
+              Inst* d = i->args[1];
+              u32 w = i->imm ? (u32)i->imm : M.wordBits;
+              u64 m = w >= 64 ? ~0ull : (1ull << w) - 1;
+              u64 dv = d->op == Op::Const ? (u64)d->imm & m : 0;
+              if (d->op != Op::Const || !dv || ((o == Op::DivS || o == Op::RemS) && dv == m))
+                allConst = false;
+            }
+            continue;
+          }
+          if ((o == Op::Clz || o == Op::Ctz) && i->sign) {
+            allConst = false;
+            continue;
+          }
+          if (!isPure(o)) {
+            allPure = false;
+            allConst = false;
+            break;
+          }
+        }
+        if (!allPure)
+          break;
+      }
+      if (!allPure)
+        break;
+    }
+    if (allPure)
+      for (u32 fi : comp) {
+        M.funcs[fi]->isPure = true;
+        if (allConst)
+          M.funcs[fi]->isConst = true;
+      }
+  };
+  auto tarjan = [&](auto& self, u32 v) -> void {
+    idx[v] = low[v] = nextIdx++;
+    st.push(v);
+    onSt[v] = 1;
+    for (u32 w : adj[v]) {
+      if (!idx[w]) {
+        self(self, w);
+        if (low[w] < low[v])
+          low[v] = low[w];
+      } else if (onSt[w]) {
+        if (idx[w] < low[v])
+          low[v] = idx[w];
+      }
+    }
+    if (low[v] == idx[v]) {
+      comp.clear();
+      for (;;) {
+        u32 w = st.back();
+        st.pop();
+        onSt[w] = 0;
+        comp.push(w);
+        if (w == v)
+          break;
+      }
+      processScc();
+    }
+  };
+  for (u32 fi = 0; fi < nf; fi++)
+    if (!idx[fi] && done[fi] && !M.funcs[fi]->exported && M.funcs[fi]->blocks.n)
+      tarjan(tarjan, fi);
+}
+
 void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& opt, IRModule& M, Obj& o) {
   // the syntax tree is freed by the exit, with --free-at-exit on return
   Module& m = *new Module;
@@ -1440,6 +1659,8 @@ void compile(const Vec<const char*>& inputs, Target& T, const CompileOptions& op
         legalize(M, f);
     verifyIR(M, opt, "legalize", &done);
   }
+  if (opt.optLevel)
+    inferPureConst(M, done);
   if (T.gpWindow && opt.startStub && M.hasMain && !opt.object)
     nearGlobals(M, T, done, o);
   // Fuse optimize -> expand -> isel -> releaseBody -> emit per function so

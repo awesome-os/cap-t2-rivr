@@ -48,7 +48,7 @@ struct Promoter {
       size = u->size;
     } else
       return false;
-    if (isVecTy(ty) || ty == IT_F16)
+    if (isVecTy(ty) || ty == IT_F16 || ty == IT_F128)
       return false;
     if (a.ty == IT_VOID) {
       a.ty = ty;
@@ -190,6 +190,14 @@ struct Promoter {
     g->paramTy.resize(ps.n);
     for (u32 k = 0; k < ps.n; k++)
       g->paramTy[k] = ps[k].ty;
+    if (g->noCapture.n) {
+      Vec<u8> nc;
+      nc.assign(ps.n, 0);
+      for (u32 k = 0; k < map.n && k < g->noCapture.n; k++)
+        if (map[k] != ~0u)
+          nc[map[k]] = g->noCapture[k];
+      g->noCapture = std::move(nc);
+    }
     g->abi.locs = std::move(sig.locs);
     g->abi.locFirst = std::move(sig.locFirst);
     g->abi.argStack = sig.argStack;
@@ -249,10 +257,12 @@ struct Promoter {
     else {
       r.multi = true;
       for (u8 t : rts) {
-        u8 size = isFloatTy(t) ? (t == IT_F32 ? 4 : 8) : isWideTy(t) ? (u8)(t == IT_I64 ? 8 : 4)
-                                                                     : (u8)(M.wordBits / 8);
+        u8 size = isFloatTy(t)  ? (t == IT_F32 ? 4 : t == IT_F128 ? 16
+                                                                  : 8)
+                  : isWideTy(t) ? (u8)(t == IT_I64 ? 8 : 4)
+                                : (u8)(M.wordBits / 8);
         r.leaves.push(AbiLeaf{r.size, size, isFloatTy(t) ? (u8)AK_FLOAT : (u8)AK_UINT});
-        r.size += 8;
+        r.size += size > 8 ? size : 8;
       }
     }
     AbiSig sig;
@@ -291,6 +301,8 @@ struct Promoter {
       replaceAllUses(a, s);
       a->ty = accs[j].ty;
       g->paramTy[ks[j]] = accs[j].ty;
+      if (ks[j] < g->noCapture.n)
+        g->noCapture[ks[j]] = 0;
       Inst* st = make(g, entry, Op::Store, IT_VOID, a->loc);
       st->size = accs[j].size;
       addArg(st, s);

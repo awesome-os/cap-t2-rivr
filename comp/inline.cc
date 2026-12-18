@@ -321,8 +321,26 @@ struct Inliner {
     if (im.n < g->nextId)
       im.resize(g->nextId);
     for (Inst* i : g->blocks[0]->insts)
-      if (i->op == Op::Arg)
-        im[i->id] = call->args[(u32)i->imm];
+      if (!i->dead && i->op == Op::Arg) {
+        if ((u32)i->imm < call->args.n)
+          im[i->id] = call->args[(u32)i->imm];
+        else if (isVecTy(i->ty)) {
+          u8 sty = i->ty == IT_VF32 ? (u8)IT_F32 : i->ty == IT_VF64 ? (u8)IT_F64
+                                                                    : (u8)IT_W;
+          Inst* z = make(f, b, Op::Const, sty, call->loc);
+          z->imm = 0;
+          b->insts.insert(at++, z);
+          Inst* v = make(f, b, Op::VSplat, i->ty, call->loc);
+          addArg(v, z);
+          b->insts.insert(at++, v);
+          im[i->id] = v;
+        } else {
+          Inst* z = make(f, b, Op::Const, i->ty, call->loc);
+          z->imm = 0;
+          b->insts.insert(at++, z);
+          im[i->id] = z;
+        }
+      }
 
     auto finishCall = [&](auto&& result, bool hasRet) {
       Vec<Inst*>& pieces = inlPieces;

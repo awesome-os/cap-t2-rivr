@@ -125,10 +125,11 @@ bool simplifyBinary(Op op, Inst* a, Inst* b, u32 wordBits, Simplified& s, u32 im
     s.known = true;
     return true;
   }
-  // float identities do not hold for NaN and signed zeros; wide and vector
-  // ops do not fold to word constants
-  if (a->ty != IT_W)
+  // float identities do not hold for NaN and signed zeros; vector ops do not
+  // fold to scalar constants
+  if (a->ty != IT_W && a->ty != IT_I64)
     return false;
+  u32 W = intBits(a->ty, wordBits);
   Inst* v = nullptr;
   switch (op) {
   case Op::Add:
@@ -180,8 +181,8 @@ bool simplifyBinary(Op op, Inst* a, Inst* b, u32 wordBits, Simplified& s, u32 im
       v = a;
       break;
     }
-    i64 wmin = wordBits >= 64 ? INT64_MIN : -(1ll << (wordBits - 1));
-    i64 wmax = wordBits >= 64 ? INT64_MAX : (1ll << (wordBits - 1)) - 1;
+    i64 wmin = W >= 64 ? INT64_MIN : -(1ll << (W - 1));
+    i64 wmax = W >= 64 ? INT64_MAX : (1ll << (W - 1)) - 1;
     i64 id = op == Op::SMin ? wmax : op == Op::SMax ? wmin
                                  : op == Op::UMin   ? -1
                                                     : 0;
@@ -194,8 +195,8 @@ bool simplifyBinary(Op op, Inst* a, Inst* b, u32 wordBits, Simplified& s, u32 im
   default: break;
   }
   if (op == Op::SMin || op == Op::SMax || op == Op::UMin || op == Op::UMax) {
-    i64 wmin = wordBits >= 64 ? INT64_MIN : -(1ll << (wordBits - 1));
-    i64 wmax = wordBits >= 64 ? INT64_MAX : (1ll << (wordBits - 1)) - 1;
+    i64 wmin = W >= 64 ? INT64_MIN : -(1ll << (W - 1));
+    i64 wmax = W >= 64 ? INT64_MAX : (1ll << (W - 1)) - 1;
     i64 ab = op == Op::SMin ? wmin : op == Op::SMax ? wmax
                                  : op == Op::UMin   ? 0
                                                     : -1;
@@ -245,7 +246,7 @@ bool simplifyBinary(Op op, Inst* a, Inst* b, u32 wordBits, Simplified& s, u32 im
           x = d->args[0];
         else if (d->op == Op::Add && isK(d->args[0], -1))
           x = d->args[1];
-        if (x && (knownZeroBits(x, wordBits) & m) == m)
+        if (x && (knownZeroBits(x, W) & m) == m)
           v = x;
       }
     }
@@ -265,11 +266,11 @@ bool simplifyBinary(Op op, Inst* a, Inst* b, u32 wordBits, Simplified& s, u32 im
     s.k = 0;
     return true;
   }
-  if ((op == Op::Shl || op == Op::ShrL) && isC(b) && (u64)b->imm > 0 && (u64)b->imm < wordBits) {
+  if ((op == Op::Shl || op == Op::ShrL) && isC(b) && (u64)b->imm > 0 && (u64)b->imm < W) {
     u32 c = (u32)b->imm;
-    u64 wmask = wordBits >= 64 ? ~0ull : (1ull << wordBits) - 1;
-    u64 m = op == Op::Shl ? (1ull << (wordBits - c)) - 1 : (~0ull << c) & wmask;
-    if ((knownZeroBits(a, wordBits) & m) == m) {
+    u64 wmask = W >= 64 ? ~0ull : (1ull << W) - 1;
+    u64 m = op == Op::Shl ? (1ull << (W - c)) - 1 : (~0ull << c) & wmask;
+    if ((knownZeroBits(a, W) & m) == m) {
       s.known = true;
       s.k = 0;
       return true;
@@ -344,7 +345,7 @@ static bool sameArg(Inst* a, Inst* b) {
 }
 bool valueEqual(Inst* x, Inst* y) {
   if (x->op != y->op || x->ty != y->ty || x->imm != y->imm || x->size != y->size || x->sign != y->sign ||
-      valueEffAux(x) != valueEffAux(y) || x->args.n != y->args.n)
+      (x->op == Op::Add && x->ptr != y->ptr) || valueEffAux(x) != valueEffAux(y) || x->args.n != y->args.n)
     return false;
   if (!x->args.n)
     return true;

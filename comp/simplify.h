@@ -35,6 +35,8 @@ inline bool numberable(Inst* i) {
     return true;
   if (!i->args.n)
     return false;
+  if ((o == Op::Clz || o == Op::Ctz) && i->sign)
+    return false;
   return (o >= Op::Add && o <= Op::ZExt) || (o >= Op::FAdd && o <= Op::Bitcast) || o == Op::Ext64 ||
          o == Op::Trunc64 || o == Op::MulHU || o == Op::MulHS;
 }
@@ -53,7 +55,7 @@ inline u32 valueEffAux(const Inst* i) {
 
 inline u64 valueHash(Inst* i) {
   u64 h = (u64)i->op * 1000003u ^ (u64)i->ty * 7919u ^ (u64)i->imm * 31u ^ (u64)i->size << 8 ^ (u64)i->sign ^
-          (u64)valueEffAux(i) * 131u;
+          ((u64)(i->op == Op::Add && i->ptr) << 16) ^ (u64)valueEffAux(i) * 131u;
   if (!i->args.n)
     return h;
   if (i->args.n > 2) {

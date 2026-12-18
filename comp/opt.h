@@ -627,6 +627,7 @@ struct Opt : OptEpochs {
     enum Kind : u8 { Call,
                      VolObj,
                      Store,
+                     Write,
                      ReadReach,
                      LoadObj };
     Inst* i;
@@ -728,7 +729,7 @@ struct Opt : OptEpochs {
     Vec<u8> in;
   };
   bool loopAt(Block* H, Loop& L);
-  bool invariantOp(const Loop& L, Inst* x);
+  bool invariantOp(const Loop& L, Inst* x, bool uncond);
   Inst* hoistExpr(const Loop& L, Inst* x, Block* P);
   bool liftable(const Loop& L, Inst* x, u32 depth = 0);
   bool hoistInvariants(bool pureOnly = false);

@@ -237,6 +237,8 @@ struct Lower {
     }
     u32 gi = M.globals.n;
     Global& g = M.globals.add();
+    if (M.escapes.n)
+      M.escapes.push((u8)0);
     g.name = strtab.internf(".Lswt.%u", gi);
     g.sect = Global::RODATA;
     g.align = elemSize;

@@ -1563,6 +1563,16 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
     if (x->dead)
       return;
     Op op = x->op;
+    if (op == Op::MemCopy || op == Op::MemSet) {
+      Inst* a = x->args[0];
+      mo.obj = addrObj(a);
+      mo.base = addrBase(a, mo.off);
+      mo.size = isC(x->args[2]) && x->args[2]->imm > 0 && x->args[2]->imm <= 0x7fffffff ? (u32)x->args[2]->imm : 0;
+      mo.tc = TC_ANY;
+      mo.ro = false;
+      mo.priv = mo.obj && privateObject(mo.obj);
+      return;
+    }
     if (op != Op::Load && op != Op::VLoad && op != Op::Store && op != Op::VStore)
       return;
     Inst* a = x->args[0];
@@ -1760,6 +1770,42 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
             av[w++] = x;
         }
         av.n = w;
+      }
+      continue;
+    }
+    if ((i->op == Op::MemCopy || i->op == Op::MemSet) && !i->vol) {
+      if (isC(i->args[2]) && i->args[2]->imm == 0)
+        continue;
+      if (bucketed ? liveCount : av.n) {
+        Inst *sa = i->args[0], *os = im.obj;
+        bool osPrivAt = os && ((os->op == Op::Slot && slotPrivateAt((u32)os->imm, b)) || im.priv);
+        if (bucketed) {
+          if (os) {
+            u8 oh = (u8)objBucket(os);
+            for (i16 s = objHead[oh]; s >= 0;) {
+              i16 nxt = objNext[s];
+              const MemOp& xm = all[slotOpIdx[s]];
+              if (xm.obj->op == os->op && xm.obj->imm == os->imm && mayAliasStore(sa, im, slotInst[s], xm))
+                unlinkSlot((u32)s);
+              s = nxt;
+            }
+            if (!osPrivAt)
+              killAliasingMask(unkMask[0], unkMask[1], i, im);
+          } else {
+            killAliasingMask(unkMask[0] | escMask[0], unkMask[1] | escMask[1], i, im);
+          }
+        } else {
+          u32 w = 0;
+          for (u32 k = 0; k < av.n; k++) {
+            Inst* x = av[k];
+            const MemOp& xm = all[idxMap[x->id]];
+            Inst* ol = xm.obj;
+            if (xm.ro || distinctObjects(os, ol) || (!os && ol && ol->op == Op::Slot && slotPrivateAt((u32)ol->imm, b)) ||
+                (!ol && osPrivAt) || (!os && xm.priv) || !mayAliasStore(sa, im, x, xm))
+              av[w++] = x;
+          }
+          av.n = w;
+        }
       }
       continue;
     }
@@ -1994,7 +2040,7 @@ void Opt::ensureBlkMem() {
               sObj = ~1u;
           }
         }
-      } else if ((isCall(op) && !isPureCall(M, i)) || op == Op::Syscall || op == Op::Asm || isMemOp(op)) {
+      } else if ((isCall(op) && !(isConstCall(M, i) && M.vec.bytes)) || op == Op::Syscall || op == Op::Asm || isMemOp(op)) {
         fl |= BM_CALL;
       } else if (op == Op::Ret) {
         fl |= BM_RET;
@@ -2099,7 +2145,7 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
       bool isLoad = op == Op::Load || op == Op::VLoad;
       bool isStore = op == Op::Store || op == Op::VStore;
       bool isMem = isLoad || isStore;
-      bool isCallOp = (isCall(op) && !isPureCall(M, i)) || op == Op::Syscall || op == Op::Asm || isMemOp(op);
+      bool isCallOp = (isCall(op) && !(isConstCall(M, i) && M.vec.bytes)) || op == Op::Syscall || op == Op::Asm || isMemOp(op);
       if (!isMem && !isCallOp && op != Op::SlotEnd && !i->vol)
         continue;
       MemOp mo{};
@@ -2113,6 +2159,13 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
         mo.ro = readOnlyObject(M, mo.obj);
         mo.priv = mo.obj && privateObject(mo.obj);
         memOpIdx[i->id] = memOps.n;
+      } else if (op == Op::MemCopy || op == Op::MemSet) {
+        Inst* a = i->args[0];
+        mo.obj = addrObj(a);
+        mo.base = addrBase(a, mo.off);
+        mo.size = isC(i->args[2]) && i->args[2]->imm > 0 && i->args[2]->imm <= 0x7fffffff ? (u32)i->args[2]->imm : 0;
+        mo.tc = TC_ANY;
+        mo.priv = mo.obj && privateObject(mo.obj);
       }
       memOps.pushFast(mo);
       if (!haveSum) {
@@ -2501,6 +2554,7 @@ RIVR_NOINLINE void Opt::dseBlock(Block* b, const DseOp* ops, u32 nops, Vec<Bytes
       }
       bytesAdd(v, Bytes{op.key, op.lo, op.hi}, t);
       break;
+    case DseOp::Write: bytesAdd(v, Bytes{op.key, op.lo, op.hi}, t); break;
     case DseOp::ReadReach: bytesCut(v, reach, INT64_MIN, INT64_MAX, t); break;
     case DseOp::LoadObj: bytesCut(v, [&](u32 k) { return k == op.key; }, op.lo, op.hi, t); break;
     }
@@ -2655,6 +2709,33 @@ void Opt::deadStores() {
       Inst* i = b->insts[j];
       if (i->dead)
         continue;
+      if ((i->op == Op::MemCopy || i->op == Op::MemSet) && !i->vol) {
+        bool constLen = isC(i->args[2]) && i->args[2]->imm >= 0 && i->args[2]->imm <= 0x7fffffff;
+        i64 len = constLen ? i->args[2]->imm : 0;
+        if (constLen && len == 0)
+          continue;
+        if (constLen && len > 0) {
+          Inst* dstO = addrObj(i->args[0]);
+          i64 doff = 0;
+          if (dstO && addrBase(i->args[0], doff) == dstO && doff > INT64_MIN / 2 && doff < INT64_MAX / 2) {
+            u32 dkey = (u32)dstO->imm * 2 + (dstO->op == Op::Global);
+            dseOps.push(DseOp{i, dkey, DseOp::Write, doff, doff + len});
+          }
+        }
+        if (i->op == Op::MemCopy) {
+          Inst* srcO = addrObj(i->args[1]);
+          if (!srcO) {
+            dseOps.push(DseOp{i, 0, DseOp::ReadReach, 0, 0});
+          } else {
+            u32 skey = (u32)srcO->imm * 2 + (srcO->op == Op::Global);
+            i64 soff = 0;
+            bool exact = constLen && len > 0 && addrBase(i->args[1], soff) == srcO && soff > INT64_MIN / 2 &&
+                         soff < INT64_MAX / 2;
+            dseOps.push(DseOp{i, skey, DseOp::LoadObj, exact ? soff : INT64_MIN, exact ? soff + len : INT64_MAX});
+          }
+        }
+        continue;
+      }
       if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op)) {
         dseOps.push(DseOp{i, 0, DseOp::Call, 0, 0});
         continue;
@@ -2850,7 +2931,9 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         continue;
       if ((u->op == Op::Eq || u->op == Op::Ne) && (isK(u->args[0], 0) || isK(u->args[1], 0)))
         continue;
-      if ((u->op == Op::CondBr || u->op == Op::Select) && u->args[0] == x)
+      if (u->op == Op::CondBr && u->args[0] == x)
+        continue;
+      if (u->op == Op::Select && u->args[0] == x && u->args[1] != x && u->args[2] != x)
         continue;
       if ((u->op == Op::SExt || u->op == Op::ZExt) && u->imm >= 8 && self(u, self))
         continue;

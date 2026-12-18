@@ -1945,7 +1945,8 @@ bool Opt::simplifyInst(Inst* i) {
       if (i->ty != IT_W || !isC(b) || (u64)b->imm >= W)
         break;
       // (x << c1) << c2 -> x << (c1 + c2)
-      if (a->op == Op::Shl && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm + (u64)b->imm < W)
+      if (a->op == Op::Shl && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm < W &&
+          (u64)a->args[1]->imm + (u64)b->imm < W)
         return mutate2K(i, Op::Shl, a->args[0], a->args[1]->imm + b->imm);
       // The left shift discards any sign fill. Mask the lost low bits only
       // when the smaller scale now folds into an add.
@@ -1968,7 +1969,8 @@ bool Opt::simplifyInst(Inst* i) {
       if (i->ty != IT_W || !isC(b) || (u64)b->imm >= W)
         break;
       // (x >> c1) >> c2 -> x >> (c1 + c2)
-      if (a->op == i->op && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm + (u64)b->imm < W)
+      if (a->op == i->op && a->ty == IT_W && isC(a->args[1]) && (u64)a->args[1]->imm < W &&
+          (u64)a->args[1]->imm + (u64)b->imm < W)
         return mutate2K(i, i->op, a->args[0], a->args[1]->imm + b->imm);
       // (x << c) >>u c -> ZExt/And, (x << c) >>s c -> SExt
       if (a->op == Op::Shl && a->ty == IT_W && isC(a->args[1]) && a->args[1]->imm == b->imm &&
@@ -2571,8 +2573,10 @@ bool Opt::reassociateByRank() {
         continue;
       Inst* acc = sorted[0];
       for (u32 p = 1; p < sorted.n; p++) {
+        bool hasPtr = acc->ptr || sorted[p]->ptr || acc->op == Op::Slot || acc->op == Op::Global ||
+                      sorted[p]->op == Op::Slot || sorted[p]->op == Op::Global;
         acc = emit(r->op, acc, sorted[p], b, j, r->loc);
-        if (r->op == Op::Add && r->ptr)
+        if (r->op == Op::Add && r->ptr && (hasPtr || p + 1 == sorted.n))
           acc->ptr = true;
       }
       replace(r, acc);
@@ -4056,7 +4060,8 @@ void Opt::cse() {
 }
 
 bool Opt::ordered(Inst* i) {
-  return i->op == Op::Load || i->op == Op::DivS || i->op == Op::DivU || i->op == Op::RemS || i->op == Op::RemU;
+  return i->op == Op::Load || i->op == Op::DivS || i->op == Op::DivU || i->op == Op::RemS || i->op == Op::RemU ||
+         ((i->op == Op::Clz || i->op == Op::Ctz) && i->sign);
 }
 
 // i computes its value from operands available at the end of s's predecessor
@@ -4162,6 +4167,7 @@ void Opt::hoistCommon() {
         i->lowBits = 0;
       if (i->tc != j->tc)
         i->tc = TC_ANY;
+      i->ptr &= j->ptr;
       replace(j, i);
       any = true;
       for (u32 u = 0; u < i->users.n; u++)

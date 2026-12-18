@@ -2198,18 +2198,14 @@ RIVR_NOINLINE bool Opt::loopAt(Block* H, Loop& L) {
 // those at their uses). Not divisions (they may trap), vectors, or
 // compares that only tests use (they fold into them). No pressure limit:
 // a spilled invariant costs a reload, less than recomputing it.
-RIVR_NOINLINE bool Opt::invariantOp(const Loop& L, Inst* x) {
+RIVR_NOINLINE bool Opt::invariantOp(const Loop& L, Inst* x, bool uncond) {
   Op o = x->op;
   bool vecOp = o == Op::VSplat || o == Op::VPack;
   bool constCall = isConstCall(M, x);
   if ((!numberable(x) && !vecOp && !constCall) || (!constCall && !x->args.n))
     return false;
-  if (constCall && x->args.n) {
-    // Only hoist const calls with arguments when executed on every iteration.
-    for (Block* lt : L.latches)
-      if (!dominates(x->bb, lt))
-        return false;
-  }
+  if (constCall && !uncond)
+    return false;
   if (isVecTy(x->ty) && !M.vec.bytes) {
     if (!vecOp)
       return false;
@@ -2451,7 +2447,7 @@ bool Opt::hoistInvariants(bool pureOnly) {
     msort(rpoBlocks, [&](Block* a, Block* b) { return order[a->id] < order[b->id]; });
     clobbers.clear();
     exiting.clear();
-    bool hasLoad = false;
+    bool hasLoad = false, hasConstCall = false;
     for (Block* b : rpoBlocks) {
       bool ex = b->succs.n == 0;
       for (Block* s : b->succs)
@@ -2464,6 +2460,8 @@ bool Opt::hoistInvariants(bool pureOnly) {
           continue;
         if (i->op == Op::Load && !i->vol && i->size && !isVecTy(i->ty))
           hasLoad = true;
+        if (isConstCall(M, i))
+          hasConstCall = true;
         if (i->op == Op::Store || i->op == Op::VStore || isMemWrite(i->op) || isCall(i->op) || i->op == Op::Syscall ||
             i->op == Op::Asm || i->vol || i->op == Op::SlotEnd)
           clobbers.push(i);
@@ -2503,7 +2501,7 @@ bool Opt::hoistInvariants(bool pureOnly) {
     };
     for (Block* b : rpoBlocks) {
       bool uncondBlock = false;
-      if (hasLoad && hoistedLoads < loadCap) {
+      if ((hasLoad && hoistedLoads < loadCap) || hasConstCall) {
         bool domAll = true;
         for (Block* lt : L.latches)
           if (!dominates(b, lt)) {
@@ -2542,7 +2540,7 @@ bool Opt::hoistInvariants(bool pureOnly) {
       for (Inst* x : xs) {
         if (x->dead)
           continue;
-        if (invariantOp(L, x)) {
+        if (invariantOp(L, x, uncondBlock && !trapped)) {
           hoistExpr(L, x, L.P);
           any = true;
         } else if (!pureOnly && x->op == Op::Load && canHoistLoad(x, uncondBlock && !trapped)) {

@@ -458,7 +458,10 @@ Inst* addrObject(Inst* a) {
 Inst* addrBase(Inst* a, i64& off) {
   off = 0;
   while (a->op == Op::Add && a->args[1]->op == Op::Const) {
-    off += a->args[1]->imm;
+    i64 next;
+    if (__builtin_add_overflow(off, a->args[1]->imm, &next))
+      break;
+    off = next;
     a = a->args[0];
   }
   return a;
@@ -833,7 +836,8 @@ bool addrRange(Inst* a, u32 sz, Inst*& base, i64& lo, i64& hi) {
     }
     base = a;
     lo = off;
-    hi = off + span;
+    if (__builtin_add_overflow(off, span, &hi))
+      return false;
     return true;
   }
   return false;
@@ -849,8 +853,14 @@ bool mayAliasImpl(const IRModule& M, Inst* s, u32 n, Inst* l, u32 m, bool (*priv
   i64 ds, dl;
   Inst *bs = addrBase(s, ds), *bl = addrBase(l, dl);
   bool same = bs == bl || (bs->op == bl->op && (bs->op == Op::Slot || bs->op == Op::Global) && bs->imm == bl->imm);
-  if (same)
-    return !n || !m || (ds < dl + (i64)m && dl < ds + (i64)n);
+  if (same) {
+    if (!n || !m)
+      return true;
+    i64 endL, endS;
+    if (__builtin_add_overflow(dl, (i64)m, &endL) || __builtin_add_overflow(ds, (i64)n, &endS))
+      return true;
+    return ds < endL && dl < endS;
+  }
   Inst *rs, *rl;
   i64 loS, hiS, loL, hiL;
   if (addrRange(s, n, rs, loS, hiS) && addrRange(l, m, rl, loL, hiL) &&
@@ -2501,7 +2511,43 @@ void irVerify(const IRModule& m, IRFunc* f, const char* stage) {
         fail("invalid IR type", b, i);
       if (i->op == Op::Const && isVecTy(i->ty))
         fail("vector-typed Const", b, i);
-      if (i->op == Op::Switch) {
+      if ((i->op == Op::Slot || i->op == Op::SlotEnd) && (u64)i->imm >= f->slots.n)
+        fail("slot index out of range", b, i);
+      if (i->op == Op::Global && (u64)i->imm >= m.globals.n)
+        fail("global index out of range", b, i);
+      if ((i->op == Op::Func || i->op == Op::Call) && (u64)i->imm >= m.funcs.n)
+        fail("function index out of range", b, i);
+      if (i->op == Op::CallInd && (u64)i->imm >= m.sigs.n)
+        fail("signature index out of range", b, i);
+      if (i->op == Op::Arg && (u64)i->imm >= f->nparams)
+        fail("arg index out of range", b, i);
+      if (i->op == Op::Asm && (u64)i->imm >= m.asms.n)
+        fail("asm index out of range", b, i);
+      if (i->op == Op::Br) {
+        if (b->succs.n != 1 || !i->tgt[0] || b->succs[0] != i->tgt[0])
+          fail("Br succ/tgt mismatch", b, i);
+      } else if (i->op == Op::CondBr) {
+        if (i->args.n != 1 || !i->tgt[0] || !i->tgt[1])
+          fail("malformed CondBr", b, i);
+        if (b->succs.n == 2) {
+          if (!((b->succs[0] == i->tgt[0] && b->succs[1] == i->tgt[1]) ||
+                (b->succs[0] == i->tgt[1] && b->succs[1] == i->tgt[0])))
+            fail("CondBr succ/tgt mismatch", b, i);
+        } else if (b->succs.n == 1) {
+          if (i->tgt[0] != i->tgt[1] || b->succs[0] != i->tgt[0])
+            fail("CondBr succ/tgt mismatch", b, i);
+        } else
+          fail("CondBr succ count mismatch", b, i);
+      } else if (i->op == Op::CountBr) {
+        if (b->succs.n != 2 || !i->tgt[0] || !i->tgt[1] || b->succs[0] != i->tgt[0] || b->succs[1] != i->tgt[1])
+          fail("CountBr succ/tgt mismatch", b, i);
+      } else if (i->op == Op::Ret) {
+        if (b->succs.n != 0)
+          fail("Ret block has successors", b, i);
+      } else if (i->op == Op::JumpTable) {
+        if (!b->succs.n || i->args.n != 1)
+          fail("malformed JumpTable", b, i);
+      } else if (i->op == Op::Switch) {
         if (!i->args.n || b->succs.n != i->args.n)
           fail("switch succ/arg count mismatch", b, i);
         for (u32 a = 1; a < i->args.n; a++)
