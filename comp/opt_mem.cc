@@ -1385,19 +1385,59 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
   const MemOp* all = scrMemOps.p;
   const u32* idxMap = memOpIdx.p;
 
-  auto applyLoadMatch = [this, apply](Inst* i, Inst* st, Inst* same, Inst* wid) RIVR_NOINLINE -> bool {
+  Vec<u32> affectedOps;
+  bool fullRefresh = false;
+  auto collectAffected = [&](Inst* root) {
+    affectedOps.clear();
+    fullRefresh = false;
+    Vec<Inst*> work;
+    work.push(root);
+    for (u32 wi = 0; wi < work.n; wi++) {
+      Inst* cur = work[wi];
+      for (Inst* u : cur->users) {
+        if (u->dead)
+          continue;
+        Op op = u->op;
+        if (op == Op::Add || op == Op::Sub || op == Op::Phi) {
+          bool dup = false;
+          for (Inst* w : work)
+            if (w == u) {
+              dup = true;
+              break;
+            }
+          if (!dup) {
+            if (work.n >= 64) {
+              affectedOps.clear();
+              fullRefresh = true;
+              return;
+            }
+            work.push(u);
+          }
+        } else if ((op == Op::Load || op == Op::VLoad || op == Op::Store || op == Op::VStore) &&
+                   u->args[0] == cur && u->id < memOpIdx.n && memOpIdx[u->id] != ~0u) {
+          affectedOps.push(memOpIdx[u->id]);
+        }
+      }
+    }
+  };
+
+  auto applyLoadMatch = [&](Inst* i, Inst* st, Inst* same, Inst* wid) RIVR_NOINLINE -> bool {
     if (st) {
       if (apply) {
-        if (usedInAddr(i) || st->args[1]->op == Op::Slot || st->args[1]->op == Op::Global)
+        if (usedInAddr(i) || st->args[1]->op == Op::Slot || st->args[1]->op == Op::Global) {
+          collectAffected(i);
           memOpsEpoch = 0;
+        }
         forwardStore(i, st);
       }
       return true;
     }
     if (same) {
       if (apply) {
-        if (usedInAddr(i))
+        if (usedInAddr(i)) {
+          collectAffected(i);
           memOpsEpoch = 0;
+        }
         replace(i, same);
       }
       return true;
@@ -1420,8 +1460,10 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
           }
         }
         if (i->size * 8u >= M.wordBits) {
-          if (usedInAddr(i))
+          if (usedInAddr(i)) {
+            collectAffected(i);
             memOpsEpoch = 0;
+          }
           replace(i, v);
         } else {
           toExt(i, v);
@@ -1480,22 +1522,29 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
     return storeMayAlias(sa, im.size, im.tc, x->args[0], xm.size, xm.tc);
   };
 
+  auto refreshOne = [&](u32 k) {
+    MemOp& mo = scrMemOps[k];
+    Inst* x = mo.i;
+    if (x->dead)
+      return;
+    Op op = x->op;
+    if (op != Op::Load && op != Op::VLoad && op != Op::Store && op != Op::VStore)
+      return;
+    Inst* a = x->args[0];
+    mo.obj = addrObj(a);
+    mo.base = addrBase(a, mo.off);
+    mo.size = irAccessBytes(x);
+    mo.ro = readOnlyObject(M, mo.obj);
+    mo.priv = mo.obj && privateObject(mo.obj);
+  };
+
   auto refreshMemOps = [&]() RIVR_NOINLINE {
-    for (u32 k = 0; k < scrMemOps.n; k++) {
-      MemOp& mo = scrMemOps[k];
-      Inst* x = mo.i;
-      if (x->dead)
-        continue;
-      Op op = x->op;
-      if (op != Op::Load && op != Op::VLoad && op != Op::Store && op != Op::VStore)
-        continue;
-      Inst* a = x->args[0];
-      mo.obj = addrObj(a);
-      mo.base = addrBase(a, mo.off);
-      mo.size = irAccessBytes(x);
-      mo.ro = readOnlyObject(M, mo.obj);
-      mo.priv = mo.obj && privateObject(mo.obj);
-    }
+    if (fullRefresh)
+      for (u32 k = 0; k < scrMemOps.n; k++)
+        refreshOne(k);
+    else
+      for (u32 k : affectedOps)
+        refreshOne(k);
     memOpsEpoch = irEpoch;
   };
 
@@ -1838,7 +1887,7 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
     if (applyLoadMatch(i, st, same, wid)) {
       if (apply && !memOpsEpoch) {
         refreshMemOps();
-        if (bucketed && idx + 1 < nops)
+        if (bucketed && (fullRefresh || affectedOps.n) && idx + 1 < nops)
           rebuildBuckets();
       }
       continue;
