@@ -315,7 +315,13 @@ struct Block {
   bool sealed = false;
   bool reachable = false;
   bool rem = false;  // a remainder loop's block (vector, unrolled loops): not unrolled
-  Inst* term();
+  Inst* term() const {
+    if (!insts.n)
+      return nullptr;
+    Inst* t = insts.p[insts.n - 1];
+    Op o = t->op;
+    return o == Op::Br || o == Op::CondBr || o == Op::Ret || o == Op::Switch || o == Op::JumpTable || o == Op::CountBr ? t : nullptr;
+  }
 };
 static_assert(sizeof(Block) <= 96, "Block size");
 

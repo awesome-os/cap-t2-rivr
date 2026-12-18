@@ -242,15 +242,46 @@ static bool hasAddress(Inst* x) {
 }
 
 bool addressEscapes(Inst* x, Vec<Inst*>* uses) {
-  static Vec<Inst*> work, seen;
+  static Vec<Inst*> work, seen, ht;
   work.clear();
   seen.clear();
-  auto push = [&](Inst* v) {
-    for (Inst* s : seen)
-      if (s == v)
-        return;
+  if (ht.n < 64)
+    ht.assign(64, nullptr);
+  auto insertHt = [&](Inst* v) -> bool {
+    if (seen.n * 2 >= ht.n) {
+      u32 ncap = ht.n * 2;
+      ht.assign(ncap, nullptr);
+      u32 mask = ncap - 1;
+      for (Inst* s : seen) {
+        u32 h = (u32)(((uintptr_t)s >> 4) * 2654435761u) & mask;
+        while (ht[h])
+          h = (h + 1) & mask;
+        ht[h] = s;
+      }
+    }
+    u32 mask = ht.n - 1;
+    u32 h = (u32)(((uintptr_t)v >> 4) * 2654435761u) & mask;
+    while (ht[h]) {
+      if (ht[h] == v)
+        return false;
+      h = (h + 1) & mask;
+    }
+    ht[h] = v;
     seen.push(v);
-    work.push(v);
+    return true;
+  };
+  auto clearHt = [&]() {
+    u32 mask = ht.n - 1;
+    for (Inst* s : seen) {
+      u32 h = (u32)(((uintptr_t)s >> 4) * 2654435761u) & mask;
+      while (ht[h] != s)
+        h = (h + 1) & mask;
+      ht[h] = nullptr;
+    }
+  };
+  auto push = [&](Inst* v) {
+    if (insertHt(v))
+      work.push(v);
   };
   push(x);
   bool esc = false;
@@ -276,13 +307,17 @@ bool addressEscapes(Inst* x, Vec<Inst*>* uses) {
       // volatile accesses: memory others (devices) may access as well
       case Op::Load:
       case Op::VLoad:
-        if ((u->args[0] != v || u->vol) && escape(u))
+        if ((u->args[0] != v || u->vol) && escape(u)) {
+          clearHt();
           return true;
+        }
         break;
       case Op::Store:
       case Op::VStore:
-        if ((u->args[0] != v || u->args[1] == v || u->vol) && escape(u))
+        if ((u->args[0] != v || u->args[1] == v || u->vol) && escape(u)) {
+          clearHt();
           return true;
+        }
         break;
       // within the object: plus or minus an integer free of addresses
       // (where addrObject finds the object, else disambiguation could not)
@@ -295,8 +330,10 @@ bool addressEscapes(Inst* x, Vec<Inst*>* uses) {
         }
         Inst* other = u->args[0] == v ? u->args[1] : u->args[0];
         if (u->args[0] == u->args[1] || (u->op == Op::Sub && u->args[1] == v) || hasAddress(other) || addrObject(u) != x) {
-          if (escape(u))
+          if (escape(u)) {
+            clearHt();
             return true;
+          }
           break;
         }
         push(u);
@@ -304,18 +341,23 @@ bool addressEscapes(Inst* x, Vec<Inst*>* uses) {
       }
       case Op::Phi:
         if (x->op != Op::Arg && addrObject(u) != x) {
-          if (escape(u))
+          if (escape(u)) {
+            clearHt();
             return true;
+          }
           break;
         }
         push(u);
         break;
       default:
-        if (escape(u))
+        if (escape(u)) {
+          clearHt();
           return true;
+        }
       }
     }
   }
+  clearHt();
   return esc;
 }
 
@@ -636,13 +678,6 @@ bool hasRealUser(const Inst* i) {
     if (!u->dead && u->op != Op::DbgValue)
       return true;
   return false;
-}
-
-Inst* Block::term() {
-  if (!insts.n)
-    return nullptr;
-  Op o = insts.back()->op;
-  return o == Op::Br || o == Op::CondBr || o == Op::Ret || o == Op::Switch || o == Op::JumpTable || o == Op::CountBr ? insts.back() : nullptr;
 }
 
 Inst* irSoleUser(const Inst* i) {

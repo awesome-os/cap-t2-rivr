@@ -2713,6 +2713,7 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
   ::Sym sMemcpy = strtab.intern("memcpy");
   ::Sym sMemset = strtab.intern("memset");
   ::Sym sMemmove = strtab.intern("memmove");
+  ::Sym sMemcmp = strtab.intern("memcmp");
   for (Block* b : f->blocks) {
     for (u32 j = 0; j < b->insts.n; j++) {
       Inst* i = b->insts[j];
@@ -2722,16 +2723,41 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
       if (callee->blocks.n)
         continue;
       ::Sym nm = callee->name;
-      bool isCopy = nm == sMemcpy, isSet = nm == sMemset, isMove = nm == sMemmove;
-      if (!isCopy && !isSet && !isMove)
+      bool isCopy = nm == sMemcpy, isSet = nm == sMemset, isMove = nm == sMemmove, isCmp = nm == sMemcmp;
+      if (!isCopy && !isSet && !isMove && !isCmp)
         continue;
       Inst *dst = i->args[0], *src = i->args[1], *len = i->args[2];
       if (dst->ty != IT_W || src->ty != IT_W || len->ty != IT_W || !isC(len))
         continue;
       u64 n = (u64)len->imm;
       if (n == 0) {
-        replace(i, dst);
+        if (isCmp) {
+          Inst* z = insertAt(b, j, Op::Const, IT_W, i->loc);
+          z->imm = 0;
+          j++;
+          replace(i, z);
+        } else {
+          replace(i, dst);
+        }
         continue;
+      }
+      if (isCmp) {
+        if (n > maxMove)
+          continue;
+        // Only lower memcmp when every real user tests equality/inequality with 0.
+        bool onlyEq0 = true;
+        for (Inst* u : i->users) {
+          if (u->dead || u->op == Op::DbgValue)
+            continue;
+          if ((u->op == Op::Eq || u->op == Op::Ne) && (isK(u->args[0], 0) || isK(u->args[1], 0)))
+            continue;
+          if ((u->op == Op::CondBr || u->op == Op::Select) && u->args[0] == i)
+            continue;
+          onlyEq0 = false;
+          break;
+        }
+        if (!onlyEq0)
+          continue;
       }
       if ((isCopy && n > maxCopy) || (isMove && n > maxMove) || (isSet && (n > maxCopy || !isC(src))))
         continue;
@@ -2743,6 +2769,46 @@ RIVR_NOINLINE void Opt::inlineMemCalls() {
         k->imm = canonW((i64)off, M.wordBits);
         return insertAt(b, at++, Op::Add, IT_W, i->loc, base, k);
       };
+      if (isCmp) {
+        Inst* diff = nullptr;
+        Inst *la0 = nullptr, *lb0 = nullptr;
+        u32 nc = 0;
+        for (u64 off = 0; off < n;) {
+          u32 c = maxChunk;
+          while (c > n - off)
+            c >>= 1;
+          Inst* la = insertAt(b, at++, Op::Load, IT_W, i->loc, ptrAt(dst, off));
+          la->size = (u8)c;
+          la->aux = 1;
+          la->tc = TC_ANY;
+          Inst* lb = insertAt(b, at++, Op::Load, IT_W, i->loc, ptrAt(src, off));
+          lb->size = (u8)c;
+          lb->aux = 1;
+          lb->tc = TC_ANY;
+          if (!nc) {
+            la0 = la;
+            lb0 = lb;
+          } else {
+            if (nc == 1)
+              diff = insertAt(b, at++, Op::Xor, IT_W, i->loc, la0, lb0);
+            Inst* x = insertAt(b, at++, Op::Xor, IT_W, i->loc, la, lb);
+            diff = insertAt(b, at++, Op::Or, IT_W, i->loc, diff, x);
+          }
+          nc++;
+          off += c;
+        }
+        Inst* res;
+        if (nc == 1) {
+          res = insertAt(b, at++, Op::Ne, IT_W, i->loc, la0, lb0);
+        } else {
+          Inst* z = insertAt(b, at++, Op::Const, IT_W, i->loc);
+          z->imm = 0;
+          res = insertAt(b, at++, Op::Ne, IT_W, i->loc, diff, z);
+        }
+        j = at;
+        replace(i, res);
+        continue;
+      }
       if (isSet) {
         u64 pat = (u8)src->imm * 0x0101010101010101ull;
         for (u64 off = 0; off < n;) {
