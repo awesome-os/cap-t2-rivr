@@ -195,7 +195,7 @@ struct Sched {
         n.load = si.load;
         n.store = si.store;
         n.vol = m.flags & MF_VOL;
-        n.ro = si.load && !si.store && !n.vol && T.invariant(m);
+        n.ro = si.load && !si.store && !n.vol && !(m.flags & MF_INARG) && T.invariant(m);
         n.bytes = si.bytes;
         n.off = m.imm;
         n.shift = m.shift;

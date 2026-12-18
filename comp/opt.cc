@@ -58,6 +58,7 @@ RIVR_NOINLINE void Opt::toConst(Inst* i, i64 v, u8 ty) {
   i->op = Op::Const;
   i->ty = ty;
   i->imm = ty == IT_W ? canonW(v, M.wordBits) : v;
+  i->zeroAbove = 0;
   changed = true;
 }
 
@@ -491,17 +492,18 @@ void Opt::computeBounds() {
   const Vec<Block*>& po = irRPO(f);
   u32 n = f->nextId;
   btab.resize(n);
-  scrByte.resize(n);
+  static Vec<u8> bState;
+  static Vec<Inst*> bWl;
+  bState.resize(n);
   if (n) {
     memset(btab.p, 0, (size_t)n * sizeof(ValBounds));
-    memset(scrByte.p, 0, n);
+    memset(bState.p, 0, n);
   }
   ValBounds* btabP = btab.p;
-  u8* byteP = scrByte.p;
-  Vec<Inst*>& wl = scrWl;
-  wl.clear();
-  wl.reserve(n);
-  Inst** wlP = wl.p;
+  u8* byteP = bState.p;
+  bWl.clear();
+  bWl.reserve(n);
+  Inst** wlP = bWl.p;
   u32 wlN = 0;
   u32 W = M.wordBits;
   ValBounds full{(u8)W, (u8)W};
@@ -620,6 +622,10 @@ void Opt::computeBounds() {
   }
   if (indW.cap > 65536)
     indW.reset();
+  if (bState.cap > 65536)
+    bState.reset();
+  if (bWl.cap > 65536)
+    bWl.reset();
   wEpoch = irEpoch;
 }
 
@@ -1308,6 +1314,7 @@ bool Opt::foldSelectArms(Inst* i) {
 
 RIVR_NOINLINE bool Opt::mutate1(Inst* i, Op op, Inst* a) {
   i->op = op;
+  i->zeroAbove = 0;
   if (i->args[0] != a)
     setArg(i, 0, a);
   changed = true;
@@ -1316,6 +1323,7 @@ RIVR_NOINLINE bool Opt::mutate1(Inst* i, Op op, Inst* a) {
 
 RIVR_NOINLINE bool Opt::mutate2(Inst* i, Op op, Inst* a, Inst* b) {
   i->op = op;
+  i->zeroAbove = 0;
   if (i->args[0] != a)
     setArg(i, 0, a);
   if (i->args[1] != b)
@@ -1330,6 +1338,7 @@ RIVR_NOINLINE bool Opt::mutate2K(Inst* i, Op op, Inst* a, i64 k, u8 ty) {
 
 RIVR_NOINLINE bool Opt::toUnary(Inst* i, Op op, Inst* a) {
   i->op = op;
+  i->zeroAbove = 0;
   for (u32 k = i->args.n; k-- > 1;) {
     removeUser(i->args[k], i);
     i->args.pop();

@@ -397,9 +397,12 @@ RIVR_NOINLINE void modAddrInfo(Inst* p, Block* B, Inst*& root, i64& modOff, u64&
       if (ad.sh && ad.idx) {
         u64 g = (1ull << ad.sh) * pow2Align(ad.idx);
         if (g >= 16) {
+          i64 next;
+          if (__builtin_add_overflow(modOff, ad.off, &next))
+            break;
           if (g < align)
             align = g;
-          modOff += ad.off;
+          modOff = next;
           p = ad.base;
           continue;
         }
@@ -441,7 +444,8 @@ bool mayAliasBlock(const IRModule& M, Block* B, Inst* a, u32 szA, u8 tcA, Inst* 
   if (isObject(ra) && isObject(rb) && !sameObject(ra, rb))
     return false;
   u64 g = ga < gb ? ga : gb;
-  if (sameObject(ra, rb) && modDisjoint(oa - ob, g, szA, szB))
+  i64 diff = 0;
+  if (sameObject(ra, rb) && !__builtin_sub_overflow(oa, ob, &diff) && modDisjoint(diff, g, szA, szB))
     return false;
   if (!mayAliasBase(M, a, b))
     return false;

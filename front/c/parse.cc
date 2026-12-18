@@ -543,7 +543,7 @@ struct CParser {
           if (accept(T_LPAREN)) {
             if (k() != T_STR)
               cError(loc(), "expected a section name string");
-            Sym sec = toks[at++].s;
+            Sym sec = string()->sym;
             expect(T_RPAREN);
             if (sp)
               sp->section = sec;
@@ -1396,7 +1396,7 @@ struct CParser {
       double v = fval(e);
       if (t->isFloat())
         return fnum(v, t, e->loc);
-      if (t->isInt() && v > -9.3e18 && v < 1.8e19)
+      if (t->isInt() && v >= -9223372036854775808.0 && v < 18446744073709551616.0)
         return num(v < 0 ? (u64)(i64)v : (u64)v, t, e->loc);
     }
     // _Bool and floats through int
@@ -1863,6 +1863,11 @@ struct CParser {
     if (!isLval(l) || l->ty->kind == Type::Array)
       cError(l->loc, "not a modifiable lvalue");
     needComplete(l->ty, l->loc);
+    Expr* r = l;
+    while (!isBits(r) && (r->k == EK::Field || r->k == EK::Index) && r->a && !isPtr(r->a->ty))
+      r = r->a;
+    if (r->k == EK::Name && r->var && !r->var->mut)
+      cError(l->loc, "assignment to read-only variable");
   }
   Expr* assign(Expr* l, Expr* r, const Loc& at_) {
     modifiable(l);
@@ -3468,6 +3473,8 @@ struct CParser {
       f->isConst = true;
     if (lsp.isPure)
       f->isPure = true;
+    if (lsp.section)
+      f->section = lsp.section;
     // glibc <sys/cdefs.h> erases __attribute__((__const__)) when __GNUC__ is undefined.
     if (!f->isConst && ft->params.n == 0) {
       std::string_view fnm = S(link);
@@ -3762,6 +3769,7 @@ struct CParser {
     if (sp.align > d.ty->align())
       cError(d.loc, "_Alignas of automatic variables is not supported yet");
     Var* v = newVar(d.name, d.ty, d.loc);
+    v->mut = !d.cnst;
     Ent* e = bind(d.name, Ent::Var_, d.ty, d.loc);
     e->var = v;
     Expr* init = nullptr;

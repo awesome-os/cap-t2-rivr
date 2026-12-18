@@ -1687,8 +1687,12 @@ void ISel::notOperands(Block* b) {
     bool all = realUsers(i) > 0;
     for (Inst* u : i->users)
       if (!u->dead && u->op != Op::DbgValue) {
+        if (u->bb != b || !logical(u) || folded[u->id]) {
+          all = false;
+          break;
+        }
         Inst* o = otherOf(u, i);
-        all &= u->bb == b && logical(u) && !folded[u->id] && o != i && !isC(o) && o->op != Op::Not;
+        all &= o != i && !isC(o) && o->op != Op::Not;
       }
     Inst* a = i->args[0];
     if (all)

@@ -620,7 +620,7 @@ struct Vectorizer : VecBase {
         continue;
       role[a->id] = 2;
       base = b;
-      disp += af.offset;
+      disp = (i64)((u64)disp + (u64)af.offset);
       st = (u32)((u64)af.scale / sz);
       return true;
     }
@@ -827,7 +827,7 @@ struct Vectorizer : VecBase {
       if (x->op == Op::Sub && x->args[0] == n && x->args[1] == iv && cmp->op == Op::LtS && !cmp->imm) {
         Range a = initRange(depth - 1);
         i64 hi = 0;
-        if (a.ok && a.lo >= 0 && upperBound(n, depth - 1, hi) && hi >= a.lo + 1)
+        if (a.ok && a.lo >= 0 && upperBound(n, depth - 1, hi) && hi > a.lo)
           return mkRange(1, hi - a.lo);
       }
       // a - ((a + t) & -2^k), a remainder's expansion: ((a + t) mod 2^k) - t
@@ -870,7 +870,7 @@ struct Vectorizer : VecBase {
     }
     case Op::Not: {
       Range a = arg(0);
-      return a.ok ? mkRange(-a.hi - 1, -a.lo - 1) : Range();
+      return a.ok ? mkRange(~a.hi, ~a.lo) : Range();
     }
     case Op::And:
     case Op::SMin:
@@ -1467,8 +1467,9 @@ struct Vectorizer : VecBase {
         const Mem& s = mem[lo];
         Group g{s.base, s.disp, s.sz, s.st, 0, s.op->op == Op::Store, U.seg >= s.st, false, nullptr, nullptr, nullptr};
         for (u32 j = 0; j < mem.n; j++) {
-          i64 d = mem[j].disp - g.start;
-          if (grp[j] != ~0u || !like(s, mem[j]) || d >= (i64)(g.st * g.sz) || d % g.sz)
+          i64 d;
+          if (grp[j] != ~0u || !like(s, mem[j]) || __builtin_sub_overflow(mem[j].disp, g.start, &d) ||
+              d >= (i64)(g.st * g.sz) || d % g.sz)
             continue;
           u32 bit = 1u << (d / g.sz);
           if (g.store && (g.used & bit))
@@ -2852,7 +2853,7 @@ struct Vectorizer : VecBase {
   // base + (idx + off) * bytes + disp, elements of bytes bytes apart
   RIVR_NOINLINE Inst* saddr(Block* b, Inst* base, u32 bytes, i64 disp, Inst* idx, i64 off) {
     Inst* a = mkW(b, Op::Add, use(base, b), make(b, Op::Mul, IT_W, idx, k(b, bytes)));
-    disp += off * (i64)bytes;
+    disp = (i64)((u64)disp + (u64)off * bytes);
     return disp ? mkW(b, Op::Add, a, k(b, disp)) : a;
   }
   // the bytes of cnt elements of m
@@ -2866,7 +2867,7 @@ struct Vectorizer : VecBase {
     const Group& g = groups[grp[j]];
     return memIdx(g.store ? g.last : g.first);
   }
-  static i64 floorDiv(i64 a, i64 b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+  static i64 floorDiv(i64 a, i64 b) { return a >= 0 ? a / b : a / b - (a % b != 0); }
   // store s and access o of one array, both B bytes per iteration: o of
   // iteration i + d overlaps s of iteration i for d * B in (ds - do - szo,
   // ds - do + szs); vectors keep that order for d < 0 only with o first,
@@ -2888,7 +2889,14 @@ struct Vectorizer : VecBase {
       if (q.rev || p.rev)
         return false;
     }
-    i64 lo = floorDiv(q.disp - p.disp - (i64)p.sz, B) + 1, hi = -floorDiv(p.disp - q.disp - (i64)q.sz, B) - 1;
+    i64 d1, d2, diff1, diff2;
+    if (__builtin_sub_overflow(q.disp, p.disp, &diff1) || __builtin_sub_overflow(diff1, (i64)p.sz, &d1) ||
+        __builtin_sub_overflow(p.disp, q.disp, &diff2) || __builtin_sub_overflow(diff2, (i64)q.sz, &d2))
+      return false;
+    i64 q1 = floorDiv(d1, B), q2 = floorDiv(d2, B);
+    if (q1 == INT64_MAX || q2 == INT64_MIN)
+      return false;
+    i64 lo = q1 + 1, hi = -q2 - 1;
     if (lo > hi)
       return true;
     bool before = vpos(o) < vpos(s);
@@ -3012,7 +3020,8 @@ struct Vectorizer : VecBase {
     auto checked = [&](u32 j) { return (grp[j] == ~0u || mem[j].disp == groups[grp[j]].start) && !(ralFree && realignable(j)); };
     for (u32 j = 0; U.align && !U.alignOpt && j < mem.n; j++)
       for (u32 k = 0; k < j; k++)
-        if (checked(j) && checked(k) && same(mem[j], mem[k]) && mem[j].st == mem[k].st && (mem[j].disp - mem[k].disp) % (i64)U.align)
+        if (checked(j) && checked(k) && same(mem[j], mem[k]) && mem[j].st == mem[k].st &&
+            ((u64)mem[j].disp - (u64)mem[k].disp) % U.align)
           return false;
     if (reverse && U.alignOpt)
       unal = true;
@@ -5688,7 +5697,7 @@ struct EarlyExit : VecBase {
       if (al < 0)
         return false;
       for (const Mem& m : mem)
-        if (m.base != mem[al].base || (m.disp - mem[al].disp) % (i64)U.align)
+        if (m.base != mem[al].base || ((u64)m.disp - (u64)mem[al].disp) % U.align)
           return false;
     }
     // vector registers: the peak of lane values live in body order (the

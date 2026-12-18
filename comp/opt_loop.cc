@@ -6497,11 +6497,11 @@ bool Opt::recognizeMemLoops() {
 
       i64 constBytes = -1;
       if (!ptrBound && cl.init->op == Op::Const && cl.bound->op == Op::Const) {
-        i64 n = cl.lt == Op::LtU ? (i64)((u64)cl.bound->imm - (u64)cl.init->imm) : cl.bound->imm - cl.init->imm;
         if (cl.lt == Op::LtS ? cl.bound->imm <= cl.init->imm : (u64)cl.bound->imm <= (u64)cl.init->imm)
           continue;
-        if (n > 0 && n <= (1ll << 30))
-          constBytes = n * (i64)sz;
+        u64 n = (u64)cl.bound->imm - (u64)cl.init->imm;
+        if (n <= (1ull << 30))
+          constBytes = (i64)n * (i64)sz;
       }
       Op memOp = isCopy ? Op::MemCopy : Op::MemSet;
       if (!wantMemOp(M, memOp, constBytes))
@@ -6513,9 +6513,10 @@ bool Opt::recognizeMemLoops() {
         Inst *od = addrObject(dst0), *os = addrObject(src0);
         disjoint = (od && os && (od->op != os->op || od->imm != os->imm)) || readOnlyObject(M, os);
         if (!disjoint && constBytes > 0) {
-          i64 dd = 0, ds = 0;
+          i64 dd = 0, ds = 0, dEnd = 0, sEnd = 0;
           Inst *bd = addrBase(dst0, dd), *bs = addrBase(src0, ds);
-          if (bd == bs && (dd + constBytes <= ds || ds + constBytes <= dd))
+          if (bd == bs && ((!__builtin_add_overflow(dd, constBytes, &dEnd) && dEnd <= ds) ||
+                           (!__builtin_add_overflow(ds, constBytes, &sEnd) && sEnd <= dd)))
             disjoint = true;
         }
         if (!disjoint && M.size)

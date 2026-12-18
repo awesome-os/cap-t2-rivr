@@ -773,33 +773,37 @@ bool addrRange(Inst* a, u32 sz, Inst*& base, i64& lo, i64& hi) {
   for (u32 depth = 0; depth < 8; depth++) {
     i64 d = 0;
     a = addrBase(a, d);
-    off += d;
+    if (__builtin_add_overflow(off, d, &off))
+      return false;
     if (a->op == Op::Add && a->ptr && a->aux && a->args.n == 2) {
-      if (off < 0 || off + span > (i64)a->aux)
+      i64 end = 0;
+      if (off < 0 || __builtin_add_overflow(off, span, &end) || end > (i64)a->aux)
         return false;
       Inst *x = a->args[0], *y = a->args[1];
       i64 dx = 0, dy = 0;
       Inst *bx = addrBase(x, dx), *by = addrBase(y, dy);
       bool rx = isPtrRoot(bx), ry = isPtrRoot(by);
       if (rx && !ry && !addrObject(y)) {
+        if (__builtin_add_overflow(dx, off, &lo) || __builtin_add_overflow(lo, (i64)a->aux, &hi))
+          return false;
         base = bx;
-        lo = dx + off;
-        hi = dx + off + (i64)a->aux;
         return true;
       }
       if (ry && !rx && !addrObject(x)) {
+        if (__builtin_add_overflow(dy, off, &lo) || __builtin_add_overflow(lo, (i64)a->aux, &hi))
+          return false;
         base = by;
-        lo = dy + off;
-        hi = dy + off + (i64)a->aux;
         return true;
       }
       if (bx->op == Op::Add && bx->ptr && bx->aux && !ry && !addrObject(y)) {
-        off += dx;
+        if (__builtin_add_overflow(off, dx, &off))
+          return false;
         a = bx;
         continue;
       }
       if (by->op == Op::Add && by->ptr && by->aux && !rx && !addrObject(x)) {
-        off += dy;
+        if (__builtin_add_overflow(off, dy, &off))
+          return false;
         a = by;
         continue;
       }

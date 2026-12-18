@@ -1242,9 +1242,9 @@ void Allocator::buildLiveRanges() {
         } else if (allocSet.has(d)) {
           bool open = fixOpen.has(d);
           u32 fe = open ? fixEnd[d] : pd;
-          fixed[d].push(Range{pd, fe});
+          fixed[d].push(Range{pv, fe});
           if (!splitCall || open)
-            fixedNoCall[d].push(Range{pd, fe});
+            fixedNoCall[d].push(Range{pv, fe});
           if (open)
             fixOpen.clr(d);
         }
@@ -3208,7 +3208,8 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
         h.slot[m.r[0]] = s;
       } else if (r >= 0) {
         c = h.slot[(u32)r];
-        if (c >= 0 && c != s && f.slots[(u32)c].size == f.slots[(u32)s].size && f.slots[(u32)c].align == f.slots[(u32)s].align) {
+        if (c >= 0 && c != s && f.slots[(u32)c].size == f.slots[(u32)s].size &&
+            f.slots[(u32)c].align == f.slots[(u32)s].align && f.slots[(u32)c].scalable == f.slots[(u32)s].scalable) {
           cp.push(makePair((u32)s - first, (u32)c - first));
           cpBlock.push(b);
         }
@@ -3418,7 +3419,7 @@ struct CopyTracker {
   bool aliases(u32 a, u32 b) const { return T.ri.overlaps(a, b); }
   bool isSameCopy(u32 cd, u32 cs, const MInst& m) const {
     return (copy[cd] == (i16)cs && copyOp[cd] == m.op && copyAux[cd] == m.aux && copyImm[cd] == m.imm) ||
-           (copy[cs] == (i16)cd && copyOp[cs] == m.op && copyAux[cs] == m.aux && copyImm[cs] == m.imm);
+           (copy[cs] == (i16)cd && copyFull[cs] && copyOp[cs] == m.op && copyAux[cs] == m.aux && copyImm[cs] == m.imm);
   }
   void reset() {
     for (u32 i = 0; i < activeN; i++)
@@ -3703,7 +3704,7 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
         u32 cd, cs;
         if (!(m.flags & MF_DBG) && !m.pred && T.isCopy(m, cd, cs) && cd < NPHYS && cs < NPHYS &&
             T.ri.cls[cd] == T.ri.cls[cs]) {
-          if (ct.isSameCopy(cd, cs, m)) {
+          if (!m.cfi && !(m.flags & (MF_VOL | MF_SIDE)) && ct.isSameCopy(cd, cs, m)) {
             dropped = true;
             continue;
           }
@@ -3775,7 +3776,7 @@ static RIVR_NOINLINE void redundantReloads(MFunc& f, Target& T, u32 first) {
       u32 cd, cs;
       if (!(m.flags & MF_DBG) && !m.pred && T.isCopy(m, cd, cs) && cd < NPHYS && cs < NPHYS &&
           T.ri.cls[cd] == T.ri.cls[cs]) {
-        if (ct.isSameCopy(cd, cs, m))
+        if (!m.cfi && !(m.flags & (MF_VOL | MF_SIDE)) && ct.isSameCopy(cd, cs, m))
           continue;
         ct.chainCopy(m, cd, cs);
         i32 srcSlot = h.slot[cs];

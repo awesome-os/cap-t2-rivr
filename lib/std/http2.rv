@@ -239,7 +239,7 @@ fn bool hpack_decode_str(*u8 buf, isize len, *isize pos, *Vec<u8> out) {
     isize slen = 0;
     if (!hpack_decode_int(buf, len, pos, 7, &slen))
         return false;
-    if (slen < 0 || *pos + slen > len)
+    if (slen < 0 || slen > len - *pos)
         return false;
     out.clear();
     if huff {

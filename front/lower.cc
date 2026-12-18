@@ -424,6 +424,8 @@ struct Lower {
     if (e->builtin == BI_FRAME_POINTER)
       return M.framePtr ? emit(Op::Fp) : cnst(0);
     if (e->builtin == BI_ATOMIC_FENCE) {
+      memSync();
+      mem.clear();
       Inst* r = emit(Op::AtomicRmw);
       r->ty = IT_VOID;
       r->imm = 0xf0;
@@ -436,6 +438,8 @@ struct Lower {
       if (e->builtin == BI_ATOMIC_CMPXCHG) {
         Inst* exp = rval(e->args[1]);
         Inst* des = rval(e->args[2]);
+        memSync();
+        mem.clear();
         Inst* r = emit(Op::AtomicCmpXchg, ptr, exp);
         addArg(r, des);
         r->ty = rty;
@@ -443,6 +447,8 @@ struct Lower {
         return r;
       }
       Inst* val = rval(e->args[1]);
+      memSync();
+      mem.clear();
       Inst* r = emit(Op::AtomicRmw, ptr, val);
       r->ty = rty;
       r->size = sz;
@@ -1274,7 +1280,7 @@ struct Lower {
       storeStruct(a, e, t, al, dstUnion);
       return;
     }
-    store(a, rval(e), (u32)t->size(), t->vol);
+    store(a, rval(e), (u32)t->size(), t->vol, dstUnion ? (u8)TC_ANY : typeClass(t));
   }
   static u32 subAlign(u32 al, u64 off) {
     while (off % al)

@@ -104,10 +104,14 @@ struct Half {
     case Op::FNe:
     case Op::FLt:
     case Op::FLe: return from ? mk(i->op, IT_W, wide(a), wide(i->args[1])) : nullptr;
-    case Op::FMA:
-      if (to)
-        fatal("internal: f16 fused multiply-add");
-      return nullptr;
+    case Op::FMA: {
+      if (!to)
+        return nullptr;
+      Inst* x = f->newInst(Op::FMA, IT_F32, cur, loc, wide(a), wide(i->args[1]), wide(i->args[2]));
+      x->aux = i->aux;
+      out.push(x);
+      return narrow(x);
+    }
     // integers through f32: exact below 65520, rounded to infinity above
     case Op::IToF:
     case Op::FToI: {
@@ -191,7 +195,11 @@ void expandHalf(IRModule& m, IRFunc* f) {
   bool any = false;
   for (Block* b : f->blocks)
     for (Inst* i : b->insts)
-      any |= !i->dead && (i->ty == IT_F16 || (i->args.n && i->args[0]->ty == IT_F16));
+      if (!i->dead) {
+        any |= i->ty == IT_F16;
+        for (Inst* a : i->args)
+          any |= a->ty == IT_F16;
+      }
   if (any) {
     Half h(m, f);
     h.run();

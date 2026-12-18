@@ -231,7 +231,7 @@ pub struct Sink {
 
     fn str(*u8 a, Flag fl, isize w, isize p) {
         isize k = 0;
-        while (a[k] != 0 && (p < 0 || k < p))
+        while ((p < 0 || k < p) && a[k] != 0)
             k += 1;
         str_n(a, k, fl, w, -1);
     }

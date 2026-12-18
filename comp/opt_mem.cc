@@ -1015,11 +1015,14 @@ RIVR_NOINLINE bool Opt::mayAlias(Inst* s, u32 n, Inst* l, u32 m, Block* at, u8 c
       for (u32 k = 0; k < 2; k++) {
         Inst *st1 = stepOf(ps, ps->args[k]), *st2 = stepOf(pl, pl->args[k]);
         if (st1 && st1 == st2) {
-          i64 d1, d2;
-          ps = addrBase(ps->args[1 - k], d1);
-          pl = addrBase(pl->args[1 - k], d2);
-          os += d1;
-          ol += d2;
+          i64 d1, d2, nos, nol;
+          Inst *nps = addrBase(ps->args[1 - k], d1), *npl = addrBase(pl->args[1 - k], d2);
+          if (!__builtin_add_overflow(os, d1, &nos) && !__builtin_add_overflow(ol, d2, &nol)) {
+            ps = nps;
+            pl = npl;
+            os = nos;
+            ol = nol;
+          }
           break;
         }
       }
@@ -1072,7 +1075,10 @@ RIVR_NOINLINE bool Opt::mayAlias(Inst* s, u32 n, Inst* l, u32 m, Block* at, u8 c
             __int128 add = (__int128)q->args[1]->imm * nsc;
             if (add < lo || add > hi)
               break;
-            off += (i64)add;
+            i64 next;
+            if (__builtin_add_overflow(off, (i64)add, &next))
+              break;
+            off = next;
             q = q->args[0];
           }
           sc = (u64)nsc;
@@ -1127,8 +1133,9 @@ RIVR_NOINLINE bool Opt::mayAlias(Inst* s, u32 n, Inst* l, u32 m, Block* at, u8 c
           u64 hi = wmask;
           if (isC(v))
             return (u64)v->imm & wmask;
-          if (v->zeroAbove && v->zeroAbove < W)
-            clampMin(hi, (1ull << v->zeroAbove) - 1);
+          u32 bw = bounds(v).u;
+          if (bw < W)
+            clampMin(hi, (1ull << bw) - 1);
           if (v->op == Op::ZExt && v->imm > 0 && v->imm < W)
             clampMin(hi, (1ull << (u32)v->imm) - 1);
           if (nonNeg && v->op == Op::SExt && v->imm > 1 && v->imm < W)
@@ -1292,7 +1299,9 @@ RIVR_NOINLINE bool Opt::forwards(Inst* l, Inst* s) {
     return false;
   i64 soff = 0, loff = 0;
   Inst *sb = addrBase(s->args[0], soff), *lb = addrBase(l->args[0], loff);
-  return sameAddr(sb, lb) && soff <= loff && loff + (i64)l->size <= soff + (i64)s->size;
+  i64 lend = 0, send = 0;
+  return sameAddr(sb, lb) && soff <= loff && !__builtin_add_overflow(loff, (i64)l->size, &lend) &&
+         !__builtin_add_overflow(soff, (i64)s->size, &send) && lend <= send;
 }
 
 RIVR_NOINLINE bool Opt::forwardStore(Inst* l, Inst* s) {
@@ -1539,9 +1548,13 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
       return true;
     }
     if (!wid && i->op == Op::Load && a->op == Op::Load && i->ty == IT_W && a->ty == IT_W &&
-        !a->aux && !i->aux && !a->imm && !i->imm && a->size >= i->size && i->size &&
-        sameAddr(am->base, im->base) && am->off <= im->off && im->off + (i64)i->size <= am->off + (i64)a->size)
-      wid = a;
+        !a->aux && !i->aux && !a->imm && !i->imm && a->size >= i->size && i->size && sameAddr(am->base, im->base) &&
+        am->off <= im->off) {
+      i64 iend = 0, aend = 0;
+      if (!__builtin_add_overflow(im->off, (i64)i->size, &iend) && !__builtin_add_overflow(am->off, (i64)a->size, &aend) &&
+          iend <= aend)
+        wid = a;
+    }
     return false;
   };
 
@@ -1963,8 +1976,12 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
         return false;
       if (am.base != im.base && !(imFixed && am.base->op == im.base->op && am.base->imm == im.base->imm))
         return false;
-      if (am.off != im.off && (a->size <= i->size || !i->size || am.off > im.off || im.off + (i64)i->size > am.off + (i64)a->size))
-        return false;
+      if (am.off != im.off) {
+        i64 iend = 0, aend = 0;
+        if (a->size <= i->size || !i->size || am.off > im.off || __builtin_add_overflow(im.off, (i64)i->size, &iend) ||
+            __builtin_add_overflow(am.off, (i64)a->size, &aend) || iend > aend)
+          return false;
+      }
       return matchAvailLoad(i, a, &im, &am, st, same, wid);
     };
     if (bucketed) {
@@ -2050,7 +2067,7 @@ void Opt::ensureBlkMem() {
               sObj = ~1u;
           }
         }
-      } else if (isMemBarrier(op) && !(isConstCall(M, i) && M.vec.bytes)) {
+      } else if (isMemBarrier(op) && !isConstCall(M, i)) {
         fl |= BM_CALL;
       } else if (op == Op::Ret) {
         fl |= BM_RET;
@@ -2155,7 +2172,7 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
       bool isLoad = op == Op::Load || op == Op::VLoad;
       bool isStore = op == Op::Store || op == Op::VStore;
       bool isMem = isLoad || isStore;
-      bool isCallOp = isMemBarrier(op) && !(isConstCall(M, i) && M.vec.bytes);
+      bool isCallOp = isMemBarrier(op) && !isConstCall(M, i);
       if (!isMem && !isCallOp && op != Op::SlotEnd && !i->vol)
         continue;
       MemOp mo{};
@@ -3391,8 +3408,11 @@ RIVR_NOINLINE void Opt::combineLoads(Block* b) {
     if (!ok || n * es > WIDE_BYTES || n * es * 8 > M.wordBits)
       continue;
     u32 first = 0;
-    for (u32 k = 0; k < n; k++)
-      off[k] -= o0, first = off[k] ? first : k;
+    bool of = false;
+    for (u32 k = 0; k < n && !of; k++)
+      of = __builtin_sub_overflow(off[k], o0, &off[k]), first = off[k] ? first : k;
+    if (of)
+      continue;
     u32 order = elemOrder(off, sh, n, es);
     if (!order || (es > 1 && ((order == 2) != M.bigEndian)))
       continue;
@@ -3477,8 +3497,11 @@ RIVR_NOINLINE void Opt::combineStores(Block* b) {
           o0 = off[k];
       }
       u32 first = 0;
-      for (u32 k = 0; k < n; k++)
-        off[k] -= o0, first = off[k] ? first : k;
+      bool of = false;
+      for (u32 k = 0; k < n && !of; k++)
+        of = __builtin_sub_overflow(off[k], o0, &off[k]), first = off[k] ? first : k;
+      if (of)
+        continue;
       u32 order = elemOrder(off, sh, n, es);
       if (!order || (es > 1 && ((order == 2) != M.bigEndian)))
         continue;
@@ -3546,8 +3569,11 @@ RIVR_NOINLINE u32 Opt::flushConst(Block* b, Vec<Inst*>& run, Vec<i16>& bytes, u3
     addrBase(s->args[0], o);
     if (o < lo)
       lo = o;
-    if (o + s->size > hi)
-      hi = o + s->size;
+    i64 end = 0;
+    if (__builtin_add_overflow(o, (i64)s->size, &end))
+      return j;
+    if (end > hi)
+      hi = end;
   }
   if ((u64)hi - (u64)lo > 4096)
     return j;
@@ -3556,7 +3582,7 @@ RIVR_NOINLINE u32 Opt::flushConst(Block* b, Vec<Inst*>& run, Vec<i16>& bytes, u3
     addrBase(s->args[0], o);
     for (u32 k = 0; k < s->size; k++) {
       u32 sh = M.bigEndian ? 8 * (s->size - 1 - k) : 8 * k;
-      bytes[(u32)(o - lo) + k] = (i16)((u64)s->args[1]->imm >> sh & 255);
+      bytes[(u32)((u64)o - (u64)lo) + k] = (i16)((u64)s->args[1]->imm >> sh & 255);
     }
   }
   // alignment of the base, for targets without misaligned accesses

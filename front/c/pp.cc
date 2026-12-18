@@ -597,8 +597,12 @@ struct PP {
         srcs.pop();
         continue;
       }
-      if (s.at < s.n)
-        return s.p[s.at++];
+      if (s.at < s.n) {
+        CTok t = s.p[s.at++];
+        if (s.at == s.n && !s.barrier && !s.m)
+          srcs.pop();
+        return t;
+      }
       if (s.barrier)
         break;
       if (s.m)
@@ -1125,7 +1129,11 @@ struct PP {
         if (k >= v.n || v[k].k != T_IDENT)
           cError(at.loc, "expected a name after 'defined'");
         yes = macro(v[k].s) || v[k].s == sHasInclude || v[k].s == sHasNext;
-        k += paren;
+        if (paren) {
+          k++;
+          if (k >= v.n || v[k].k != T_RPAREN)
+            cError(at.loc, "expected ')' after 'defined('");
+        }
       } else {
         Vec<CTok> h;
         for (u32 nest = 0; k < v.n && (v[k].k != T_RPAREN || nest); k++) {
@@ -1422,9 +1430,11 @@ void cPreprocess(const char* path, std::string_view defs, const Vec<const char*>
 void cPredefine(const Target& T, StrBuf& out) {
   auto def = [&](const char* n, const char* v = "1") { out.put(n).put(' ').put(v).put('\n'); };
   std::string_view n = T.name;
+  auto isTarget = [&](std::string_view p) {
+    return n == p || (n.size() > p.size() && n.substr(0, p.size()) == p && n[p.size()] == '-');
+  };
   bool w64 = T.wordBits() == 64, l64 = w64 && !T.pe;
-  bool hasAtomics = n.substr(0, 6) == "x86-64" || n == "i386" || n.substr(0, 3) == "ppc" || n.substr(0, 5) == "arm64" ||
-                    n.substr(0, 4) == "rv64";
+  bool hasAtomics = isTarget("x86-64") || isTarget("i386") || n.substr(0, 3) == "ppc" || isTarget("arm64") || isTarget("rv64");
   for (const char* s : {"__STDC__", "__STDC_HOSTED__", "__STDC_NO_COMPLEX__", "__STDC_NO_THREADS__", "__STDC_NO_VLA__", "__rivr__"})
     def(s);
   if (!hasAtomics)
@@ -1459,13 +1469,13 @@ void cPredefine(const Target& T, StrBuf& out) {
   def("__BYTE_ORDER__", T.bigEndian ? "4321" : "1234");
   static const struct {
     const char *target, *macro;
-  } arch[] = {{"x86-64", "__x86_64__"}, {"x86-64", "__x86_64"}, {"x86-64", "__amd64__"}, {"i386", "__i386__"}, {"i386", "__i386"}, {"arm64", "__aarch64__"}, {"arm64-macos", "__aarch64__"}, {"arm", "__arm__"}, {"arm", "__ARM_EABI__"}, {"arm", "__ARM_PCS_VFP"}, {"rv64", "__riscv"}, {"ppc", "__powerpc__"}, {"ppc", "__PPC__"}, {"ppc64", "__powerpc__"}, {"ppc64", "__powerpc64__"}, {"ppc64be", "__powerpc__"}, {"ppc64be", "__powerpc64__"}, {"mips", "__mips__"}, {"mipsel", "__mips__"}, {"mips64", "__mips__"}, {"mips64el", "__mips__"}, {"sparc", "__sparc__"}, {"sparc64", "__sparc__"}, {"sparc64", "__arch64__"}, {"alpha", "__alpha__"}, {"m68k", "__m68k__"}, {"hppa", "__hppa__"}, {"hppa64", "__hppa__"}, {"ia64", "__ia64__"}, {"sh4", "__sh__"}, {"i860", "__i860__"}};
+  } arch[] = {{"x86-64", "__x86_64__"}, {"x86-64", "__x86_64"}, {"x86-64", "__amd64__"}, {"i386", "__i386__"}, {"i386", "__i386"}, {"arm64", "__aarch64__"}, {"arm", "__arm__"}, {"arm", "__ARM_EABI__"}, {"arm", "__ARM_PCS_VFP"}, {"rv64", "__riscv"}, {"ppc", "__powerpc__"}, {"ppc", "__PPC__"}, {"ppc64", "__powerpc__"}, {"ppc64", "__powerpc64__"}, {"ppc64be", "__powerpc__"}, {"ppc64be", "__powerpc64__"}, {"mips", "__mips__"}, {"mipsel", "__mips__"}, {"mips64", "__mips__"}, {"mips64el", "__mips__"}, {"sparc", "__sparc__"}, {"sparc64", "__sparc__"}, {"sparc64", "__arch64__"}, {"alpha", "__alpha__"}, {"m68k", "__m68k__"}, {"hppa", "__hppa__"}, {"hppa64", "__hppa__"}, {"ia64", "__ia64__"}, {"sh4", "__sh__"}, {"i860", "__i860__"}};
   for (auto& a : arch)
-    if (n == a.target)
+    if (isTarget(a.target))
       def(a.macro);
-  if (n == "rv64")
+  if (isTarget("rv64"))
     def("__riscv_xlen", "64"), def("__riscv_flen", "64"), def("__riscv_float_abi_double");
-  if (n == "ppc64" || n == "ppc64be")
+  if (isTarget("ppc64") || isTarget("ppc64be"))
     def("_CALL_ELF", "2");
   if (cUnsignedChar(T))
     def("__CHAR_UNSIGNED__");
