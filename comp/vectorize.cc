@@ -1138,12 +1138,12 @@ struct Vectorizer : VecBase {
       if (f16Max)
         return x->args[0]->ty == IT_F16 && x->args[1]->ty == IT_F16 && branchesOnly(x);
       return fl && !mixed &&
-             (x->args[0]->ty == laneTy(lane) || (x->args[0]->ty == IT_F16 && lane == IT_VF32 && (c & VC_HALF))) &&
+             (x->args[0]->ty == laneTy(lane) || (x->args[0]->ty == halfTy() && (c & VC_HALF))) &&
              (c & VC_LOGIC) && (c & (x->op == Op::FEq || x->op == Op::FNe ? VC_CMP : VC_LT)) && branchesOnly(x);
     // selects by their condition's mask, phis of joins by their edges'
     case Op::Select: return !fl && x->ty == IT_W && cond(x->args[0]) &&
                             (!mixed || (bits == 32 && (fc & VC_FTOI) && (c & VC_ADD) && decrementNegative(x)));
-    case Op::Phi: return !mixed && (f16Max ? x->ty == IT_F16 : fl ? ft || (x->ty == IT_F16 && lane == IT_VF32 && (c & VC_HALF))
+    case Op::Phi: return !mixed && (f16Max ? x->ty == IT_F16 : fl ? ft || (x->ty == halfTy() && (c & VC_HALF))
                                                                   : x->ty == IT_W) &&
                          (c & VC_LOGIC);
     case Op::FAdd:
@@ -1167,17 +1167,22 @@ struct Vectorizer : VecBase {
     case Op::FToI:
       return mixed && x->ty == IT_W && x->sign && !x->imm && x->args[0]->ty == laneTy(lane) &&
              (M.wordBits == bits ? (fc & (VC_CVT | VC_FTOI)) : (fc & VC_FTOI) && fitsI32(x->args[0]));
-    // f16 to and from f32 lanes: the accesses convert
+    // f16 to and from f32 lanes, f32 to and from f64 lanes: the accesses convert
     case Op::FConv:
-      return lane == IT_VF32 && (c & VC_HALF) &&
-             ((x->ty == IT_F32 && x->args[0]->ty == IT_F16) ||
-              (x->ty == IT_F16 && x->args[0]->ty == IT_F32 && halfStoreOnly(x)));
+      return (c & VC_HALF) && ((x->ty == laneTy(lane) && x->args[0]->ty == halfTy()) ||
+                               (x->ty == halfTy() && x->args[0]->ty == laneTy(lane) && halfStoreOnly(x)));
     default: return false;
     }
   }
+  // the half-width float type whose elements the lanes take converted (VC_HALF)
+  u8 halfTy() const {
+    if (lane == IT_VF64)
+      return IT_F32;
+    return lane == IT_VF32 ? (u8)IT_F16 : (u8)IT_VOID;
+  }
   RIVR_NOINLINE static bool halfStoreOnly(Inst* x) {
     for (Inst* u : x->users)
-      if (!dbg(u) && !(u->op == Op::Store && u->size == 2 && u->args[1] == x && u->args[0] != x))
+      if (!dbg(u) && !(u->op == Op::Store && u->size == floatBits(x->ty) / 8 && u->args[1] == x && u->args[0] != x))
         return false;
     return true;
   }
@@ -1222,12 +1227,19 @@ struct Vectorizer : VecBase {
     if (isFloatTy(ty) && m->size != floatBits(ty) / 8)
       return false;
     // float loops access their lane type (f16 elements converted in f32
-    // lanes), integers beside them make them mixed; integer loops choose
-    // their lanes from their accesses and values (chooseLane)
+    // lanes, f32 beside f64 ones in f64 lanes), integers beside them make
+    // them mixed; integer loops choose their lanes from their accesses and
+    // values (chooseLane)
     if (isFloatTy(ty)) {
       u8 fl = ty == IT_F64 ? (u8)IT_VF64 : (u8)IT_VF32;
-      if (isVecFloat(flane) && fl != flane)
-        return false;
+      if (isVecFloat(flane) && fl != flane) {
+        if (!(U.caps[IT_VF64 - IT_V8] & VC_HALF) || ty == IT_F16)
+          return false;
+        for (const Mem& e : mem)
+          if (e.sz == 2)
+            return false;
+        fl = IT_VF64;
+      }
       flane = fl;
     } else {
       ints = true;
@@ -1393,6 +1405,16 @@ struct Vectorizer : VecBase {
       }
       lane = flane;
       S = flane == IT_VF32 ? 4 : 8;
+      if (lanesFit(S) && opsFit())
+        return true;
+      // f32 elements of a loop that computes in f64: converted in f64 lanes
+      if (flane != IT_VF32 || mixed || !(U.caps[IT_VF64 - IT_V8] & VC_HALF))
+        return false;
+      for (const Mem& m : mem)
+        if (m.sz != 4)
+          return false;
+      lane = IT_VF64;
+      S = 8;
       return lanesFit(S) && opsFit();
     }
     u32 widest = 0;
@@ -2684,13 +2706,14 @@ struct Vectorizer : VecBase {
     auto widen = [&](Block* b) {
       if (f16Max && x->ty == IT_F16 && x->op == Op::Const)
         return k(b, (i16)x->imm);
-      if (x->ty == IT_F16 && vt == IT_VF32) {
+      if (x->ty == halfTy() && vt == lane) {
+        u8 lt = laneTy(lane);
         if (x->op == Op::Const) {
-          Inst* v = make(b, Op::Const, IT_F32);
-          v->imm = encodeFloat(IT_F32, decodeFloat(IT_F16, x->imm));
+          Inst* v = make(b, Op::Const, lt);
+          v->imm = encodeFloat(lt, decodeFloat(x->ty, x->imm));
           return v;
         }
-        return make(b, Op::FConv, IT_F32, use(x, b));
+        return make(b, Op::FConv, lt, use(x, b));
       }
       return use(x, b);
     };
