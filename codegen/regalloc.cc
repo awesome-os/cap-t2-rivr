@@ -787,15 +787,22 @@ void spillEverywhere(MFunc& f, Target& T, Split& sp, const Vec<u8>& out, const V
     sp.temp.push((u8)0);
   while (sp.within.n < f.nvregs - VREG0)
     sp.within.push(-1);
-  // 1. Live-through stores in preheaders (before loopTemp loads so live ranges do not overlap)
+  // 1. Live-through stores in preheaders (before loopTemp loads so live ranges do not overlap);
+  // reuse one home spill slot per split vreg across loops
   Vec<u32> ltSlot;
   ltSlot.reserve(ltSplits.n);
   for (const LiveThruSpec& ls : ltSplits) {
     u8 c = f.vclass[ls.y];
-    u32 s = allocSpillSlot(f, T, c);
-    while (sp.isHome.n < f.slots.n)
-      sp.isHome.push((u8)0);
-    sp.isHome[s] = 1;
+    u32 s;
+    if (sp.home[ls.y] >= 0) {
+      s = (u32)sp.home[ls.y];
+    } else {
+      s = allocSpillSlot(f, T, c);
+      sp.home[ls.y] = (i32)s;
+      while (sp.isHome.n < f.slots.n)
+        sp.isHome.push((u8)0);
+      sp.isHome[s] = 1;
+    }
     ltSlot.push(s);
     u32 h = L.body[ls.l][0], P = (u32)L.pre[ls.l];
     Vec<MInst>& pi = f.blocks[P].insts;
@@ -3288,7 +3295,7 @@ struct Holds {
 // apart, so a variable's debug location in one holds past its live range
 static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
   u32 ns = f.slots.n - first, W = (ns + 63) / 64, nb = f.blocks.n;
-  if (ns < 2)
+  if (ns < 2 || (size_t)ns * W > (512u << 10) || (size_t)nb * W > (2u << 20))
     return;
   Vec<u32> at;
   Vec<i32> src;
@@ -3323,8 +3330,9 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
   loopDepth(f, depth);
   // the block's slots read before a store (gen) and stored (kill)
   Vec<u64> gen, kill, lin, lout;
+  size_t liveWords = (size_t)nb * W;
   for (Vec<u64>* v : {&gen, &kill, &lin, &lout}) {
-    v->resize(nb * W);
+    v->resize((u32)liveWords);
     v->fill(0);
   }
   auto set = [](u64* s, u32 x) { s[x / 64] |= 1ull << (x % 64); };
@@ -3333,7 +3341,7 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
   Vec<u8> known;
   known.assign(ns, 0);
   for (u32 b = 0; b < nb; b++) {
-    u64 *g = gen.p + b * W, *k = kill.p + b * W;
+    u64 *g = gen.p + (size_t)b * W, *k = kill.p + (size_t)b * W;
     for (u32 j = f.blocks[b].insts.n; j-- > 0;) {
       const MInst& m = f.blocks[b].insts[j];
       i32 s = slotOf(f, m, first);
@@ -3351,12 +3359,13 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
   solveLiveness(f, W, gen, kill, lin, &lout);
   // interference at each store; rows and members of each group's slots
   Vec<u64> row, mem, live;
-  row.assign(ns * W, 0);
-  mem.assign(ns * W, 0);
+  size_t matWords = (size_t)ns * W;
+  row.assign((u32)matWords, 0);
+  mem.assign((u32)matWords, 0);
   live.resize(W);
   for (u32 b = 0; b < nb; b++) {
     for (u32 w = 0; w < W; w++)
-      live[w] = lout[b * W + w];
+      live[w] = lout.p[(size_t)b * W + w];
     for (u32 j = f.blocks[b].insts.n; j-- > 0;) {
       const MInst& m = f.blocks[b].insts[j];
       i32 s = slotOf(f, m, first);
@@ -3371,7 +3380,7 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
         rmw = !si.load || si.store;
       }
       if (store || rmw) {
-        u64* rx = row.p + x * W;
+        u64* rx = row.p + (size_t)x * W;
         i32 skip = rmw ? -1 : src[at[b] + j];
         for (u32 w = 0; w < W; w++) {
           u64 m = live[w];
@@ -3384,7 +3393,7 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
           rx[w] |= m;
           for (u64 t = m; t; t &= t - 1) {
             u32 y = w * 64 + (u32)__builtin_ctzll(t);
-            set(row.p + y * W, x);
+            set(row.p + (size_t)y * W, x);
           }
         }
       }
@@ -3446,7 +3455,7 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
   rep.resize(ns);
   for (u32 x = 0; x < ns; x++) {
     rep[x] = x;
-    set(mem.p + x * W, x);
+    set(mem.p + (size_t)x * W, x);
   }
   auto find = [&](u32 x) {
     while (rep[x] != x)
@@ -3457,12 +3466,14 @@ static RIVR_NOINLINE void coalesceSlots(MFunc& f, Target& T, u32 first) {
     const MSlot &sa = f.slots[first + a], &sb = f.slots[first + b];
     if (a == b || !known[a] || !known[b] || sa.size != sb.size || sa.align != sb.align)
       return false;
+    u64 *ra = row.p + (size_t)a * W, *rb = row.p + (size_t)b * W;
+    u64 *ma = mem.p + (size_t)a * W, *mb = mem.p + (size_t)b * W;
     for (u32 w = 0; w < W; w++)
-      if (row[a * W + w] & mem[b * W + w])
+      if (ra[w] & mb[w])
         return false;
     for (u32 w = 0; w < W; w++) {
-      row[a * W + w] |= row[b * W + w];
-      mem[a * W + w] |= mem[b * W + w];
+      ra[w] |= rb[w];
+      ma[w] |= mb[w];
     }
     rep[b] = a;
     return true;
@@ -4193,8 +4204,15 @@ void regalloc(MFunc& f, Target& T) {
     sp.noTemps[c] = 0;
   // slots from here on are spill slots
   u32 first = f.slots.n;
-  while (!allocate(f, T, sp))
-    ;
+  u32 rounds = 0;
+  while (!allocate(f, T, sp)) {
+    if (++rounds >= 64) {
+      for (u32 c = 0; c < RC_COUNT; c++)
+        sp.noTemps[c] = 1;
+      if (rounds >= 128)
+        fatal("regalloc did not converge");
+    }
+  }
   coalesceSlots(f, T, first);
   redundantReloads(f, T, first);
   deadSpillStores(f, T, first);

@@ -1857,19 +1857,24 @@ void reversePostorder(IRFunc* f, Vec<Block*>& rpo) {
 void ensureDominators(IRFunc* f) {
   u32 nb = f->blocks.n;
   bool rpoFresh = f->rpoEpoch == f->cfgEpoch && f->rpoBlocks == nb && f->rpo.n;
-  bool domFresh = f->domEpoch == f->cfgEpoch && f->domBlocks == nb && f->domOrder.n == nb && f->domIdom.n == nb;
+  bool domFresh = f->domEpoch == f->cfgEpoch && f->domBlocks == nb && f->domOrder.n == nb && f->domIdom.n == nb &&
+                  f->domIn.n == nb && f->domOut.n == nb;
   if (domFresh && rpoFresh)
     return;
   if (nb <= 1) {
     f->rpo.resize(nb);
     f->domOrder.resize(nb);
     f->domIdom.resize(nb);
+    f->domIn.resize(nb);
+    f->domOut.resize(nb);
     if (nb) {
       Block* b0 = f->blocks[0];
       b0->id = 0;
       f->rpo[0] = b0;
       f->domOrder[0] = 0;
       f->domIdom[0] = 0;
+      f->domIn[0] = 1;
+      f->domOut[0] = 2;
       f->domTree = b0->succs.n == 0;
     } else {
       f->domTree = true;
@@ -2029,6 +2034,48 @@ void ensureDominators(IRFunc* f) {
         }
       }
     }
+    f->domIn.resize(nb);
+    f->domOut.resize(nb);
+    memset(f->domIn.p, 0, (size_t)nb * sizeof(u32));
+    memset(f->domOut.p, 0, (size_t)nb * sizeof(u32));
+    static Vec<i32> domHead, domNext, domCur;
+    static Vec<u32> domStk;
+    domHead.resize(nb);
+    domNext.resize(nb);
+    memset(domHead.p, -1, (size_t)nb * sizeof(i32));
+    memset(domNext.p, -1, (size_t)nb * sizeof(i32));
+    for (u32 k = 1; k < nb; k++) {
+      i32 p = idomP[k];
+      if (p >= 0 && (u32)p != k) {
+        domNext[k] = domHead[(u32)p];
+        domHead[(u32)p] = (i32)k;
+      }
+    }
+    domCur.resize(nb);
+    memcpy(domCur.p, domHead.p, (size_t)nb * sizeof(i32));
+    domStk.clear();
+    domStk.reserve(nb);
+    u32* inP = f->domIn.p;
+    u32* outP = f->domOut.p;
+    u32 dt = 1;
+    domStk.push(0);
+    inP[0] = dt++;
+    while (domStk.n) {
+      u32 u = domStk.back();
+      i32 v = domCur[u];
+      if (v >= 0) {
+        domCur[u] = domNext[(u32)v];
+        domStk.push((u32)v);
+        inP[(u32)v] = dt++;
+      } else {
+        outP[u] = dt;
+        domStk.pop();
+      }
+    }
+    trimVec(domHead);
+    trimVec(domNext);
+    trimVec(domCur);
+    trimVec(domStk);
     trimVec(dfnum);
     trimVec(vertex);
     trimVec(path);
@@ -2478,7 +2525,7 @@ void irVerify(const IRModule& m, IRFunc* f, const char* stage) {
   u64 savedDomEpoch = f->domEpoch, savedRpoEpoch = f->rpoEpoch;
   ensureDominators(f);
   const Vec<Block*>& rpo = f->rpo;
-  const Vec<i32>&order = f->domOrder, &idom = f->domIdom;
+  const Vec<i32>& order = f->domOrder;
   Vec<u32> pos;
   Vec<u8> inFunc;
   pos.assign(f->nextId, ~0u);
@@ -2608,10 +2655,10 @@ void irVerify(const IRModule& m, IRFunc* f, const char* stage) {
           if (i->op == Op::Phi) {
             if (a->ty != i->ty)
               fail("phi operand type mismatch", b, i);
-            if (!irDominates(idom, a->bb, b->preds[k]))
+            if (!irDominates(f, a->bb, b->preds[k]))
               fail("phi operand does not dominate predecessor", b, i);
           } else {
-            if (!irDominates(idom, a->bb, b))
+            if (!irDominates(f, a->bb, b))
               fail("operand does not dominate use", b, i);
             if (a->bb == b && pos[a->id] >= pos[i->id])
               fail("operand defined at or after use in same block", b, i);

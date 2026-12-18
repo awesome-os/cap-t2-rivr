@@ -488,6 +488,7 @@ struct IRFunc {
   u32 rpoBlocks = 0;
   // cached dominator tree, keyed by cfgEpoch and blocks.n
   Vec<i32> domOrder, domIdom;
+  Vec<u32> domIn, domOut;
   u64 domEpoch = 0;
   u32 domBlocks = 0;
   bool domTree = false;
@@ -1014,8 +1015,17 @@ void ensureDominators(IRFunc* f);
 // block ids become positions; rpo in reverse postorder, order[id] its
 // position there (-1 unreachable), idom[id] the immediate dominator
 void dominatorTree(IRFunc* f, Vec<Block*>& rpo, Vec<i32>& order, Vec<i32>& idom);
-// whether block a dominates block b (after dominatorTree)
+// whether block a dominates block b (after dominatorTree / ensureDominators)
 bool irDominates(const Vec<i32>& idom, Block* a, Block* b);
+inline bool irDominates(const IRFunc* f, Block* a, Block* b) {
+  if (a == b)
+    return true;
+  u32 aid = a->id, bid = b->id;
+  if (aid >= f->domIn.n || bid >= f->domIn.n)
+    return false;
+  u32 ia = f->domIn[aid], ib = f->domIn[bid];
+  return ia && ia <= ib && ib < f->domOut[aid];
+}
 // natural loop of back edge latch -> header: marks members in `in`, and if
 // body is given fills it in rpo order (if rpo is provided) or reverse walk order
 void irLoopBody(IRFunc* f, Block* header, Block* latch, Vec<u8>& in, Vec<Block*>* body = nullptr, const Vec<Block*>* rpo = nullptr);

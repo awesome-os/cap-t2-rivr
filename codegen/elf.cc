@@ -127,6 +127,8 @@ struct ElfFile {
     secs.push(Sec{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nullptr, false});
   }
   RIVR_NOINLINE u16 section(const char* name, u32 type, u64 flags, u64 addr, u64 size, u64 align, const Vec<u8>* data) {
+    if (secs.n >= 0xff00)
+      fatal("too many ELF sections");
     secs.push(Sec{putZStr(shstr, name), type, flags, addr, 0, size, 0, 0, align, 0, data, false});
     return (u16)(secs.n - 1);
   }
@@ -267,6 +269,8 @@ struct ElfFile {
     sy.entsize = is64 ? 24 : 16;
     section(".strtab", SHT_STRTAB, 0, 0, str.n, 1, &str);
     u32 nShs = putZStr(shstr, ".shstrtab");
+    if (secs.n >= 0xff00)
+      fatal("too many ELF sections");
     secs.push(Sec{nShs, SHT_STRTAB, 0, 0, 0, shstr.n, 0, 0, 1, 0, &shstr, false});
 
     Out img{Vec<u8>(), be, is64};
@@ -934,17 +938,44 @@ void buildElfObject(Vec<u8>& out, Obj& o, ObjTarget& T, bool debug) {
     cDataSecSym.push(e.local("", STT_SECTION, cDataIdx[c], 0, 0));
   // the custom data section (index into cDataIdx) and output offset of an
   // unfiltered (sect, off) data address, -1 when it is in a core section
-  auto routeData = [&](u8 sect, u64 off, i64& outOff) -> i32 {
-    if (!cDataIdx.n)
-      return -1;
+  struct DSpan {
+    u8 sect;
+    u64 off, end, outOff;
+    i32 cIdx;
+  };
+  Vec<DSpan> dSpans;
+  if (cDataIdx.n) {
     for (u32 g = 0; g < o.dataOff.n; g++) {
-      if (!dSecOv[g] || o.dataSec[g] != sect || off < o.dataOff[g] || off >= o.dataOff[g] + o.dataSize[g])
+      if (!dSecOv[g] || !o.dataSize[g])
         continue;
+      i32 cIdx = -1;
       for (u32 c = 0; c < cDataIdx.n; c++)
         if (cDataIdx[c] == dSecOv[g]) {
-          outOff = (i64)(dOffOv[g] + (off - o.dataOff[g]));
-          return (i32)c;
+          cIdx = (i32)c;
+          break;
         }
+      if (cIdx >= 0)
+        dSpans.push(DSpan{o.dataSec[g], o.dataOff[g], o.dataOff[g] + o.dataSize[g], dOffOv[g], cIdx});
+    }
+    msort(dSpans, [](const DSpan& a, const DSpan& b) {
+      return a.sect != b.sect ? a.sect < b.sect : a.off < b.off;
+    });
+  }
+  auto routeData = [&](u8 sect, u64 off, i64& outOff) -> i32 {
+    if (!dSpans.n)
+      return -1;
+    u32 lo = 0, hi = dSpans.n;
+    while (lo < hi) {
+      u32 mid = lo + (hi - lo) / 2;
+      const DSpan& s = dSpans[mid];
+      if (s.sect < sect || (s.sect == sect && s.end <= off))
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (lo < dSpans.n && dSpans[lo].sect == sect && off >= dSpans[lo].off && off < dSpans[lo].end) {
+      outOff = (i64)(dSpans[lo].outOff + (off - dSpans[lo].off));
+      return dSpans[lo].cIdx;
     }
     return -1;
   };

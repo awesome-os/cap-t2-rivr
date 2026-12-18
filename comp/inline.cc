@@ -287,9 +287,10 @@ struct Inliner {
     if (g->blocks[0]->preds.n)
       fatal("internal: inlined entry block with predecessors");
     Block* b = call->bb;
-    u32 at = 0;
-    while (b->insts[at] != call)
-      at++;
+    u32 at = b->insts.n;
+    while (at > 0 && b->insts[at - 1] != call)
+      at--;
+    at--;
 
     // sites, slots and variables of the copy follow the caller's
     bool keepSites = M.debug || hasBuildError;
@@ -441,11 +442,22 @@ struct Inliner {
 
     // the instructions after the call continue in a new block; g->blocks[0] merges into b
     Block* cont = block(f);
+    u32 tailN = b->insts.n - (at + 1);
+    if (tailN)
+      cont->insts.reserve(tailN);
     for (u32 k = at + 1; k < b->insts.n; k++) {
       b->insts[k]->bb = cont;
       cont->insts.push(b->insts[k]);
     }
     b->insts.resize(at);
+    u32 want = at + g->blocks[0]->insts.n;
+    if (b->insts.cap > 64 && b->insts.cap > want * 4) {
+      Vec<Inst*> shrunk;
+      shrunk.reserve(want);
+      for (u32 k = 0; k < at; k++)
+        shrunk.push(b->insts[k]);
+      b->insts = std::move(shrunk);
+    }
     for (Block* s : b->succs) {
       cont->succs.push(s);
       for (Block*& p : s->preds)
@@ -1321,14 +1333,20 @@ struct Inliner {
         u32 hintCap = costs[fi] + HINT_GROWTH > HINT_GROWTH ? costs[fi] + HINT_GROWTH : HINT_GROWTH;
         calls.clear();
         atEntry.clear();
-        // not on a path that throws: cold, and throw's runtime keeps its frame
-        for (Block* b : f->blocks)
-          for (Inst* i : b->insts)
-            if (!i->dead && i->op == Op::Call && comp[(u32)i->imm] != comp[fi] &&
-                !(b->term() && b->term()->op == Op::Ret && b->term()->imm == RET_NEVER)) {
+        // not on a path that throws: cold, and throw's runtime keeps its frame;
+        // collect each block's calls last to first so multi-block splits move only the tail
+        for (Block* b : f->blocks) {
+          if (b->term() && b->term()->op == Op::Ret && b->term()->imm == RET_NEVER)
+            continue;
+          bool entry = b == f->blocks[0];
+          for (u32 ii = b->insts.n; ii-- > 0;) {
+            Inst* i = b->insts[ii];
+            if (!i->dead && i->op == Op::Call && comp[(u32)i->imm] != comp[fi]) {
               calls.push(i);
-              atEntry.push(b == f->blocks[0]);
+              atEntry.push(entry);
             }
+          }
+        }
         // Process smallest callees first in large callers so tiny helpers
         // inline before larger callees consume growthCap.
         if (calls.n > 1 && costs[fi] >= GROWTH / 2) {

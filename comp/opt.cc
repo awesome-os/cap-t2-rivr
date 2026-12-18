@@ -3,8 +3,102 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "opt.h"
 
-Opt::Opt(IRModule& m, IRFunc* fn) : M(m), f(fn) {}
-Opt::~Opt() = default;
+namespace {
+struct ConstCacheEnt {
+  i64 v;
+  u8 ty;
+  Inst* inst;
+};
+struct ConstCache {
+  IRFunc* f = nullptr;
+  Block* entry = nullptr;
+  Vec<ConstCacheEnt> tab;
+  u32 used = 0;
+
+  void reset(IRFunc* fn, Block* b) {
+    f = fn;
+    entry = b;
+    used = 0;
+    if (tab.n)
+      memset(tab.p, 0, (size_t)tab.n * sizeof(ConstCacheEnt));
+  }
+  static u64 hash(i64 v, u8 ty) {
+    u64 h = (u64)v ^ ((u64)ty * 0x9E3779B97F4A7C15ull);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return h;
+  }
+  void rehash(u32 cap) {
+    Vec<ConstCacheEnt> nt;
+    nt.resize(cap);
+    memset(nt.p, 0, (size_t)cap * sizeof(ConstCacheEnt));
+    u32 mask = cap - 1;
+    for (u32 i = 0; i < tab.n; i++) {
+      if (!tab[i].inst)
+        continue;
+      u32 s = (u32)hash(tab[i].v, tab[i].ty) & mask;
+      while (nt[s].inst)
+        s = (s + 1) & mask;
+      nt[s] = tab[i];
+    }
+    tab = std::move(nt);
+  }
+  static Inst* insertEntry(IRFunc* fn, Block* b, i64 v, u8 ty) {
+    u32 pos = 0;
+    while (pos < b->insts.n) {
+      Op op = b->insts[pos]->op;
+      if (op == Op::Arg || op == Op::Slot || op == Op::Phi)
+        pos++;
+      else
+        break;
+    }
+    Inst* k = fn->newConst(v, ty, b, IRFunc::zeroLoc);
+    b->insts.insert(pos, k);
+    return k;
+  }
+  Inst* getOrInsert(IRFunc* fn, Block* b, i64 v, u8 ty) {
+    if (f != fn || entry != b)
+      reset(fn, b);
+    if (!tab.n)
+      rehash(64);
+    else if ((used + 1) * 2 >= tab.n)
+      rehash(tab.n * 2);
+    u32 mask = tab.n - 1;
+    u32 s = (u32)hash(v, ty) & mask;
+    for (;;) {
+      ConstCacheEnt& e = tab[s];
+      if (!e.inst) {
+        Inst* k = insertEntry(fn, b, v, ty);
+        e = ConstCacheEnt{v, ty, k};
+        used++;
+        return k;
+      }
+      if (e.v == v && e.ty == ty) {
+        Inst* c = e.inst;
+        if (!c->dead && c->op == Op::Const && c->ty == ty && c->imm == v && c->bb == b)
+          return c;
+        e.inst = insertEntry(fn, b, v, ty);
+        return e.inst;
+      }
+      s = (s + 1) & mask;
+    }
+  }
+  void clear() {
+    f = nullptr;
+    entry = nullptr;
+    used = 0;
+    if (tab.cap > 256)
+      tab.reset();
+    else if (tab.n)
+      memset(tab.p, 0, (size_t)tab.n * sizeof(ConstCacheEnt));
+  }
+};
+static ConstCache optConstCache;
+}  // namespace
+
+Opt::Opt(IRModule& m, IRFunc* fn) : M(m), f(fn) { optConstCache.f = nullptr; }
+Opt::~Opt() { optConstCache.clear(); }
 
 RIVR_NOINLINE void Opt::kill(Inst* i) {
   if (simpActive) {
@@ -62,8 +156,20 @@ RIVR_NOINLINE void Opt::toConst(Inst* i, i64 v, u8 ty) {
   changed = true;
 }
 
-// a new constant right before at, in its block
+// a new constant right before at, in its block (for callers that track block indices)
 RIVR_NOINLINE Inst* Opt::constBefore(Inst* at, i64 v, u8 ty) {
+  Inst* k = f->newConst(v, ty, at->bb, at->loc);
+  for (u32 j = 0; j < at->bb->insts.n; j++)
+    if (at->bb->insts[j] == at) {
+      at->bb->insts.insert(j, k);
+      break;
+    }
+  return k;
+}
+
+static Inst* entryConst(IRFunc* f, Inst* at, i64 v, u8 ty) {
+  if (!isFloatTy(ty) && f->blocks.n && f->blocks[0]->insts.n)
+    return optConstCache.getOrInsert(f, f->blocks[0], v, ty);
   Inst* k = f->newConst(v, ty, at->bb, at->loc);
   for (u32 j = 0; j < at->bb->insts.n; j++)
     if (at->bb->insts[j] == at) {
@@ -724,7 +830,7 @@ RIVR_NOINLINE bool Opt::foldMaskedCmp(Inst* i) {
     changed = true;
     return true;
   };
-  auto k = [&](i64 v) { return constBefore(i, canonW(v, W), IT_W); };
+  auto k = [&](i64 v) { return entryConst(f, i, canonW(v, W), IT_W); };
   // signed comparison on v (sign-extended from bw bits)
   auto emitSigned = [&](Inst* v, u32 bw, u32 shift, u64 cv, bool isEq) -> bool {
     u64 sbit = 1ull << (bw - 1), step = 1ull << shift;
@@ -1299,7 +1405,7 @@ bool Opt::foldSelectArms(Inst* i) {
       Inst* a = selectArm(c, which, n->args[0]);
       i64 r;
       if (a != n->args[0] && isC(a) && foldUnary(n->op, n->ty, a->ty, a->imm, n->imm, n->sign, M.wordBits, r))
-        count = constBefore(i, r, n->ty);
+        count = entryConst(f, i, r, n->ty);
     }
     if (x != v->args[0] || count != n) {
       Inst* shift = insertAt(i->bb, indexOf(i->bb, i), v->op, v->ty, v->loc, x, count);
@@ -1333,7 +1439,7 @@ RIVR_NOINLINE bool Opt::mutate2(Inst* i, Op op, Inst* a, Inst* b) {
 }
 
 RIVR_NOINLINE bool Opt::mutate2K(Inst* i, Op op, Inst* a, i64 k, u8 ty) {
-  return mutate2(i, op, a, constBefore(i, k, ty));
+  return mutate2(i, op, a, entryConst(f, i, k, ty));
 }
 
 RIVR_NOINLINE bool Opt::toUnary(Inst* i, Op op, Inst* a) {
@@ -1432,7 +1538,7 @@ RIVR_NOINLINE bool Opt::simplifyPhi(Inst* i) {
       u32 k = 0;
       while (i->bb->insts[k]->op == Op::Phi)
         k++;
-      same = constBefore(i->bb->insts[k], same->imm, same->ty);
+      same = entryConst(f, i->bb->insts[k], same->imm, same->ty);
     }
     replace(i, same);
     return true;
@@ -1600,7 +1706,7 @@ bool Opt::simplifyInst(Inst* i) {
     if (sm > 0x7fffffff)
       return false;
     Inst* na = insertAt(i->bb, indexOf(i->bb, i), Op::And, IT_W, i->loc, s->args[0]);
-    addArg(na, constBefore(na, (i64)sm, IT_W));
+    addArg(na, entryConst(f, na, (i64)sm, IT_W));
     setArg(i, 0, na);
     changed = true;
     return true;
@@ -1967,7 +2073,7 @@ bool Opt::simplifyInst(Inst* i) {
           return mutate2K(i, Op::Shl, x, m - n);
         Inst* u = irSoleUser(i);
         if (n && n < 32 && u && u->op == Op::Add && (M.shAdd >> (m - n) & 1) && !(M.shAdd >> m & 1)) {
-          Inst* k = constBefore(i, (i64)~lowMask(n), IT_W);
+          Inst* k = entryConst(f, i, (i64)~lowMask(n), IT_W);
           Inst* masked = insertAt(i->bb, indexOf(i->bb, i), Op::And, IT_W, i->loc, x, k);
           return mutate2K(i, Op::Shl, masked, m - n);
         }
@@ -2025,9 +2131,9 @@ bool Opt::simplifyInst(Inst* i) {
           return true;
         }
         if ((i->op == Op::LeU && isK(b, 0)) || (i->op == Op::LtU && isK(b, 1)))
-          return mutate2(i, Op::Eq, a, isK(b, 0) ? b : constBefore(i, 0, b->ty));
+          return mutate2(i, Op::Eq, a, isK(b, 0) ? b : entryConst(f, i, 0, b->ty));
         if ((i->op == Op::LtU && isK(a, 0)) || (i->op == Op::LeU && isK(a, 1)))
-          return mutate2(i, Op::Ne, b, isK(a, 0) ? a : constBefore(i, 0, a->ty));
+          return mutate2(i, Op::Ne, b, isK(a, 0) ? a : entryConst(f, i, 0, a->ty));
       }
       return cmpSameAddr();
     case Op::Eq:
@@ -2178,24 +2284,29 @@ void Opt::simplify() {
             simpPush(a);
     }
   };
-  for (Block* b : f->blocks)
-    for (u32 k = 0; k < b->insts.n; k++) {
-      Inst* i = b->insts[k];
+  auto runInst = [&](Inst* i) {
+    if (i->dead || !simplifiableOp(i->op))
+      return;
+    u32 id0 = f->nextId;
+    bool any = false;
+    for (u32 step = 0; step < 8; step++) {
+      if (!simplifyInst(i))
+        break;
+      any = true;
       if (i->dead || !simplifiableOp(i->op))
-        continue;
-      u32 id0 = f->nextId;
-      if (simplifyInst(i))
-        notify(i, id0);
+        break;
     }
+    if (any)
+      notify(i, id0);
+  };
+  for (Block* b : f->blocks)
+    for (u32 k = 0; k < b->insts.n; k++)
+      runInst(b->insts[k]);
   while (simpWl.n) {
     Inst* i = simpWl.back();
     simpWl.pop();
     simpIn[i->id] = 0;
-    if (i->dead || !simplifiableOp(i->op))
-      continue;
-    u32 id0 = f->nextId;
-    if (simplifyInst(i))
-      notify(i, id0);
+    runInst(i);
   }
   simpActive = false;
   wKeep = false;
@@ -3134,7 +3245,7 @@ RIVR_NOINLINE bool Opt::unite(Ival a, Ival b, Ival& u) {
 RIVR_NOINLINE Inst* Opt::inSet(Block* A, Inst* x, Ival s) {
   u64 m = wmask();
   Inst* t = A->term();
-  auto k = [&](u64 v) { return constBefore(t, canonW((i64)(v & m), M.wordBits), IT_W); };
+  auto k = [&](u64 v) { return entryConst(f, t, canonW((i64)(v & m), M.wordBits), IT_W); };
   auto op = [&](Op o, Inst* a, Inst* b) {
     Inst* i = insertAt(A, A->insts.n - 1, o, IT_W, t->loc, a, b);
     return i;
@@ -3396,7 +3507,7 @@ void Opt::mergeConditions() {
       for (Inst* i : F->insts)
         if (!i->dead && i->op == Op::Phi) {
           Inst* v = i->args[kf];
-          vf.push(v->bb == last ? constBefore(ta, v->imm, v->ty) : v);
+          vf.push(v->bb == last ? entryConst(f, ta, v->imm, v->ty) : v);
         }
       Vec<Inst*>&vt = toO ? vo : vf, &ve = toO ? vf : vo;
       // the chain is left without a way in
@@ -3981,28 +4092,64 @@ RIVR_NOINLINE bool Opt::samePhi(Inst* x, Inst* y) {
 
 // vector values stay in their block: they have no spill slots, and the
 // vectorizer counts their registers per block
-void Opt::cseBlock(Block* b, u32 mask) {
-  u32 mark = ents.n;
-  u32 callGen = 0;
-  bool leaf = firstKid[b->id] < 0;
-  Inst** ip = b->insts.p;
-  u32 ni = b->insts.n;
-  for (u32 idx = 0; idx < ni; idx++) {
-    Inst* i = ip[idx];
-    if (i->dead)
-      continue;
-    if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm)
-      callGen++;
-    // phis of one block with equal operands are one value
-    if (i->op == Op::Phi) {
-      u64 h = ((u64)(uintptr_t)b >> 3) * 0x9E3779B97F4A7C15ull;
-      for (Inst* a : i->args)
-        h = h * 31 + (isC(a) ? (u64)a->imm ^ a->ty : ((u64)(uintptr_t)a >> 3));
+void Opt::cseBlock(Block* root, u32 mask) {
+  struct CseFrame {
+    i32 nextKid;
+    u32 mark;
+  };
+  static Vec<CseFrame> stk;
+  stk.clear();
+  auto unwind = [&](u32 mark) {
+    while (ents.n > mark) {
+      heads[ents.back().h & mask] = ents.back().next;
+      ents.pop();
+    }
+  };
+  auto visit = [&](Block* b) {
+    u32 mark = ents.n;
+    u32 callGen = 0;
+    bool leaf = firstKid[b->id] < 0;
+    Inst** ip = b->insts.p;
+    u32 ni = b->insts.n;
+    for (u32 idx = 0; idx < ni; idx++) {
+      Inst* i = ip[idx];
+      if (i->dead)
+        continue;
+      if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm)
+        callGen++;
+      // phis of one block with equal operands are one value
+      if (i->op == Op::Phi) {
+        u64 h = ((u64)(uintptr_t)b >> 3) * 0x9E3779B97F4A7C15ull;
+        for (Inst* a : i->args)
+          h = h * 31 + (isC(a) ? (u64)a->imm ^ a->ty : ((u64)(uintptr_t)a >> 3));
+        Inst* found = nullptr;
+        for (i32 e = heads[h & mask]; e >= 0 && !found; e = ents[e].next)
+          if (ents[e].h == h && samePhi(ents[e].i, i))
+            found = ents[e].i;
+        if (found) {
+          replace(i, found);
+          continue;
+        }
+        if (!leaf || idx + 2 < ni) {
+          ents.p[ents.n++] = Entry{h, i, heads[h & mask], callGen};
+          heads[h & mask] = (i32)ents.n - 1;
+        }
+        continue;
+      }
+      bool vecConst = M.vec.bytes && (i->op == Op::VSplat || i->op == Op::VPack);
+      bool constCall = isConstCall(M, i);
+      if (!numberable(i) && !vecConst && !constCall)
+        continue;
+      u64 h = valueHash(i);
       Inst* found = nullptr;
-      for (i32 e = heads[h & mask]; e >= 0 && !found; e = ents[e].next)
-        if (ents[e].h == h && samePhi(ents[e].i, i))
+      u32 foundCallGen = 0;
+      for (i32 e = heads[h & mask]; e >= 0; e = ents[e].next)
+        if (ents[e].h == h && valueEqual(ents[e].i, i)) {
           found = ents[e].i;
-      if (found) {
+          foundCallGen = ents[e].callGen;
+          break;
+        }
+      if (found && (!isVecTy(i->ty) || (found->bb == b && (M.vec.bytes || foundCallGen == callGen)))) {
         replace(i, found);
         continue;
       }
@@ -4010,36 +4157,28 @@ void Opt::cseBlock(Block* b, u32 mask) {
         ents.p[ents.n++] = Entry{h, i, heads[h & mask], callGen};
         heads[h & mask] = (i32)ents.n - 1;
       }
-      continue;
     }
-    bool vecConst = M.vec.bytes && (i->op == Op::VSplat || i->op == Op::VPack);
-    bool constCall = isConstCall(M, i);
-    if (!numberable(i) && !vecConst && !constCall)
-      continue;
-    u64 h = valueHash(i);
-    Inst* found = nullptr;
-    u32 foundCallGen = 0;
-    for (i32 e = heads[h & mask]; e >= 0; e = ents[e].next)
-      if (ents[e].h == h && valueEqual(ents[e].i, i)) {
-        found = ents[e].i;
-        foundCallGen = ents[e].callGen;
-        break;
-      }
-    if (found && (!isVecTy(i->ty) || (found->bb == b && (M.vec.bytes || foundCallGen == callGen)))) {
-      replace(i, found);
-      continue;
-    }
-    if (!leaf || idx + 2 < ni) {
-      ents.p[ents.n++] = Entry{h, i, heads[h & mask], callGen};
-      heads[h & mask] = (i32)ents.n - 1;
+    if (leaf)
+      unwind(mark);
+    else
+      stk.push(CseFrame{firstKid[b->id], mark});
+  };
+  visit(root);
+  while (stk.n) {
+    i32 k = stk.back().nextKid;
+    if (k >= 0) {
+      stk.back().nextKid = nextSib[k];
+      visit(f->blocks[(u32)k]);
+    } else {
+      u32 mark = stk.back().mark;
+      stk.pop();
+      unwind(mark);
     }
   }
-  for (i32 k = firstKid[b->id]; k >= 0; k = nextSib[k])
-    cseBlock(f->blocks[k], mask);
-  while (ents.n > mark) {
-    heads[ents.back().h & mask] = ents.back().next;
-    ents.pop();
-  }
+  if (stk.cap > 1024)
+    stk.reset();
+  else
+    stk.clear();
 }
 
 void Opt::cse() {
@@ -4362,7 +4501,7 @@ void Opt::sinkCommon() {
       }
       for (u32 a = 0; a < na; a++) {
         if (argKind[a] == 1)
-          opArgs[a] = constBefore(sunk, ref->args[a]->imm, ref->args[a]->ty);
+          opArgs[a] = entryConst(f, sunk, ref->args[a]->imm, ref->args[a]->ty);
         addArg(sunk, opArgs[a]);
       }
       if (isPureOp)
@@ -5221,7 +5360,7 @@ void Opt::dominatingConditions() {
             continue;
           i32 ei = eqSlotP[a->id];
           if (ei >= 0) {
-            setArg(i, ai, constBefore(i, eqs.p[ei].v, IT_W));
+            setArg(i, ai, entryConst(f, i, eqs.p[ei].v, IT_W));
             changed = true;
             j++;
           }
@@ -5324,7 +5463,7 @@ void Opt::dominatingConditions() {
               loK.op = Op::Const, loK.ty = IT_W, loK.imm = (i64)lo2;
               if (lo2 && ku <= mask - lo2 && decides(fp, nf, Op::LtU, x, &loK, (u32)i->imm, v, true) && !v) {
                 setArg(i, sw ? 1 : 0, x);
-                setArg(i, sw ? 0 : 1, constBefore(i, canonW((i64)(lo2 + ku), M.wordBits), IT_W));
+                setArg(i, sw ? 0 : 1, entryConst(f, i, canonW((i64)(lo2 + ku), M.wordBits), IT_W));
                 changed = true;
                 j++;
               }
@@ -5389,7 +5528,7 @@ void Opt::dominatingConditions() {
       if (!known && !(isCmp(c->op) && (hasFact(c->args[0]) || hasFact(c->args[1])) &&
                       decides(fp, nf, c->op, c->args[0], c->args[1], (u32)c->imm, v, true)))
         continue;
-      setArg(i, 0, constBefore(i, v, IT_W));
+      setArg(i, 0, entryConst(f, i, v, IT_W));
       changed = true;
       j++;
     }

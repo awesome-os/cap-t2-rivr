@@ -121,8 +121,6 @@ static void defaultLibDir(StrBuf& out) {
     exe.resize(exe.n * 2);
   }
 #endif
-  if (hasStd("lib"))
-    out.put("lib");
 }
 static Vec<u8> loadedPath;  // by the interned real path
 static bool loadOnce(Module& m, const char* path, bool imported = false, bool fromLib = false) {
@@ -547,27 +545,58 @@ RIVR_NOINLINE static void checkIRWarnings(IRModule& M, IRFunc* f) {
   }
   if (chkUaf && frees.n) {
     auto domBefore = [&](const FreeSite& fs, Block* bb, u32 idx) {
-      return fs.bb == bb ? fs.idx < idx : irDominates(f->domIdom, fs.bb, bb);
+      return fs.bb == bb ? fs.idx < idx : irDominates(f, fs.bb, bb);
     };
+    u32 maxId = derefHas.n;
+    for (const FreeSite& fs : frees)
+      if (fs.p->id >= maxId)
+        maxId = fs.p->id + 1;
+    Vec<i32> freeHead, freeTail, freeNext;
+    freeHead.assign(maxId, -1);
+    freeTail.assign(maxId, -1);
+    freeNext.assign(frees.n, -1);
+    for (u32 j = 0; j < frees.n; j++) {
+      u32 id = frees[j].p->id;
+      if (freeTail[id] < 0)
+        freeHead[id] = (i32)j;
+      else
+        freeNext[(u32)freeTail[id]] = (i32)j;
+      freeTail[id] = (i32)j;
+    }
+    Vec<i32> uafHead, uafTail, uafNext;
+    if (derefs.n) {
+      uafHead.assign(derefHas.n, -1);
+      uafTail.assign(derefHas.n, -1);
+      uafNext.assign(derefs.n, -1);
+      for (u32 di = 0; di < derefs.n; di++) {
+        u32 id = derefs[di].p->id;
+        if (uafTail[id] < 0)
+          uafHead[id] = (i32)di;
+        else
+          uafNext[(u32)uafTail[id]] = (i32)di;
+        uafTail[id] = (i32)di;
+      }
+    }
     for (u32 j = 0; j < frees.n; j++) {
       const FreeSite& f2 = frees[j];
-      for (u32 k = 0; k < frees.n; k++) {
-        if (k == j || frees[k].p != f2.p || !domBefore(frees[k], f2.bb, f2.idx))
+      for (i32 k = freeHead[f2.p->id]; k >= 0; k = freeNext[(u32)k]) {
+        if ((u32)k == j || !domBefore(frees[(u32)k], f2.bb, f2.idx))
           continue;
-        if (!f2.loc.site && f2.loc.file == frees[k].loc.file &&
-            (f2.loc.line < f->loc.line) != (frees[k].loc.line < f->loc.line))
+        if (!f2.loc.site && f2.loc.file == frees[(u32)k].loc.file &&
+            (f2.loc.line < f->loc.line) != (frees[(u32)k].loc.line < f->loc.line))
           continue;
         if (warnUniq(seen, f2.loc, 6)) {
           warnAt(W_USE_AFTER_FREE, f2.loc, "double free of pointer");
-          noteAt(frees[k].loc, "pointer previously freed here");
+          noteAt(frees[(u32)k].loc, "pointer previously freed here");
           noteInlineLoc(M, f, f2.loc);
         }
         break;
       }
       if (f2.p->id >= derefHas.n || !(derefHas[f2.p->id] & 2))
         continue;
-      for (const Deref& d : derefs) {
-        if (d.p != f2.p || !domBefore(f2, d.bb, d.idx))
+      for (i32 di = uafHead[f2.p->id]; di >= 0; di = uafNext[(u32)di]) {
+        const Deref& d = derefs[(u32)di];
+        if (!domBefore(f2, d.bb, d.idx))
           continue;
         if (!d.loc.site && d.loc.file == f2.loc.file &&
             (d.loc.line < f->loc.line) != (f2.loc.line < f->loc.line))
@@ -582,6 +611,34 @@ RIVR_NOINLINE static void checkIRWarnings(IRModule& M, IRFunc* f) {
   }
   if (!chkNull || !derefs.n)
     return;
+  Vec<i32> nullHead, nullTail, nullNext;
+  Vec<i32> leafHead, leafTail, leafNext;
+  nullHead.assign(derefHas.n, -1);
+  nullTail.assign(derefHas.n, -1);
+  nullNext.assign(derefs.n, -1);
+  leafHead.assign(f->blocks.n, -1);
+  leafTail.assign(f->blocks.n, -1);
+  leafNext.assign(derefs.n, -1);
+  for (u32 di = 0; di < derefs.n; di++) {
+    const Deref& d = derefs[di];
+    if (!d.nullOk)
+      continue;
+    u32 bid = d.bb->id;
+    if (bid < f->domOut.n && f->domOut[bid] > f->domIn[bid] + 1) {
+      u32 id = d.p->id;
+      if (nullTail[id] < 0)
+        nullHead[id] = (i32)di;
+      else
+        nullNext[(u32)nullTail[id]] = (i32)di;
+      nullTail[id] = (i32)di;
+    } else if (bid < leafHead.n) {
+      if (leafTail[bid] < 0)
+        leafHead[bid] = (i32)di;
+      else
+        leafNext[(u32)leafTail[bid]] = (i32)di;
+      leafTail[bid] = (i32)di;
+    }
+  }
   for (Block* cb : f->blocks) {
     if (!isReach(cb))
       continue;
@@ -624,20 +681,31 @@ RIVR_NOINLINE static void checkIRWarnings(IRModule& M, IRFunc* f) {
     }
     if (loopGuard)
       continue;
-    for (const Deref& d : derefs) {
+    auto checkDeref = [&](const Deref& d) -> bool {
       if (d.p != p || !d.nullOk || d.loc.site != t->loc.site || d.loc.file != t->loc.file)
-        continue;
+        return false;
       if (!d.loc.site && ((d.loc.line < f->loc.line) != (t->loc.line < f->loc.line) || t->loc.line < d.loc.line))
-        continue;
-      if (irDominates(f->domIdom, d.bb, cb)) {
+        return false;
+      if (irDominates(f, d.bb, cb)) {
         if (warnUniq(seen, d.loc, 4)) {
           warnAt(W_NULL_DEREFERENCE, d.loc, "pointer dereferenced before null check");
           noteAt(t->loc, "null check is here");
           noteInlineLoc(M, f, d.loc);
         }
+        return true;
+      }
+      return false;
+    };
+    bool warned = false;
+    for (i32 di = nullHead[p->id]; di >= 0; di = nullNext[(u32)di])
+      if (checkDeref(derefs[(u32)di])) {
+        warned = true;
         break;
       }
-    }
+    if (!warned && cb->id < leafHead.n)
+      for (i32 di = leafHead[cb->id]; di >= 0; di = leafNext[(u32)di])
+        if (checkDeref(derefs[(u32)di]))
+          break;
   }
 }
 
@@ -646,14 +714,14 @@ RIVR_NOINLINE static void checkIRWarnings(IRModule& M, IRFunc* f) {
 static void buildErrorsFunc(IRModule& M, IRFunc* f, bool active) {
   if (active)
     checkIRWarnings(M, f);
-  for (Block* b : f->blocks) {
+  auto sweep = [&](Block* b, bool report) {
     u32 n = 0;
     for (Inst* i : b->insts) {
       if (i->dead || i->op != Op::BuildError) {
         b->insts[n++] = i;
         continue;
       }
-      if (active && i->args[0]->op == Op::Const) {
+      if (report && i->args[0]->op == Op::Const) {
         Loc l = i->loc;
         while (l.site)
           l = f->sites[l.site - 1].call;
@@ -666,7 +734,12 @@ static void buildErrorsFunc(IRModule& M, IRFunc* f, bool active) {
       i->dead = true;
     }
     b->insts.resize(n);
-  }
+  };
+  if (active && f->blocks.n)
+    for (Block* b : irRPO(f))
+      sweep(b, true);
+  for (Block* b : f->blocks)
+    sweep(b, false);
 }
 
 static void buildErrors(IRModule& M, const Vec<u8>& done) {

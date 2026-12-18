@@ -485,23 +485,225 @@ struct Sched {
       }
     }
     u32 sl = C.of(OC_STORE).lat, fsl = C.of(OC_FSTORE).lat;
-    mem.clear();
     lhs.clear();
+    static Vec<Ev> memEvs;
+    static Vec<u32> slotHead, slotTouched, dataKeys, dataHead, dataTouched;
+    static Vec<u32> unkStores, unkLoads, roLoads;
+    memEvs.clear();
+    slotTouched.clear();
+    dataTouched.clear();
+    unkStores.clear();
+    unkLoads.clear();
+    roLoads.clear();
+    if (slotHead.n < taken.n) {
+      u32 old = slotHead.n;
+      slotHead.resize(taken.n);
+      for (u32 k = old; k < slotHead.n; k++)
+        slotHead[k] = NONE;
+    }
+    u32 dataMask = 0;
+    auto initDataMap = [&](u32 cap) {
+      dataKeys.assign(cap, NONE);
+      dataHead.assign(cap, NONE);
+      dataMask = cap - 1;
+    };
+    auto dataSlot = [&](u32 sym) -> u32 {
+      if (!dataMask)
+        initDataMap(64);
+      else if ((dataTouched.n + 1) * 2 >= dataKeys.n) {
+        u32 ncap = dataKeys.n * 2;
+        Vec<u32> nk, nh;
+        nk.assign(ncap, NONE);
+        nh.assign(ncap, NONE);
+        u32 nm = ncap - 1;
+        for (u32 pos : dataTouched) {
+          u32 k = dataKeys[pos];
+          u32 ns = (k * 2654435761u) & nm;
+          while (nk[ns] != NONE)
+            ns = (ns + 1) & nm;
+          nk[ns] = k;
+          nh[ns] = dataHead[pos];
+        }
+        dataKeys = std::move(nk);
+        dataHead = std::move(nh);
+        dataMask = nm;
+        dataTouched.clear();
+        for (u32 p = 0; p < dataKeys.n; p++)
+          if (dataKeys[p] != NONE)
+            dataTouched.push(p);
+      }
+      u32 pos = (sym * 2654435761u) & dataMask;
+      while (dataKeys[pos] != NONE && dataKeys[pos] != sym)
+        pos = (pos + 1) & dataMask;
+      if (dataKeys[pos] == NONE) {
+        dataKeys[pos] = sym;
+        dataHead[pos] = NONE;
+        dataTouched.push(pos);
+      }
+      return pos;
+    };
+    auto addMemEdge = [&](u32 i, u32 j) {
+      const Node& a = nodes[i];
+      const Node& b = nodes[j];
+      edge(i, j, !a.store ? 0 : a.cls == OC_FSTORE ? fsl
+                                                   : sl);
+      if (C.group && a.store && b.load)
+        lhs.push(Edge{i, j, 0});
+    };
+    auto sameRange = [](const Node& a, const Node& b) {
+      return a.bytes && b.bytes && a.off == b.off && a.bytes == b.bytes && a.idx == b.idx && a.iver == b.iver &&
+             (a.idx == NONE || a.shift == b.shift);
+    };
+    auto walkChain = [&](u32& head, u32 j) {
+      const Node& b = nodes[j];
+      for (u32* pp = &head; *pp != NONE;) {
+        u32 eIdx = *pp;
+        u32 i = memEvs[eIdx].node;
+        const Node& a = nodes[i];
+        if ((a.store || b.store) && overlap(a, b)) {
+          addMemEdge(i, j);
+          if (b.store && (!b.bytes || sameRange(a, b))) {
+            *pp = memEvs[eIdx].next;
+            continue;
+          }
+        }
+        pp = &memEvs[eIdx].next;
+      }
+      memEvs.push(Ev{j, head});
+      head = memEvs.n - 1;
+    };
+    auto clearData = [&]() {
+      for (u32 pos : dataTouched) {
+        dataKeys[pos] = NONE;
+        dataHead[pos] = NONE;
+      }
+      dataTouched.clear();
+    };
+    u32 lastVol = NONE, unkBarrier = NONE;
     for (u32 j = s; j < e; j++) {
       Node& b = nodes[j];
       if (!b.load && !b.store)
         continue;
-      for (u32 i : mem) {
-        Node& a = nodes[i];
-        if ((a.store || b.store || a.vol || b.vol) && mayAlias(a, b)) {
-          edge(i, j, !a.store ? 0 : a.cls == OC_FSTORE ? fsl
-                                                       : sl);
-          if (C.group && a.store && b.load)
-            lhs.push(Edge{i, j, 0});
+      if (b.vol) {
+        if (lastVol != NONE)
+          addMemEdge(lastVol, j);
+        if (unkBarrier != NONE)
+          addMemEdge(unkBarrier, j);
+        for (u32 i : roLoads)
+          addMemEdge(i, j);
+        for (u32 i : unkStores)
+          addMemEdge(i, j);
+        for (u32 i : unkLoads)
+          addMemEdge(i, j);
+        for (u32 sym : slotTouched) {
+          for (u32 eIdx = slotHead[sym]; eIdx != NONE; eIdx = memEvs[eIdx].next)
+            addMemEdge(memEvs[eIdx].node, j);
+          slotHead[sym] = NONE;
         }
+        slotTouched.clear();
+        for (u32 pos : dataTouched)
+          for (u32 eIdx = dataHead[pos]; eIdx != NONE; eIdx = memEvs[eIdx].next)
+            addMemEdge(memEvs[eIdx].node, j);
+        clearData();
+        roLoads.clear();
+        unkStores.clear();
+        unkLoads.clear();
+        unkBarrier = NONE;
+        lastVol = j;
+        continue;
       }
-      mem.push(j);
+      if (lastVol != NONE)
+        addMemEdge(lastVol, j);
+      if (b.ro) {
+        roLoads.push(j);
+        continue;
+      }
+      if (b.mem == MK_FRAME && b.sym < taken.n && !taken[b.sym] && !f.slots[b.sym].taken) {
+        if (slotHead[b.sym] == NONE)
+          slotTouched.push(b.sym);
+        walkChain(slotHead[b.sym], j);
+        continue;
+      }
+      if (unkBarrier != NONE)
+        addMemEdge(unkBarrier, j);
+      if (b.mem == MK_DATA) {
+        for (u32 i : unkStores)
+          if (mayAlias(nodes[i], b))
+            addMemEdge(i, j);
+        if (b.store)
+          for (u32 i : unkLoads)
+            if (mayAlias(nodes[i], b))
+              addMemEdge(i, j);
+        u32 pos = dataSlot(b.sym);
+        walkChain(dataHead[pos], j);
+        continue;
+      }
+      if (b.store && (b.mem == MK_ANY || unkStores.n >= 32 || unkLoads.n >= 64 ||
+                      (b.mem >= MK_BASE && dataTouched.n >= 32))) {
+        for (u32 i : unkStores)
+          addMemEdge(i, j);
+        for (u32 i : unkLoads)
+          addMemEdge(i, j);
+        for (u32 pos : dataTouched)
+          for (u32 eIdx = dataHead[pos]; eIdx != NONE; eIdx = memEvs[eIdx].next)
+            addMemEdge(memEvs[eIdx].node, j);
+        clearData();
+        unkStores.clear();
+        unkLoads.clear();
+        unkBarrier = j;
+        continue;
+      }
+      auto checkPool = [&](Vec<u32>& pool) {
+        u32 out = 0;
+        for (u32 k = 0; k < pool.n; k++) {
+          u32 i = pool[k];
+          const Node& a = nodes[i];
+          bool ali = mayAlias(a, b);
+          if (ali)
+            addMemEdge(i, j);
+          if (b.store && ali && a.mem == b.mem && a.sym == b.sym && a.bver == b.bver && sameRange(a, b))
+            continue;
+          pool[out++] = i;
+        }
+        pool.n = out;
+      };
+      checkPool(unkStores);
+      if (b.store)
+        checkPool(unkLoads);
+      if (b.mem >= MK_BASE) {
+        for (u32 pos : dataTouched)
+          for (u32 eIdx = dataHead[pos]; eIdx != NONE; eIdx = memEvs[eIdx].next) {
+            u32 i = memEvs[eIdx].node;
+            if (nodes[i].store || b.store)
+              addMemEdge(i, j);
+          }
+      }
+      if (b.store)
+        unkStores.push(j);
+      else
+        unkLoads.push(j);
     }
+    for (u32 sym : slotTouched)
+      slotHead[sym] = NONE;
+    clearData();
+    auto trim = [](auto& v) {
+      if (v.cap > 1024)
+        v.reset();
+      else
+        v.clear();
+    };
+    trim(memEvs);
+    if (slotHead.cap > 1024)
+      slotHead.reset();
+    trim(slotTouched);
+    if (dataKeys.cap > 1024) {
+      dataKeys.reset();
+      dataHead.reset();
+    }
+    trim(dataTouched);
+    trim(unkStores);
+    trim(unkLoads);
+    trim(roLoads);
   }
 
   // the model's cycles to run nodes in order (in-order issue)

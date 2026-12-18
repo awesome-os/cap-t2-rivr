@@ -112,7 +112,7 @@ bool otherLoop(IRFunc* f, Block* p, Block* h) {
   Vec<u8> in;
   for (Block* d = p;;) {
     for (Block* t : d->preds)
-      if (irDominates(idom, d, t)) {
+      if (irDominates(f, d, t)) {
         irLoopBody(f, d, t, in);
         if (in[p->id] && !in[h->id])
           return true;
@@ -133,7 +133,7 @@ RIVR_NOINLINE bool inAnyLoop(IRFunc* f, Block* b) {
   Vec<u8> in;
   for (Block* d = b;;) {
     for (Block* p : d->preds)
-      if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f->domIdom, d, p)) {
+      if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, d, p)) {
         irLoopBody(f, d, p, in);
         if (in[b->id])
           return true;
@@ -2911,6 +2911,19 @@ struct Vectorizer : VecBase {
     if (emit)
       noAliasPair = true;
     Inst* spans[ELEM_SIZES] = {};
+    Vec<u32> vp;
+    vp.resize(mem.n);
+    for (u32 k = 0; k < mem.n; k++)
+      vp[k] = vpos(k);
+    auto once = [&](u32 a, u32 b) {
+      if (grp[a] != ~0u || grp[b] != ~0u)
+        return grp[a] == grp[b];
+      return same(mem[a], mem[b]) && mem[a].disp == mem[b].disp && mem[a].sz == mem[b].sz;
+    };
+    auto sameStencil = [&](u32 a, u32 b) {
+      return grp[a] == ~0u && grp[b] == ~0u && mem[a].st == 1 && mem[b].st == 1 &&
+             same(mem[a], mem[b]) && mem[a].sz == mem[b].sz;
+    };
     for (u32 s = 0; s < mem.n; s++) {
       if (mem[s].op->op != Op::Store)
         continue;
@@ -2918,12 +2931,16 @@ struct Vectorizer : VecBase {
       for (u32 k = 0; k < s && slast[s] != ~0u && lo == s; k++)
         if (slast[k] == slast[s])
           lo = k;
+      bool sSeen = false;
+      for (u32 e = 0; e < s && !sSeen; e++)
+        sSeen = mem[e].op->op == Op::Store && once(e, s);
       // the order of access a and store s in the vector body: 1 a after s, 2
       // a between the stores of a merged s (the scalar order of the path)
-      auto cls = [&](u32 a) -> u32 { return slast[s] != ~0u && a > lo && a < slast[s] ? 2 : vpos(a) > vpos(s); };
+      u32 vps = vp[s];
+      auto cls = [&](u32 a) -> u32 { return slast[s] != ~0u && a > lo && a < slast[s] ? 2 : vp[a] > vps; };
       for (u32 o = 0; o < mem.n; o++) {
         const Mem &q = mem[s], &p = mem[o];
-        bool st = p.op->op == Op::Store, seen = false;
+        bool st = p.op->op == Op::Store;
         if (o == s || (st && o < s))
           continue;
         // a store reaching another iteration's access of the same array
@@ -2932,25 +2949,16 @@ struct Vectorizer : VecBase {
             return false;
           continue;
         }
+        if (sSeen || !mayAliasBase(M, q.base, p.base, !st))
+          continue;
         // one check per pair of distinct arrays, a group's members as one;
         // same-base unit-stride stencil accesses coalesce into [pLo, pHi]
-        auto once = [&](u32 a, u32 b) {
-          if (grp[a] != ~0u || grp[b] != ~0u)
-            return grp[a] == grp[b];
-          return same(mem[a], mem[b]) && mem[a].disp == mem[b].disp && mem[a].sz == mem[b].sz;
-        };
-        auto sameStencil = [&](u32 a, u32 b) {
-          return grp[a] == ~0u && grp[b] == ~0u && mem[a].st == 1 && mem[b].st == 1 &&
-                 same(mem[a], mem[b]) && mem[a].sz == mem[b].sz;
-        };
+        bool seen = false;
+        u32 co = cls(o);
         for (u32 e = 0; e < o && !seen; e++)
-          seen = e != s && (mem[e].op->op == Op::Store) == st && cls(e) == cls(o) &&
+          seen = e != s && (mem[e].op->op == Op::Store) == st && cls(e) == co &&
                  (once(e, o) || ((!st || e > s) && sameStencil(e, o)));
-        for (u32 e = 0; e < s && !seen; e++)
-          seen = mem[e].op->op == Op::Store && once(e, s);
         if (seen)
-          continue;
-        if (!mayAliasBase(M, q.base, p.base, !st))
           continue;
         if (!emit) {
           nchecks++;
@@ -6633,7 +6641,7 @@ bool Opt::vectorizeLoops() {
     if (h->id >= f->domOrder.n || f->domOrder[h->id] < 0)
       return false;
     for (Block* p : h->preds)
-      if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f->domIdom, h, p))
+      if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, h, p))
         return true;
     return false;
   };
@@ -6734,7 +6742,7 @@ struct SLP {
         continue;
       bool any = false;
       for (Block* p : h->preds)
-        if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f->domIdom, h, p)) {
+        if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, h, p)) {
           if (!any) {
             in.assign(f->blocks.n, 0);
             any = true;
@@ -6747,7 +6755,7 @@ struct SLP {
       if (!any)
         continue;
       for (Block* b : f->blocks)
-        if (in[b->id] && (!loopHdr[b->id] || irDominates(f->domIdom, loopHdr[b->id], h)))
+        if (in[b->id] && (!loopHdr[b->id] || irDominates(f, loopHdr[b->id], h)))
           loopHdr[b->id] = h;
     }
   }
@@ -7717,7 +7725,7 @@ struct SLP {
             p++;
           at->insts.insert(p, e);
           for (u32 j = x->users.n; j-- > 0;)
-            if (x->users[j]->op == Op::DbgValue && !irDominates(f->domIdom, at, x->users[j]->bb))
+            if (x->users[j]->op == Op::DbgValue && !irDominates(f, at, x->users[j]->bb))
               clearDbg(x->users[j]);
           replaceAllUses(x, e);
           killInst(x);
@@ -7739,8 +7747,8 @@ struct SLP {
     for (u32 k = 0; k < 2; k++) {
       Block* p = b->preds[k];
       Block* q = b->preds[1 - k];
-      if (q->id < f->domOrder.n && f->domOrder[q->id] >= 0 && irDominates(f->domIdom, b, q) &&
-          !(p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f->domIdom, b, p)))
+      if (q->id < f->domOrder.n && f->domOrder[q->id] >= 0 && irDominates(f, b, q) &&
+          !(p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, b, p)))
         preIdx = k;
     }
     if (preIdx > 1)
@@ -8057,7 +8065,7 @@ struct SLP {
       inEpoch = f->cfgEpoch;
       curLoopIn.assign(f->blocks.n, 0);
       for (Block* p : curLoopHdr->preds)
-        if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f->domIdom, curLoopHdr, p)) {
+        if (p->id < f->domOrder.n && f->domOrder[p->id] >= 0 && irDominates(f, curLoopHdr, p)) {
           Vec<u8> sub;
           irLoopBody(f, curLoopHdr, p, sub);
           for (u32 k = 0; k < sub.n; k++)
