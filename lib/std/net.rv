@@ -78,6 +78,16 @@ fn bool lookup_hosts(Str host, *u32 out) {
     false
 }
 
+u16 dns_txid = 0x1234;
+
+fn u16 next_dns_txid() {
+    dns_txid = (dns_txid + 0x9e37) as u16;
+    u16 id = dns_txid ^ (syscall(NR_GETPID) as u16);
+    if (id == 0) 1 else id
+}
+
+fn bool is_inprogress(i64 r) return r == -115 || r == -36 || r == -150 || r == -245 || r == -EINTR;
+
 // advance past a DNS wire-format name (RFC 1035), handling compression pointers
 fn isize skip_dns_name(*u8 b, isize n, isize off) {
     while off < n {
@@ -89,6 +99,8 @@ fn isize skip_dns_name(*u8 b, isize n, isize off) {
                 return -1;
             return off + 2;
         }
+        if ((len & 0xc0) != 0 || off + 1 + len as isize > n)
+            return -1;
         off += 1 + len as isize;
     }
     -1
@@ -97,10 +109,12 @@ fn isize skip_dns_name(*u8 b, isize n, isize off) {
 fn bool dns_query(Str host, u32 ns_ip, *u32 out) {
     if (host.n == 0 || host.n > 253)
         return false;
+    if (host.n > 1 && host.p[host.n - 1] == '.')
+        host = host.slice(0, host.n - 1);
     [512]u8 q;
     mem_set(&q[0], 0, 12);
-    q[0] = 0x12;
-    q[1] = 0x34;
+    u16 txid = next_dns_txid();
+    store_be16(&q[0], txid);
     q[2] = 0x01;  // RD = 1
     q[5] = 0x01;  // QDCOUNT = 1
 
@@ -140,7 +154,7 @@ fn bool dns_query(Str host, u32 ns_ip, *u32 out) {
     [512]u8 r;
     i64 rn = udp_recvfrom(fd, &r[0], sizeof(r) as isize, 0, null, null);
     close(fd);
-    if (rn < 12 || r[0] != 0x12 || r[1] != 0x34 || (r[2] & 0x80) == 0 || (r[3] & 0x0f) != 0)
+    if (rn < 12 || load_be16(&r[0]) != txid || (r[2] & 0x80) == 0 || (r[3] & 0x0f) != 0)
         return false;
 
     isize qd = load_be16(&r[4]) as isize, an = load_be16(&r[6]) as isize, off = 12;
@@ -299,6 +313,10 @@ pub fn i64 tcp_connect_timeout(u32 ip, u16 port, i64 timeout_ms) {
     pack_addr(&addr[0], ip, port);
     i64 r = syscall(NR_CONNECT, fd, &addr[0], 16);
     if r < 0 {
+        if !is_inprogress(r) {
+            close(fd);
+            return r;
+        }
         PollFd pfd = { .fd = fd as i32, .events = POLLOUT };
         i64 pr = poll(&pfd, 1, timeout_ms);
         if pr <= 0 {
@@ -499,6 +517,8 @@ fn isize decode_dns_name(*u8 b, isize n, isize off, *String out) {
             hops += 1;
             continue;
         }
+        if ((len & 0xc0) != 0)
+            return -1;
         cur += 1;
         if (cur + len as isize > n)
             return -1;
@@ -528,8 +548,8 @@ pub fn i64 dns_lookup(Str host, u16 qtype, u32 ns_ip, u16 ns_port, i64 timeout_m
 
     [512]u8 q;
     mem_set(&q[0], 0, 12);
-    q[0] = 0x42;
-    q[1] = 0x24;
+    u16 txid = next_dns_txid();
+    store_be16(&q[0], txid);
     q[2] = 0x01;  // RD = 1
     q[5] = 0x01;  // QDCOUNT = 1
 
@@ -570,7 +590,7 @@ pub fn i64 dns_lookup(Str host, u16 qtype, u32 ns_ip, u16 ns_port, i64 timeout_m
     [1500]u8 r;
     i64 rn = udp_recvfrom(fd, &r[0], sizeof(r) as isize, 0, null, null);
     close(fd);
-    if (rn < 12 || r[0] != 0x42 || r[1] != 0x24 || (r[2] & 0x80) == 0)
+    if (rn < 12 || load_be16(&r[0]) != txid || (r[2] & 0x80) == 0)
         return -1;
 
     i64 rcode = (r[3] & 0x0f) as i64;

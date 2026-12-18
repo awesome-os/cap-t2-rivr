@@ -9,6 +9,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define ATOMIC_BOOL_LOCK_FREE 2
+#define ATOMIC_CHAR_LOCK_FREE 2
+#define ATOMIC_CHAR16_T_LOCK_FREE 2
+#define ATOMIC_CHAR32_T_LOCK_FREE 2
+#define ATOMIC_WCHAR_T_LOCK_FREE 2
+#define ATOMIC_SHORT_LOCK_FREE 2
+#define ATOMIC_INT_LOCK_FREE 2
+#define ATOMIC_LONG_LOCK_FREE 2
+#if __SIZEOF_POINTER__ == 8
+#define ATOMIC_LLONG_LOCK_FREE 2
+#else
+#define ATOMIC_LLONG_LOCK_FREE 1
+#endif
+#define ATOMIC_POINTER_LOCK_FREE 2
+
 typedef enum memory_order {
   memory_order_relaxed = 0,
   memory_order_consume = 1,

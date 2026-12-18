@@ -67,6 +67,8 @@ pub struct Vec<T> {
     }
 
     fn T pop() {
+        if (n == 0)
+            throw "std.vector: pop from empty vector";
         n -= 1;
         p[n]
     }

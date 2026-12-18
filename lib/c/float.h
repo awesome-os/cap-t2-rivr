@@ -16,6 +16,8 @@
 #define FLT_EPSILON 0x1p-23F
 #define FLT_MIN 0x1p-126F
 #define FLT_MAX 0x1.fffffep127F
+#define FLT_TRUE_MIN 0x1p-149F
+#define FLT_HAS_SUBNORM 1
 #define DBL_MANT_DIG 53
 #define DBL_DIG 15
 #define DBL_DECIMAL_DIG 17
@@ -26,5 +28,7 @@
 #define DBL_EPSILON 0x1p-52
 #define DBL_MIN 0x1p-1022
 #define DBL_MAX 0x1.fffffffffffffp1023
+#define DBL_TRUE_MIN 0x1p-1074
+#define DBL_HAS_SUBNORM 1
 #define DECIMAL_DIG 17
 #endif

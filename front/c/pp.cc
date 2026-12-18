@@ -129,6 +129,7 @@ struct Lexer {
           if (*p == '\n') {
             loc.line++;
             line = p + 1;
+            bol = true;
           }
           p++;
         }
@@ -654,9 +655,22 @@ struct PP {
         return S(b.intern());
     }
     u32 k = 0;
-    if (after)
-      while (k < dirs.n && std::string_view(dirs[k++]) != dir)
-        ;
+    if (after) {
+      std::string_view fp(from);
+      u32 best = dirs.n;
+      size_t bestLen = 0;
+      for (u32 j = 0; j < dirs.n; j++) {
+        std::string_view d(dirs[j]);
+        while (d.size() > 1 && d.back() == '/')
+          d.remove_suffix(1);
+        bool match = dir == d || (fp.size() > d.size() && fp.substr(0, d.size()) == d && fp[d.size()] == '/');
+        if (match && d.size() >= bestLen) {
+          best = j;
+          bestLen = d.size();
+        }
+      }
+      k = best < dirs.n ? best + 1 : dirs.n;
+    }
     for (; k < dirs.n; k++) {
       b.clear();
       b.put(dirs[k]).put('/').put(name);
@@ -959,8 +973,18 @@ struct PP {
     const Vec<CTok>& t;
     u32 at = 0;
     Loc loc;
+    u32 depth = 0;
+    struct Depth {
+      Cond& c;
+      Depth(Cond& x) : c(x) {
+        if (++c.depth > 512)
+          cError(c.loc, "#if expression nested too deeply");
+      }
+      ~Depth() { c.depth--; }
+    };
     u16 k() { return at < t.n ? t[at].k : (u16)T_EOF; }
     Val prim() {
+      Depth _d(*this);
       Val r;
       if (at >= t.n)
         cError(loc, "#if without an expression");
@@ -986,12 +1010,16 @@ struct PP {
         return r;
       case T_IDENT: return r;  // not a macro: 0
       case C_NUM: {
+        const char* s = S(x.s);
+        bool bin = s[0] == '0' && (s[1] == 'b' || s[1] == 'B');
         char* e;
-        r.v = strtoull(S(x.s), &e, 0);
+        r.v = strtoull(bin ? s + 2 : s, &e, bin ? 2 : 0);
+        if (bin && e == s + 2)
+          cError(x.loc, "'%s' is no integer constant", s);
         for (; *e; e++) {
           r.uns |= *e == 'u' || *e == 'U';
           if (*e != 'u' && *e != 'U' && *e != 'l' && *e != 'L')
-            cError(x.loc, "'%s' is no integer constant", S(x.s));
+            cError(x.loc, "'%s' is no integer constant", s);
         }
         r.uns |= (i64)r.v < 0;
         return r;
@@ -1049,10 +1077,12 @@ struct PP {
         case T_ANDAND: a.v = a.v && b.v; break;
         default: a.v = a.v || b.v; break;
         }
-        a.uns = u && p != cPrec(T_EQ) && p != cPrec(T_LT) && op != T_ANDAND && op != T_OROR;
+        if (op != T_SHL && op != T_SHR)
+          a.uns = u && p != cPrec(T_EQ) && p != cPrec(T_LT) && op != T_ANDAND && op != T_OROR;
       }
     }
     Val tern() {
+      Depth _d(*this);
       Val c = bin(1);
       if (k() != C_QUEST)
         return c;
@@ -1143,6 +1173,8 @@ struct PP {
           return;
         }
       } else if (!nest && (isSym(d, sElif) || isSym(d, sElse))) {
+        if (f->conds.back().els)
+          cError(d.loc, "#%s after #else", S(d.s));
         if (f->conds.n == 1 && f->guardState == 1)
           f->guardState = 3;
         if (isSym(d, sElse)) {
@@ -1229,8 +1261,12 @@ struct PP {
       if (!yes)
         skip();
     } else if (isSym(d, sElif) || isSym(d, sElse)) {
-      if (!f->conds.n || f->conds.back().els)
+      if (!f->conds.n)
         cError(d.loc, "#%s without #if", S(d.s));
+      if (f->conds.back().els)
+        cError(d.loc, "#%s after #else", S(d.s));
+      if (isSym(d, sElse))
+        f->conds.back().els = true;
       if (f->conds.n == 1 && f->guardState == 1)
         f->guardState = 3;
       skip();
@@ -1381,13 +1417,25 @@ void cPredefine(const Target& T, StrBuf& out) {
   auto def = [&](const char* n, const char* v = "1") { out.put(n).put(' ').put(v).put('\n'); };
   std::string_view n = T.name;
   bool w64 = T.wordBits() == 64, l64 = w64 && !T.pe;
-  for (const char* s : {"__STDC__", "__STDC_HOSTED__", "__STDC_NO_ATOMICS__", "__STDC_NO_COMPLEX__", "__STDC_NO_THREADS__", "__STDC_NO_VLA__", "__rivr__"})
+  bool hasAtomics = n.substr(0, 6) == "x86-64" || n == "i386" || n.substr(0, 3) == "ppc" || n.substr(0, 5) == "arm64" ||
+                    n.substr(0, 4) == "rv64";
+  for (const char* s : {"__STDC__", "__STDC_HOSTED__", "__STDC_NO_COMPLEX__", "__STDC_NO_THREADS__", "__STDC_NO_VLA__", "__rivr__"})
     def(s);
+  if (!hasAtomics)
+    def("__STDC_NO_ATOMICS__");
   def("__STDC_VERSION__", "201112L");
   def("__CHAR_BIT__", "8");
-  if (!T.pe)
+  if (T.pe) {
+    def("_WIN32");
+    if (w64)
+      def("_WIN64");
+  } else if (T.macho) {
+    def("__APPLE__");
+    def("__MACH__");
+  } else {
     for (const char* s : {"__linux__", "__linux", "__unix__", "__unix", "__ELF__"})
       def(s);
+  }
   if (l64)
     def("__LP64__"), def("_LP64");
   def("__SIZEOF_SHORT__", "2");
@@ -1420,5 +1468,5 @@ void cPredefine(const Target& T, StrBuf& out) {
 // char is unsigned in the ABIs of Arm, PowerPC and RISC-V
 bool cUnsignedChar(const Target& T) {
   std::string_view n = T.name;
-  return n == "arm" || n == "arm64" || n == "rv64" || n.substr(0, 3) == "ppc";
+  return n == "arm" || n.substr(0, 5) == "arm64" || n.substr(0, 4) == "rv64" || n.substr(0, 3) == "ppc";
 }

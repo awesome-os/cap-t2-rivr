@@ -122,6 +122,8 @@ pub struct Reader {
             pos = 0;
         }
         if end == cap {
+            if (cap > (~0 as usize >> 2) as isize)
+                throw "std.bufio: out of memory";
             isize c = max(cap * 2, size.n);
             *u8 q = alloc(c as i64);
             if (q == null)
@@ -171,6 +173,8 @@ pub struct Writer {
     }
 
     fn bytes(*u8 p, isize k) {
+        if (k <= 0)
+            return;
         if k > cap - n {
             room();
             // more than the buffer holds: written directly

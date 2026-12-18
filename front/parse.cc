@@ -195,6 +195,19 @@ struct Parser {
   // syntax is checked) the pack itself
   u32 packCopies() { return instName ? packTys.n : 1; }
 
+  u32 parseDepth = 0;
+  struct Depth {
+    Parser& p;
+    bool ok;
+    Depth(Parser& x) : p(x), ok(++x.parseDepth <= 512) {
+      if (!ok) {
+        p.err(p.cur().loc, "nesting too deep");
+        p.i = p.t.n - 1;
+      }
+    }
+    ~Depth() { p.parseDepth--; }
+  };
+
   Parser(Vec<Token>& toks, Module& mod) : t(toks), m(mod), A(mod.A) {}
 
   Token& cur() { return t[i]; }
@@ -284,8 +297,11 @@ struct Parser {
 
   // cast: the type of an 'as', after which '<' may compare
   RIVR_NOINLINE TypeExpr* type(bool cast = false) {
+    Depth _d(*this);
     TypeExpr* te = A.make<TypeExpr>();
     te->loc = cur().loc;
+    if (!_d.ok)
+      return te;
     if (is(T_STAR))
       cur().fmt |= FM_PREFIX;
     if (accept(T_STAR)) {
@@ -472,7 +488,10 @@ struct Parser {
   }
 
   RIVR_NOINLINE Expr* unary() {
+    Depth _d(*this);
     Loc l = cur().loc;
+    if (!_d.ok)
+      return mk(EK::Int, l);
     Tok k = cur().k;
     if (k == T_MINUS || k == T_BANG || k == T_TILDE || k == T_STAR || k == T_AMP)
       cur().fmt |= FM_PREFIX;
@@ -568,8 +587,11 @@ struct Parser {
   }
 
   RIVR_NOINLINE Expr* primary() {
+    Depth _d(*this);
     Token& tk = cur();
     Loc l = tk.loc;
+    if (!_d.ok)
+      return mk(EK::Int, l);
     switch (tk.k) {
     case T_INT: {
       i++;
@@ -766,7 +788,10 @@ struct Parser {
   }
 
   RIVR_NOINLINE Stmt* block() {
+    Depth _d(*this);
     Stmt* s = mks(SK::Block, cur().loc);
+    if (!_d.ok)
+      return s;
     expect(T_LBRACE);
     u32 base = stmtBuf.n;
     while (!is(T_RBRACE)) {
@@ -1072,7 +1097,10 @@ struct Parser {
   }
 
   RIVR_NOINLINE Stmt* stmt() {
+    Depth _d(*this);
     Loc l = cur().loc;
+    if (!_d.ok)
+      return mks(SK::Block, l);
     Tok end = tailEnd;
     tailEnd = T_EOF;
     switch (cur().k) {

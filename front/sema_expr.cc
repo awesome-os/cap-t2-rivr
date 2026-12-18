@@ -707,6 +707,12 @@ Type* Sema::call(Expr* e, Type* ex) {
       e->builtin = bi;
       return et;
     }
+    if (bi == BI_ATOMIC_FENCE) {
+      if (e->args.n)
+        errorAt(e->loc, "'%s' takes no arguments", S(e->sym));
+      e->builtin = BI_ATOMIC_FENCE;
+      return types.tvoid;
+    }
     if (bi >= BI_SQRT && bi <= BI_FROUND)
       return builtin(e, (Builtin)bi, ex);
   }

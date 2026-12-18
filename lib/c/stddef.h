@@ -7,7 +7,11 @@ typedef __SIZE_TYPE__ size_t;
 typedef __PTRDIFF_TYPE__ ptrdiff_t;
 typedef __WCHAR_TYPE__ wchar_t;
 typedef struct {
+#if __SIZEOF_POINTER__ == 8
+  _Alignas(16) long long ll;
+#else
   long long ll;
+#endif
   double d;
 } max_align_t;
 #define NULL ((void*)0)

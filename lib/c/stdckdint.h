@@ -9,7 +9,8 @@
 #include <stdint.h>
 
 #define __rivr_is_signed(x) \
-  _Generic((x) + 0,         \
+  _Generic((x),             \
+      char: ((char)-1 < 0), \
       signed char: 1,       \
       short: 1,             \
       int: 1,               \

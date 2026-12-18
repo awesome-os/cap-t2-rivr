@@ -284,9 +284,11 @@ fn usize elf(*Syms s, *u8 h, usize n) {
         end = max(end, max(so + sn, to + tn));
         if end <= n {
             s.ent = s.field(sh, 0x38, 0x24) as isize;
-            s.n = (sn / s.ent as usize) as isize;
-            s.sym = &h[so as isize];
-            s.str = &h[to as isize];
+            if s.ent > 0 {
+                s.n = (sn / s.ent as usize) as isize;
+                s.sym = &h[so as isize];
+                s.str = &h[to as isize];
+            }
         }
         break;
     }
@@ -349,7 +351,7 @@ fn backtrace(*u8 t, usize sp, usize pc, usize fp) {
         sp = bs;
     Syms syms;
     bool named = symbols(&syms, image(t));
-    for (isize k = -1;; k += 1) {
+    for (isize k = -1; k < 256; k += 1) {
         // a return address follows its call: the call's rules and name
         usize at = if (k < 0) pc else pc - 1;
         Row r;

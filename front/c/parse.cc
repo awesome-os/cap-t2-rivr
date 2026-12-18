@@ -68,6 +68,8 @@ struct Member_ {
   u32 bit = 0;     // its first bit from the start of the struct, in memory order
   u32 bits = 0;
   u32 align = 0;  // explicit member alignment (_Alignas / __attribute__((aligned)))
+  bool isBit = false;
+  bool packed = false;
 };
 struct CStruct : StructDecl {
   Vec<Member_> members;
@@ -165,8 +167,20 @@ struct CParser {
   struct BitRef {
     Expr* unit;
     u32 shift, bits;
+    bool byByte = false;
+    bool vol = false;
   };
   Vec<BitRef> bitRefs;
+  Type* bitUnion[4] = {};
+  u32 parseDepth = 0;
+  struct Depth {
+    CParser& p;
+    Depth(CParser& x, const Loc& l) : p(x) {
+      if (++p.parseDepth > 512)
+        cError(l, "nesting too deep");
+    }
+    ~Depth() { p.parseDepth--; }
+  };
 
   CParser(const Target& t, Module& mod, bool obj) : T(t), m(mod), A(mod.A), object(obj) {
     for (const KwName& k : kwNames)
@@ -649,6 +663,7 @@ struct CParser {
   }
 
   Type* structType() {
+    Depth _d(*this, loc());
     u8 what = key();
     at++;
     Spec ssp;
@@ -688,6 +703,11 @@ struct CParser {
       attributes(&ssp);
       if (ssp.packed && !wasPacked)
         layoutStruct(d, true);
+      u32 keep = 0;
+      for (u32 i = 0; i < d->members.n; i++)
+        if (d->members[i].name || !d->members[i].isBit)
+          d->members[keep++] = d->members[i];
+      d->members.n = keep;
       if (ssp.align > d->align) {
         d->align = ssp.align;
         d->size = alignUp(d->size, d->align);
@@ -702,14 +722,22 @@ struct CParser {
     d->align = 1;
     for (Member_& x : d->members) {
       Type* t = x.ty;
-      u32 al = structPacked ? 1u : t->align();
+      bool pk = structPacked || x.packed;
+      u32 al = pk ? 1u : t->align();
       if (x.align > al)
         al = x.align;
       if (d->isUnion)
         bit = 0;
+      if (x.isBit && !x.bits) {
+        if (!d->isUnion)
+          bit = alignUp(bit, t->size() * 8);
+        if ((bit + 7) / 8 > size)
+          size = (bit + 7) / 8;
+        continue;
+      }
       if (x.bits) {
         u64 unit = t->size() * 8;
-        if (!structPacked && bit / unit != (bit + x.bits - 1) / unit)
+        if (!pk && bit / unit != (bit + x.bits - 1) / unit)
           bit = alignUp(bit, unit);
         x.bit = (u32)bit;
         if (d->isUnion) {
@@ -814,8 +842,7 @@ struct CParser {
         d->align = d->align > al ? d->align : al;
       if ((bit + 7) / 8 > size)
         size = (bit + 7) / 8;
-      if (x.name || !x.bits)
-        d->members.push(x);
+      d->members.push(x);
     };
     while (!accept(T_RBRACE)) {
       if (key() == K__Static_assert) {
@@ -853,8 +880,11 @@ struct CParser {
           if (!w) {
             if (!d->isUnion)
               bit = alignUp(bit, x.ty->size() * 8);
+            x.isBit = true;
+            d->members.push(x);
             continue;
           }
+          x.isBit = true;
           x.bits = (u32)w;
         } else if (x.ty->kind == Type::Array && !x.ty->len && k() == T_SEMI && k(1) == T_RBRACE) {
           needComplete(x.ty->elem, dc.loc);  // a flexible array member
@@ -867,6 +897,7 @@ struct CParser {
         Spec msp = sp;
         attributes(&msp);
         x.align = msp.align;
+        x.packed = msp.packed;
         place(x, msp.packed);
       } while (accept(T_COMMA));
       expect(T_SEMI);
@@ -890,6 +921,7 @@ struct CParser {
 
   // 6.7.6; a nested declarator is read again once the type around it is known
   void declarator(Type* t, bool cnst, Declor& d) {
+    Depth _d(*this, loc());
     for (;;) {
       attributes();
       if (!accept(T_STAR))
@@ -1169,9 +1201,64 @@ struct CParser {
       return addrOf(e, types.ptr(e->ty->elem));
     if (isBits(e)) {
       const BitRef& r = bitRefs[(u32)e->ival];
+      if (r.byByte) {
+        Vec<Stmt*> ss;
+        Expr* base = r.unit;
+        if (base->ty->kind == Type::Ptr) {
+          if (base->k != EK::Name) {
+            Var* p = newVar(0, base->ty->plain(), base->loc);
+            ss.push(let(p, base, base->loc));
+            base = nameOf(p, base->loc);
+          }
+        } else {
+          base = once(base, ss);
+        }
+        u32 n = r.bits > 32 ? 64 : 32;
+        Type* ut = n == 64 ? types.tu64 : types.tu32;
+        Type* bt = r.vol ? types.volat(types.tu8) : types.tu8;
+        u64 b0 = r.shift / 8, b1 = (r.shift + r.bits - 1) / 8;
+        Expr* acc = nullptr;
+        for (u64 b = b0; b <= b1; b++) {
+          u32 lo = b == b0 ? r.shift % 8 : 0;
+          u32 hi = b == b1 ? (r.shift + r.bits - 1) % 8 : 7;
+          u32 cnt = hi - lo + 1;
+          Expr* bv = cast(field(field(base, bitUnitUnion(1), b, e->loc), bt, 0, e->loc), ut);
+          if (T.bigEndian) {
+            u32 bsh = 7 - hi;
+            if (bsh)
+              bv = shift(T_SHR, bv, bsh);
+            if (cnt < 8 - bsh)
+              bv = mkBin(T_AMP, bv, num((1ull << cnt) - 1, ut, e->loc), ut, e->loc);
+            u32 vpos = (r.shift + r.bits) - (u32)(b * 8 + hi + 1);
+            if (vpos)
+              bv = shift(T_SHL, bv, vpos);
+          } else {
+            if (lo)
+              bv = shift(T_SHR, bv, lo);
+            if (cnt < 8 - lo)
+              bv = mkBin(T_AMP, bv, num((1ull << cnt) - 1, ut, e->loc), ut, e->loc);
+            u32 vpos = (u32)(b * 8 + lo) - r.shift;
+            if (vpos)
+              bv = shift(T_SHL, bv, vpos);
+          }
+          acc = acc ? mkBin(T_PIPE, acc, bv, ut, e->loc) : bv;
+        }
+        if (e->ty->sign && r.bits < n) {
+          acc = shift(T_SHL, acc, n - r.bits);
+          acc = shift(T_SHR, cast(acc, n == 64 ? types.ti64 : types.ti32), n - r.bits);
+        }
+        Expr* res = cast(acc, e->ty->plain());
+        return ss.n ? seq(ss, res) : res;
+      }
       u32 n = r.unit->ty->bits > 32 ? 64 : 32;
       Type* ut = n == 64 ? types.tu64 : types.tu32;
-      Expr* x = shift(T_SHL, cast(r.unit, ut), n - r.shift - r.bits);
+      Expr* x = cast(r.unit, ut);
+      if (!e->ty->sign && r.shift == 0) {
+        if (r.bits < r.unit->ty->bits)
+          x = mkBin(T_AMP, x, num((1ull << r.bits) - 1, ut, e->loc), ut, e->loc);
+        return cast(x, e->ty->plain());
+      }
+      x = shift(T_SHL, x, n - r.shift - r.bits);
       x = shift(T_SHR, cast(x, e->ty->sign ? (n == 64 ? types.ti64 : types.ti32) : ut), n - r.bits);
       return cast(x, e->ty->plain());
     }
@@ -1552,7 +1639,15 @@ struct CParser {
   Expr* once(Expr* e, Vec<Stmt*>& ss) {
     if (isBits(e)) {
       BitRef r = bitRefs[(u32)e->ival];
-      r.unit = once(r.unit, ss);
+      if (r.byByte && r.unit->ty->kind == Type::Ptr) {
+        if (r.unit->k != EK::Name) {
+          Var* p = newVar(0, r.unit->ty->plain(), r.unit->loc);
+          ss.push(let(p, r.unit, r.unit->loc));
+          r.unit = nameOf(p, r.unit->loc);
+        }
+      } else {
+        r.unit = once(r.unit, ss);
+      }
       return bitRef(r, e);
     }
     if (e->k == EK::Name)
@@ -1588,6 +1683,50 @@ struct CParser {
       return s;
     }
     const BitRef r = bitRefs[(u32)l->ival];
+    if (r.byByte) {
+      Vec<Stmt*> ss;
+      Expr* base = r.unit;
+      if (base->ty->kind == Type::Ptr) {
+        if (base->k != EK::Name) {
+          Var* p = newVar(0, base->ty->plain(), base->loc);
+          ss.push(let(p, base, base->loc));
+          base = nameOf(p, base->loc);
+        }
+      } else {
+        base = once(base, ss);
+      }
+      u32 n = r.bits > 32 ? 64 : 32;
+      Type* ut = n == 64 ? types.tu64 : types.tu32;
+      Type* bt = r.vol ? types.volat(types.tu8) : types.tu8;
+      Var* vv = newVar(0, ut, l->loc);
+      ss.push(let(vv, cast(v, ut), l->loc));
+      u64 b0 = r.shift / 8, b1 = (r.shift + r.bits - 1) / 8;
+      for (u64 b = b0; b <= b1; b++) {
+        u32 lo = b == b0 ? r.shift % 8 : 0;
+        u32 hi = b == b1 ? (r.shift + r.bits - 1) % 8 : 7;
+        u32 cnt = hi - lo + 1;
+        u32 bsh = T.bigEndian ? 7 - hi : lo;
+        u32 vpos = T.bigEndian ? (r.shift + r.bits) - (u32)(b * 8 + hi + 1) : (u32)(b * 8 + lo) - r.shift;
+        u8 bmask = (u8)(((1u << cnt) - 1) << bsh);
+        Expr* piece = shift(T_SHR, nameOf(vv, l->loc), vpos);
+        if (bsh)
+          piece = shift(T_SHL, piece, bsh);
+        Expr* dst = field(field(base, bitUnitUnion(1), b, l->loc), bt, 0, l->loc);
+        Stmt* st = mkS(SK::Assign, l->loc);
+        st->lhs = dst;
+        if (bmask == 0xff) {
+          st->e = cast(piece, types.tu8);
+        } else {
+          Expr* keep = mkBin(T_AMP, dst, num((u8)~bmask, types.tu8, l->loc), types.tu8, l->loc);
+          Expr* put = mkBin(T_AMP, cast(piece, types.tu8), num(bmask, types.tu8, l->loc), types.tu8, l->loc);
+          st->e = mkBin(T_PIPE, keep, put, types.tu8, l->loc);
+        }
+        ss.push(st);
+      }
+      Stmt* blk = mkS(SK::Block, l->loc);
+      blk->body = A.slice(ss);
+      return blk;
+    }
     Type* u = r.unit->ty->plain();
     u64 mask = (r.bits < 64 ? 1ull << r.bits : 0) - 1;
     Vec<Stmt*> ss;
@@ -1818,6 +1957,7 @@ struct CParser {
     if (k() != T_LPAREN || !isType(1))
       return unaryExpr();
     Loc l = loc();
+    Depth _d(*this, l);
     at++;
     Type* t = typeName_();
     expect(T_RPAREN);
@@ -1890,6 +2030,7 @@ struct CParser {
     return num(align ? t->align() : t->size(), tuintptr(), l);
   }
   Expr* unaryExpr() {
+    Depth _d(*this, loc());
     Loc l = loc();
     switch (k()) {
     case C_INC:
@@ -1974,28 +2115,60 @@ struct CParser {
     f->ival = off;
     return f;
   }
+  Type* bitUnitUnion(u32 n) {
+    u32 idx = n == 1 ? 0 : n == 2 ? 1
+                       : n == 4   ? 2
+                                  : 3;
+    if (!bitUnion[idx]) {
+      CStruct* d = A.make<CStruct>();
+      d->name = strtab.intern("bits");
+      d->isUnion = true;
+      d->size = d->align = n;
+      d->state = 2;
+      Type* un = types.A.make<Type>();
+      un->kind = Type::Struct;
+      un->sd = d;
+      bitUnion[idx] = un;
+    }
+    return bitUnion[idx];
+  }
   // its unit is the aligned one of its type; a union field, so that it
   // aliases the members it shares bytes with
   Expr* bitMember(Expr* e, const Member_& x, bool vol, const Loc& l) {
+    Type* st = e->ty->kind == Type::Ptr ? e->ty->elem : e->ty;
+    u64 ssize = st->sd->size;
     u32 n = (u32)x.ty->size();
-    Type* u = unitType(x.ty);
-    if (vol || x.ty->vol)
-      u = types.volat(u);
-    CStruct* d = A.make<CStruct>();
-    d->name = strtab.intern("bits");
-    d->isUnion = true;
-    d->size = d->align = n;
-    d->state = 2;
-    Type* un = types.A.make<Type>();
-    un->kind = Type::Struct;
-    un->sd = d;
+    auto fits = [&](u32 u) {
+      return u * 8 >= x.bits && x.bit / (u * 8) == (x.bit + x.bits - 1) / (u * 8) &&
+             (x.bit / (u * 8)) * u + u <= ssize;
+    };
+    if (!fits(n)) {
+      n = 0;
+      for (u32 u : {1u, 2u, 4u, 8u})
+        if (fits(u)) {
+          n = u;
+          break;
+        }
+    }
     BitRef r;
     r.bits = x.bits;
-    r.shift = x.bit % (n * 8);
-    if (T.bigEndian)
-      r.shift = n * 8 - r.shift - r.bits;
-    u64 off = x.bit / (n * 8) * n;
-    r.unit = field(field(e, un, off, l), u, 0, l);
+    if (n) {
+      Type* u = n == 1 ? types.tu8 : n == 2 ? types.tu16
+                                 : n == 4   ? types.tu32
+                                            : types.tu64;
+      if (vol || x.ty->vol)
+        u = types.volat(u);
+      r.shift = x.bit % (n * 8);
+      if (T.bigEndian)
+        r.shift = n * 8 - r.shift - r.bits;
+      u64 off = x.bit / (n * 8) * n;
+      r.unit = field(field(e, bitUnitUnion(n), off, l), u, 0, l);
+    } else {
+      r.shift = x.bit;
+      r.byByte = true;
+      r.vol = vol || x.ty->vol;
+      r.unit = e;
+    }
     Expr* f = mk(EK::Field, x.ty, l);
     f->op = T_COLON;
     f->ival = bitRefs.n;
@@ -2196,6 +2369,7 @@ struct CParser {
   }
   u32 valueDepth = 0;  // the block that gives a value, 0 for none
   Expr* primary() {
+    Depth _d(*this, loc());
     Loc l = loc();
     const CTok& t = peek();
     switch (t.k) {
@@ -2247,8 +2421,6 @@ struct CParser {
       Type* ct = ctrl->ty->plain();
       if (ct->kind == Type::Array)
         ct = types.ptr(ct->elem);
-      else if (ct->kind == Type::Fn)
-        ct = types.ptr(ct);
       Expr* match = nullptr;
       Expr* def = nullptr;
       while (accept(T_COMMA)) {
@@ -2341,19 +2513,6 @@ struct CParser {
       Type* ty = typeName_();
       expect(T_RPAREN);
       needComplete(ty, l);
-      if (ty->plain() == tldouble) {
-        // System V AMD64 ABI 3.5.7 / AAPCS64: long double is 16-byte aligned on stack.
-        Type* pu8 = types.ptr(types.tu8);
-        u32 stkField = T.cc == CC_AAPCS64 ? 0u : 2u;
-        Vec<Stmt*> ss;
-        Var* pv = newVar(0, types.ptr(tvaTag), l);
-        ss.push(let(pv, ap, l));
-        Expr* addr = cast(vaField(pv, stkField), tintptr());
-        Expr* aligned = binary(T_AMP, binary(T_PLUS, addr, num(15, tintptr(), l), l), num(~15ull, tintptr(), l), l);
-        Expr* next = cast(binary(T_PLUS, aligned, num(16, tintptr(), l), l), pu8);
-        ss.push(exprStmt(assign(vaField(pv, stkField), next, l)));
-        return seq(ss, fnum(0, types.tf64, l));
-      }
       noLongDouble(ty, l);
       if (ty->kind == Type::Struct || ty->kind == Type::Array)
         cError(l, "va_arg of aggregate type is not supported yet");
@@ -2438,8 +2597,12 @@ struct CParser {
           e = member(e, ident("a member's name"), l);
         } else {
           at++;
-          e = index(e, fold(expr()), l);
+          Expr* idx = fold(expr());
           expect(T_RBRACK);
+          if (e->ty->kind != Type::Array && e->ty->kind != Type::Ptr)
+            cError(l, "%s cannot be indexed", tn(e->ty));
+          needComplete(e->ty->elem, l);
+          e = index(e, idx, l);
         }
       }
       expect(T_RPAREN);
@@ -2541,6 +2704,7 @@ struct CParser {
       if (s == "__atomic_signal_fence" || mo == 0) {
         AsmStmt* a = A.make<AsmStmt>();
         a->vol = true;
+        a->clobMem = true;
         Vec<AsmClob> clobs;
         clobs.push(AsmClob{strtab.intern("memory"), l});
         a->clobs = A.slice(clobs);
@@ -2586,6 +2750,8 @@ struct CParser {
         if (mo == 0)
           return ld;
         Vec<Stmt*> ss;
+        if (mo >= 5)
+          ss.push(mkFence());
         Var* res = newVar(0, vt, l);
         ss.push(let(res, ld, l));
         ss.push(mkFence());
@@ -2624,6 +2790,9 @@ struct CParser {
       if (s == "__atomic_compare_exchange_n") {
         expect(T_COMMA);
         Expr* ep = rv(assignment());
+        if (!isPtr(ep->ty))
+          cError(ep->loc, "expected pointer in __atomic_compare_exchange_n");
+        needComplete(ep->ty->plain()->elem, ep->loc);
         expect(T_COMMA);
         Expr* des = convert(assignment(), vt, "argument");
         expect(T_COMMA);
@@ -2686,7 +2855,7 @@ struct CParser {
       expect(T_RPAREN);
       bool isSub = s == "__atomic_fetch_sub" || s == "__sync_fetch_and_sub";
       if (vt->kind == Type::Ptr && (isSub || s == "__atomic_fetch_add" || s == "__sync_fetch_and_add")) {
-        val = binary(T_STAR, convert(val, tintptr(), "argument"), num(vt->elem->size(), tintptr(), l), l);
+        val = binary(T_STAR, convert(val, tintptr(), "argument"), num(stride(vt, l), tintptr(), l), l);
         if (isSub)
           val = unary(T_MINUS, val, l);
         val = cast(val, vt);
@@ -2723,8 +2892,10 @@ struct CParser {
     if (flt) {
       double v = strtod(p, &e);
       std::string_view sfx = e;
-      if (sfx == "l" || sfx == "L")
+      if (sfx == "l" || sfx == "L") {
         noLongDouble(tldouble, t.loc);
+        return fnum(v, tldouble, t.loc);
+      }
       if (sfx == "f" || sfx == "F")
         return fnum(strtof(p, &e), types.tf32, t.loc);
       if (sfx.size())
@@ -2882,6 +3053,7 @@ struct CParser {
     return true;
   }
   void initOf(Type* t, Init* i) {
+    Depth _d(*this, loc());
     if (strInit(t, i))
       return;
     if (accept(T_LBRACE)) {
@@ -2957,12 +3129,13 @@ struct CParser {
       if (t->kind != Type::Array)
         cError(loc(), "an index into %s", tn(t));
       i64 v = constInt("an index");
-      to = (u32)v;
+      i64 hi = v;
       if (accept(T_ELLIPSIS))
-        to = (u32)constInt("an index");
-      if (v < 0 || to >= numSubs(t) || to < v)
+        hi = constInt("an index");
+      if (v < 0 || hi < v || (u64)hi >= numSubs(t))
         cError(loc(), "the index is outside the array");
       n = (u32)v;
+      to = (u32)hi;
       expect(T_RBRACK);
     } else {
       expect(T_DOT);
@@ -3483,6 +3656,7 @@ struct CParser {
     return g;
   }
   void statement(Vec<Stmt*>& out) {
+    Depth _d(*this, loc());
     Loc l = loc();
     attributes();
     if (k() == T_LBRACE) {
@@ -3760,17 +3934,31 @@ struct CParser {
     ctl.push(&sw);
     Stmt* body = one();
     ctl.pop();
-    Vec<Pair<i64, i64>> seen;
-    for (auto& i : sw.items)
-      if (i.lo) {
-        seen.push(makePair((i64)i.lo->ival, (i64)(i.hi ? i.hi : i.lo)->ival));
-        if (seen.back().second < seen.back().first && sw.ty->sign)
-          cError(i.lo->loc, "an empty range");
-      }
-    msort(seen, [](const Pair<i64, i64>& a, const Pair<i64, i64>& b) { return a.first < b.first; });
-    for (u32 i = 1; i < seen.n; i++)
-      if (seen[i].first <= seen[i - 1].second)
-        cError(l, "the case %lld is there twice", (long long)seen[i].first);
+    if (!sw.ty->sign) {
+      Vec<Pair<u64, u64>> seen;
+      for (auto& i : sw.items)
+        if (i.lo) {
+          seen.push(makePair(i.lo->ival, (i.hi ? i.hi : i.lo)->ival));
+          if (seen.back().second < seen.back().first)
+            cError(i.lo->loc, "an empty range");
+        }
+      msort(seen, [](const Pair<u64, u64>& a, const Pair<u64, u64>& b) { return a.first < b.first; });
+      for (u32 i = 1; i < seen.n; i++)
+        if (seen[i].first <= seen[i - 1].second)
+          cError(l, "the case %llu is there twice", (unsigned long long)seen[i].first);
+    } else {
+      Vec<Pair<i64, i64>> seen;
+      for (auto& i : sw.items)
+        if (i.lo) {
+          seen.push(makePair((i64)i.lo->ival, (i64)(i.hi ? i.hi : i.lo)->ival));
+          if (seen.back().second < seen.back().first)
+            cError(i.lo->loc, "an empty range");
+        }
+      msort(seen, [](const Pair<i64, i64>& a, const Pair<i64, i64>& b) { return a.first < b.first; });
+      for (u32 i = 1; i < seen.n; i++)
+        if (seen[i].first <= seen[i - 1].second)
+          cError(l, "the case %lld is there twice", (long long)seen[i].first);
+    }
     Stmt* s = mkS(SK::Switch, l);
     s->e = e;
     Vec<Case> cases;
