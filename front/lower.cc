@@ -1682,8 +1682,10 @@ struct Lower {
     mem.clear();
     if (ret->kind != Type::Struct) {
       c->ty = half(ret) ? (u8)IT_W : ity(ret);
-      // rivr callees return narrow results normalized, except RV64 u32
-      return rvU32(ret) || half(ret) ? fromAbi(c, ret) : c;
+      // rivr callees return narrow results normalized (except RV64 u32);
+      // external/indirect callees (e.g. libc) may leave upper bits undefined
+      bool extRet = (!e->fn || !e->fn->body) && (ret->isInt() || ret->kind == Type::Bool) && ret->bits < M.wordBits;
+      return rvU32(ret) || half(ret) || extRet ? fromAbi(c, ret) : c;
     }
     if (s.sret) {
       c->ty = s.retPtr ? (u8)IT_W : (u8)IT_VOID;

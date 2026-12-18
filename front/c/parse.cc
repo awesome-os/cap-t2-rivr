@@ -749,12 +749,15 @@ struct CParser {
     if (k() == T_LPAREN && k(1) != T_RPAREN && !isType(1)) {
       u32 in = at;
       skipParens();
-      t = suffix(t, nullptr, cnst);
+      Vec<Param_> ps;
+      t = suffix(t, &ps, cnst);
       u32 end = at;
       at = in + 1;
       declarator(t, cnst, d);
       expect(T_RPAREN);
       at = end;
+      if (!d.params.n && ps.n)
+        d.params = std::move(ps);
       return;
     }
     d.loc = loc();
@@ -780,7 +783,7 @@ struct CParser {
         Expr* e = fold(assignment());
         if (e->k != EK::Int)
           cError(l, "arrays of variable length are not supported yet");
-        if ((i64)e->ival <= 0 && e->ty->sign)
+        if ((i64)e->ival < 0 && e->ty->sign)
           cError(l, "an array's length has to be positive");
         n = e->ival;
       }
@@ -2099,6 +2102,19 @@ struct CParser {
       Type* ty = typeName_();
       expect(T_RPAREN);
       needComplete(ty, l);
+      if (ty->plain() == tldouble) {
+        // System V AMD64 ABI 3.5.7: long double is passed in overflow_arg_area
+        // aligned to 16 bytes (16-byte slot).
+        Type* pu8 = types.ptr(types.tu8);
+        Vec<Stmt*> ss;
+        Var* pv = newVar(0, types.ptr(tvaTag), l);
+        ss.push(let(pv, ap, l));
+        Expr* addr = cast(vaField(pv, 2), tintptr());
+        Expr* aligned = binary(T_AMP, binary(T_PLUS, addr, num(15, tintptr(), l), l), num(~15ull, tintptr(), l), l);
+        Expr* next = cast(binary(T_PLUS, aligned, num(16, tintptr(), l), l), pu8);
+        ss.push(exprStmt(assign(vaField(pv, 2), next, l)));
+        return seq(ss, fnum(0, types.tf64, l));
+      }
       noLongDouble(ty, l);
       if (ty->kind == Type::Struct || ty->kind == Type::Array)
         cError(l, "va_arg of aggregate type is not supported yet");
