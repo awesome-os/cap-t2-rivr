@@ -907,6 +907,14 @@ part_jit() {
 		else
 			echo "FAIL $TARGET $OPT jit emit-ir"; cat $OUT/ir_jit.err; fail=$((fail+1))
 		fi
+		if $RIVR --jit --target $TARGET $OPT -lc -lm tests/c/libc.c -- a > $OUT/jit-libc.out 2> $OUT/jit-libc.err \
+			&& $RIVR --target $TARGET $OPT -lc -lm tests/c/libc.c -o $OUT/aot-libc 2>> $OUT/jit-libc.err \
+			&& $OUT/aot-libc a > $OUT/aot-libc.out \
+			&& diff -u $OUT/aot-libc.out $OUT/jit-libc.out >> $OUT/jit-libc.err; then
+			pass=$((pass+1))
+		else
+			echo "FAIL $TARGET $OPT jit C with -lc -lm"; cat $OUT/jit-libc.err; fail=$((fail+1))
+		fi
 		summary "$TARGET $OPT jit"
 	elif [ -n "$RUN" ] && [ "$RUN" != tests/remote.sh ] && [ -x objs/cross/$TARGET/rivr ]; then
 		cpu=$(qemu_cpu_host $TARGET)

@@ -23,7 +23,7 @@ struct JitImage {
   JitImage(const JitImage&) = delete;
   JitImage& operator=(const JitImage&) = delete;
   ~JitImage();
-  void load(Obj& o, ObjTarget& T, bool debug);
+  void load(Obj& o, ObjTarget& T, bool debug, const Vec<const char*>* needed = nullptr);
   void* func(const Obj& o, u32 idx) const { return (void*)(uintptr_t)funcAddr(o, L, idx); }
 };
 

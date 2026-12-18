@@ -54,6 +54,46 @@ void link(Obj& o, ObjTarget& T, const Layout& L) {
   }
 }
 
+bool emitPltStub(Vec<u8>& plt, const ObjTarget& T, u64 pltVA, u64 gotSlotVA) {
+  if (T.elfMachine == 62) {
+    i64 disp = (i64)gotSlotVA - (i64)(pltVA + 6);
+    if (disp < INT32_MIN || disp > INT32_MAX)
+      fatal("PLT relocation out of range");
+    plt.push(0xff);
+    plt.push(0x25);
+    putN(plt, (u32)disp, 4, false);
+    for (u32 k = 0; k < 10; k++)
+      plt.push(0x90);
+  } else if (T.elfMachine == 3) {
+    plt.push(0xff);
+    plt.push(0x25);
+    putN(plt, (u32)gotSlotVA, 4, false);
+    for (u32 k = 0; k < 10; k++)
+      plt.push(0x90);
+  } else if (T.elfMachine == 183) {
+    i64 pg = (i64)(gotSlotVA >> 12) - (i64)(pltVA >> 12);
+    if (pg < -(1 << 20) || pg >= (1 << 20))
+      fatal("PLT relocation out of range");
+    u32 lo = (u32)(gotSlotVA & 0xfff);
+    putN(plt, 0x90000010u | ((u32)(pg & 3) << 29) | ((u32)((pg >> 2) & 0x7ffff) << 5), 4, T.bigEndian);
+    putN(plt, 0xf9400211u | ((lo >> 3) << 10), 4, T.bigEndian);
+    putN(plt, 0x91000210u | (lo << 10), 4, T.bigEndian);
+    putN(plt, 0xd61f0220u, 4, T.bigEndian);
+  } else if (T.elfMachine == 243) {
+    i64 d = (i64)gotSlotVA - (i64)pltVA;
+    if (d < INT32_MIN || d > INT32_MAX - 0x800)
+      fatal("PLT relocation out of range");
+    i64 hi = (d + 0x800) >> 12, lo = d - (hi << 12);
+    putN(plt, 0x00000e17u | ((u32)(hi & 0xfffff) << 12), 4, false);
+    putN(plt, 0x000e3e03u | ((u32)(lo & 0xfff) << 20), 4, false);
+    putN(plt, 0x000e0067u, 4, false);
+    putN(plt, 0x00000013u, 4, false);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 bool writeFile(const char* path, const Vec<u8>& img, bool exec) {
   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, exec ? 0777 : 0666);
   if (fd < 0)

@@ -482,8 +482,10 @@ int main(int argc, char** argv) {
     fatal("-shared writes a shared object at address 0, --jit, -c and --image-base do not apply");
   if (pie && (jit || object || shared || haveBase))
     fatal("-pie writes a position-independent executable at address 0, --jit, -c, -shared and --image-base do not apply");
-  if ((needed.n || interp) && (jit || object))
-    fatal("-l and --dynamic-linker do not apply to --jit or -c");
+  if (interp && (jit || object))
+    fatal("--dynamic-linker does not apply to --jit or -c");
+  if (needed.n && object)
+    fatal("-l does not apply to -c");
   if ((manifest || icon) && (!T->pe || object))
     fatal("--win-manifest and --win-icon are for the executables and DLLs of the Windows targets");
   u32 bytes = 0;
@@ -538,10 +540,10 @@ int main(int argc, char** argv) {
   opt.startStub = !jit && !shared;
   opt.object = object;
   opt.shared = shared;
-  opt.dynamic = dynElf && !shared;
+  opt.dynamic = (dynElf && !shared) || (jit && needed.n && !T->pe);
   for (const char* n : needed)
     if (std::string_view(n).substr(0, 7) == "libc.so")
-      opt.libcExit = opt.dynamic;
+      opt.libcExit = opt.dynamic && !jit;
   StrBuf irPath;
   if (cli.emitIr) {
     defaultOut(irPath, ".rvir");
@@ -553,7 +555,7 @@ int main(int argc, char** argv) {
 
   if (jit) {
     JitImage img;
-    img.load(o, *T, opt.debug);
+    img.load(o, *T, opt.debug, &needed);
     // the program writes with system calls, ours must be out first
     fflush(stdout);
     fflush(stderr);

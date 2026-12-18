@@ -80,7 +80,7 @@ CROSS_arm ?= $(T2)/armv7-desktop-26.8.15-desktop-arm-gnueabi-armv7-a-linux/TOOLC
 CROSS_i386 ?= $(CXX) -m32
 CROSS_TARGETS ?= arm64 rv64 ppc64be ia64 arm mips64 i386
 cross:
-	$(foreach t,$(CROSS_TARGETS),$(MAKE) BUILD=objs/cross/$(t) CXX="$(CROSS_$(t))" LDFLAGS=-static objs/cross/$(t)/rivr &&) true
+	$(foreach t,$(CROSS_TARGETS),$(MAKE) BUILD=objs/cross/$(t) CXX="$(CROSS_$(t))" CXXFLAGS="-O2 -g -DRIVR_NO_DLOPEN" LDFLAGS=-static objs/cross/$(t)/rivr &&) true
 
 clean:
 	rm -rf build tmp

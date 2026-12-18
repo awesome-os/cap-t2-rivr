@@ -13,6 +13,9 @@
 #endif
 #include <sys/mman.h>
 #include <unistd.h>
+#if !defined(_WIN32) && !defined(RIVR_NO_DLOPEN)
+#include <dlfcn.h>
+#endif
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
@@ -147,11 +150,107 @@ static void bindImports(const Obj& o, u8* iat) {
 }
 #endif
 
-void JitImage::load(Obj& o, ObjTarget& T, bool debug) {
+#if !defined(_WIN32) && !defined(RIVR_NO_DLOPEN)
+static void* resolveExt(const Vec<void*>& libs, const char* name) {
+  for (void* h : libs)
+    if (void* p = dlsym(h, name))
+      return p;
+  if (void* p = dlsym(RTLD_DEFAULT, name))
+    return p;
+  fatal("%s: undefined external symbol in JIT", name);
+}
+#endif
+
+void JitImage::load(Obj& o, ObjTarget& T, bool debug, const Vec<const char*>* needed) {
   if (base)
     fatal("internal: JitImage already loaded");
   if (hasTlsData(o))
     fatal("TLS is not supported in JIT (%s)", T.name);
+
+  // collect undefined external functions (PLT stubs) and data (resolved via dlsym)
+  Vec<u32> extFns;
+  Vec<void*> extFnAddrs, extDataAddrs;
+  Vec<u32> extDataSyms;
+  u32 pltBase = 0;
+  auto collectExt = [&]() {
+    Vec<i32> fnSlot;
+    fnSlot.assign(o.funcs.n, -1);
+    auto addFn = [&](u8 skind, u32 sym) {
+      if ((skind != RS_FUNC && skind != RS_FDESC) || o.funcs[sym].emitted || fnSlot[sym] >= 0)
+        return;
+      for (u32 k = 0; k < extFns.n; k++)
+        if (o.funcs[extFns[k]].name == o.funcs[sym].name) {
+          fnSlot[sym] = (i32)k;
+          return;
+        }
+      fnSlot[sym] = (i32)extFns.n;
+      extFns.push(sym);
+    };
+    for (const Reloc& r : o.relocs) {
+      if (r.skind == RS_DATA && o.dataSec[r.sym] == Global::NONE)
+        fatal("target '%s': direct code reference to undefined external data '%s' is not supported in JIT",
+              T.name, S(o.dataName[r.sym]));
+      addFn(r.skind, r.sym);
+    }
+    for (const DataReloc& r : o.dataRelocs) {
+      addFn(r.skind, r.sym);
+      if (r.skind == RS_DATA && o.dataSec[r.sym] == Global::NONE)
+        extDataSyms.push(r.sym);
+    }
+    if (!extFns.n && !extDataSyms.n)
+      return;
+#if defined(_WIN32) || defined(RIVR_NO_DLOPEN)
+    fatal("external dynamic symbols are not supported in this JIT build");
+#else
+    Vec<void*> libs;
+    if (needed)
+      for (const char* lib : *needed) {
+        void* h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+        if (!h)
+          fatal("cannot load '%s': %s", lib, dlerror());
+        libs.push(h);
+      }
+    extFnAddrs.resize(extFns.n);
+    for (u32 k = 0; k < extFns.n; k++)
+      extFnAddrs[k] = resolveExt(libs, S(o.funcs[extFns[k]].name));
+    if (extDataSyms.n) {
+      extDataAddrs.assign(o.dataOff.n, nullptr);
+      for (u32 sym : extDataSyms)
+        if (!extDataAddrs[sym])
+          extDataAddrs[sym] = resolveExt(libs, S(o.dataName[sym]));
+    }
+    if (extFns.n) {
+      pltBase = (u32)alignUp(o.text.n, 16);
+      o.text.resize(pltBase + extFns.n * 16);
+      for (u32 s = 0; s < o.funcs.n; s++)
+        if (fnSlot[s] >= 0)
+          o.funcs[s].off = pltBase + (u32)fnSlot[s] * 16;
+    }
+#endif
+  };
+  collectExt();
+
+  auto patchExt = [&](u64 extGotVA, u8* extGotPtr) {
+    if (extFns.n) {
+      Vec<u8> stub;
+      for (u32 k = 0; k < extFns.n; k++) {
+        stub.n = 0;
+        if (!emitPltStub(stub, T, L.textVA + pltBase + (u64)k * 16, extGotVA + (u64)k * sizeof(void*)))
+          fatal("target '%s': external function calls are not supported in JIT yet", T.name);
+        memcpy(o.text.p + pltBase + (u64)k * 16, stub.p, stub.n);
+        memcpy(extGotPtr + (u64)k * sizeof(void*), &extFnAddrs[k], sizeof(void*));
+      }
+    }
+    if (extDataSyms.n)
+      for (const DataReloc& r : o.dataRelocs)
+        if (r.skind == RS_DATA && o.dataSec[r.sym] == Global::NONE) {
+          u64 S = (u64)(uintptr_t)extDataAddrs[r.sym] + r.addend;
+          Vec<u8>& sec = r.sect == Global::RELRO ? o.relro : r.sect == Global::TDATA ? o.tdata
+                                                                                     : o.data;
+          setN(sec.p + r.off, T.addrWord(S, r.skind), T.wordBits() / 8, T.bigEndian);
+        }
+  };
+
   u64 page = std::max<u64>((u64)sysconf(_SC_PAGESIZE), T.pageSize);
   u64 bssAl = sectAlign(o, Global::BSS, SECT_ALIGN);
   u64 roSize = alignUp(roBytes(o), page);
@@ -164,7 +263,8 @@ void JitImage::load(Obj& o, ObjTarget& T, bool debug) {
   if (p == MAP_FAILED)
     fatal("cannot map %llu bytes for JIT code", (unsigned long long)size);
   base = (u8*)p;
-  dataSize = roSize + rwSize;
+  u64 extGotOff = roSize + rwSize;
+  dataSize = alignUp(extGotOff + sizeof(void*) * extFns.n, page);
   if (dataSize) {
     void* dp = mmap(base + size, dataSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (dp == MAP_FAILED)
@@ -179,6 +279,7 @@ void JitImage::load(Obj& o, ObjTarget& T, bool debug) {
   L.bssVA = alignUp(L.dataVA + o.data.n, bssAl);
   L.loadVA = L.roVA;
   link(o, T, L);
+  patchExt(L.roVA + extGotOff, dataBase + extGotOff);
   if (debug || o.ehSyms >= 0)
     buildElf(symfile, o, T, L, debug);
   if (o.ehSyms >= 0) {
@@ -204,7 +305,9 @@ void JitImage::load(Obj& o, ObjTarget& T, bool debug) {
   // PE: the imported functions' address words follow the data, x86-64's
   // unwind infos and function table follow those
   Vec<u8> xdata, pdata;
-  u64 iatOff = textSize + roSize + rwSize, xdataOff = iatOff + sizeof(void*) * o.imports.n, pdataOff = xdataOff;
+  u64 iatOff = textSize + roSize + rwSize;
+  u64 extGotOff = iatOff + sizeof(void*) * o.imports.n;
+  u64 xdataOff = extGotOff + sizeof(void*) * extFns.n, pdataOff = xdataOff;
   if (T.pe && T.is64) {
     buildUnwind(xdata, pdata, o, 0, (u32)xdataOff);
     pdataOff = alignUp(xdataOff + xdata.n, 4);
@@ -222,6 +325,7 @@ void JitImage::load(Obj& o, ObjTarget& T, bool debug) {
   for (u32 k = 0; k < o.imports.n; k++)
     o.iatSlot[k] = (u32)sizeof(void*) * k;
   link(o, T, L);
+  patchExt((u64)(uintptr_t)base + extGotOff, base + extGotOff);
   // the unwinder of a frame table names the frames from the image's symbols
   if (debug || o.ehSyms >= 0)
     buildElf(symfile, o, T, L, debug);
@@ -338,5 +442,8 @@ i64 jitCallMain(const JitImage& img, const Obj& o, u32 idx, u8 retTy, bool is64,
   // the x87 at 64-bit precision, as the start code of an executable sets it
   _controlfp(_PC_64, _MCW_PC);
 #endif
-  return args ? callMain(code, retTy, is64, argc, argv) : callMain(code, retTy, is64);
+  i64 r = args ? callMain(code, retTy, is64, argc, argv) : callMain(code, retTy, is64);
+  fflush(stdout);
+  fflush(stderr);
+  return r;
 }
