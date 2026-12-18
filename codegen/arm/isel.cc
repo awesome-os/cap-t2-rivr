@@ -88,6 +88,10 @@ static const VecForm sveForms[] = {
     {::Op::FAdd, VL_FLOAT | VL_F16, VS_BIN, ZFADD},
     {::Op::FSub, VL_FLOAT | VL_F16, VS_BIN, ZFSUB},
     {::Op::FMul, VL_FLOAT | VL_F16, VS_BIN, ZFMUL},
+    {::Op::FSqrt, VL_FLOAT, VS_UN, ZFSQRT},
+    {::Op::FEq, VL_FLOAT, VS_BIN, ZFCMEQ},
+    {::Op::FLt, VL_FLOAT, VS_REV, ZFCMGT},
+    {::Op::FLe, VL_FLOAT, VS_REV, ZFCMGE},
     {::Op::Not, VL_INT | VL_FLOAT | VL_F16, VS_UN, ZNOT},
     {::Op::Neg, VL_INT, VS_UN, ZNEG},
     {::Op::FNeg, VL_FLOAT | VL_F16, VS_UN, ZFNEG},
@@ -102,6 +106,10 @@ static const VecForm sveForms[] = {
     {::Op::SMax, VL_INT, VS_BIN, ZSMAX, 1},
     {::Op::UMin, VL_INT, VS_BIN, ZUMIN, 1},
     {::Op::UMax, VL_INT, VS_BIN, ZUMAX, 1},
+    {::Op::FMin, VL_FLOAT, VS_BIN, ZFMIN, 1},
+    {::Op::FMax, VL_FLOAT, VS_BIN, ZFMAX, 1},
+    {::Op::UAbd, VL_8 | VL_16 | VL_32, VS_BIN, ZUABD, 1},
+    {::Op::UAvg, VL_8 | VL_16, VS_BIN, ZURHADD, 1},
 };
 
 namespace {
@@ -2048,10 +2056,16 @@ struct Sel : ISel {
       putIA(VXTL, v(i), reg(a->args[0]), s | q << 2 | k << 3, a->sign);
       return;
     }
-    // frintz, frintm, frintp, frinta, frintn of the lanes (NEON)
+    // frintz, frintm, frintp, frinta, frintn of the lanes (SVE: under p0)
     if (i->op == ::Op::FRound) {
-      static const u16 fr[] = {VFRINTZ, VFRINTM, VFRINTP, VFRINTA, VFRINTN};
-      putI(fr[i->imm], v(i), reg(a), i->ty == IT_VF64);
+      static const u16 fr[] = {VFRINTZ, VFRINTM, VFRINTP, VFRINTA, VFRINTN}, zr[] = {ZFRINTZ, ZFRINTM, ZFRINTP, ZFRINTA, ZFRINTN};
+      putI(sve ? zr[i->imm] : fr[i->imm], v(i), reg(a), sve ? lg(laneBytes(i->ty)) : i->ty == IT_VF64);
+      return;
+    }
+    // SVE signed conversions between integer and float lanes of a width
+    if (sve && (i->op == ::Op::IToF || i->op == ::Op::FToI)) {
+      bool d = laneBytes(i->ty) == 8;
+      putI(i->op == ::Op::IToF ? (d ? ZSCVTFD : ZSCVTFS) : (d ? ZFCVTZSD : ZFCVTZSS), v(i), reg(a), 0);
       return;
     }
     if (vecForm(i))
@@ -2161,10 +2175,14 @@ struct Sel : ISel {
             putP(SETFFR);
           ffr = true;
         }
-        bool narrow = i->size < laneBytes(t);
-        MInst m = mI(ff ? ZLDFF1 : ZLD1, v(i), 0, ff ? lg(i->size) : lg(i->size) | sz << 2 | (narrow && i->sign ? 16u : 0u));
+        bool narrow = i->size < laneBytes(t), cvt = narrow && isVecFloat(t);
+        // narrower floats: loaded into the low part of the lanes, converted
+        u32 d = cvt ? newV(RC_VEC) : v(i);
+        MInst m = mI(ff ? ZLDFF1 : ZLD1, d, 0, ff ? lg(i->size) : lg(i->size) | sz << 2 | (narrow && i->sign ? 16u : 0u));
         zmem(m, a, i->size, 1);
         put(m);
+        if (cvt)
+          putI(t == IT_VF64 ? ZFCVTSD : ZFCVTHS, v(i), d, 0);
       } else if (i->size < laneBytes(t)) {
         neonExtLoad(i, a, sz);
       } else if (vqSkip.n && vqSkip[i->id]) {
@@ -2194,6 +2212,12 @@ struct Sel : ISel {
       }
       u32 rv = reg(b);
       if (sve) {
+        // narrower floats: converted into the low part of the lanes, stored truncated
+        if (i->size < laneBytes(t) && isVecFloat(t)) {
+          u32 c = newV(RC_VEC);
+          putI(t == IT_VF64 ? ZFCVTDS : ZFCVTSH, c, rv, 0);
+          rv = c;
+        }
         MInst m = mS(ZST1, 0, rv, lg(i->size) | sz << 2);
         zmem(m, a, i->size, 0);
         put(m);

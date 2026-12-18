@@ -199,6 +199,27 @@ static constexpr char names[] =
     "neg.z\0"
     "fneg.z\0"
     "fabs.z\0"
+    "fsqrt.z\0"
+    "frintn.z\0"
+    "frintp.z\0"
+    "frintm.z\0"
+    "frintz.z\0"
+    "frinta.z\0"
+    "scvtf.zs\0"
+    "scvtf.zd\0"
+    "fcvtzs.zs\0"
+    "fcvtzs.zd\0"
+    "fcvt.zsd\0"
+    "fcvt.zds\0"
+    "fcvt.zhs\0"
+    "fcvt.zsh\0"
+    "fmin.z\0"
+    "fmax.z\0"
+    "fcmeq.z\0"
+    "fcmgt.z\0"
+    "fcmge.z\0"
+    "uabd.z\0"
+    "urhadd.z\0"
     "mul.z\0"
     "fdiv.z\0"
     "movprfx\0"
@@ -616,6 +637,27 @@ void ARM::schedInfo(const MInst& m, SchedInfo& s) {
       {ZRED, scOp(OC_VALU, 2, 0)},
       {ZFNEG, scOp(OC_VFP, 2, 0)},
       {ZFABS, scOp(OC_VFP, 2, 0)},
+      {ZFSQRT, scOp(OC_FDIV, 2, 0)},
+      {ZFRINTN, scOp(OC_VFP, 2, 0)},
+      {ZFRINTP, scOp(OC_VFP, 2, 0)},
+      {ZFRINTM, scOp(OC_VFP, 2, 0)},
+      {ZFRINTZ, scOp(OC_VFP, 2, 0)},
+      {ZFRINTA, scOp(OC_VFP, 2, 0)},
+      {ZSCVTFS, scOp(OC_VFP, 2, 0)},
+      {ZSCVTFD, scOp(OC_VFP, 2, 0)},
+      {ZFCVTZSS, scOp(OC_VFP, 2, 0)},
+      {ZFCVTZSD, scOp(OC_VFP, 2, 0)},
+      {ZFCVTSD, scOp(OC_VFP, 2, 0)},
+      {ZFCVTDS, scOp(OC_VFP, 2, 0)},
+      {ZFCVTHS, scOp(OC_VFP, 2, 0)},
+      {ZFCVTSH, scOp(OC_VFP, 2, 0)},
+      {ZFMIN, scOp(OC_VFP)},
+      {ZFMAX, scOp(OC_VFP)},
+      {ZFCMEQ, scOp(OC_VALU, 2, 5)},
+      {ZFCMGT, scOp(OC_VALU, 2, 5)},
+      {ZFCMGE, scOp(OC_VALU, 2, 5)},
+      {ZUABD, scOp(OC_VALU)},
+      {ZURHADD, scOp(OC_VALU)},
       {ZFMLA, scOp(OC_VFP, 2, 0)},
       {ZMLA, scOp(OC_VMUL, 2, 0)},
       {ZFADDV, scOp(OC_VFP, 2, 0)},
@@ -860,11 +902,11 @@ bool ARM::enableExt(std::string_view name) {
     return false;
   ext |= EXT_SVE | (sve2 ? (u32)EXT_SVE2 : 0u);
   vec.bytes = 0;
-  vec.avg = false;
-  vec.abd = 0;
+  // urhadd (SVE2), uabd; no VAccW (fixed width units only)
+  vec.avg = sve2;
+  vec.abd = 1 | 2 | 4;
   vec.accw = 0;
   vec.sad = false;
-  vec.fround[0] = vec.fround[1] = 0;
   vec.dot4 = VecUnit::NONE;
   vec.reverse = false;
   vec.unpack = false;
@@ -875,7 +917,11 @@ bool ARM::enableExt(std::string_view name) {
   vec.exact = true;
   for (u32 k = 0; k < 4; k++)
     vec.caps[k] = VC_INT | VC_MUL | VC_CMP | (ext & EXT_SVE2 ? (u32)VC_ROT : 0u) | VC_LT | VC_LTU | VC_USAT | VC_ABS | VC_SMIN | VC_UMIN | VC_RED | VC_IOTA | (k ? (u32)VC_WIDEN : 0u);
-  vec.caps[4] = vec.caps[5] = vec.caps[6] = VC_FLOAT | VC_FMA | VC_RED | VC_LOGIC;
+  // float lanes: square root, minima and maxima, compares as masks, signed
+  // conversions of the width, narrower floats converted, rounding in every mode
+  vec.caps[4] = vec.caps[5] = VC_FLOAT | VC_FMA | VC_RED | VC_FSQRT | VC_FMIN | VC_LOGIC | VC_CMP | VC_LT | VC_FTOI | VC_CVT | VC_HALF;
+  vec.caps[6] = VC_FLOAT | VC_FMA | VC_RED | VC_LOGIC;
+  vec.fround[0] = vec.fround[1] = 0x1f;
   return true;
 }
 
@@ -1621,6 +1667,27 @@ struct A64Emitter : Emitter {
         {ZNEG, 0x0417A000, EF_RD_RN_SZ},
         {ZFNEG, 0x041DA000, EF_RD_RN_SZ},
         {ZFABS, 0x041CA000, EF_RD_RN_SZ},
+        {ZFSQRT, 0x650DA000, EF_RD_RN_SZ},
+        {ZFRINTN, 0x6500A000, EF_RD_RN_SZ},
+        {ZFRINTP, 0x6501A000, EF_RD_RN_SZ},
+        {ZFRINTM, 0x6502A000, EF_RD_RN_SZ},
+        {ZFRINTZ, 0x6503A000, EF_RD_RN_SZ},
+        {ZFRINTA, 0x6504A000, EF_RD_RN_SZ},
+        {ZSCVTFS, 0x6594A000, EF_RD_RN_SZ},
+        {ZSCVTFD, 0x65D6A000, EF_RD_RN_SZ},
+        {ZFCVTZSS, 0x659CA000, EF_RD_RN_SZ},
+        {ZFCVTZSD, 0x65DEA000, EF_RD_RN_SZ},
+        {ZFCVTSD, 0x65CBA000, EF_RD_RN_SZ},
+        {ZFCVTDS, 0x65CAA000, EF_RD_RN_SZ},
+        {ZFCVTHS, 0x6589A000, EF_RD_RN_SZ},
+        {ZFCVTSH, 0x6588A000, EF_RD_RN_SZ},
+        {ZFMIN, 0x65078000, EF_RD_R2_SZ},
+        {ZFMAX, 0x65068000, EF_RD_R2_SZ},
+        {ZFCMEQ, 0x65006001, EF_ZCMP},
+        {ZFCMGT, 0x65004011, EF_ZCMP},
+        {ZFCMGE, 0x65004001, EF_ZCMP},
+        {ZUABD, 0x040D0000, EF_RD_R2_SZ},
+        {ZURHADD, 0x44158000, EF_RD_R2_SZ},
         {ZMUL, 0x04100000, EF_RD_R2_SZ},
         {ZFDIV, 0x658D8000, EF_RD_R2_SZ},
         {MOVPRFX, 0x0420BC00, EF_RD_RN},

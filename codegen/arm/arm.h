@@ -229,6 +229,27 @@ enum Op : u16 {
   ZNEG,
   ZFNEG,
   ZFABS,  // d, n under p0
+  ZFSQRT,
+  ZFRINTN,
+  ZFRINTP,
+  ZFRINTM,
+  ZFRINTZ,
+  ZFRINTA,  // d, n under p0
+  ZSCVTFS,
+  ZSCVTFD,
+  ZFCVTZSS,
+  ZFCVTZSD,  // d, n under p0: signed integers and floats of the lane width (32, 64)
+  ZFCVTSD,
+  ZFCVTDS,
+  ZFCVTHS,
+  ZFCVTSH,  // d, n under p0: f32 to f64 and back, f16 to f32 and back (the low part of the lanes)
+  ZFMIN,
+  ZFMAX,  // d, d, m under p0, after movprfx d, n
+  ZFCMEQ,
+  ZFCMGT,
+  ZFCMGE,  // d, n, m: float lanes compared as masks (through p1, like ZCMPEQ)
+  ZUABD,
+  ZURHADD,  // d, d, m under p0, after movprfx d, n (urhadd: SVE2)
   ZMUL,
   ZFDIV,    // d, d, m under p0, after movprfx d, n
   MOVPRFX,  // d, n
