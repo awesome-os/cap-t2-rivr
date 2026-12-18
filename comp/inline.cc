@@ -1278,6 +1278,10 @@ struct Inliner {
     for (Vec<u32>& c : sccs)
       for (u32 fi : c) {
         IRFunc* f = M.funcs[fi];
+        // A function that starts larger than GROWTH still gets a bounded budget
+        // for small callees; zero-growth callees (<= SIZE_SMALL) are always
+        // eligible because they do not increase caller size.
+        u32 growthCap = costs[fi] + GROWTH / 2 > GROWTH ? costs[fi] + GROWTH / 2 : GROWTH;
         calls.clear();
         atEntry.clear();
         // not on a path that throws: cold, and throw's runtime keeps its frame
@@ -1332,12 +1336,15 @@ struct Inliner {
                 lim += 2;
                 break;
               }
-          bool want = g->inlineHint ? costs[fi] + gc <= HINT_GROWTH : (gc <= lim || once) && costs[fi] + gc <= GROWTH;
+          bool zeroGrowth = gc <= lim && gc <= SIZE_SMALL;
+          bool want = g->inlineHint ? costs[fi] + gc <= HINT_GROWTH
+                                    : zeroGrowth || ((gc <= lim || once) && costs[fi] + gc <= growthCap);
           if (!want)
             continue;
           if (M.level >= 2 && sites[g->index] > 1 && !preOpted[g->index] && g->blocks.n) {
             preOpted[g->index] = 1;
             Opt opt(M, g);
+            opt.inlineMemCalls();
             opt.sroa();
             opt.promote();
             opt.deadSlots();
