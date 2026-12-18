@@ -3804,12 +3804,6 @@ static RIVR_NOINLINE void shrinkWrapSplit(MFunc& f, Target& T) {
   u32 s = savePoint(f, idom, need, &domIn, &domOut);
   if (!s)
     return;
-  u32 np = 0;
-  for (u32 b = 0; b < nb; b++)
-    for (u32 v : f.blocks[b].succs)
-      np += v == s;
-  if (np != 1)
-    return;
   Vec<u8> inS;
   inS.resize(nb);
   for (u32 b = 0; b < nb; b++) {
@@ -3819,6 +3813,13 @@ static RIVR_NOINLINE void shrinkWrapSplit(MFunc& f, Target& T) {
         if (m.op == OP_ASM)
           return;
   }
+  // s may have multiple predecessors outside inS (e.g. chained early-exit guards),
+  // but must not have a backedge from inside inS.
+  for (u32 b = 0; b < nb; b++)
+    if (inS[b])
+      for (u32 v : f.blocks[b].succs)
+        if (v == s)
+          return;
   u32 callerN[RC_COUNT] = {}, calleeN[RC_COUNT] = {};
   for (u32 c = 0; c < RC_COUNT; c++) {
     const Vec<u32>& ord = f.order[c].n ? f.order[c] : T.ri.order[c];

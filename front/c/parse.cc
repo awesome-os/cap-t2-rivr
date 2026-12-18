@@ -114,7 +114,7 @@ struct Declor {
 };
 struct Spec {
   Type* ty = nullptr;
-  bool cnst = false, inl = false, ctor = false, dtor = false, packed = false;
+  bool cnst = false, inl = false, ctor = false, dtor = false, packed = false, isConst = false, isPure = false;
   u32 align = 0;  // _Alignas / __attribute__((aligned))
   Sym section = 0;
   u8 store = K_NONE;
@@ -449,6 +449,12 @@ struct CParser {
         } else if (s == "always_inline") {
           if (sp)
             sp->inl = true;
+        } else if (s == "const") {
+          if (sp)
+            sp->isConst = true;
+        } else if (s == "pure") {
+          if (sp)
+            sp->isPure = true;
         } else if (s == "packed") {
           if (sp)
             sp->packed = true;
@@ -3146,6 +3152,10 @@ struct CParser {
       f->loc = d.loc;
       f->pub = !stat;
     }
+    if (lsp.isConst)
+      f->isConst = true;
+    if (lsp.isPure)
+      f->isPure = true;
     if (x && !x->fn) {
       if (x->var)
         cError(d.loc, "'%s' is a variable elsewhere", S(link));

@@ -492,6 +492,8 @@ struct IRFunc {
   bool cConv = false;     // 'fn cdecl': the C convention where the default is another
   bool sret = false;      // the result through memory, the first argument its address
   bool variadic = false;  // C function defined with '...'
+  bool isConst = false;   // __attribute__((const)): no memory read/write or side effects
+  bool isPure = false;    // __attribute__((pure)): no memory write or side effects
   u32 vaSaveSlot = ~0u;   // stack slot holding the saved register arguments of a variadic function
   Vec<InlineSite> sites;  // Loc::site - 1
 
@@ -911,6 +913,14 @@ inline bool isPure(Op o) {
   return !(IMPURE[v >> 6] & (1ull << (v & 63)));
 }
 inline bool isPure(Inst* i) { return isPure(i->op) && !i->vol && !((i->op == Op::Clz || i->op == Op::Ctz) && i->sign); }
+inline bool isConstCall(const IRModule& M, const Inst* i) {
+  return i->op == Op::Call && (u32)i->imm < M.funcs.n && M.funcs[(u32)i->imm]->isConst &&
+         M.funcs[(u32)i->imm]->abi.retTy.n <= 1;
+}
+inline bool isPureCall(const IRModule& M, const Inst* i) {
+  return i->op == Op::Call && (u32)i->imm < M.funcs.n &&
+         (M.funcs[(u32)i->imm]->isPure || M.funcs[(u32)i->imm]->isConst) && M.funcs[(u32)i->imm]->abi.retTy.n <= 1;
+}
 const char* opName(Op o);
 void addArg(Inst* i, Inst* a);
 void removeUser(Inst* v, Inst* user);

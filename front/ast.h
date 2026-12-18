@@ -424,9 +424,10 @@ struct Func {
   u32 index = 0;
   bool used = false;
   bool checked = false;
-  bool inlineHint = false;   // 'inline fn'
-  bool cConv = false;        // 'fn cdecl'
-  bool variadic = false;     // C function defined with '...'
+  bool inlineHint = false;  // 'inline fn'
+  bool cConv = false;       // 'fn cdecl'
+  bool variadic = false;    // C function defined with '...'
+  bool isConst = false, isPure = false;
   Sym section = 0;           // custom ELF section name, 0 = default
   bool pub = false;          // exported, visible in every file
   Func* nextSame = nullptr;  // other functions of the name, in other files

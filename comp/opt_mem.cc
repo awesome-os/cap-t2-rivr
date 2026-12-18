@@ -1766,6 +1766,8 @@ RIVR_NOINLINE void Opt::transferLoads(Block* b, const MemOp* ops, u32 nops, Vec<
     // calls write globals by name, but no slot whose address stays here;
     // volatile accesses order those of memory other hands may reach
     if (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm || isMemOp(i->op) || i->vol) {
+      if (isPureCall(M, i) && M.vec.bytes)
+        continue;
       if (bucketed ? !liveCount : !av.n)
         continue;
       bool dropScalableVec = !M.vec.bytes && (isCall(i->op) || i->op == Op::Syscall || i->op == Op::Asm);
@@ -1992,7 +1994,7 @@ void Opt::ensureBlkMem() {
               sObj = ~1u;
           }
         }
-      } else if (isCall(op) || op == Op::Syscall || op == Op::Asm || isMemOp(op)) {
+      } else if ((isCall(op) && !isPureCall(M, i)) || op == Op::Syscall || op == Op::Asm || isMemOp(op)) {
         fl |= BM_CALL;
       } else if (op == Op::Ret) {
         fl |= BM_RET;
@@ -2097,7 +2099,7 @@ RIVR_NOINLINE bool Opt::availLoads(Vec<Vec<Inst*>>& in, Vec<Vec<Inst*>>& out) {
       bool isLoad = op == Op::Load || op == Op::VLoad;
       bool isStore = op == Op::Store || op == Op::VStore;
       bool isMem = isLoad || isStore;
-      bool isCallOp = isCall(op) || op == Op::Syscall || op == Op::Asm || isMemOp(op);
+      bool isCallOp = (isCall(op) && !isPureCall(M, i)) || op == Op::Syscall || op == Op::Asm || isMemOp(op);
       if (!isMem && !isCallOp && op != Op::SlotEnd && !i->vol)
         continue;
       MemOp mo{};

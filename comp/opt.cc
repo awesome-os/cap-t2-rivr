@@ -1718,6 +1718,52 @@ bool Opt::simplifyInst(Inst* i) {
           return mutate2(i, Op::Sub, a, b->args[0]);
         if (a->op == Op::Neg && a->ty == IT_W)
           return mutate2(i, Op::Sub, b, a->args[0]);
+        // Fold multi-term shift-add chains of one base (e.g. FNV-1a: h + (h<<1) + (h<<4) + ...) into Mul.
+        if (M.features & FT_MUL) {
+          Inst* base = nullptr;
+          u64 coeff = 0;
+          u32 terms = 0;
+          bool ok = true;
+          auto collect = [&](auto&& self, Inst* x, u64 scale, u32 d) -> void {
+            if (!ok || d > 8) {
+              ok = false;
+              return;
+            }
+            if (x->op == Op::Add && x->ty == IT_W) {
+              self(self, x->args[0], scale, d + 1);
+              self(self, x->args[1], scale, d + 1);
+              return;
+            }
+            if (x->op == Op::Sub && x->ty == IT_W) {
+              self(self, x->args[0], scale, d + 1);
+              self(self, x->args[1], 0 - scale, d + 1);
+              return;
+            }
+            if (x->op == Op::Shl && x->ty == IT_W && isC(x->args[1])) {
+              u64 sh = (u64)x->args[1]->imm;
+              if (sh < W) {
+                self(self, x->args[0], scale << sh, d + 1);
+                return;
+              }
+            }
+            if (x->op == Op::Mul && x->ty == IT_W && isC(x->args[1])) {
+              self(self, x->args[0], scale * (u64)x->args[1]->imm, d + 1);
+              return;
+            }
+            if (!base)
+              base = x;
+            else if (base != x) {
+              ok = false;
+              return;
+            }
+            coeff += scale;
+            terms++;
+          };
+          collect(collect, i, 1, 0);
+          u64 c = coeff & wmask;
+          if (ok && base && terms >= 4 && c && (c & (c - 1)) != 0)
+            return mutate2K(i, Op::Mul, base, canonW((i64)c, W));
+        }
       }
       break;
     case Op::Sub:
@@ -3950,7 +3996,8 @@ void Opt::cseBlock(Block* b, u32 mask) {
       continue;
     }
     bool vecConst = M.vec.bytes && (i->op == Op::VSplat || i->op == Op::VPack);
-    if (!numberable(i) && !vecConst)
+    bool constCall = isConstCall(M, i);
+    if (!numberable(i) && !vecConst && !constCall)
       continue;
     u64 h = valueHash(i);
     Inst* found = nullptr;

@@ -2201,8 +2201,15 @@ RIVR_NOINLINE bool Opt::loopAt(Block* H, Loop& L) {
 RIVR_NOINLINE bool Opt::invariantOp(const Loop& L, Inst* x) {
   Op o = x->op;
   bool vecOp = o == Op::VSplat || o == Op::VPack;
-  if ((!numberable(x) && !vecOp) || !x->args.n)
+  bool constCall = isConstCall(M, x);
+  if ((!numberable(x) && !vecOp && !constCall) || (!constCall && !x->args.n))
     return false;
+  if (constCall && x->args.n) {
+    // Only hoist const calls with arguments when executed on every iteration.
+    for (Block* lt : L.latches)
+      if (!dominates(x->bb, lt))
+        return false;
+  }
   if (isVecTy(x->ty) && !M.vec.bytes) {
     if (!vecOp)
       return false;
@@ -2253,7 +2260,8 @@ RIVR_NOINLINE Inst* Opt::hoistExpr(const Loop& L, Inst* x, Block* P) {
     memEpoch++;
   changed = true;
   for (Inst* y : P->insts)
-    if (y != x && !y->dead && (numberable(y) || y->op == Op::VSplat || y->op == Op::VPack) && valueEqual(x, y)) {
+    if (y != x && !y->dead && (numberable(y) || y->op == Op::VSplat || y->op == Op::VPack || isConstCall(M, y)) &&
+        valueEqual(x, y)) {
       replace(x, y);
       return y;
     }

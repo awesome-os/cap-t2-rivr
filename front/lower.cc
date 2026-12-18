@@ -2673,6 +2673,8 @@ struct Lower {
     f->variadic = fn->variadic;
     f->nparams = fn->params.n;
     f->inlineHint = fn->inlineHint;
+    f->isConst = fn->isConst;
+    f->isPure = fn->isPure;
     f->exported = fn->pub;
     // main without a result exits with 0, also when a C runtime calls it
     mainVoid = fn->ret->kind == Type::Void && std::string_view(S(fn->name)) == "main";
@@ -2832,6 +2834,8 @@ void lowerModule(Module& m, IRModule& M) {
       stub->loc = fn->loc;
       stub->index = fn->index;
       stub->exported = fn->pub;
+      stub->isConst = fn->isConst;
+      stub->isPure = fn->isPure;
       // a C function another object defines
       if (fn->used && fn->ty && !fn->body)
         L.callSig(L.sigOf(fn), stub->abi);
